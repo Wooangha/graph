@@ -1,0 +1,955 @@
+//! Graph data model: agent nodes, directed edges (DAG), save/load.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+pub const NODE_W: f32 = 232.0;
+pub const NODE_H: f32 = 92.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Runtime {
+    ClaudeCli,
+    CodexCli,
+    /// Google Antigravity CLI (`agy`), driven over ACP.
+    Agy,
+}
+
+impl Runtime {
+    pub const ALL: [Runtime; 3] = [Runtime::ClaudeCli, Runtime::CodexCli, Runtime::Agy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Runtime::ClaudeCli => "Claude",
+            Runtime::CodexCli => "Codex",
+            Runtime::Agy => "Antigravity",
+        }
+    }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Runtime::ClaudeCli => 0xd9825b,
+            Runtime::CodexCli => 0x4fd1a5,
+            Runtime::Agy => 0x7ea6f0,
+        }
+    }
+
+    /// Model used when a node leaves the model field empty.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Runtime::ClaudeCli | Runtime::Agy => "",
+            Runtime::CodexCli => "gpt-6.1-sol",
+        }
+    }
+
+    /// Selectable models as (value, label). The empty value means the CLI default.
+    /// Codex models come from Codex's own cache (`~/.codex/models_cache.json`) when present.
+    pub fn model_options(self) -> Vec<(String, String)> {
+        match self {
+            Runtime::ClaudeCli => [("", "기본값"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                .into_iter()
+                .map(|(v, l)| (v.to_string(), l.to_string()))
+                .collect(),
+            Runtime::CodexCli => {
+                static CODEX: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+                CODEX.get_or_init(codex_models).clone()
+            }
+            Runtime::Agy => {
+                static AGY: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+                AGY.get_or_init(agy_models).clone()
+            }
+        }
+    }
+}
+
+fn codex_models() -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), format!("기본값 ({})", Runtime::CodexCli.default_model()))];
+    let cached = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join(".codex").join("models_cache.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let listed: Vec<(String, String)> = cached
+        .as_ref()
+        .and_then(|v| v["models"].as_array())
+        .map(|models| {
+            models
+                .iter()
+                .filter(|m| m["visibility"].as_str() != Some("hide"))
+                .filter_map(|m| {
+                    let slug = m["slug"].as_str()?.to_string();
+                    let label = m["display_name"].as_str().unwrap_or(&slug).to_string();
+                    Some((slug, label))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if listed.is_empty() {
+        out.extend(["gpt-6.1-sol", "gpt-6.1-terra"].map(|s| (s.to_string(), s.to_string())));
+    } else {
+        out.extend(listed);
+    }
+    out
+}
+
+impl Runtime {
+    /// Parses a runtime name as agents write it: "claude", "codex", "agy"/"antigravity"/"gemini".
+    pub fn parse(s: &str) -> Option<Runtime> {
+        match s.trim().to_lowercase().as_str() {
+            "claude" | "claude_cli" | "claudecli" => Some(Runtime::ClaudeCli),
+            "codex" | "codex_cli" | "codexcli" => Some(Runtime::CodexCli),
+            "agy" | "antigravity" | "gemini" => Some(Runtime::Agy),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentNode {
+    pub id: u64,
+    pub name: String,
+    /// What this agent does; shown to agents that can send to it.
+    pub description: String,
+    pub system_prompt: String,
+    pub runtime: Runtime,
+    /// Empty = the CLI's default (Codex: `Runtime::default_model`).
+    pub model: String,
+    /// Working folder override. Empty = the project workspace.
+    pub workdir: String,
+    /// Let the agent edit files and run shell commands in its workspace (on by default).
+    pub allow_shell: bool,
+    /// Let the agent create child agents with `spawn_node` (SPEC §5).
+    pub allow_spawn: bool,
+    /// Retired: kept with its log, receives nothing.
+    pub archived: bool,
+    /// The agent that created this one, if it was created dynamically.
+    pub spawned_by: Option<u64>,
+    /// 0 for nodes the user made; parent's depth + 1 for spawned ones.
+    pub spawn_depth: u32,
+    /// The group this agent belongs to, if any.
+    pub group: Option<u64>,
+    pub max_turns: u32,
+    pub timeout_min: u32,
+    pub x: f32,
+    pub y: f32,
+    /// CLI session to resume; kept across app restarts.
+    pub session_id: Option<String>,
+}
+
+impl Default for AgentNode {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            description: String::new(),
+            system_prompt: String::new(),
+            runtime: Runtime::ClaudeCli,
+            model: String::new(),
+            workdir: String::new(),
+            allow_shell: true,
+            allow_spawn: false,
+            archived: false,
+            spawned_by: None,
+            spawn_depth: 0,
+            group: None,
+            max_turns: 30,
+            timeout_min: 30,
+            x: 0.0,
+            y: 0.0,
+            session_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: u64,
+    pub to: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupKind {
+    /// Fixed size: only the user changes the member list.
+    Array,
+    /// Variable size: members may add members with `add_member`, up to `max_members`.
+    Vector,
+}
+
+impl GroupKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            GroupKind::Array => "array",
+            GroupKind::Vector => "vector",
+        }
+    }
+}
+
+/// A group of agents. Outside the group it acts as one node whose leader (`members[0]`)
+/// receives every incoming request and is the only one that sends out. Inside, members talk
+/// freely: any member can send to any other, and `post_group` reaches all of them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    pub id: u64,
+    pub kind: GroupKind,
+    pub name: String,
+    pub description: String,
+    /// Agent ids; the first is the leader.
+    pub members: Vec<u64>,
+    /// Vector groups: the most members `add_member` may reach.
+    pub max_members: u32,
+    /// Turns all members together may take per user task.
+    pub max_turns: u32,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: GroupKind::Array,
+            name: String::new(),
+            description: String::new(),
+            members: Vec::new(),
+            max_members: 6,
+            max_turns: 60,
+        }
+    }
+}
+
+impl Group {
+    pub fn leader(&self) -> Option<u64> {
+        self.members.first().copied()
+    }
+}
+
+/// Caps on dynamic creation and on total work (SPEC §5).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// Agents that are not archived, across the whole graph.
+    pub max_nodes: u32,
+    /// Live children one agent may have spawned.
+    pub max_children: u32,
+    /// How deep spawning may go (user-made nodes are depth 0).
+    pub max_depth: u32,
+    /// Turns across the graph per user task.
+    pub max_total_turns: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_nodes: 16, max_children: 4, max_depth: 2, max_total_turns: 200 }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Graph {
+    pub nodes: Vec<AgentNode>,
+    /// Between endpoints: ungrouped agents and groups (never group members).
+    pub edges: Vec<Edge>,
+    pub groups: Vec<Group>,
+    /// Project workspace: the folder agents work in unless a node overrides it.
+    pub workspace: String,
+    /// Model used by agents of each runtime whose own model is left empty ("" = the CLI's default).
+    pub default_models: HashMap<Runtime, String>,
+    pub limits: Limits,
+    /// Monotonic id watermark so deleted ids are never reused or resurrected by `absorb`.
+    pub next_id_hint: u64,
+}
+
+/// Fields an agent gives when it creates another agent.
+#[derive(Clone, Debug, Default)]
+pub struct NewAgent {
+    pub name: Option<String>,
+    pub description: String,
+    pub system_prompt: String,
+    pub runtime: Option<Runtime>,
+    pub model: Option<String>,
+    pub allow_shell: Option<bool>,
+    pub allow_spawn: Option<bool>,
+}
+
+impl Graph {
+    /// The folder a node works in: its own override, else the project workspace, else the app's folder.
+    pub fn workdir_for(&self, node: &AgentNode) -> std::path::PathBuf {
+        let pick = if !node.workdir.trim().is_empty() { node.workdir.trim() } else { self.workspace.trim() };
+        if pick.is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            std::path::PathBuf::from(pick)
+        }
+    }
+
+    /// The model a node runs with: its own, else the project default for its runtime, else "" (CLI default).
+    pub fn model_for(&self, node: &AgentNode) -> String {
+        let own = node.model.trim();
+        if !own.is_empty() {
+            return own.to_string();
+        }
+        self.default_models.get(&node.runtime).map(|m| m.trim().to_string()).unwrap_or_default()
+    }
+
+    pub fn node(&self, id: u64) -> Option<&AgentNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: u64) -> Option<&mut AgentNode> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn group(&self, id: u64) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn group_mut(&mut self, id: u64) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|g| g.id == id)
+    }
+
+    /// The group `node` is in.
+    pub fn group_of(&self, node: u64) -> Option<&Group> {
+        self.node(node).and_then(|n| n.group).and_then(|g| self.group(g))
+    }
+
+    pub fn is_leader(&self, node: u64) -> bool {
+        self.group_of(node).is_some_and(|g| g.leader() == Some(node))
+    }
+
+    /// The id that stands for `node` on edges: its group if it has one, else itself.
+    pub fn endpoint_of(&self, node: u64) -> u64 {
+        self.node(node).and_then(|n| n.group).unwrap_or(node)
+    }
+
+    /// Whether `id` can be an edge endpoint (an ungrouped agent or a group).
+    pub fn is_endpoint(&self, id: u64) -> bool {
+        self.group(id).is_some() || self.node(id).is_some_and(|n| n.group.is_none())
+    }
+
+    /// Ids are shared by agents and groups and increase monotonically.
+    pub fn next_id(&self) -> u64 {
+        let a = self.nodes.iter().map(|n| n.id + 1).max().unwrap_or(1);
+        let b = self.groups.iter().map(|g| g.id + 1).max().unwrap_or(1);
+        a.max(b).max(self.next_id_hint.max(1))
+    }
+
+    fn unique_name(&self, base: &str) -> String {
+        let names: HashSet<&str> = self
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .chain(self.groups.iter().map(|g| g.name.as_str()))
+            .collect();
+        if !base.is_empty() && !names.contains(base) {
+            return base.to_string();
+        }
+        let base = if base.is_empty() { "agent" } else { base };
+        (1..).map(|i| format!("{base}-{i}")).find(|n| !names.contains(n.as_str())).unwrap()
+    }
+
+    /// `base-1`, `base-2`, … : the first number no agent or group uses yet.
+    fn numbered_name(&self, base: &str) -> String {
+        let used: HashSet<&str> = self.nodes.iter().map(|n| n.name.as_str()).chain(self.groups.iter().map(|g| g.name.as_str())).collect();
+        (1..).map(|i| format!("{base}-{i}")).find(|n| !used.contains(n.as_str())).unwrap()
+    }
+
+    pub fn add_agent(&mut self, runtime: Runtime, x: f32, y: f32) -> u64 {
+        let id = self.next_id();
+        self.next_id_hint = id + 1;
+        let name = self.numbered_name(&runtime.label().to_lowercase());
+        self.nodes.push(AgentNode { id, name, runtime, x, y, ..Default::default() });
+        id
+    }
+
+    /// Makes a group of `size` fresh agents laid out in a column at (x, y). The first is the leader.
+    pub fn add_group(&mut self, kind: GroupKind, size: usize, runtime: Runtime, x: f32, y: f32) -> u64 {
+        let gid = self.next_id();
+        self.next_id_hint = gid + 1;
+        let name = self.numbered_name(kind.label());
+        self.groups.push(Group { id: gid, kind, name, ..Default::default() });
+        for i in 0..size.max(1) {
+            self.add_member(gid, runtime, x, y + i as f32 * (NODE_H + GROUP_GAP));
+        }
+        gid
+    }
+
+    /// Adds a fresh agent to a group (user action). Returns its id.
+    pub fn add_member(&mut self, gid: u64, runtime: Runtime, x: f32, y: f32) -> u64 {
+        let id = self.add_agent(runtime, x, y);
+        let n = self.node_mut(id).unwrap();
+        n.group = Some(gid);
+        if let Some(g) = self.group_mut(gid) {
+            g.members.push(id);
+        }
+        id
+    }
+
+    /// Where the next member of a group goes: under the lowest member.
+    pub fn next_member_pos(&self, gid: u64) -> (f32, f32) {
+        let g = self.group(gid);
+        let members = g.map(|g| g.members.as_slice()).unwrap_or_default();
+        let x = members.first().and_then(|m| self.node(*m)).map_or(0.0, |n| n.x);
+        let y = members.iter().filter_map(|m| self.node(*m)).map(|n| n.y).fold(f32::MIN, f32::max);
+        (x, if y == f32::MIN { 0.0 } else { y + NODE_H + GROUP_GAP })
+    }
+
+    /// Removes an agent, or a whole group with its members.
+    pub fn remove_node(&mut self, id: u64) {
+        self.next_id_hint = self.next_id();
+        if let Some(g) = self.group(id).cloned() {
+            for m in &g.members {
+                self.nodes.retain(|n| n.id != *m);
+            }
+            for n in &mut self.nodes {
+                if n.spawned_by.is_some_and(|p| g.members.contains(&p)) {
+                    n.spawned_by = None;
+                }
+            }
+            self.groups.retain(|x| x.id != id);
+            self.edges.retain(|e| e.from != id && e.to != id);
+            return;
+        }
+        let group = self.node(id).and_then(|n| n.group);
+        self.nodes.retain(|n| n.id != id);
+        self.edges.retain(|e| e.from != id && e.to != id);
+        for n in &mut self.nodes {
+            if n.spawned_by == Some(id) {
+                n.spawned_by = None;
+            }
+        }
+        if let Some(gid) = group {
+            let empty = match self.group_mut(gid) {
+                Some(g) => {
+                    g.members.retain(|m| *m != id);
+                    g.members.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.remove_node(gid);
+            }
+        }
+    }
+
+    /// Whether `to` can reach `from` already (then from → to would close a cycle).
+    fn reaches(&self, start: u64, target: u64) -> bool {
+        let mut stack = vec![start];
+        let mut seen = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if n == target {
+                return true;
+            }
+            if seen.insert(n) {
+                stack.extend(self.edges.iter().filter(|e| e.from == n).map(|e| e.to));
+            }
+        }
+        false
+    }
+
+    /// Adds `from → to` between endpoints if it's new and keeps the graph acyclic.
+    pub fn add_edge(&mut self, from: u64, to: u64) -> Result<(), &'static str> {
+        if from == to {
+            return Err("자기 자신과는 연결할 수 없어요");
+        }
+        if !self.is_endpoint(from) || !self.is_endpoint(to) {
+            return Err("그룹 멤버는 그룹 테두리의 점으로 연결해요");
+        }
+        let e = Edge { from, to };
+        if self.edges.contains(&e) {
+            return Err("이미 연결돼 있어요");
+        }
+        if self.reaches(to, from) {
+            return Err("순환이 생겨서 연결할 수 없어요 (DAG)");
+        }
+        self.edges.push(e);
+        Ok(())
+    }
+
+    /// Who actually receives a message addressed to endpoint `id`: the agent, or the group's leader.
+    pub fn recipient(&self, id: u64) -> Option<u64> {
+        match self.group(id) {
+            Some(g) => g.leader(),
+            None => self.node(id).map(|n| n.id),
+        }
+    }
+
+    /// Whether agent `from` may send a new request to agent `to`.
+    /// Group mates always may; across the boundary only ungrouped agents and leaders send,
+    /// only along an edge, and a group is reached through its leader.
+    pub fn can_send(&self, from: u64, to: u64) -> bool {
+        if from == to {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.node(from), self.node(to)) else { return false };
+        if a.group.is_some() && a.group == b.group {
+            return true;
+        }
+        if a.group.is_some() && !self.is_leader(from) {
+            return false;
+        }
+        if b.group.is_some() && !self.is_leader(to) {
+            return false;
+        }
+        self.edges.contains(&Edge { from: self.endpoint_of(from), to: self.endpoint_of(to) })
+    }
+
+    /// Agents `from` can send to: group mates, then (for ungrouped agents and leaders)
+    /// the recipients of outgoing edges.
+    pub fn peers(&self, from: u64) -> Vec<&AgentNode> {
+        let mut out: Vec<&AgentNode> = Vec::new();
+        if let Some(g) = self.group_of(from) {
+            out.extend(g.members.iter().filter(|m| **m != from).filter_map(|m| self.node(*m)));
+        }
+        if self.node(from).is_some_and(|n| n.group.is_none()) || self.is_leader(from) {
+            let src = self.endpoint_of(from);
+            out.extend(
+                self.edges
+                    .iter()
+                    .filter(|e| e.from == src)
+                    .filter_map(|e| self.recipient(e.to))
+                    .filter_map(|id| self.node(id)),
+            );
+        }
+        out
+    }
+
+    /// Finds an agent by id or name; a group name or id resolves to its leader.
+    pub fn resolve(&self, target: &str) -> Option<&AgentNode> {
+        let t = target.trim().trim_start_matches('@');
+        let by_id = t.parse::<u64>().ok().and_then(|id| self.recipient(id)).and_then(|id| self.node(id));
+        by_id
+            .or_else(|| self.nodes.iter().find(|n| n.name == t))
+            .or_else(|| self.groups.iter().find(|g| g.name == t).and_then(|g| g.leader()).and_then(|id| self.node(id)))
+    }
+
+    /// Agents created by `node`, their children, and so on.
+    pub fn spawned_descendants(&self, node: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut stack = vec![node];
+        while let Some(p) = stack.pop() {
+            for n in self.nodes.iter().filter(|n| n.spawned_by == Some(p)) {
+                if !out.contains(&n.id) && n.id != node {
+                    out.push(n.id);
+                    stack.push(n.id);
+                }
+            }
+        }
+        out
+    }
+
+    fn live_nodes(&self) -> usize {
+        self.nodes.iter().filter(|n| !n.archived).count()
+    }
+
+    /// A new agent made by `parent`, inheriting at most its permissions. Not placed or linked.
+    fn child_of(&self, parent: &AgentNode, spec: NewAgent, depth: u32) -> AgentNode {
+        let runtime = spec.runtime.unwrap_or(parent.runtime);
+        let model = spec.model.unwrap_or_else(|| if runtime == parent.runtime { parent.model.clone() } else { String::new() });
+        AgentNode {
+            id: self.next_id(),
+            name: self.unique_name(spec.name.as_deref().map(str::trim).unwrap_or("").replace(' ', "-").as_str()),
+            description: spec.description,
+            system_prompt: spec.system_prompt,
+            runtime,
+            model,
+            workdir: parent.workdir.clone(),
+            allow_shell: parent.allow_shell && spec.allow_shell.unwrap_or(true),
+            allow_spawn: parent.allow_spawn && spec.allow_spawn.unwrap_or(false) && depth < self.limits.max_depth,
+            spawned_by: Some(parent.id),
+            spawn_depth: depth,
+            max_turns: parent.max_turns,
+            timeout_min: parent.timeout_min,
+            ..Default::default()
+        }
+    }
+
+    /// `spawn_node`: `parent` creates an agent and gets an edge to it (SPEC §5).
+    pub fn spawn_child(&mut self, parent: u64, spec: NewAgent) -> Result<u64, String> {
+        let p = self.node(parent).cloned().ok_or("unknown parent")?;
+        if p.archived {
+            return Err("archived agents cannot create agents".into());
+        }
+        if !p.allow_spawn {
+            return Err("you are not allowed to create agents (allow_spawn is off for you)".into());
+        }
+        if p.group.is_some() && !self.is_leader(parent) {
+            return Err("group members other than the leader cannot spawn nodes; in a vector group use add_member".into());
+        }
+        let depth = p.spawn_depth + 1;
+        let l = self.limits;
+        if depth > l.max_depth {
+            return Err(format!("creation depth limit reached (max depth {})", l.max_depth));
+        }
+        if self.live_nodes() as u32 >= l.max_nodes {
+            return Err(format!("agent limit reached ({} live agents)", l.max_nodes));
+        }
+        let kids = self.nodes.iter().filter(|n| n.spawned_by == Some(parent) && !n.archived).count() as u32;
+        if kids >= l.max_children {
+            return Err(format!("you already have {kids} live children (max {}); archive one with archive_node first", l.max_children));
+        }
+        let mut child = self.child_of(&p, spec, depth);
+        let src = self.endpoint_of(parent);
+        let (ax, ay, aw) = match self.group(src) {
+            Some(_) => {
+                let (x, _) = self.next_member_pos(src);
+                (x, p.y, NODE_W)
+            }
+            None => (p.x, p.y, NODE_W),
+        };
+        child.x = ax + aw + 90.0;
+        child.y = ay + kids as f32 * (NODE_H + 24.0);
+        let id = child.id;
+        self.next_id_hint = self.next_id_hint.max(id + 1);
+        self.nodes.push(child);
+        self.add_edge(src, id).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// `add_member`: a member of a vector group grows the group.
+    pub fn grow_group(&mut self, caller: u64, spec: NewAgent) -> Result<u64, String> {
+        let p = self.node(caller).cloned().ok_or("unknown caller")?;
+        let g = self.group_of(caller).cloned().ok_or("you are not in a group")?;
+        if g.kind != GroupKind::Vector {
+            return Err(format!("{} is an array group: its size is fixed", g.name));
+        }
+        if g.members.len() as u32 >= g.max_members {
+            return Err(format!("group {} is full ({} members max)", g.name, g.max_members));
+        }
+        if self.live_nodes() as u32 >= self.limits.max_nodes {
+            return Err(format!("agent limit reached ({} live agents)", self.limits.max_nodes));
+        }
+        let mut child = self.child_of(&p, spec, p.spawn_depth);
+        child.allow_spawn = false;
+        child.group = Some(g.id);
+        let (x, y) = self.next_member_pos(g.id);
+        child.x = x;
+        child.y = y;
+        let id = child.id;
+        self.next_id_hint = self.next_id_hint.max(id + 1);
+        self.nodes.push(child);
+        self.group_mut(g.id).unwrap().members.push(id);
+        Ok(id)
+    }
+
+    /// Takes in what the runtime changed on its own (agents it created, archive flags) without
+    /// undoing the user's edits. Nodes with ids this graph never handed out are runtime-made.
+    pub fn absorb(&mut self, rt: &Graph) {
+        let fresh = self.next_id();
+        for n in &rt.nodes {
+            match self.node_mut(n.id) {
+                Some(mine) => mine.archived = n.archived,
+                None if n.id >= fresh => self.nodes.push(n.clone()),
+                None => {}
+            }
+        }
+        for g in &rt.groups {
+            if let Some(mine) = self.group_mut(g.id) {
+                for m in &g.members {
+                    if *m >= fresh && !mine.members.contains(m) {
+                        mine.members.push(*m);
+                    }
+                }
+            }
+        }
+        for e in &rt.edges {
+            let ends_exist = (self.node(e.from).is_some() || self.group(e.from).is_some())
+                && (self.node(e.to).is_some() || self.group(e.to).is_some());
+            if (e.from >= fresh || e.to >= fresh) && ends_exist && !self.edges.contains(e) {
+                self.edges.push(*e);
+            }
+        }
+        self.next_id_hint = self.next_id().max(rt.next_id());
+    }
+
+    /// Arranges all endpoints (ungrouped agents and groups) left-to-right by DAG depth.
+    pub fn auto_layout(&mut self) {
+        const COL_GAP: f32 = 120.0;
+        const ROW_GAP: f32 = 44.0;
+        const GROUP_EXTRA_H: f32 = 46.0; // header + bottom padding
+
+        let mut endpoints: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|n| n.group.is_none())
+            .map(|n| n.id)
+            .chain(self.groups.iter().map(|g| g.id))
+            .collect();
+        if endpoints.is_empty() {
+            return;
+        }
+        endpoints.sort_unstable();
+
+        // Longest path from any root gives each endpoint's column (DAG guarantees termination).
+        let mut depth: HashMap<u64, usize> = endpoints.iter().map(|&id| (id, 0)).collect();
+        for _ in 0..endpoints.len() {
+            let mut changed = false;
+            for e in &self.edges {
+                if let (Some(&df), Some(&dt)) = (depth.get(&e.from), depth.get(&e.to))
+                    && df + 1 > dt
+                {
+                    depth.insert(e.to, df + 1);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let max_col = depth.values().copied().max().unwrap_or(0);
+        let mut cols: Vec<Vec<u64>> = vec![Vec::new(); max_col + 1];
+        for id in endpoints {
+            cols[depth[&id]].push(id);
+        }
+
+        let ep_height = |graph: &Graph, id: u64| -> f32 {
+            match graph.group(id) {
+                Some(g) => {
+                    let count = g.members.len().max(1) as f32;
+                    count * NODE_H + (count - 1.0) * GROUP_GAP + GROUP_EXTRA_H
+                }
+                None => NODE_H,
+            }
+        };
+
+        let col_heights: Vec<f32> = cols
+            .iter()
+            .map(|col| {
+                if col.is_empty() {
+                    0.0
+                } else {
+                    col.iter().map(|&id| ep_height(self, id)).sum::<f32>()
+                        + (col.len().saturating_sub(1) as f32) * ROW_GAP
+                }
+            })
+            .collect();
+        let tallest = col_heights.iter().copied().fold(0.0_f32, f32::max);
+
+        for (c, col) in cols.into_iter().enumerate() {
+            let x = 40.0 + c as f32 * (NODE_W + COL_GAP);
+            let mut y = 40.0 + ((tallest - col_heights[c]) / 2.0).max(0.0);
+            for id in col {
+                let h = ep_height(self, id);
+                if let Some(members) = self.group(id).map(|g| g.members.clone()) {
+                    for (i, m) in members.into_iter().enumerate() {
+                        if let Some(n) = self.node_mut(m) {
+                            n.x = x.round();
+                            n.y = (y + 32.0 + i as f32 * (NODE_H + GROUP_GAP)).round();
+                        }
+                    }
+                } else if let Some(n) = self.node_mut(id) {
+                    n.x = x.round();
+                    n.y = y.round();
+                }
+                y += h + ROW_GAP;
+            }
+        }
+    }
+
+    pub fn example() -> Self {
+        let mut g = Graph::default();
+        let lead = g.add_agent(Runtime::ClaudeCli, 40.0, 190.0);
+        let research = g.add_agent(Runtime::ClaudeCli, 400.0, 70.0);
+        let review = g.add_agent(Runtime::CodexCli, 400.0, 310.0);
+        let n = g.node_mut(lead).unwrap();
+        n.name = "lead".into();
+        n.description = "사용자 요청을 받아 작업을 나누고 결과를 모아 답하는 리더".into();
+        n.system_prompt = "You are the lead. Split the user's task, delegate parts to your peers with send_message, wait for their replies, then give the user one combined answer.".into();
+        n.allow_spawn = true;
+        let n = g.node_mut(research).unwrap();
+        n.name = "researcher".into();
+        n.description = "질문에 대한 사실과 근거를 조사해 요약".into();
+        let n = g.node_mut(review).unwrap();
+        n.name = "reviewer".into();
+        n.description = "주어진 내용의 문제점과 개선점을 비판적으로 검토".into();
+        g.add_edge(lead, research).unwrap();
+        g.add_edge(lead, review).unwrap();
+        g
+    }
+}
+
+/// Vertical gap between members inside a group frame.
+pub const GROUP_GAP: f32 = 16.0;
+
+/// What gets written to disk: the graph plus each node's log and the request timeline.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Project {
+    pub graph: Graph,
+    #[serde(default)]
+    pub logs: HashMap<u64, Vec<crate::runtime::LogEntry>>,
+    #[serde(default)]
+    pub requests: Vec<crate::runtime::Request>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_cycles_and_duplicates() {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let b = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let c = g.add_agent(Runtime::CodexCli, 0., 0.);
+        assert!(g.add_edge(a, b).is_ok());
+        assert!(g.add_edge(b, c).is_ok());
+        assert!(g.add_edge(a, b).is_err());
+        assert!(g.add_edge(c, a).is_err(), "c → a closes a cycle");
+        assert!(g.add_edge(a, a).is_err());
+        assert!(g.add_edge(a, c).is_ok(), "a → c is fine");
+        assert!(g.can_send(a, b) && !g.can_send(b, a));
+    }
+
+    #[test]
+    fn resolves_by_id_or_name() {
+        let g = Graph::example();
+        assert_eq!(g.resolve("researcher").unwrap().name, "researcher");
+        let id = g.resolve("reviewer").unwrap().id;
+        assert_eq!(g.resolve(&id.to_string()).unwrap().id, id);
+    }
+
+    #[test]
+    fn group_boundary_goes_through_the_leader() {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let gid = g.add_group(GroupKind::Array, 3, Runtime::ClaudeCli, 0., 0.);
+        let b = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let m = g.group(gid).unwrap().members.clone();
+        let (leader, other) = (m[0], m[1]);
+        assert!(g.add_edge(a, other).is_err(), "members are not endpoints");
+        g.add_edge(a, gid).unwrap();
+        g.add_edge(gid, b).unwrap();
+        assert!(g.can_send(a, leader) && !g.can_send(a, other), "incoming goes to the leader only");
+        assert!(g.can_send(leader, b) && !g.can_send(other, b), "only the leader sends out");
+        assert!(g.can_send(other, m[2]) && g.can_send(leader, other), "members talk freely");
+        let gname = g.group(gid).unwrap().name.clone();
+        assert_eq!(g.resolve(&gname).unwrap().id, leader);
+        assert!(g.add_edge(b, gid).is_err(), "cycle through the group");
+    }
+
+    #[test]
+    fn spawning_respects_limits_and_inheritance() {
+        let mut g = Graph::default();
+        let p = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        g.limits = Limits { max_nodes: 4, max_children: 2, max_depth: 1, max_total_turns: 10 };
+        assert!(g.spawn_child(p, NewAgent::default()).is_err(), "allow_spawn is off");
+        let n = g.node_mut(p).unwrap();
+        n.allow_spawn = true;
+        n.allow_shell = false;
+        let c = g.spawn_child(p, NewAgent { allow_shell: Some(true), allow_spawn: Some(true), ..Default::default() }).unwrap();
+        let child = g.node(c).unwrap();
+        assert!(!child.allow_shell, "cannot exceed the parent's permissions");
+        assert!(!child.allow_spawn, "depth limit 1 leaves no room to spawn");
+        assert_eq!(child.spawn_depth, 1);
+        assert!(g.can_send(p, c), "parent → child edge");
+        g.spawn_child(p, NewAgent::default()).unwrap();
+        assert!(g.spawn_child(p, NewAgent::default()).is_err(), "children cap");
+        assert_eq!(g.spawned_descendants(p).len(), 2);
+    }
+
+    #[test]
+    fn empty_model_falls_back_to_the_runtime_default() {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        assert_eq!(g.model_for(g.node(a).unwrap()), "");
+        g.default_models.insert(Runtime::ClaudeCli, "haiku".into());
+        assert_eq!(g.model_for(g.node(a).unwrap()), "haiku");
+        g.node_mut(a).unwrap().model = "opus".into();
+        assert_eq!(g.model_for(g.node(a).unwrap()), "opus");
+        let json = serde_json::to_string(&g).unwrap();
+        let back: Graph = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.default_models.get(&Runtime::ClaudeCli).map(String::as_str), Some("haiku"));
+    }
+
+    #[test]
+    fn vector_groups_grow_up_to_their_cap() {
+        let mut g = Graph::default();
+        let gid = g.add_group(GroupKind::Vector, 1, Runtime::ClaudeCli, 0., 0.);
+        g.group_mut(gid).unwrap().max_members = 2;
+        let leader = g.group(gid).unwrap().members[0];
+        let m = g.grow_group(leader, NewAgent::default()).unwrap();
+        assert_eq!(g.node(m).unwrap().group, Some(gid));
+        assert!(g.grow_group(m, NewAgent::default()).is_err(), "full");
+        let arr = g.add_group(GroupKind::Array, 1, Runtime::ClaudeCli, 0., 0.);
+        let al = g.group(arr).unwrap().members[0];
+        assert!(g.grow_group(al, NewAgent::default()).is_err(), "array is fixed");
+    }
+
+    #[test]
+    fn group_member_cannot_send_to_itself() {
+        let mut g = Graph::default();
+        let gid = g.add_group(GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+        let m = g.group(gid).unwrap().members.clone();
+        assert!(!g.can_send(m[0], m[0]), "member cannot send to itself");
+        assert!(!g.can_send(m[1], m[1]), "member cannot send to itself");
+        assert!(g.can_send(m[0], m[1]) && g.can_send(m[1], m[0]));
+    }
+
+    #[test]
+    fn absorb_does_not_resurrect_deleted_nodes() {
+        let mut rt = Graph::default();
+        let a = rt.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let b = rt.add_agent(Runtime::ClaudeCli, 0., 0.);
+        rt.node_mut(a).unwrap().allow_spawn = true;
+        let mut editor = rt.clone();
+
+        // User deletes the highest-id node `b`, while runtime spawns a new child `c`.
+        editor.remove_node(b);
+        assert!(editor.next_id() > b, "ids stay monotonic after deletion");
+        let c = rt.spawn_child(a, NewAgent { name: Some("child".into()), ..Default::default() }).unwrap();
+        assert!(c > b);
+
+        editor.absorb(&rt);
+        assert!(editor.node(b).is_none(), "deleted node must not be resurrected");
+        assert!(editor.node(c).is_some(), "runtime-spawned node must be absorbed");
+        assert!(editor.can_send(a, c));
+    }
+
+    #[test]
+    fn auto_layout_orders_dag_left_to_right() {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 500., 500.);
+        let gid = g.add_group(GroupKind::Array, 2, Runtime::ClaudeCli, 10., 10.);
+        let b = g.add_agent(Runtime::CodexCli, 0., 0.);
+        g.add_edge(a, gid).unwrap();
+        g.add_edge(gid, b).unwrap();
+
+        g.auto_layout();
+        let xa = g.node(a).unwrap().x;
+        let gm = g.group(gid).unwrap().members.clone();
+        let xg0 = g.node(gm[0]).unwrap().x;
+        let xg1 = g.node(gm[1]).unwrap().x;
+        let xb = g.node(b).unwrap().x;
+        assert!(xa < xg0 && xg0 == xg1 && xg0 < xb, "columns follow DAG depth");
+        assert!(g.node(gm[1]).unwrap().y >= g.node(gm[0]).unwrap().y + NODE_H + GROUP_GAP - 1.0);
+    }
+}
+
+/// Path of the Antigravity CLI: on PATH, else its default install folder.
+pub fn agy_path() -> std::path::PathBuf {
+    let local = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("agy").join("bin").join("agy.exe"));
+    match local {
+        Some(p) if p.is_file() => p,
+        _ => std::path::PathBuf::from("agy"),
+    }
+}
+
+/// Models from `agy models` (one "id<TAB>name" per line). Run once, lazily.
+fn agy_models() -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), "기본값".to_string())];
+    let mut cmd = std::process::Command::new(agy_path());
+    cmd.arg("models");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(o) = cmd.output() {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some((id, name)) = line.split_once('\t') {
+                out.push((id.trim().to_string(), name.trim().to_string()));
+            }
+        }
+    }
+    out
+}

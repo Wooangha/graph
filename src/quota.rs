@@ -1,0 +1,507 @@
+//! Account rate-limit windows of the agent CLIs, read without spending quota.
+//!
+//! - Codex writes `rate_limits` (5-hour / weekly usage %) into every session rollout under
+//!   `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`; we read the newest one.
+//! - Claude has no query command or cache file for it, but `claude -p --output-format
+//!   stream-json` emits a `rate_limit_event` each turn; the runtime records the latest here.
+//! - Antigravity has `agy usage --json`, a quota lookup that spends no model tokens.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LimitWindow {
+    pub label: String,
+    pub used_percent: f64,
+    /// Unix seconds.
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountQuota {
+    pub windows: Vec<LimitWindow>,
+    pub plan: Option<String>,
+    /// Extra state worth showing (e.g. "한도 도달").
+    pub note: Option<String>,
+    /// When the CLI reported these numbers (unix seconds).
+    pub observed_at: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum QuotaInfo {
+    Available(AccountQuota),
+    /// The CLI can report it, but there is nothing to read yet.
+    Missing(String),
+}
+
+static CLAUDE_LATEST: Mutex<Option<AccountQuota>> = Mutex::new(None);
+
+pub fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// "5시간", "주간", or a plain duration for other window lengths.
+pub fn window_label(minutes: u64) -> String {
+    match minutes {
+        300 => "5시간".into(),
+        10080 => "주간".into(),
+        m if m % 1440 == 0 => format!("{}일", m / 1440),
+        m if m % 60 == 0 => format!("{}시간", m / 60),
+        m => format!("{m}분"),
+    }
+}
+
+/// "2시간 14분 후 초기화" style countdown.
+pub fn reset_text(resets_at: i64, now: i64) -> String {
+    let left = resets_at - now;
+    if left <= 0 {
+        return "초기화됨".into();
+    }
+    // Round up to whole minutes first so 59m01s reads "1시간", never "60분".
+    let total_mins = (left + 59) / 60;
+    let (d, h, m) = (total_mins / 1440, total_mins % 1440 / 60, total_mins % 60);
+    let span = match (d, h, m) {
+        (0, 0, m) => format!("{m}분"),
+        (0, h, 0) => format!("{h}시간"),
+        (0, h, m) => format!("{h}시간 {m}분"),
+        (d, 0, _) => format!("{d}일"),
+        (d, h, _) => format!("{d}일 {h}시간"),
+    };
+    format!("{span} 후 초기화")
+}
+
+/// "방금", "12분 전", "3시간 전", "2일 전".
+pub fn age_text(at: i64, now: i64) -> String {
+    let ago = (now - at).max(0);
+    match ago {
+        0..60 => "방금".into(),
+        60..3600 => format!("{}분 전", ago / 60),
+        3600..86_400 => format!("{}시간 전", ago / 3600),
+        _ => format!("{}일 전", ago / 86_400),
+    }
+}
+
+// ---- Codex ----
+
+/// Parses a Codex `rate_limits` object (`primary` / `secondary` windows).
+pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
+    let windows: Vec<LimitWindow> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| {
+            let w = &rl[*k];
+            let used = w["used_percent"].as_f64()?;
+            Some(LimitWindow {
+                label: w["window_minutes"].as_u64().map_or_else(|| (*k).to_string(), window_label),
+                used_percent: used,
+                resets_at: w["resets_at"].as_i64(),
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let note = rl["rate_limit_reached_type"]
+        .as_str()
+        .map(|t| format!("한도 도달 ({t})"))
+        .or_else(|| (rl["credits"]["has_credits"] == true).then(|| {
+            format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?"))
+        }));
+    Some(AccountQuota { windows, plan: rl["plan_type"].as_str().map(String::from), note, observed_at: None })
+}
+
+/// The newest `rate_limits` in one rollout file, with the line's timestamp.
+fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(|line| {
+        let v: Value = serde_json::from_str(line).ok()?;
+        let mut q = parse_codex_rate_limits(&v["payload"]["rate_limits"])?;
+        q.observed_at = v["timestamp"]
+            .as_str()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.timestamp());
+        Some(q)
+    })
+}
+
+/// Newest-first `.jsonl` files under `dir`, descending the YYYY/MM/DD tree by name.
+fn newest_rollouts(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for p in entries {
+        if out.len() >= limit {
+            return;
+        }
+        if p.is_dir() {
+            newest_rollouts(&p, limit, out);
+        } else if p.extension().is_some_and(|e| e == "jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+pub fn read_codex_quota(codex_home: &Path) -> QuotaInfo {
+    let mut files = Vec::new();
+    newest_rollouts(&codex_home.join("sessions"), 5, &mut files);
+    if files.is_empty() {
+        return QuotaInfo::Missing("Codex 세션 기록(~/.codex/sessions)이 없어요. Codex를 한 번 실행하면 표시돼요.".into());
+    }
+    files
+        .iter()
+        .find_map(|f| codex_quota_in_file(f))
+        .map(QuotaInfo::Available)
+        .unwrap_or_else(|| QuotaInfo::Missing("최근 Codex 세션에 한도 정보가 아직 없어요.".into()))
+}
+
+// ---- Claude ----
+
+fn claude_window_label(key: &str) -> String {
+    match key {
+        "five_hour" => "5시간".into(),
+        "seven_day" => "주간".into(),
+        "seven_day_opus" => "주간 · Opus".into(),
+        "seven_day_sonnet" => "주간 · Sonnet".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+/// Parses the `rate_limit_info` of a Claude stream `rate_limit_event`.
+pub fn parse_claude_rate_limit(info: &Value) -> Option<AccountQuota> {
+    let mut windows: Vec<LimitWindow> = info["unifiedWindows"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, w)| {
+            Some(LimitWindow {
+                label: claude_window_label(k),
+                used_percent: w["utilization"].as_f64()? * 100.,
+                resets_at: w["resetsAt"].as_i64(),
+            })
+        })
+        .collect();
+    if windows.is_empty()
+        && let (Some(kind), Some(u)) = (info["rateLimitType"].as_str(), info["utilization"].as_f64())
+    {
+        windows.push(LimitWindow {
+            label: claude_window_label(kind),
+            used_percent: u * 100.,
+            resets_at: info["resetsAt"].as_i64(),
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    windows.sort_by_key(|w| (!w.label.starts_with('5'), w.label.clone()));
+    let note = match info["status"].as_str() {
+        Some("rejected") => Some("한도 도달 — 초기화까지 요청이 거절돼요".to_string()),
+        Some("allowed_warning") => Some("한도 경고 구간".to_string()),
+        _ => None,
+    };
+    Some(AccountQuota { windows, plan: None, note, observed_at: Some(now_secs()) })
+}
+
+/// Called by the runtime for every Claude `rate_limit_event`.
+pub fn record_claude_rate_limit(info: &Value) {
+    if let Some(q) = parse_claude_rate_limit(info)
+        && let Ok(mut slot) = CLAUDE_LATEST.lock()
+    {
+        *slot = Some(q);
+    }
+}
+
+pub fn claude_quota() -> QuotaInfo {
+    match CLAUDE_LATEST.lock().ok().and_then(|q| q.clone()) {
+        Some(q) => QuotaInfo::Available(q),
+        None => QuotaInfo::Missing(
+            "Claude CLI는 한도 조회 명령·캐시 파일이 없어요. 이 앱에서 Claude 에이전트가 한 턴 돌면 스트림의 rate_limit_event로 표시돼요.".into(),
+        ),
+    }
+}
+
+// ---- Antigravity ----
+
+/// "Five Hour Limit Remaining" / window "5h" → "5시간"; "weekly" → "주간".
+fn agy_window_label(name: &str) -> String {
+    let n = name.to_ascii_lowercase();
+    if n.contains("5h") || n.contains("five hour") {
+        "5시간".into()
+    } else if n.contains("week") {
+        "주간".into()
+    } else {
+        name.trim_end_matches(" Remaining").to_string()
+    }
+}
+
+fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<&str>) -> LimitWindow {
+    LimitWindow {
+        label: format!("{} · {}", group.trim(), agy_window_label(window)),
+        used_percent: ((1. - remaining_fraction) * 100.).clamp(0., 100.),
+        resets_at: reset
+            .filter(|r| !r.trim().is_empty())
+            .and_then(|r| chrono::DateTime::parse_from_rfc3339(r.trim()).ok())
+            .map(|t| t.timestamp()),
+    }
+}
+
+/// Parses `agy usage --json`: `command.data.groups[].buckets[]` with `remaining_fraction`.
+/// Falls back to the tab-separated table in `response` when the structured data is missing.
+pub fn parse_agy_usage_json(v: &Value) -> Option<AccountQuota> {
+    let windows: Vec<LimitWindow> = v["command"]["data"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|g| {
+            let group = g["name"].as_str().unwrap_or("?");
+            g["buckets"].as_array().into_iter().flatten().filter_map(move |b| {
+                let window = b["window"].as_str().or(b["name"].as_str())?;
+                Some(agy_window(group, window, b["remaining_fraction"].as_f64()?, b["reset_time"].as_str()))
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return v["response"].as_str().and_then(parse_agy_usage_text);
+    }
+    Some(AccountQuota { windows, plan: None, note: None, observed_at: Some(now_secs()) })
+}
+
+/// Parses plain `agy usage`: "group<TAB>limit name<TAB>86%<TAB>reset time" per line.
+pub fn parse_agy_usage_text(text: &str) -> Option<AccountQuota> {
+    let windows: Vec<LimitWindow> = text
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let [group, name, pct, rest @ ..] = cols.as_slice() else { return None };
+            let remaining: f64 = pct.strip_suffix('%')?.trim().parse().ok()?;
+            Some(agy_window(group, name, remaining / 100., rest.first().copied()))
+        })
+        .collect();
+    (!windows.is_empty()).then(|| AccountQuota { windows, plan: None, note: None, observed_at: Some(now_secs()) })
+}
+
+/// Runs `agy usage --json` (a quota lookup, not a model call). Blocking: call off the UI thread.
+pub fn read_agy() -> QuotaInfo {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(crate::model::agy_path());
+    cmd.args(["usage", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return QuotaInfo::Missing("Antigravity CLI(agy)를 찾지 못했어요.".into());
+    };
+    // Drain stdout concurrently so a full pipe can never stall the child.
+    let reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            s.read_to_string(&mut out).ok();
+            out
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                child.kill().ok();
+                child.wait().ok();
+                return QuotaInfo::Missing("agy usage가 응답하지 않았어요. 잠시 후 새로고침해 보세요.".into());
+            }
+        }
+    }
+    let out = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    serde_json::from_str::<Value>(&out)
+        .ok()
+        .and_then(|v| parse_agy_usage_json(&v))
+        .or_else(|| parse_agy_usage_text(&out))
+        .map(QuotaInfo::Available)
+        .unwrap_or_else(|| QuotaInfo::Missing("agy usage 출력에서 한도 정보를 읽지 못했어요 (로그인 필요할 수 있어요).".into()))
+}
+
+/// `~/.codex` (or `$CODEX_HOME`).
+pub fn codex_home() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("CODEX_HOME") {
+        return Some(PathBuf::from(h));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".codex"))
+}
+
+/// Blocking read of the file-backed quotas; run it off the UI thread.
+pub fn read_codex() -> QuotaInfo {
+    match codex_home() {
+        Some(h) => read_codex_quota(&h),
+        None => QuotaInfo::Missing("홈 폴더를 찾지 못했어요.".into()),
+    }
+}
+
+/// The quotas that must be fetched (Codex files, `agy usage`); Claude's comes live from the runtime.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub codex: QuotaInfo,
+    pub agy: QuotaInfo,
+    pub checked_at: i64,
+}
+
+/// Blocking: reads Codex and queries agy in parallel. Run it off the UI thread.
+pub fn read_snapshot() -> Snapshot {
+    let agy = std::thread::spawn(read_agy);
+    let codex = read_codex();
+    let agy = agy.join().unwrap_or_else(|_| QuotaInfo::Missing("agy usage 조회 중 오류가 났어요.".into()));
+    Snapshot { codex, agy, checked_at: now_secs() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_codex_rate_limits() {
+        let rl = json!({
+            "limit_id": "codex",
+            "primary": {"used_percent": 5.0, "window_minutes": 300, "resets_at": 1000},
+            "secondary": {"used_percent": 1.0, "window_minutes": 10080, "resets_at": 2000},
+            "credits": {"has_credits": false, "unlimited": false, "balance": "0"},
+            "plan_type": "plus",
+            "rate_limit_reached_type": null
+        });
+        let q = parse_codex_rate_limits(&rl).unwrap();
+        assert_eq!(q.plan.as_deref(), Some("plus"));
+        assert_eq!(q.note, None);
+        assert_eq!(
+            q.windows,
+            vec![
+                LimitWindow { label: "5시간".into(), used_percent: 5.0, resets_at: Some(1000) },
+                LimitWindow { label: "주간".into(), used_percent: 1.0, resets_at: Some(2000) },
+            ]
+        );
+        assert!(parse_codex_rate_limits(&json!(null)).is_none());
+        assert!(parse_codex_rate_limits(&json!({"primary": null})).is_none());
+    }
+
+    #[test]
+    fn reads_newest_codex_rollout() {
+        let dir = std::env::temp_dir().join(format!("ai-graph-quota-{}", std::process::id()));
+        let day = dir.join("sessions").join("2026").join("12").join("09");
+        std::fs::create_dir_all(&day).unwrap();
+        let line = |pct: f64| {
+            json!({"timestamp": "2026-12-09T14:20:48.774Z", "type": "event_msg", "payload": {
+                "type": "token_count",
+                "rate_limits": {"primary": {"used_percent": pct, "window_minutes": 300, "resets_at": 1}}
+            }})
+            .to_string()
+        };
+        std::fs::write(day.join("rollout-a.jsonl"), format!("{}\n", line(10.))).unwrap();
+        std::fs::write(day.join("rollout-b.jsonl"), format!("{}\n{}\n{{}}\n", line(20.), line(30.))).unwrap();
+        let QuotaInfo::Available(q) = read_codex_quota(&dir) else { panic!("expected quota") };
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(q.windows[0].used_percent, 30.);
+        assert_eq!(q.observed_at, Some(1796826048));
+        assert!(matches!(read_codex_quota(Path::new("Z:/no/such/dir")), QuotaInfo::Missing(_)));
+    }
+
+    #[test]
+    fn parses_claude_rate_limit_event() {
+        let info = json!({
+            "status": "allowed_warning", "resetsAt": 3000, "rateLimitType": "seven_day", "utilization": 0.79,
+            "unifiedWindows": {
+                "seven_day": {"utilization": 0.79, "resetsAt": 3000},
+                "five_hour": {"utilization": 0.38, "resetsAt": 1000}
+            }
+        });
+        let q = parse_claude_rate_limit(&info).unwrap();
+        assert_eq!(q.windows.len(), 2);
+        assert_eq!(q.windows[0].label, "5시간");
+        assert!((q.windows[0].used_percent - 38.).abs() < 1e-9);
+        assert_eq!(q.windows[1].label, "주간");
+        assert_eq!(q.note.as_deref(), Some("한도 경고 구간"));
+        // Older events carry only the top-level window.
+        let q = parse_claude_rate_limit(&json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.1})).unwrap();
+        assert_eq!(q.windows.len(), 1);
+        assert_eq!(q.note, None);
+        assert!(parse_claude_rate_limit(&json!({"status": "allowed"})).is_none());
+    }
+
+    /// Trimmed real output of `agy usage --json`.
+    const AGY_JSON: &str = r#"{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t86%\t2026-12-16T13:33:59Z\n","command":{"name":"usage","data":{"groups":[
+        {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.86,"reset_time":"2026-12-16T13:33:59Z"},
+            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.48,"reset_time":"2026-12-09T18:33:59Z"}]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1}]}]}}}"#;
+
+    #[test]
+    fn parses_agy_usage_json() {
+        let q = parse_agy_usage_json(&serde_json::from_str(AGY_JSON).unwrap()).unwrap();
+        assert_eq!(q.windows.len(), 3);
+        assert_eq!(q.windows[0].label, "Gemini Models · 주간");
+        assert!((q.windows[0].used_percent - 14.).abs() < 1e-6);
+        assert_eq!(q.windows[0].resets_at, Some(1797428039));
+        assert_eq!(q.windows[1].label, "Gemini Models · 5시간");
+        assert!((q.windows[1].used_percent - 52.).abs() < 1e-6);
+        assert_eq!(q.windows[2].label, "Claude and GPT models · 주간");
+        assert_eq!(q.windows[2].used_percent, 0.);
+        assert_eq!(q.windows[2].resets_at, None);
+        // Without structured groups, the tab-separated `response` table is used.
+        let q = parse_agy_usage_json(&json!({"response": "G\tFive Hour Limit Remaining\t25%\t\n"})).unwrap();
+        assert_eq!(q.windows[0].label, "G · 5시간");
+        assert_eq!(q.windows[0].used_percent, 75.);
+        assert!(parse_agy_usage_json(&json!({"status": "ERROR"})).is_none());
+    }
+
+    #[test]
+    fn parses_agy_usage_text() {
+        let text = "Gemini Models\tWeekly Limit Remaining\t87%\t2026-12-16T13:33:59Z\n\
+                    Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n\
+                    garbage line\n";
+        let q = parse_agy_usage_text(text).unwrap();
+        assert_eq!(q.windows.len(), 2);
+        assert_eq!(q.windows[0].label, "Gemini Models · 주간");
+        assert!((q.windows[0].used_percent - 13.).abs() < 1e-6);
+        assert_eq!(q.windows[0].resets_at, Some(1797428039));
+        assert_eq!(q.windows[1].label, "Claude and GPT models · 5시간");
+        assert_eq!(q.windows[1].used_percent, 0.);
+        assert_eq!(q.windows[1].resets_at, None);
+        assert!(parse_agy_usage_text("not logged in").is_none());
+    }
+
+    /// Live smoke test against the installed agy: `cargo test agy_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn agy_live() {
+        let info = read_agy();
+        println!("{info:#?}");
+        assert!(matches!(info, QuotaInfo::Available(_)));
+    }
+
+    #[test]
+    fn formats_windows_and_times() {
+        assert_eq!(window_label(300), "5시간");
+        assert_eq!(window_label(10080), "주간");
+        assert_eq!(window_label(1440), "1일");
+        assert_eq!(window_label(120), "2시간");
+        assert_eq!(window_label(45), "45분");
+        assert_eq!(reset_text(100, 200), "초기화됨");
+        assert_eq!(reset_text(100 + 2 * 3600 + 14 * 60, 100), "2시간 14분 후 초기화");
+        assert_eq!(reset_text(100 + 3 * 86_400 + 4 * 3600, 100), "3일 4시간 후 초기화");
+        assert_eq!(reset_text(130, 100), "1분 후 초기화");
+        // Rounding up never produces "60분": 59m01s..59m59s is a full hour.
+        assert_eq!(reset_text(59 * 60 + 1, 0), "1시간 후 초기화");
+        assert_eq!(reset_text(59 * 60 + 59, 0), "1시간 후 초기화");
+        assert_eq!(reset_text(3600 + 59 * 60 + 30, 0), "2시간 후 초기화");
+        assert_eq!(reset_text(3600 + 60, 0), "1시간 1분 후 초기화");
+        assert_eq!(reset_text(86_400 - 30, 0), "1일 후 초기화");
+        assert_eq!(reset_text(59, 0), "1분 후 초기화");
+        assert_eq!(age_text(100, 110), "방금");
+        assert_eq!(age_text(0, 3 * 3600), "3시간 전");
+    }
+}

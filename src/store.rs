@@ -1,0 +1,847 @@
+//! Persistent multi-graph store, grouped by workspace folder.
+//!
+//! Layout under the store root (`%APPDATA%\ai-graph` by default):
+//! - `index.json`: workspaces, graph metadata and the last active graph ([`StoreIndex`]).
+//! - `graphs/<id>.json`: one [`Project`] per graph (graph + logs + requests, the usual save format).
+//!
+//! Every write goes to a temporary file first and is then renamed over the target, so a crash
+//! never leaves a half-written file behind.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::model::Project;
+
+/// A workspace folder shown as one collapsible group in the sidebar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceGroup {
+    /// Normalized folder path (see [`normalize_workspace`]). Empty = graphs without a folder.
+    pub path: String,
+    pub collapsed: bool,
+}
+
+/// What the sidebar needs to list a graph without loading it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphMeta {
+    pub id: String,
+    pub name: String,
+    /// Normalized path of the workspace group this graph belongs to.
+    pub workspace: String,
+    pub updated_at_ms: i64,
+    pub node_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoreIndex {
+    pub workspaces: Vec<WorkspaceGroup>,
+    pub graphs: Vec<GraphMeta>,
+    pub active_graph: Option<String>,
+}
+
+impl StoreIndex {
+    pub fn graph(&self, id: &str) -> Option<&GraphMeta> {
+        self.graphs.iter().find(|g| g.id == id)
+    }
+
+    fn graph_mut(&mut self, id: &str) -> Option<&mut GraphMeta> {
+        self.graphs.iter_mut().find(|g| g.id == id)
+    }
+
+    pub fn workspace(&self, path: &str) -> Option<&WorkspaceGroup> {
+        self.workspaces.iter().find(|w| same_workspace(&w.path, path))
+    }
+
+    fn workspace_mut(&mut self, path: &str) -> Option<&mut WorkspaceGroup> {
+        self.workspaces.iter_mut().find(|w| same_workspace(&w.path, path))
+    }
+
+    /// Repairs an index read from disk: merges duplicate workspaces, registers every graph's
+    /// workspace, drops duplicate graph ids and an `active_graph` that no longer exists.
+    fn sanitize(&mut self) {
+        let mut workspaces: Vec<WorkspaceGroup> = Vec::new();
+        for w in std::mem::take(&mut self.workspaces) {
+            let path = normalize_workspace(&w.path);
+            if !workspaces.iter().any(|x| same_workspace(&x.path, &path)) {
+                workspaces.push(WorkspaceGroup { path, collapsed: w.collapsed });
+            }
+        }
+        self.workspaces = workspaces;
+        let mut graphs: Vec<GraphMeta> = Vec::new();
+        for mut g in std::mem::take(&mut self.graphs) {
+            if !valid_id(&g.id) || graphs.iter().any(|x| x.id == g.id) {
+                continue;
+            }
+            g.workspace = normalize_workspace(&g.workspace);
+            if let Some(w) = self.workspace(&g.workspace) {
+                g.workspace = w.path.clone();
+            } else {
+                self.workspaces.push(WorkspaceGroup { path: g.workspace.clone(), collapsed: false });
+            }
+            graphs.push(g);
+        }
+        self.graphs = graphs;
+        if self.active_graph.as_deref().is_some_and(|id| self.graph(id).is_none()) {
+            self.active_graph = self.graphs.first().map(|g| g.id.clone());
+        }
+    }
+}
+
+/// Canonical form of a workspace path: trimmed, without trailing separators (a drive root keeps
+/// its `\`, e.g. `C:\`), and with `\` separators on Windows.
+pub fn normalize_workspace(path: &str) -> String {
+    let p = path.trim();
+    let p = if cfg!(windows) { p.replace('/', "\\") } else { p.to_string() };
+    let trimmed = p.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        // "/" or "\" stays a root; "" stays empty.
+        return p.chars().next().map(String::from).unwrap_or_default();
+    }
+    if is_drive(trimmed) {
+        return format!("{trimmed}\\");
+    }
+    trimmed.to_string()
+}
+
+/// Whether two workspace paths name the same folder (case-insensitive on Windows).
+pub fn same_workspace(a: &str, b: &str) -> bool {
+    let (a, b) = (normalize_workspace(a), normalize_workspace(b));
+    if cfg!(windows) { a.to_lowercase() == b.to_lowercase() } else { a == b }
+}
+
+/// `C:` style drive designator.
+fn is_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Graph ids become file names, so only a safe alphabet is allowed.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `bytes` to `path` atomically: a sibling temp file, flushed, then renamed over the target.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().context("target has no parent folder")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = path.file_name().context("target has no file name")?.to_string_lossy();
+    let tmp = dir.join(format!("{name}.{}-{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    if let Err(ReplaceError { error, target_removed }) = replace_file(&tmp, path) {
+        if target_removed {
+            // The old file is gone and the temp file now holds the only copy: keep it.
+            return Err(error).with_context(|| {
+                format!("replacing {} (the new contents are kept in {})", path.display(), tmp.display())
+            });
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("replacing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// A failed [`replace_file`], saying whether the target had already been deleted.
+struct ReplaceError {
+    error: std::io::Error,
+    target_removed: bool,
+}
+
+/// `rename` that also works when Windows refuses to replace an existing (briefly locked) target:
+/// retry a few times, then remove the target and rename again.
+fn replace_file(from: &Path, to: &Path) -> std::result::Result<(), ReplaceError> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+    }
+    if to.is_file() {
+        std::fs::remove_file(to).map_err(|error| ReplaceError { error, target_removed: false })?;
+        return std::fs::rename(from, to).map_err(|error| ReplaceError { error, target_removed: true });
+    }
+    Err(ReplaceError { error: last.unwrap(), target_removed: false })
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_atomic(path, &bytes)
+}
+
+/// Handle to the store folder. Cheap to clone; holds no open files.
+#[derive(Clone, Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// `%APPDATA%\ai-graph`, else `$HOME/.ai-graph`, else `.ai-graph` in the current folder.
+    pub fn open_default() -> Self {
+        let root = match std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            Some(appdata) => PathBuf::from(appdata).join("ai-graph"),
+            None => std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+                .join(".ai-graph"),
+        };
+        Self::in_dir(root)
+    }
+
+    /// A store rooted at `root` (created on the first write).
+    pub fn in_dir(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    #[allow(dead_code)]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.root.join("index.json")
+    }
+
+    fn graphs_dir(&self) -> PathBuf {
+        self.root.join("graphs")
+    }
+
+    pub fn graph_path(&self, id: &str) -> PathBuf {
+        self.graphs_dir().join(format!("{id}.json"))
+    }
+
+    /// Reads `index.json`.
+    /// - Missing: the index is rebuilt from the files in `graphs/` (empty if there are none).
+    /// - Not valid JSON: it is moved aside to `index.json.corrupt-<ms>`, then rebuilt the same way.
+    /// - Any other I/O error (permissions, a lock, …) is returned, so callers never mistake an
+    ///   unreadable index for an empty one and overwrite it.
+    pub fn load_index(&self) -> Result<StoreIndex> {
+        let path = self.index_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.recover_index(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        match serde_json::from_slice::<StoreIndex>(&bytes) {
+            Ok(mut index) => {
+                index.sanitize();
+                Ok(index)
+            }
+            Err(_) => {
+                let backup = self.root.join(format!("index.json.corrupt-{}", now_ms()));
+                std::fs::rename(&path, &backup)
+                    .with_context(|| format!("backing up the damaged {} to {}", path.display(), backup.display()))?;
+                self.recover_index()
+            }
+        }
+    }
+
+    /// Rebuilds an index from `graphs/*.json`: one entry per readable graph file with a valid id,
+    /// named `복구된 그래프 N`, dated by the file's modification time. Unparsable files are skipped
+    /// (and left in place).
+    fn recover_index(&self) -> Result<StoreIndex> {
+        let dir = self.graphs_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreIndex::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+        let mut found: Vec<(String, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| {
+                let id = p.file_stem()?.to_str()?.to_string();
+                valid_id(&id).then_some((id, p))
+            })
+            .collect();
+        found.sort();
+        let mut index = StoreIndex::default();
+        for (id, path) in found {
+            let Some(project) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()) else {
+                continue;
+            };
+            let updated_at_ms = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or_else(now_ms, |d| d.as_millis() as i64);
+            let name = format!("복구된 그래프 {}", index.graphs.len() + 1);
+            index.graphs.push(GraphMeta {
+                id,
+                name,
+                workspace: normalize_workspace(&project.graph.workspace),
+                updated_at_ms,
+                node_count: project.graph.nodes.len(),
+            });
+        }
+        index.sanitize();
+        index.active_graph = index.graphs.iter().max_by_key(|g| g.updated_at_ms).map(|g| g.id.clone());
+        Ok(index)
+    }
+
+    pub fn save_index(&self, index: &StoreIndex) -> Result<()> {
+        write_json(&self.index_path(), index)
+    }
+
+    /// Registers `workspace` if no equivalent path is registered yet. Returns the path the index
+    /// uses for it (the first spelling registered wins).
+    pub fn ensure_workspace(&self, index: &mut StoreIndex, workspace: &str) -> String {
+        if let Some(w) = index.workspace(workspace) {
+            return w.path.clone();
+        }
+        let path = normalize_workspace(workspace);
+        index.workspaces.push(WorkspaceGroup { path: path.clone(), collapsed: false });
+        path
+    }
+
+    /// A fresh id no indexed graph or file uses.
+    fn new_id(&self, index: &StoreIndex) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let id = format!("g{:x}{:x}{:04x}", now_ms(), std::process::id(), seq & 0xffff);
+            if index.graph(&id).is_none() && !self.graph_path(&id).exists() {
+                return id;
+            }
+        }
+    }
+
+    /// `그래프 1`, `그래프 2`, … : the first name no graph in `workspace` uses.
+    fn default_name(index: &StoreIndex, workspace: &str) -> String {
+        (1..)
+            .map(|i| format!("그래프 {i}"))
+            .find(|n| !index.graphs.iter().any(|g| same_workspace(&g.workspace, workspace) && &g.name == n))
+            .unwrap()
+    }
+
+    /// Saves `project` as a new graph in `workspace` and writes the index. An empty `name` gets a
+    /// default one. If the project has no workspace folder of its own, the saved copy gets this one.
+    pub fn create_graph(&self, index: &mut StoreIndex, workspace: &str, name: &str, project: &Project) -> Result<GraphMeta> {
+        let workspace = self.ensure_workspace(index, workspace);
+        let name = match name.trim() {
+            "" => Self::default_name(index, &workspace),
+            n => n.to_string(),
+        };
+        let id = self.new_id(index);
+        if project.graph.workspace.trim().is_empty() && !workspace.is_empty() {
+            let mut p = project.clone();
+            p.graph.workspace = workspace.clone();
+            write_json(&self.graph_path(&id), &p)?;
+        } else {
+            write_json(&self.graph_path(&id), project)?;
+        }
+        let meta = GraphMeta { id, name, workspace, updated_at_ms: now_ms(), node_count: project.graph.nodes.len() };
+        index.graphs.push(meta.clone());
+        self.save_index(index)?;
+        Ok(meta)
+    }
+
+    pub fn load_graph(&self, id: &str) -> Result<Project> {
+        if !valid_id(id) {
+            bail!("invalid graph id {id:?}");
+        }
+        let path = self.graph_path(id);
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Writes the graph file and refreshes its metadata (time, node count, and the workspace when
+    /// the project names a different, non-empty one), then writes the index.
+    pub fn save_graph(&self, index: &mut StoreIndex, id: &str, project: &Project) -> Result<()> {
+        if index.graph(id).is_none() {
+            bail!("unknown graph {id:?}");
+        }
+        write_json(&self.graph_path(id), project)?;
+        let ws = project.graph.workspace.trim();
+        let new_ws = (!ws.is_empty()).then(|| self.ensure_workspace(index, ws));
+        let meta = index.graph_mut(id).unwrap();
+        meta.updated_at_ms = now_ms().max(meta.updated_at_ms);
+        meta.node_count = project.graph.nodes.len();
+        if let Some(ws) = new_ws {
+            meta.workspace = ws;
+        }
+        self.save_index(index)
+    }
+
+    pub fn rename_graph(&self, index: &mut StoreIndex, id: &str, new_name: &str) -> Result<()> {
+        let name = new_name.trim();
+        if name.is_empty() {
+            bail!("그래프 이름이 비어 있어요");
+        }
+        let meta = index.graph_mut(id).ok_or_else(|| anyhow!("unknown graph {id:?}"))?;
+        meta.name = name.to_string();
+        self.save_index(index)
+    }
+
+    /// Moves a graph to another workspace group (registering it if new). The graph file's
+    /// `graph.workspace` is rewritten too, so the next `save_graph` keeps the move; callers holding
+    /// the project in memory should set `graph.workspace` to the returned group's path as well.
+    pub fn move_graph_workspace(&self, index: &mut StoreIndex, id: &str, new_workspace: &str) -> Result<()> {
+        if index.graph(id).is_none() {
+            bail!("unknown graph {id:?}");
+        }
+        let ws = self.ensure_workspace(index, new_workspace);
+        if let Ok(mut project) = self.load_graph(id)
+            && !same_workspace(&project.graph.workspace, &ws)
+        {
+            project.graph.workspace = ws.clone();
+            write_json(&self.graph_path(id), &project)?;
+        }
+        let meta = index.graph_mut(id).unwrap();
+        meta.workspace = ws;
+        meta.updated_at_ms = now_ms().max(meta.updated_at_ms);
+        self.save_index(index)
+    }
+
+    /// Deletes the graph file and its metadata. If it was active, the most recently updated graph
+    /// of the same workspace becomes active, else the first graph, else none.
+    pub fn delete_graph(&self, index: &mut StoreIndex, id: &str) -> Result<()> {
+        let pos = index.graphs.iter().position(|g| g.id == id).ok_or_else(|| anyhow!("unknown graph {id:?}"))?;
+        match std::fs::remove_file(self.graph_path(id)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("deleting the graph file"),
+        }
+        let removed = index.graphs.remove(pos);
+        if index.active_graph.as_deref() == Some(id) {
+            index.active_graph = index
+                .graphs
+                .iter()
+                .filter(|g| same_workspace(&g.workspace, &removed.workspace))
+                .max_by_key(|g| g.updated_at_ms)
+                .or_else(|| index.graphs.first())
+                .map(|g| g.id.clone());
+        }
+        self.save_index(index)
+    }
+
+    pub fn toggle_workspace_collapsed(&self, index: &mut StoreIndex, workspace: &str) -> Result<()> {
+        let w = index.workspace_mut(workspace).ok_or_else(|| anyhow!("unknown workspace {workspace:?}"))?;
+        w.collapsed = !w.collapsed;
+        self.save_index(index)
+    }
+
+    /// Unregisters an empty workspace. Fails while any graph still belongs to it.
+    pub fn remove_workspace(&self, index: &mut StoreIndex, workspace: &str) -> Result<()> {
+        let count = index.graphs.iter().filter(|g| same_workspace(&g.workspace, workspace)).count();
+        if count > 0 {
+            bail!("워크스페이스에 그래프가 {count}개 남아 있어 제거할 수 없어요");
+        }
+        index.workspaces.retain(|w| !same_workspace(&w.path, workspace));
+        self.save_index(index)
+    }
+
+    pub fn set_active(&self, index: &mut StoreIndex, id: Option<String>) -> Result<()> {
+        if let Some(id) = &id
+            && index.graph(id).is_none()
+        {
+            bail!("unknown graph {id:?}");
+        }
+        index.active_graph = id;
+        self.save_index(index)
+    }
+
+    /// Workspaces in index order, each with its graphs, most recently updated first.
+    /// Graphs whose workspace isn't registered are left out (the mutating API and `load_index`
+    /// always register it).
+    pub fn grouped<'a>(index: &'a StoreIndex) -> Vec<(&'a WorkspaceGroup, Vec<&'a GraphMeta>)> {
+        index
+            .workspaces
+            .iter()
+            .map(|w| {
+                let mut graphs: Vec<&GraphMeta> = index.graphs.iter().filter(|g| same_workspace(&g.workspace, &w.path)).collect();
+                graphs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.name.cmp(&b.name)));
+                (w, graphs)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Graph, Runtime};
+    use crate::runtime::{LogEntry, LogKind, Request};
+
+    /// A throwaway store folder, removed on drop.
+    struct TempStore {
+        store: Store,
+    }
+
+    impl TempStore {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("ai-graph-store-{tag}-{}-{nanos}", std::process::id()));
+            Self { store: Store::in_dir(root) }
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.store.root());
+        }
+    }
+
+    fn project(nodes: usize, workspace: &str) -> Project {
+        let mut graph = Graph { workspace: workspace.into(), ..Default::default() };
+        for _ in 0..nodes {
+            graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        }
+        Project { graph, ..Default::default() }
+    }
+
+    #[test]
+    fn normalizes_workspace_paths() {
+        assert_eq!(normalize_workspace(""), "");
+        assert_eq!(normalize_workspace("  "), "");
+        if cfg!(windows) {
+            assert_eq!(normalize_workspace("/"), "\\");
+            assert_eq!(normalize_workspace(r"C:\Users\hyeon\projects\ai-graph\"), r"C:\Users\hyeon\projects\ai-graph");
+            assert_eq!(normalize_workspace("C:/work//"), r"C:\work");
+            assert_eq!(normalize_workspace(r"C:\"), r"C:\");
+            assert_eq!(normalize_workspace("C:"), r"C:\");
+            assert_eq!(normalize_workspace("D:/"), r"D:\");
+            assert!(same_workspace(r"C:\Users\hyeon\projects\ai-graph", r"c:\users\hyeon\projects\ai-graph\"));
+            assert!(same_workspace("C:/work", r"c:\WORK\"));
+            assert!(same_workspace("C:", r"c:\"));
+        } else {
+            assert_eq!(normalize_workspace("/"), "/");
+            assert_eq!(normalize_workspace("/home/u/proj///"), "/home/u/proj");
+            assert!(same_workspace("/home/u/proj", "/home/u/proj/"));
+            assert!(!same_workspace("/home/u/Proj", "/home/u/proj"));
+        }
+        assert!(!same_workspace("/a/b", "/a/bc"));
+        assert!(!same_workspace("", "/a"));
+    }
+
+    #[test]
+    fn equivalent_paths_share_one_workspace_group() {
+        let t = TempStore::new("group");
+        let s = &t.store;
+        let mut idx = StoreIndex::default();
+        let first = s.ensure_workspace(&mut idx, r"C:\Users\hyeon\projects\ai-graph\");
+        assert_eq!(first, normalize_workspace(r"C:\Users\hyeon\projects\ai-graph"));
+        let again = s.ensure_workspace(&mut idx, r"C:\Users\hyeon\projects\ai-graph");
+        assert_eq!(again, first, "the first registered spelling wins");
+        if cfg!(windows) {
+            let a = s.create_graph(&mut idx, r"c:\users\hyeon\projects\ai-graph\", "", &project(1, "")).unwrap();
+            assert_eq!(a.workspace, first);
+            assert_eq!(idx.workspaces.len(), 1);
+            let groups = Store::grouped(&idx);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].1.len(), 1);
+        } else {
+            assert_eq!(idx.workspaces.len(), 1);
+        }
+    }
+
+    #[test]
+    fn graph_lifecycle_roundtrip() {
+        let t = TempStore::new("life");
+        let s = &t.store;
+        let mut idx = s.load_index().unwrap();
+        assert_eq!(idx, StoreIndex::default(), "missing index is empty");
+
+        let ws_a = std::env::temp_dir().join("ws-a").display().to_string();
+        let ws_b = std::env::temp_dir().join("ws-b").display().to_string();
+
+        // Create with sessions, logs and requests.
+        let mut p = project(2, "");
+        let node = p.graph.nodes[0].id;
+        p.graph.nodes[0].session_id = Some("sess-123".into());
+        p.logs.insert(node, vec![LogEntry { time: "10:00".into(), kind: LogKind::Assistant, text: "안녕".into(), seq: 0 }]);
+        p.requests.push(Request { to: node, content: "do it".into(), ..Default::default() });
+        let a = s.create_graph(&mut idx, &ws_a, "", &p).unwrap();
+        assert_eq!(a.name, "그래프 1");
+        assert_eq!(a.node_count, 2);
+        assert!(s.graph_path(&a.id).is_file());
+        let b = s.create_graph(&mut idx, &ws_a, "  ", &project(0, "")).unwrap();
+        assert_eq!(b.name, "그래프 2", "default names are unique within the workspace");
+        assert_ne!(a.id, b.id);
+        let c = s.create_graph(&mut idx, &ws_b, "other", &project(1, "")).unwrap();
+        let d = s.create_graph(&mut idx, &ws_b, "", &project(0, "")).unwrap();
+        assert_eq!(d.name, "그래프 1", "numbering is per workspace");
+
+        // Reload from disk: index and project both survive.
+        let mut idx = s.load_index().unwrap();
+        assert_eq!(idx.graphs.len(), 4);
+        assert_eq!(idx.workspaces.len(), 2);
+        let back = s.load_graph(&a.id).unwrap();
+        assert_eq!(back.graph.nodes[0].session_id.as_deref(), Some("sess-123"));
+        assert_eq!(back.logs[&node][0].text, "안녕");
+        assert_eq!(back.requests[0].content, "do it");
+        assert_eq!(back.graph.workspace, normalize_workspace(&ws_a), "an empty project workspace is filled in");
+
+        // Save an update.
+        let mut upd = back.clone();
+        upd.graph.add_agent(Runtime::CodexCli, 0., 0.);
+        idx.graph_mut(&a.id).unwrap().updated_at_ms = 0;
+        s.save_graph(&mut idx, &a.id, &upd).unwrap();
+        let meta = s.load_index().unwrap().graph(&a.id).cloned().unwrap();
+        assert_eq!(meta.node_count, 3);
+        assert!(meta.updated_at_ms > 0);
+        assert_eq!(s.load_graph(&a.id).unwrap().graph.nodes.len(), 3);
+        assert!(s.save_graph(&mut idx, "nope", &upd).is_err());
+
+        // Rename.
+        s.rename_graph(&mut idx, &a.id, "  메인  ").unwrap();
+        assert_eq!(s.load_index().unwrap().graph(&a.id).unwrap().name, "메인");
+        assert!(s.rename_graph(&mut idx, &a.id, " ").is_err());
+
+        // Move to another workspace: index and file both follow, and a later save keeps it there.
+        let ws_c = std::env::temp_dir().join("ws-c").display().to_string();
+        s.move_graph_workspace(&mut idx, &a.id, &format!("{ws_c}/")).unwrap();
+        let idx2 = s.load_index().unwrap();
+        assert!(same_workspace(&idx2.graph(&a.id).unwrap().workspace, &ws_c));
+        assert!(idx2.workspace(&ws_c).is_some());
+        let moved = s.load_graph(&a.id).unwrap();
+        assert!(same_workspace(&moved.graph.workspace, &ws_c));
+        s.save_graph(&mut idx, &a.id, &moved).unwrap();
+        assert!(same_workspace(&idx.graph(&a.id).unwrap().workspace, &ws_c));
+
+        // save_graph follows a workspace changed inside the project.
+        let mut re = s.load_graph(&c.id).unwrap();
+        re.graph.workspace = ws_a.clone();
+        s.save_graph(&mut idx, &c.id, &re).unwrap();
+        assert!(same_workspace(&idx.graph(&c.id).unwrap().workspace, &ws_a));
+
+        // Delete with active fallback: same workspace first, then any graph, then none.
+        // Now: ws_a = {b, c}, ws_b = {d}, ws_c = {a}.
+        idx.graph_mut(&b.id).unwrap().updated_at_ms = 1;
+        idx.graph_mut(&c.id).unwrap().updated_at_ms = 2;
+        s.set_active(&mut idx, Some(b.id.clone())).unwrap();
+        s.delete_graph(&mut idx, &b.id).unwrap();
+        assert!(!s.graph_path(&b.id).exists());
+        assert!(s.load_graph(&b.id).is_err());
+        assert_eq!(idx.active_graph.as_deref(), Some(c.id.as_str()), "same workspace first");
+        s.delete_graph(&mut idx, &c.id).unwrap();
+        assert_eq!(idx.active_graph, idx.graphs.first().map(|g| g.id.clone()), "then the first graph");
+        assert!(idx.active_graph.is_some());
+        s.delete_graph(&mut idx, &a.id).unwrap();
+        s.delete_graph(&mut idx, &d.id).unwrap();
+        assert_eq!(idx.active_graph, None, "then none");
+        assert!(s.delete_graph(&mut idx, &d.id).is_err(), "already gone");
+        assert_eq!(s.load_index().unwrap().graphs.len(), 0);
+        assert!(s.set_active(&mut idx, Some("missing".into())).is_err());
+        s.set_active(&mut idx, None).unwrap();
+    }
+
+    #[test]
+    fn deleting_an_inactive_graph_keeps_the_active_one() {
+        let t = TempStore::new("inactive");
+        let s = &t.store;
+        let mut idx = StoreIndex::default();
+        let a = s.create_graph(&mut idx, "/w", "a", &project(0, "")).unwrap();
+        let b = s.create_graph(&mut idx, "/w", "b", &project(0, "")).unwrap();
+        s.set_active(&mut idx, Some(a.id.clone())).unwrap();
+        s.delete_graph(&mut idx, &b.id).unwrap();
+        assert_eq!(s.load_index().unwrap().active_graph.as_deref(), Some(a.id.as_str()));
+    }
+
+    #[test]
+    fn workspace_collapse_and_removal() {
+        let t = TempStore::new("ws");
+        let s = &t.store;
+        let mut idx = StoreIndex::default();
+        let full = s.ensure_workspace(&mut idx, "/full");
+        let empty = s.ensure_workspace(&mut idx, "/empty/");
+        s.create_graph(&mut idx, &full, "", &project(0, "")).unwrap();
+
+        s.toggle_workspace_collapsed(&mut idx, "/full/").unwrap();
+        assert!(s.load_index().unwrap().workspace("/full").unwrap().collapsed);
+        s.toggle_workspace_collapsed(&mut idx, &full).unwrap();
+        assert!(!s.load_index().unwrap().workspace("/full").unwrap().collapsed);
+        assert!(s.toggle_workspace_collapsed(&mut idx, "/nowhere").is_err());
+
+        assert!(s.remove_workspace(&mut idx, &full).is_err(), "still has a graph");
+        assert!(idx.workspace(&full).is_some());
+        s.remove_workspace(&mut idx, &empty).unwrap();
+        assert!(s.load_index().unwrap().workspace(&empty).is_none());
+        assert_eq!(s.load_index().unwrap().workspaces.len(), 1);
+    }
+
+    #[test]
+    fn grouped_sorts_by_recency_within_each_workspace() {
+        let t = TempStore::new("grouped");
+        let s = &t.store;
+        let mut idx = StoreIndex::default();
+        let mut ids = Vec::new();
+        for (ws, name) in [("/one", "old"), ("/two", "x"), ("/one", "new"), ("/one", "mid"), ("/two", "y")] {
+            ids.push(s.create_graph(&mut idx, ws, name, &project(0, "")).unwrap().id);
+        }
+        for (id, t) in ids.iter().zip([10, 50, 30, 20, 40]) {
+            idx.graph_mut(id).unwrap().updated_at_ms = t;
+        }
+        s.ensure_workspace(&mut idx, "/three");
+        let groups = Store::grouped(&idx);
+        let view: Vec<(&str, Vec<&str>)> =
+            groups.iter().map(|(w, gs)| (w.path.as_str(), gs.iter().map(|g| g.name.as_str()).collect())).collect();
+        let (one, two, three) = (normalize_workspace("/one"), normalize_workspace("/two"), normalize_workspace("/three"));
+        assert_eq!(view, vec![(one.as_str(), vec!["new", "mid", "old"]), (two.as_str(), vec!["x", "y"]), (three.as_str(), vec![])]);
+    }
+
+    fn corrupt_backups(s: &Store) -> usize {
+        std::fs::read_dir(s.root())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("index.json.corrupt-"))
+            .count()
+    }
+
+    #[test]
+    fn corrupt_index_without_graphs_is_backed_up_and_reset() {
+        let t = TempStore::new("corrupt");
+        let s = &t.store;
+        std::fs::create_dir_all(s.root()).unwrap();
+        std::fs::write(s.root().join("index.json"), b"{ not json").unwrap();
+        assert_eq!(s.load_index().unwrap(), StoreIndex::default());
+        assert_eq!(corrupt_backups(s), 1);
+        assert!(!s.root().join("index.json").exists());
+    }
+
+    /// Two graphs in two workspaces plus junk files that recovery must skip.
+    fn seed_graphs(s: &Store) -> (GraphMeta, GraphMeta) {
+        let mut idx = StoreIndex::default();
+        let a = s.create_graph(&mut idx, "/rec/a", "first", &project(2, "")).unwrap();
+        let b = s.create_graph(&mut idx, "/rec/b/", "second", &project(1, "")).unwrap();
+        let dir = s.root().join("graphs");
+        std::fs::write(dir.join("broken.json"), b"{ nope").unwrap();
+        std::fs::write(dir.join("not-a-graph.txt"), b"x").unwrap();
+        std::fs::write(dir.join("bad id.json"), serde_json::to_vec(&project(0, "/rec/c")).unwrap()).unwrap();
+        (a, b)
+    }
+
+    fn assert_recovered(idx: &StoreIndex, a: &GraphMeta, b: &GraphMeta) {
+        assert_eq!(idx.graphs.len(), 2, "only the two valid graph files come back: {idx:?}");
+        for m in [a, b] {
+            let r = idx.graph(&m.id).expect("graph recovered");
+            assert!(same_workspace(&r.workspace, &m.workspace));
+            assert_eq!(r.node_count, m.node_count);
+            assert!(r.name.starts_with("복구된 그래프 "));
+            assert!(r.updated_at_ms > 0);
+        }
+        assert_eq!(idx.workspaces.len(), 2);
+        assert!(idx.active_graph.as_deref().is_some_and(|id| idx.graph(id).is_some()));
+        assert_eq!(Store::grouped(idx).iter().map(|(_, gs)| gs.len()).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn missing_index_is_rebuilt_from_graph_files() {
+        let t = TempStore::new("missing");
+        let s = &t.store;
+        let (a, b) = seed_graphs(s);
+        std::fs::remove_file(s.root().join("index.json")).unwrap();
+        let idx = s.load_index().unwrap();
+        assert_recovered(&idx, &a, &b);
+        assert_eq!(corrupt_backups(s), 0);
+        // The recovered index is usable as-is.
+        let mut idx = idx;
+        s.rename_graph(&mut idx, &a.id, "first again").unwrap();
+        assert_eq!(s.load_index().unwrap().graph(&a.id).unwrap().name, "first again");
+    }
+
+    #[test]
+    fn corrupt_index_is_backed_up_and_rebuilt_from_graph_files() {
+        let t = TempStore::new("corrupt-rec");
+        let s = &t.store;
+        let (a, b) = seed_graphs(s);
+        std::fs::write(s.root().join("index.json"), b"\0garbage").unwrap();
+        let idx = s.load_index().unwrap();
+        assert_recovered(&idx, &a, &b);
+        assert_eq!(corrupt_backups(s), 1);
+        assert!(s.root().join("graphs").join("broken.json").exists(), "unparsable graph files are left alone");
+    }
+
+    #[test]
+    fn unreadable_index_is_an_error_not_an_empty_index() {
+        let t = TempStore::new("unreadable");
+        let s = &t.store;
+        // A directory where index.json should be: reading fails with something other than NotFound.
+        std::fs::create_dir_all(s.root().join("index.json")).unwrap();
+        assert!(s.load_index().is_err());
+        assert!(s.root().join("index.json").is_dir(), "left untouched");
+        assert_eq!(corrupt_backups(s), 0);
+    }
+
+    #[test]
+    fn failed_replace_keeps_the_target_and_cleans_up() {
+        let t = TempStore::new("replace");
+        // A non-empty directory can't be replaced by a file nor removed with remove_file.
+        let target = t.store.root().join("busy.json");
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        assert!(write_atomic(&target, b"new").is_err());
+        assert!(target.join("inner").is_dir(), "target untouched");
+        let leftovers = std::fs::read_dir(t.store.root())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "target was not removed, so the temp file is cleaned up");
+    }
+
+    #[test]
+    fn load_index_repairs_inconsistencies() {
+        let t = TempStore::new("repair");
+        let s = &t.store;
+        let raw = StoreIndex {
+            workspaces: vec![
+                WorkspaceGroup { path: "/a/".into(), collapsed: true },
+                WorkspaceGroup { path: "/a".into(), collapsed: false },
+            ],
+            graphs: vec![
+                GraphMeta { id: "g1".into(), name: "x".into(), workspace: "/b/".into(), ..Default::default() },
+                GraphMeta { id: "g1".into(), name: "dup".into(), workspace: "/a".into(), ..Default::default() },
+                GraphMeta { id: "../evil".into(), name: "bad".into(), ..Default::default() },
+            ],
+            active_graph: Some("gone".into()),
+        };
+        s.save_index(&raw).unwrap();
+        let idx = s.load_index().unwrap();
+        assert_eq!(idx.workspaces, vec![
+            WorkspaceGroup { path: normalize_workspace("/a"), collapsed: true },
+            WorkspaceGroup { path: normalize_workspace("/b"), collapsed: false },
+        ]);
+        assert_eq!(idx.graphs.len(), 1);
+        assert_eq!(idx.graphs[0].workspace, normalize_workspace("/b"));
+        assert_eq!(idx.active_graph.as_deref(), Some("g1"));
+        assert!(s.load_graph("../evil").is_err());
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_files_and_leaves_no_temp() {
+        let t = TempStore::new("atomic");
+        let path = t.store.root().join("sub").join("f.json");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+}

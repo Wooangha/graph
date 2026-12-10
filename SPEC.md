@@ -1,0 +1,74 @@
+# AI Graph — Multi-Agent Graph Spec
+
+A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and lets them talk to each other.
+
+## 1. Model
+
+- **Node = agent** (or group). Connections form a **DAG**; edges that create a cycle are rejected.
+- Node fields: `id, name, description, system_prompt, runtime(claude_cli|codex_cli|agy), model, workdir, allow_shell, allow_spawn, archived, spawned_by, spawn_depth, group, max_turns, timeout_min, session_id`
+- Groups are stored separately: `{ id, kind(array|vector), name, description, members[], max_members, max_turns }`. Members stay ordinary agents with a `group` reference; `members[0]` is the leader. Agent and group ids share one id space, and an edge endpoint is either an ungrouped agent or a group (never a member).
+- Node kinds
+  - `agent`: a single agent
+  - `array`: a fixed-size group `[agent, ...]` (v0.2)
+  - `vector`: a variable-size group `[agent, ...]`; members can add members up to a cap (v0.2)
+- Group boundary: requests coming into a group (`X → group`) and going out of it (`group → Y`) are handled **only by the leader (member[0])**. Inside the group, members may `send_message` to each other freely, and `post_group(content, mentions?)` sends one request per addressed member (all members when `mentions` is empty or `@all`). Each copy is an ordinary request, child of the poster's active request, so replies come back as new turns. Groups have their own turn cap (turns of all members per user task). A message addressed to a group (by id or name) goes to its leader.
+- **The user is not a node.** The user can send a request to any node regardless of edges, and the reply arrives in that node's chat panel.
+
+## 2. Messaging
+
+- With `a → b`, only a can send b a new request (`send_message`). b can only answer requests it received (`reply_message`).
+- Envelope: `{ request_id, correlation_id(parent request), from, to, type(request|reply|late_reply|system_error), content, created_at }`
+- **Sender authentication**: each node gets its own MCP endpoint (`/mcp/<node token>`). `from` is not a tool argument; the server fills it in from the token, and checks edges and request ownership on the server side.
+- MCP tools
+  - `list_peers()` — the nodes this node can send to (id, name, description, status)
+  - `send_message(target, content)` — async send; returns a `request_id` immediately
+  - `reply_message(request_id, content)` — answers a request this node received
+  - `post_group(content, mentions?)` — group members only
+  - `add_member(name, description, system_prompt?, runtime?, model?, allow_shell?)` — vector-group members only, up to `max_members`
+  - `spawn_node(name, description, system_prompt?, runtime?, model?, allow_shell?, allow_spawn?)` — agents with `allow_spawn` (in a group: the leader only)
+  - `archive_node(target)` — only agents the caller spawned
+- `tools/list` shows each node only the tools it may use; calls to hidden tools are rejected server-side too.
+
+## 3. Execution (async inbox + wake-up)
+
+- **One turn at a time per node**, with a FIFO inbox. Messages that arrive mid-turn (user chat included) wait in the inbox.
+- **Each turn handles exactly one new request** (`active_request`). A reply from a child node goes into a turn for the request that was waiting on it.
+- A child request is tagged automatically with the parent request ID (`correlation_id`) at send time, so each request's **pending child count** can be computed.
+- **Auto wake-up**: when a message lands in the inbox of an idle or waiting node, the node resumes its saved session (`session_id`) and runs a turn.
+- New requests run even while a node is waiting (each turn binds its own `active_request`).
+- **Reply rules**
+  - Calling `reply_message(R)` closes R.
+  - If the turn ends without a reply call **and R has 0 pending child requests and no unread child reply in the inbox**, the turn's last text is sent as the reply automatically (user chat works the same way). (A child can answer before the sender's turn ends; that reply is still unread, so the interim text must not close R.)
+  - If child requests are still pending, the node stays **waiting**.
+- **Timeouts**
+  - Measured as **time without activity while running** (default 30 min, per node). The timer stops while waiting.
+  - On timeout, the process is stopped and a `system_error` goes back to the requester.
+  - A reply that arrives after a timeout is delivered as `late_reply`. It doesn't affect the original request's pending count, and it does not wake the node (log only).
+- **Interrupt/stop**: kills the CLI process. If a `session_id` exists, the next turn resumes it; otherwise a new session starts.
+- Context is stateful by default (the CLI's own sessions and summarization).
+- Working folder: set per node (`workdir`). git worktree isolation is a v0.3 option.
+
+## 4. Permissions (v0.1 defaults)
+
+- **Our MCP tools (`list_peers`, `send_message`, `reply_message`) are always allowed.**
+- Claude CLI: `--permission-mode acceptEdits`, plus an allowed-tools list (read, search, edit, write; Bash only when shell is enabled), and `--strict-mcp-config` to load only our MCP server.
+- Codex CLI: `sandbox_mode = workspace-write` (`read-only` when shell/edits are off), `approval_policy = never`.
+- (v0.3) Claude `--permission-prompt-tool` → approval prompt in the app (needs-approval badge).
+
+## 5. Dynamic creation and safety (v0.3)
+
+- An agent creates a node → `base → new` edge is added automatically, no user approval (`base` is the agent, or its group when the leader spawns). The editor folds runtime-made nodes into its graph (`graph_rev`) so a user edit never drops them.
+- Caps (`limits`, editable in the sidebar): live agents in total (16), live children per agent (4), creation depth (2), turns per graph per user task (200); plus turns per node and per group. Token usage is shown per node; cost only when the runtime reports it.
+- Created nodes inherit at most their parent's permissions. Finished nodes are kept as `archived`. Stopping a node stops its children (cascade); **Kill All** is always available.
+
+## 6. Observability and persistence
+
+- Status badges: `idle / running / waiting / needs-approval / error / archived`
+- Clicking a node shows its live log (requests received, thinking, tool calls, replies) and a chat box.
+- Saved: graph, node settings, `session_id`, logs. On restart, requests that were running are marked `interrupted`.
+
+## 7. Roadmap
+
+- **v0.1 (done)**: `agent` kind, DAG check, Claude/Codex CLI adapters (resume), async inbox, auto wake-up, auto-reply fallback, timeouts, authenticated per-node MCP server, persistence, UI (canvas, live log, chat, status, turn caps, stop all)
+- **v0.2 (done)**: `array`/`vector` groups (leader rule, `post_group`, `add_member`, group turn cap, group frames in the UI), request↔reply timeline view
+- **v0.3 (done)**: dynamic node creation and caps, permission inheritance, archive, cascade stop, Antigravity (`agy`) runtime. Still open: API runtime, approval UI, worktree option

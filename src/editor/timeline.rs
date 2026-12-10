@@ -1,0 +1,447 @@
+//! Request/reply timeline view: hierarchical tree cards with live duration counters,
+//! status filters, Markdown-rendered expanded content, and quick node navigation.
+
+use std::collections::HashMap;
+
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
+
+use crate::runtime::{Party, Request, RequestStatus, build_request_tree, format_duration_ms};
+
+use super::components::{chip, copy_button, dot, ghost};
+use super::markdown::render_markdown;
+use super::theme::{
+    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PURPLE, RED, SURFACE, TEXT,
+    alpha, preview,
+};
+use super::{GraphEditor, Tab};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimelineFilter {
+    All,
+    Open,
+    Errors,
+}
+
+impl GraphEditor {
+    pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.log_views.begin_frame(format!("timeline:{}", self.active_graph_id));
+        let (all_reqs, names) = {
+            let s = self.runtime.lock();
+            let reqs: Vec<Request> = s.requests.values().cloned().collect();
+            let mut names: HashMap<u64, String> = HashMap::new();
+            for n in &s.graph.nodes {
+                names.insert(n.id, n.name.clone());
+            }
+            (reqs, names)
+        };
+        let total_count = all_reqs.len();
+        let open_count = all_reqs.iter().filter(|r| r.open).count();
+        let error_count = all_reqs.iter().filter(|r| r.status == RequestStatus::Error).count();
+        let finished_count = total_count.saturating_sub(open_count);
+
+        let filtered: Vec<Request> = all_reqs
+            .into_iter()
+            .filter(|r| match self.timeline_filter {
+                TimelineFilter::All => true,
+                TimelineFilter::Open => r.open,
+                TimelineFilter::Errors => r.status == RequestStatus::Error,
+            })
+            .collect();
+        let by_id: HashMap<u64, Request> = filtered.iter().cloned().map(|r| (r.id, r)).collect();
+        let ordered = build_request_tree(&filtered);
+        let now_ms = chrono::Local::now().timestamp_millis();
+
+        let name_of = |id: u64| {
+            self.graph
+                .node(id)
+                .map(|n| n.name.clone())
+                .or_else(|| names.get(&id).cloned())
+                .unwrap_or_else(|| format!("#{id}"))
+        };
+
+        let items: Vec<AnyElement> = ordered
+            .into_iter()
+            .filter_map(|(rid, depth)| {
+                let req = by_id.get(&rid)?;
+                let expanded = self.expanded_requests.contains(&rid);
+                let from_label = match req.from {
+                    Party::User => "사용자".to_string(),
+                    Party::Node(id) => name_of(id),
+                };
+                let to_label = name_of(req.to);
+                let (st_label, st_color) = match req.status {
+                    RequestStatus::Open if req.pending > 0 => (format!("대기 · 자식 {}", req.pending), BLUE),
+                    RequestStatus::Open => ("진행 중".to_string(), ACCENT),
+                    RequestStatus::Answered => ("완료".to_string(), GREEN),
+                    RequestStatus::Error => ("오류".to_string(), RED),
+                    RequestStatus::Interrupted => ("중단".to_string(), MUTED),
+                };
+                let dur = if req.created_ms > 0 {
+                    let end = req.finished_ms.unwrap_or(now_ms);
+                    Some(format_duration_ms(end - req.created_ms))
+                } else {
+                    None
+                };
+                let from_node = match req.from {
+                    Party::Node(id) if self.graph.node(id).is_some() => Some(id),
+                    _ => None,
+                };
+                let to_node = self.graph.node(req.to).map(|n| n.id);
+                let reply_preview = req.reply.as_deref().map(|r| preview(r, 110));
+                let full_reply = req.reply.clone();
+                let full_content = req.content.clone();
+                let late = req.late_replies;
+                let indent = (depth.min(4) as f32) * 16.0;
+
+                let req_copy_key = format!("tl-req-cp-{rid}");
+                let rep_copy_key = format!("tl-rep-cp-{rid}");
+                let req_copied = self.copied_key.as_deref() == Some(req_copy_key.as_str());
+                let rep_copied = self.copied_key.as_deref() == Some(rep_copy_key.as_str());
+
+                let expanded_content = expanded.then(|| {
+                    let req_md = render_markdown(&format!("tl-req-{rid}"), &full_content, self.copied_key.as_deref(), &self.log_views, cx);
+                    let req_raw = full_content.clone();
+                    let req_key = req_copy_key.clone();
+
+                    let reply_block = full_reply.map(|r| {
+                        let rep_md = render_markdown(&format!("tl-rep-{rid}"), &r, self.copied_key.as_deref(), &self.log_views, cx);
+                        let rep_raw = r;
+                        let rep_key = rep_copy_key.clone();
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(alpha(st_color, 0x10))
+                            .border_1()
+                            .border_color(alpha(st_color, 0x44))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(st_color))
+                                            .child("응답"),
+                                    )
+                                    .child(
+                                        copy_button(SharedString::from(format!("btn-{rep_copy_key}")), rep_copied)
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.copy_text(rep_key.clone(), rep_raw.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                            .child(rep_md)
+                    });
+
+                    div()
+                        .mt_1()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .p_3()
+                                .rounded_lg()
+                                .bg(rgb(BG))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(MUTED))
+                                                .child("요청 내용"),
+                                        )
+                                        .child(
+                                            copy_button(SharedString::from(format!("btn-{req_copy_key}")), req_copied)
+                                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.copy_text(req_key.clone(), req_raw.clone(), cx);
+                                                })),
+                                        ),
+                                )
+                                .child(req_md),
+                        )
+                        .children(reply_block)
+                        .child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .when_some(from_node, |d, fid| {
+                                    d.child(
+                                        chip(("tl-from", rid), format!("← {from_label} 활동 보기"), false).on_click(
+                                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select(Some(fid), cx);
+                                                this.tab = Tab::Activity;
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when_some(to_node, |d, tid| {
+                                    d.child(
+                                        chip(("tl-to", rid), format!("→ {to_label} 활동 보기"), false).on_click(
+                                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select(Some(tid), cx);
+                                                this.tab = Tab::Activity;
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                });
+
+                let card_body = div()
+                    .id(("tl-req", rid))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3p5()
+                    .py_3()
+                    .rounded_xl()
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(if req.open { alpha(st_color, 0x88) } else { rgb(BORDER) })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.expanded_requests.remove(&rid) {
+                            this.expanded_requests.insert(rid);
+                        }
+                        cx.notify();
+                    }))
+                    // Header row: #id pill + route + status badge
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(BG))
+                                    .text_size(px(11.))
+                                    .font_family("Consolas")
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("#{rid}")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("{from_label} → {to_label}")),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(alpha(st_color, 0x22))
+                                    .border_1()
+                                    .border_color(alpha(st_color, 0x55))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(st_color))
+                                    .child(dot(st_color, 5.))
+                                    .child(st_label),
+                            ),
+                    )
+                    // Metadata row: time + duration + late replies + chevron
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(req.created_at.clone())
+                            .when_some(dur, |d, t| d.child(div().text_color(rgb(MUTED)).child(format!("· {t}"))))
+                            .when(late > 0, |d| {
+                                d.child(div().text_color(rgb(PURPLE)).child(format!("· 늦은 답장 {late}")))
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(FAINT))
+                                    .child(if expanded { "접기 ▾" } else { "자세히 ▸" }),
+                            ),
+                    )
+                    // Collapsed preview
+                    .when(!expanded, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .line_height(relative(1.5))
+                                .text_color(rgb(MUTED))
+                                .child(preview(&full_content, 120)),
+                        )
+                        .when_some(reply_preview, |d, r| {
+                            d.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_r_md()
+                                    .bg(alpha(st_color, 0x0e))
+                                    .border_l_2()
+                                    .border_color(alpha(st_color, 0x88))
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("↳ {r}")),
+                            )
+                        })
+                    })
+                    // Expanded full markdown view
+                    .children(expanded_content);
+
+                Some(
+                    div()
+                        .pl(px(indent))
+                        .flex()
+                        .when(depth > 0, |d| {
+                            d.child(
+                                div()
+                                    .w(px(2.))
+                                    .mr_2p5()
+                                    .rounded_full()
+                                    .bg(if req.open { alpha(st_color, 0x99) } else { rgb(BORDER_STRONG) }),
+                            )
+                        })
+                        .child(card_body)
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        let empty = items.is_empty();
+        self.log_views.finish_frame();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_2p5()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        chip("tl-all", format!("전체 {total_count}"), self.timeline_filter == TimelineFilter::All)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.timeline_filter = TimelineFilter::All;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip(
+                            "tl-open",
+                            format!("진행 중 {open_count}"),
+                            self.timeline_filter == TimelineFilter::Open,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.timeline_filter = TimelineFilter::Open;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "tl-err",
+                            format!("오류 {error_count}"),
+                            self.timeline_filter == TimelineFilter::Errors,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.timeline_filter = TimelineFilter::Errors;
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().flex_1())
+                    .when(finished_count > 0, |d| {
+                        d.child(
+                            ghost("tl-clear")
+                                .px_2()
+                                .py_0p5()
+                                .text_xs()
+                                .child("끝난 요청 정리")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.runtime.clear_completed_requests();
+                                    this.expanded_requests.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("timeline-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .pt_10()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(MUTED))
+                                        .child("표시할 요청이 없어요"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(FAINT))
+                                        .child("에이전트에 메시지를 보내면 요청↔응답 흐름이 여기 표시돼요"),
+                                ),
+                        )
+                    })
+                    .children(items),
+            )
+    }
+}

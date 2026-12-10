@@ -1,0 +1,434 @@
+//! Antigravity (`agy`) turn driver and ACP (JSON-RPC on stdio) client state machine.
+
+use std::io::{BufRead, BufReader, Write as _};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window};
+use super::{AgentRuntime, LogKind, OUR_TOOLS, short};
+
+pub(super) const ACP_INIT: u64 = 1;
+pub(super) const ACP_OPEN: u64 = 2;
+pub(super) const ACP_PROMPT: u64 = 3;
+pub(super) const ACP_NEW_FALLBACK: u64 = 4;
+pub(super) const ACP_MODEL: u64 = 5;
+pub(super) const ACP_MODE: u64 = 6;
+
+impl AgentRuntime {
+    /// Runs one turn of the Antigravity CLI over ACP (JSON-RPC on stdio): open or resume the
+    /// session with our MCP server attached, pick model/mode, send the prompt, answer permission
+    /// requests, and stop the process once the prompt finishes.
+    pub(super) fn drive_acp(&self, job: &TurnJob) -> TurnOutcome {
+        let id = job.node.id;
+        let mut out = TurnOutcome { final_text: String::new(), error: None };
+        if !job.workdir.is_dir() {
+            out.error = Some(format!("작업 폴더가 없어요: {}", job.workdir.display()));
+            return out;
+        }
+
+        let mut cmd = Command::new(crate::model::agy_path());
+        cmd.arg("acp")
+            .current_dir(&job.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_no_window(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                out.error = Some(format!("Antigravity(agy) 실행 실패: {e}"));
+                return out;
+            }
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            out.error = Some("agy 입출력 연결 실패".into());
+            return out;
+        };
+        let err_tail = StderrTail::spawn(child.stderr.take());
+        let child = self.register_process(id, child);
+
+        let mut acp = Acp::new(job);
+        let mut send = |v: Value| -> bool { writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_ok() };
+        send(acp.initialize());
+
+        let mut finished = false;
+        let mut last_touch = Instant::now();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let (events, replies, done) = acp.on_message(&v);
+            for r in replies {
+                send(r);
+            }
+            if !self.apply_turn_events(id, events, &mut out, &mut last_touch) {
+                break;
+            }
+            if done {
+                finished = true;
+                break;
+            }
+        }
+
+        child.lock().unwrap().kill().ok();
+        child.lock().unwrap().wait().ok();
+
+        if !finished && out.error.is_none() {
+            let detail = err_tail.text();
+            out.error = Some(if detail.is_empty() {
+                "agy가 턴을 끝내기 전에 종료됐어요".into()
+            } else {
+                format!("agy가 턴을 끝내기 전에 종료됐어요\n{detail}")
+            });
+        }
+        out
+    }
+}
+
+/// Client side of one ACP turn: a small state machine fed with every message from `agy acp`.
+pub(super) struct Acp {
+    session: Option<String>,
+    cwd: String,
+    mcp_url: String,
+    model: String,
+    allow_shell: bool,
+    system: String,
+    has_system: bool,
+    pub(super) prompt: String,
+    sid: String,
+    text: String,
+    thought: String,
+}
+
+impl Acp {
+    pub(super) fn new(job: &TurnJob) -> Self {
+        let mut prompt = job.prompt_with_image_guidance();
+        let mut has_system = false;
+        // The system text rides along with the first prompt, as with Codex.
+        if job.first_turn || job.session.is_none() {
+            prompt = format!("{}\n\n===\n\n{}", job.system, prompt);
+            has_system = true;
+        }
+        Self {
+            session: job.session.clone(),
+            cwd: job.workdir.display().to_string(),
+            mcp_url: job.mcp_url.clone(),
+            model: job.node.model.trim().to_string(),
+            allow_shell: job.node.allow_shell,
+            system: job.system.clone(),
+            has_system,
+            prompt,
+            sid: String::new(),
+            text: String::new(),
+            thought: String::new(),
+        }
+    }
+
+    fn req(id: u64, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    pub(super) fn initialize(&self) -> Value {
+        Self::req(
+            ACP_INIT,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                "clientInfo": { "name": "ai-graph", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+    }
+
+    fn mcp_servers(&self) -> Value {
+        json!([{ "type": "http", "name": "graph", "url": self.mcp_url, "headers": [] }])
+    }
+
+    fn new_session(&self, id: u64) -> Value {
+        Self::req(id, "session/new", json!({ "cwd": self.cwd, "mcpServers": self.mcp_servers() }))
+    }
+
+    fn flush(&mut self, events: &mut Vec<Ev>) {
+        let thought = std::mem::take(&mut self.thought);
+        if !thought.trim().is_empty() {
+            events.push(Ev::Log(LogKind::Thinking, short(&thought, 600)));
+        }
+        let text = std::mem::take(&mut self.text);
+        if !text.trim().is_empty() {
+            events.push(Ev::Text(text.trim().to_string()));
+        }
+    }
+
+    /// After the session is open: set the model, then the mode, then send the prompt.
+    fn after_open(&mut self, step: u64) -> Vec<Value> {
+        let sid = self.sid.clone();
+        match step {
+            ACP_OPEN if !self.model.is_empty() => {
+                vec![Self::req(
+                    ACP_MODEL,
+                    "session/set_model",
+                    json!({ "sessionId": sid, "modelId": self.model }),
+                )]
+            }
+            ACP_OPEN | ACP_MODEL => {
+                let mode = if self.allow_shell { "auto" } else { "default" };
+                vec![Self::req(
+                    ACP_MODE,
+                    "session/set_mode",
+                    json!({ "sessionId": sid, "modeId": mode }),
+                )]
+            }
+            _ => vec![Self::req(
+                ACP_PROMPT,
+                "session/prompt",
+                json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": self.prompt }] }),
+            )],
+        }
+    }
+
+    /// Whether to approve a permission request. Our graph tools and read-only tools always pass;
+    /// edits and commands pass only when the node may edit files.
+    pub(super) fn approve(&self, tool: &Value) -> bool {
+        if self.allow_shell {
+            return true;
+        }
+        let kind = tool["kind"].as_str().unwrap_or("");
+        if matches!(kind, "read" | "search" | "fetch" | "think") {
+            return true;
+        }
+        if matches!(kind, "execute" | "edit" | "delete" | "move") {
+            return false;
+        }
+        if ["title", "name", "toolName"]
+            .iter()
+            .filter_map(|k| tool[*k].as_str())
+            .any(is_our_graph_tool)
+        {
+            return true;
+        }
+        is_lazy_graph_mcp_call(tool)
+    }
+
+    /// Returns `(events for the log, messages to send back, turn finished)`.
+    pub(super) fn on_message(&mut self, v: &Value) -> (Vec<Ev>, Vec<Value>, bool) {
+        let mut ev = Vec::new();
+        let mut send = Vec::new();
+        let method = v["method"].as_str();
+
+        if let (Some(m), Some(rid)) = (method, v.get("id")) {
+            self.handle_agent_request(m, rid, v, &mut ev, &mut send);
+            return (ev, send, false);
+        }
+
+        if method == Some("session/update") {
+            self.handle_session_update(&v["params"]["update"], &mut ev);
+            return (ev, send, false);
+        }
+
+        let Some(id) = v["id"].as_u64() else { return (ev, send, false) };
+        let done = self.handle_response(id, v, &mut ev, &mut send);
+        (ev, send, done)
+    }
+
+    fn handle_agent_request(
+        &self,
+        method: &str,
+        rid: &Value,
+        v: &Value,
+        ev: &mut Vec<Ev>,
+        send: &mut Vec<Value>,
+    ) {
+        if method == "session/request_permission" {
+            self.handle_permission_request(rid, &v["params"], ev, send);
+        } else {
+            send.push(json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": { "code": -32601, "message": "not supported by ai-graph" }
+            }));
+        }
+    }
+
+    fn handle_permission_request(
+        &self,
+        rid: &Value,
+        params: &Value,
+        ev: &mut Vec<Ev>,
+        send: &mut Vec<Value>,
+    ) {
+        let allow = self.approve(&params["toolCall"]);
+        let want: &[&str] =
+            if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
+        let options = params["options"].as_array().cloned().unwrap_or_default();
+        let pick = options
+            .iter()
+            .find(|o| want.contains(&o["kind"].as_str().unwrap_or("")))
+            .and_then(|o| o["optionId"].as_str())
+            .map(String::from);
+        let outcome = match pick {
+            Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        if !allow {
+            let title = params["toolCall"]["title"].as_str().unwrap_or("tool");
+            ev.push(Ev::Log(
+                LogKind::System,
+                format!("권한 거부: {} (파일 수정·명령 실행이 꺼져 있어요)", short(title, 120)),
+            ));
+        }
+        send.push(json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": outcome } }));
+    }
+
+    fn handle_session_update(&mut self, update: &Value, ev: &mut Vec<Ev>) {
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                if !self.thought.is_empty() {
+                    let t = std::mem::take(&mut self.thought);
+                    ev.push(Ev::Log(LogKind::Thinking, short(&t, 600)));
+                }
+                self.text.push_str(update["content"]["text"].as_str().unwrap_or(""));
+            }
+            Some("agent_thought_chunk") => {
+                self.thought.push_str(update["content"]["text"].as_str().unwrap_or(""));
+            }
+            Some("tool_call") => {
+                self.flush(ev);
+                let title = update["title"].as_str().unwrap_or("tool");
+                let input = &update["rawInput"];
+                let line = if input.is_null() {
+                    title.to_string()
+                } else {
+                    format!("{title} {}", short(&input.to_string(), 160))
+                };
+                ev.push(Ev::Log(LogKind::Tool, line));
+            }
+            Some("tool_call_update") if update["status"] == "failed" => {
+                let detail = update["content"].to_string();
+                ev.push(Ev::Log(LogKind::ToolResult, format!("실패: {}", short(&detail, 300))));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_response(&mut self, id: u64, v: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) -> bool {
+        let err = v.get("error").filter(|e| !e.is_null());
+        match id {
+            ACP_INIT => {
+                if let Some(e) = err {
+                    ev.push(Ev::Failed(format!("agy 초기화 실패: {}", short(&e.to_string(), 300))));
+                    return true;
+                }
+                send.push(match &self.session {
+                    Some(sid) => Self::req(
+                        ACP_OPEN,
+                        "session/resume",
+                        json!({ "sessionId": sid, "cwd": self.cwd, "mcpServers": self.mcp_servers() }),
+                    ),
+                    None => self.new_session(ACP_OPEN),
+                });
+                false
+            }
+            ACP_OPEN | ACP_NEW_FALLBACK => self.handle_open_response(id, v, err, ev, send),
+            ACP_MODEL => {
+                if let Some(e) = err {
+                    ev.push(Ev::Log(
+                        LogKind::System,
+                        format!("모델을 바꾸지 못했어요: {}", short(&e.to_string(), 200)),
+                    ));
+                }
+                send.extend(self.after_open(ACP_MODEL));
+                false
+            }
+            ACP_MODE => {
+                send.extend(self.after_open(ACP_MODE));
+                false
+            }
+            ACP_PROMPT => {
+                self.handle_prompt_response(v, err, ev);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_open_response(
+        &mut self,
+        id: u64,
+        v: &Value,
+        err: Option<&Value>,
+        ev: &mut Vec<Ev>,
+        send: &mut Vec<Value>,
+    ) -> bool {
+        if let Some(e) = err {
+            if id == ACP_OPEN && self.session.is_some() {
+                ev.push(Ev::Log(
+                    LogKind::System,
+                    "이전 세션을 이어갈 수 없어서 새 세션으로 시작해요".into(),
+                ));
+                self.session = None;
+                if !self.has_system {
+                    self.prompt = format!("{}\n\n===\n\n{}", self.system, self.prompt);
+                    self.has_system = true;
+                }
+                send.push(self.new_session(ACP_NEW_FALLBACK));
+                return false;
+            }
+            ev.push(Ev::Failed(format!("agy 세션 열기 실패: {}", short(&e.to_string(), 300))));
+            return true;
+        }
+        self.sid = v["result"]["sessionId"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| self.session.clone())
+            .unwrap_or_default();
+        ev.push(Ev::Session(self.sid.clone()));
+        send.extend(self.after_open(ACP_OPEN));
+        false
+    }
+
+    fn handle_prompt_response(&mut self, v: &Value, err: Option<&Value>, ev: &mut Vec<Ev>) {
+        self.flush(ev);
+        if let Some(e) = err {
+            let msg = e["message"].as_str().map(String::from).unwrap_or_else(|| e.to_string());
+            ev.push(Ev::Failed(short(&msg, 500)));
+            return;
+        }
+        let u = &v["result"]["usage"];
+        let input = u["inputTokens"].as_u64();
+        let output = u["outputTokens"].as_u64();
+        if input.is_some() || output.is_some() {
+            let i = input.unwrap_or(0);
+            let o = output.unwrap_or(0);
+            ev.push(Ev::Log(LogKind::System, format!("턴 종료 · 입력 {i} / 출력 {o} 토큰")));
+            ev.push(Ev::Usage { input: i, output: o, cost: None });
+        }
+        if v["result"]["stopReason"] == "refusal" {
+            ev.push(Ev::Failed("에이전트가 요청을 거절했어요".into()));
+        }
+        ev.push(Ev::Final(String::new()));
+    }
+}
+
+fn is_our_graph_tool(s: &str) -> bool {
+    let s = s.trim();
+    OUR_TOOLS.iter().any(|t| {
+        s == *t
+            || s.ends_with(&format!("__{t}"))
+            || s.ends_with(&format!("/{t}"))
+            || s.ends_with(&format!(":{t}"))
+            || s.ends_with(&format!(".{t}"))
+            || s.starts_with(&format!("{t}("))
+            || s.starts_with(&format!("{t} "))
+            || s.contains(&format!("graph/{t}"))
+            || s.contains(&format!("mcp__graph__{t}"))
+    })
+}
+
+/// Lazy MCP wrapper check (e.g. `call_mcp_tool` with `ServerName="graph"`, `ToolName="<our_tool>"`).
+fn is_lazy_graph_mcp_call(tool: &Value) -> bool {
+    let raw = &tool["rawInput"];
+    let server = raw["ServerName"].as_str().or_else(|| raw["server_name"].as_str());
+    let tool_name = raw["ToolName"].as_str().or_else(|| raw["tool_name"].as_str());
+    server == Some("graph") && tool_name.is_some_and(|t| OUR_TOOLS.contains(&t))
+}

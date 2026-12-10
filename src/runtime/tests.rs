@@ -1,0 +1,818 @@
+//! Unit tests for the agent runtime submodules.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::model::{AgentNode, Graph, GroupKind, Runtime};
+
+use super::acp::{ACP_MODE, ACP_MODEL, ACP_NEW_FALLBACK, ACP_OPEN, ACP_PROMPT, Acp};
+use super::cli::{build_codex_command, parse_claude, parse_codex, tool_brief};
+use super::scheduler::{
+    Ev, StderrTail, TurnJob, TurnOutcome, apply_events_to_node, check_turn_budget,
+    collect_tail_lines, configure_no_window,
+};
+use super::{
+    AgentRuntime, InboxItem, LogKind, NodeState, Party, Request, RequestStatus, State, Status,
+    build_request_tree, format_duration_ms,
+};
+
+fn state() -> State {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let b = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let c = g.add_agent(Runtime::CodexCli, 0., 0.);
+    g.add_edge(a, b).unwrap();
+    g.add_edge(b, c).unwrap();
+    let mut s = State {
+        graph: g,
+        nodes: HashMap::new(),
+        requests: HashMap::new(),
+        next_req: 0,
+        total_turns: 0,
+        group_turns: HashMap::new(),
+        graph_rev: 0,
+        max_total_turns: 100,
+        port: 0,
+    };
+    for id in [a, b, c] {
+        s.nodes.insert(id, NodeState::new(format!("t{id}")));
+    }
+    s
+}
+
+/// A runtime without the MCP server and scheduler threads, so nothing really runs.
+fn offline(graph: Graph) -> AgentRuntime {
+    let rt = AgentRuntime {
+        state: Arc::new(Mutex::new(State {
+            graph: Graph::default(),
+            graph_rev: 0,
+            nodes: HashMap::new(),
+            requests: HashMap::new(),
+            next_req: 0,
+            total_turns: 0,
+            group_turns: HashMap::new(),
+            max_total_turns: 100,
+            port: 0,
+        })),
+        version: Arc::new(AtomicU64::new(0)),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        server: None,
+        threads: Arc::new(Mutex::new(Vec::new())),
+    };
+    rt.sync_graph(&graph);
+    rt
+}
+
+struct RuntimeAttachmentFiles {
+    dir: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+impl RuntimeAttachmentFiles {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ai-graph-runtime-images-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("create runtime attachment fixture directory");
+        Self { dir, paths: Vec::new() }
+    }
+
+    fn write(&mut self, name: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        std::fs::write(&path, b"attachment fixture").expect("write runtime attachment fixture");
+        self.paths.push(path.clone());
+        path
+    }
+}
+
+impl Drop for RuntimeAttachmentFiles {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn image_test_job(prompt: String) -> TurnJob {
+    TurnJob {
+        node: AgentNode { runtime: Runtime::CodexCli, ..AgentNode::default() },
+        workdir: std::env::current_dir().expect("read runtime test workdir"),
+        session: None,
+        first_turn: true,
+        mcp_url: "http://127.0.0.1:1/mcp/t".into(),
+        system: "SYSTEM_RULES".into(),
+        prompt,
+    }
+}
+
+#[test]
+fn codex_command_attaches_each_image_in_fresh_and_resumed_turns() {
+    let mut files = RuntimeAttachmentFiles::new();
+    let images = [files.write("한글 이미지 (1).png"), files.write("second image.JPG")];
+    let message = crate::attachments::compose_message_with_images("Compare these images.", &images);
+
+    for resumed in [false, true] {
+        let mut job = image_test_job(message.clone());
+        job.first_turn = !resumed;
+        job.session = resumed.then(|| "existing-session".into());
+        let (command, prompt) = build_codex_command(&job);
+        let args: Vec<_> = command.get_args().collect();
+
+        assert_eq!(args[0], "exec");
+        let scope_start = if resumed {
+            assert_eq!(args[1], "resume");
+            assert_eq!(args[2], "existing-session");
+            3
+        } else {
+            assert!(!args.iter().any(|arg| *arg == "resume"));
+            1
+        };
+        assert_eq!(args[args.len() - 2], "--");
+        assert_eq!(args[args.len() - 1], "-");
+
+        let image_flags: Vec<_> = args.iter().enumerate()
+            .filter_map(|(index, arg)| (*arg == "-i").then_some(index))
+            .collect();
+        assert_eq!(image_flags.len(), images.len());
+        for (index, image) in image_flags.into_iter().zip(&images) {
+            assert!(index >= scope_start && index + 1 < args.len() - 2);
+            assert_eq!(args[index + 1], image.as_os_str(), "image path stays a single argument");
+            assert!(PathBuf::from(args[index + 1]).is_absolute());
+        }
+
+        assert!(prompt.contains("Compare these images."));
+        assert!(prompt.contains("Read") && prompt.contains("read_file"));
+        for image in &images {
+            assert!(prompt.contains(&format!("- {}", image.display())));
+        }
+        assert_eq!(prompt.matches("SYSTEM_RULES").count(), usize::from(!resumed));
+        if !resumed {
+            assert!(prompt.starts_with("SYSTEM_RULES\n\n===\n\n"));
+        }
+    }
+}
+
+#[test]
+fn image_guidance_is_shared_by_text_runtimes_and_ignores_invalid_attachments() {
+    let mut files = RuntimeAttachmentFiles::new();
+    let image = files.write("attached image.webp");
+    let message = crate::attachments::compose_message_with_images("Inspect it.", &[image.clone()]);
+    for runtime in Runtime::ALL {
+        let mut job = image_test_job(message.clone());
+        job.node.runtime = runtime;
+        let prompt = job.prompt_with_image_guidance();
+        assert!(prompt.starts_with(&message));
+        assert!(prompt.contains("Read") && prompt.contains("read_file"));
+        assert!(prompt.contains(&format!("- {}", image.display())));
+    }
+
+    let non_image = files.write("notes.txt");
+    let missing = files.dir.join("missing.png");
+    let invalid = format!(
+        "No usable images.\n![missing](<{}>)\n![notes](<{}>)",
+        missing.display(), non_image.display()
+    );
+    for message in ["Plain user prompt".to_string(), invalid] {
+        let mut job = image_test_job(message.clone());
+        job.first_turn = false;
+        assert!(job.image_paths().is_empty());
+        assert_eq!(job.prompt_with_image_guidance(), message);
+        let (command, prompt) = build_codex_command(&job);
+        assert!(!command.get_args().any(|arg| arg == "-i" || arg == "--image"));
+        assert_eq!(prompt, message);
+    }
+}
+
+#[test]
+fn acp_sends_image_guidance_in_standard_text_prompt_after_model_and_mode() {
+    let mut files = RuntimeAttachmentFiles::new();
+    let image = files.write("그림 with spaces.png");
+    let mut job = image_test_job(crate::attachments::compose_message_with_images(
+        "Describe the attachment.", &[image.clone()]
+    ));
+    job.node.runtime = Runtime::Agy;
+    job.node.model = "image-test-model".into();
+    let mut acp = Acp::new(&job);
+
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0", "id": ACP_OPEN, "result": { "sessionId": "image-session" }
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/set_model");
+    assert_eq!(replies[0]["params"]["modelId"], "image-test-model");
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0", "id": ACP_MODEL, "result": {}
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/set_mode");
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0", "id": ACP_MODE, "result": {}
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/prompt");
+    assert_eq!(replies[0]["params"]["sessionId"], "image-session");
+    let blocks = replies[0]["params"]["prompt"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "text");
+    let text = blocks[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("SYSTEM_RULES\n\n===\n\n"));
+    assert!(text.contains("Describe the attachment."));
+    assert!(text.contains("Read") && text.contains("read_file"));
+    assert!(text.contains(&format!("- {}", image.display())));
+}
+
+#[test]
+fn acp_resume_fallback_preserves_image_guidance_without_duplication() {
+    let mut files = RuntimeAttachmentFiles::new();
+    let image = files.write("resume image.png");
+    let mut job = image_test_job(crate::attachments::compose_message_with_images(
+        "Continue with this image.", &[image]
+    ));
+    job.node.runtime = Runtime::Agy;
+    job.first_turn = false;
+    job.session = Some("old-image-session".into());
+    let guidance = job.prompt_with_image_guidance();
+    let mut acp = Acp::new(&job);
+    assert_eq!(acp.prompt, guidance);
+
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0", "id": ACP_OPEN,
+        "error": { "code": -32000, "message": "session not found" }
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/new");
+    let expected = format!("SYSTEM_RULES\n\n===\n\n{guidance}");
+    assert_eq!(acp.prompt, expected);
+
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0", "id": ACP_NEW_FALLBACK,
+        "result": { "sessionId": "new-image-session" }
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/set_mode");
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0", "id": ACP_MODE, "result": {}
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/prompt");
+    assert_eq!(replies[0]["params"]["sessionId"], "new-image-session");
+    assert_eq!(replies[0]["params"]["prompt"][0]["text"], expected);
+}
+
+#[test]
+fn child_replies_decrement_parent_and_wake_sender() {
+    let mut s = state();
+    let (a, b, c) = (1, 2, 3);
+    let r1 = s.new_request(Party::Node(a), b, "task".into(), None);
+    // b handles r1 and delegates to c.
+    let r2 = s.new_request(Party::Node(b), c, "sub".into(), Some(r1));
+    assert_eq!(s.requests[&r1].pending, 1);
+    s.refresh_status(b);
+    assert_eq!(s.nodes[&b].status, Status::Waiting);
+    // c answers: b's r1 has no more pending children and b gets the reply in its inbox.
+    s.deliver_reply(r2, "done".into(), false);
+    assert_eq!(s.requests[&r1].pending, 0);
+    assert!(matches!(s.nodes[&b].inbox.back(), Some(InboxItem::Reply { child, .. }) if *child == r2));
+    // Replying twice is a no-op.
+    s.deliver_reply(r2, "again".into(), false);
+    assert_eq!(s.nodes[&b].inbox.iter().filter(|i| matches!(i, InboxItem::Reply { .. })).count(), 1);
+}
+
+#[test]
+fn replies_to_closed_parents_are_late_and_not_enqueued() {
+    let mut s = state();
+    let r1 = s.new_request(Party::User, 2, "task".into(), None);
+    let r2 = s.new_request(Party::Node(2), 3, "sub".into(), Some(r1));
+    s.deliver_reply(r1, "[system_error] timeout".into(), true);
+    let before = s.nodes[&2].inbox.len();
+    s.deliver_reply(r2, "late".into(), false);
+    assert_eq!(s.nodes[&2].inbox.len(), before, "late reply must not wake the node");
+    assert!(s.nodes[&2].log.iter().any(|l| l.text.contains("늦은 답장")));
+}
+
+#[test]
+fn parses_claude_and_codex_events() {
+    let init = json!({"type":"system","subtype":"init","session_id":"s1"});
+    assert!(matches!(parse_claude(&init).as_slice(), [Ev::Session(s)] if s == "s1"));
+    let res = json!({"type":"result","subtype":"success","is_error":false,"result":"hi","session_id":"s1"});
+    assert!(parse_claude(&res).iter().any(|e| matches!(e, Ev::Final(t) if t == "hi")));
+    let msg = json!({"type":"item.completed","item":{"type":"agent_message","text":"yo"}});
+    assert!(matches!(parse_codex(&msg).as_slice(), [Ev::Text(t)] if t == "yo"));
+    let th = json!({"type":"thread.started","thread_id":"x"});
+    assert!(matches!(parse_codex(&th).as_slice(), [Ev::Session(s)] if s == "x"));
+}
+
+#[test]
+fn group_tools_route_and_gate() {
+    let mut g = Graph::default();
+    let outside = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let gid = g.add_group(GroupKind::Vector, 3, Runtime::ClaudeCli, 0., 0.);
+    g.add_edge(outside, gid).unwrap();
+    let m = g.group(gid).unwrap().members.clone();
+    let rt = offline(g);
+
+    assert!(rt.tools_for(m[1]).contains(&"post_group") && rt.tools_for(m[1]).contains(&"add_member"));
+    assert!(!rt.tools_for(outside).contains(&"post_group"));
+    assert!(!rt.tools_for(outside).contains(&"spawn_node"), "allow_spawn is off");
+
+    // Sending to the group's name reaches the leader.
+    let gname = rt.lock().graph.group(gid).unwrap().name.clone();
+    let sent = rt.tool_send(outside, &gname, "do it").unwrap();
+    let rid = sent["request_id"].as_u64().unwrap();
+    assert_eq!(rt.lock().requests[&rid].to, m[0]);
+
+    // A non-leader cannot reach outside; the leader posts to everyone else.
+    assert!(rt.tool_send(m[1], &outside.to_string(), "hi").is_err());
+    let posted = rt.tool_post_group(m[0], "split", &[]).unwrap();
+    assert_eq!(posted["sent"].as_array().unwrap().len(), 2);
+    let target = rt.lock().graph.node(m[2]).unwrap().name.clone();
+    let only = rt.tool_post_group(m[0], "you", &[target]).unwrap();
+    assert_eq!(only["sent"].as_array().unwrap().len(), 1);
+
+    // add_member grows the vector group and bumps the graph revision for the editor.
+    let mut seen = rt.lock().graph_rev;
+    let added = rt.tool_add_member(m[1], &json!({"name": "extra", "description": "helps"})).unwrap();
+    let new_id = added["id"].as_u64().unwrap();
+    let mut editor = Graph::default();
+    editor.nodes = rt.lock().graph.nodes.iter().filter(|n| n.id != new_id).cloned().collect();
+    editor.groups = rt.lock().graph.groups.clone();
+    editor.groups[0].members.retain(|x| *x != new_id);
+    let update = rt.take_graph_update(&mut seen).expect("runtime graph changed");
+    editor.absorb(&update);
+    assert!(editor.node(new_id).is_some() && editor.group(gid).unwrap().members.contains(&new_id));
+}
+
+#[test]
+fn early_child_reply_keeps_parent_open() {
+    let mut g = Graph::default();
+    let boss = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let calc = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    g.add_edge(boss, calc).unwrap();
+    let rt = offline(g);
+    let (task, child) = {
+        let mut s = rt.lock();
+        let task = s.new_request(Party::User, boss, "q".into(), None);
+        s.nodes.get_mut(&boss).unwrap().inbox.clear();
+        s.nodes.get_mut(&boss).unwrap().active = Some(task);
+        s.nodes.get_mut(&boss).unwrap().status = Status::Running;
+        let child = s.new_request(Party::Node(boss), calc, "17*23".into(), Some(task));
+        // calc answers before boss's turn is over.
+        s.deliver_reply(child, "391".into(), false);
+        (task, child)
+    };
+    rt.finish_turn(boss, TurnOutcome { final_text: "waiting for calc".into(), error: None });
+    let s = rt.lock();
+    assert!(s.requests[&task].open, "the interim text must not close the user's request");
+    assert!(!s.requests[&child].open);
+    assert_eq!(s.nodes[&boss].queued(), 1, "the reply waits for the next turn");
+}
+
+#[test]
+fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
+    let mut node = AgentNode::default();
+    node.allow_shell = false;
+    let job = TurnJob {
+        node,
+        workdir: PathBuf::from("."),
+        session: None,
+        first_turn: true,
+        mcp_url: "http://127.0.0.1:1/mcp/t".into(),
+        system: "sys".into(),
+        prompt: "hi".into(),
+    };
+    let acp = Acp::new(&job);
+
+    // Must reject shell command even if arguments contain a graph tool name.
+    assert!(!acp.approve(&json!({
+        "kind": "execute",
+        "title": "run_command",
+        "rawInput": { "CommandLine": "rm -rf . # send_message" }
+    })));
+    // Must reject edit even if title mentions send_message.
+    assert!(!acp.approve(&json!({
+        "kind": "edit",
+        "title": "edit send_message.rs"
+    })));
+    // Must allow read-only tools.
+    assert!(acp.approve(&json!({ "kind": "read", "title": "read_file" })));
+    // Must allow direct graph MCP tools.
+    assert!(acp.approve(&json!({ "kind": "other", "title": "mcp__graph__send_message" })));
+    // Must allow lazy MCP wrapper targeting server "graph" and our tool.
+    assert!(acp.approve(&json!({
+        "kind": "other",
+        "title": "call_mcp_tool",
+        "rawInput": { "ServerName": "graph", "ToolName": "send_message", "Arguments": {} }
+    })));
+    // Must reject lazy MCP wrapper targeting another server.
+    assert!(!acp.approve(&json!({
+        "kind": "other",
+        "title": "call_mcp_tool",
+        "rawInput": { "ServerName": "other", "ToolName": "send_message" }
+    })));
+}
+
+#[test]
+fn acp_resume_fallback_preserves_system_prompt() {
+    let job = TurnJob {
+        node: AgentNode::default(),
+        workdir: PathBuf::from("."),
+        session: Some("old-sid".into()),
+        first_turn: false,
+        mcp_url: "http://127.0.0.1:1/mcp/t".into(),
+        system: "SYSTEM_RULES".into(),
+        prompt: "USER_PROMPT".into(),
+    };
+    let mut acp = Acp::new(&job);
+    assert!(!acp.prompt.contains("SYSTEM_RULES"));
+    // Simulate session/resume error -> fallback to session/new.
+    let (_, replies, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0",
+        "id": ACP_OPEN,
+        "error": { "code": -32000, "message": "session not found" }
+    }));
+    assert!(!done);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["method"], "session/new");
+    assert!(acp.prompt.contains("SYSTEM_RULES") && acp.prompt.contains("USER_PROMPT"));
+}
+
+#[test]
+fn archived_node_fails_queued_request_on_tick() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let b = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    g.add_edge(a, b).unwrap();
+    let rt = offline(g);
+    let r1 = {
+        let mut s = rt.lock();
+        let r = s.new_request(Party::Node(a), b, "work".into(), None);
+        s.graph.node_mut(b).unwrap().archived = true;
+        r
+    };
+    assert!(rt.tick());
+    let s = rt.lock();
+    assert!(!s.requests[&r1].open);
+    assert_eq!(s.requests[&r1].status, RequestStatus::Error);
+    assert_ne!(s.nodes[&b].status, Status::Running);
+}
+
+#[test]
+fn build_request_tree_and_duration_formatting() {
+    let reqs = vec![
+        Request { id: 1, parent: None, ..Default::default() },
+        Request { id: 2, parent: Some(1), ..Default::default() },
+        Request { id: 3, parent: Some(2), ..Default::default() },
+        Request { id: 4, parent: Some(1), ..Default::default() },
+        Request { id: 5, parent: None, ..Default::default() },
+    ];
+    let tree = build_request_tree(&reqs);
+    assert_eq!(tree, vec![(5, 0), (1, 0), (2, 1), (3, 2), (4, 1)]);
+
+    assert_eq!(format_duration_ms(450), "450ms");
+    assert_eq!(format_duration_ms(3200), "3.2s");
+    assert_eq!(format_duration_ms(135_000), "2m 15s");
+}
+
+#[test]
+fn apply_events_updates_node_state_and_outcome() {
+    let mut node = NodeState::new("tok".into());
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+
+    apply_events_to_node(
+        &mut node,
+        vec![
+            Ev::Session("sid-42".into()),
+            Ev::Log(LogKind::Thinking, "plan".into()),
+            Ev::Text("draft answer".into()),
+            Ev::Final("   ".into()), // blank final must not overwrite text
+            Ev::Usage { input: 100, output: 25, cost: Some(0.012) },
+        ],
+        &mut out,
+    );
+
+    assert_eq!(node.session_id.as_deref(), Some("sid-42"));
+    assert!(node.first_turn_done);
+    assert_eq!(out.final_text, "draft answer");
+    assert!(out.error.is_none());
+    assert_eq!(node.usage.input_tokens, 100);
+    assert_eq!(node.usage.output_tokens, 25);
+    assert!(node.usage.has_cost);
+    assert_eq!(node.log.len(), 2);
+
+    apply_events_to_node(
+        &mut node,
+        vec![Ev::Final("final answer".into()), Ev::Failed("boom".into())],
+        &mut out,
+    );
+    assert_eq!(out.final_text, "final answer");
+    assert_eq!(out.error.as_deref(), Some("boom"));
+}
+
+#[test]
+fn collect_tail_lines_retains_bounded_window() {
+    let input = (1..=45).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n");
+    let buf = Mutex::new(VecDeque::new());
+    collect_tail_lines(input.as_bytes(), 30, &buf);
+    let lines = buf.lock().unwrap();
+    assert_eq!(lines.len(), 30);
+    assert_eq!(lines.front().map(String::as_str), Some("line-16"));
+    assert_eq!(lines.back().map(String::as_str), Some("line-45"));
+}
+
+#[test]
+fn turn_budget_enforces_node_group_and_global_limits() {
+    let mut g = Graph::default();
+    let gid = g.add_group(GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+    let member = g.group(gid).unwrap().members[0];
+    g.group_mut(gid).unwrap().max_turns = 5;
+    g.node_mut(member).unwrap().max_turns = 3;
+
+    let mut s = State {
+        graph: g,
+        graph_rev: 0,
+        nodes: HashMap::new(),
+        requests: HashMap::new(),
+        next_req: 0,
+        total_turns: 0,
+        group_turns: HashMap::new(),
+        max_total_turns: 10,
+        port: 0,
+    };
+    s.nodes.insert(member, NodeState::new("t".into()));
+    let cfg = s.graph.node(member).unwrap().clone();
+
+    assert!(check_turn_budget(&s, member, &cfg).is_none());
+
+    s.nodes.get_mut(&member).unwrap().turns = 3;
+    assert!(check_turn_budget(&s, member, &cfg).unwrap().contains("의 턴 상한(3)"));
+
+    s.nodes.get_mut(&member).unwrap().turns = 1;
+    s.group_turns.insert(gid, 5);
+    assert!(check_turn_budget(&s, member, &cfg).unwrap().contains("그룹"));
+
+    s.group_turns.insert(gid, 1);
+    s.total_turns = 10;
+    assert!(check_turn_budget(&s, member, &cfg).unwrap().contains("전체 턴 상한(10)"));
+}
+
+#[test]
+fn tool_brief_strips_graph_prefix_and_formats_single_arg() {
+    assert_eq!(tool_brief("mcp__graph__send_message", &json!({"content": "hello"})), "send_message(hello)");
+    assert_eq!(tool_brief("list_peers", &json!(null)), "list_peers()");
+}
+
+#[test]
+fn acp_handles_updates_and_prompt_completion() {
+    let job = TurnJob {
+        node: AgentNode::default(),
+        workdir: PathBuf::from("."),
+        session: None,
+        first_turn: true,
+        mcp_url: "http://127.0.0.1:1/mcp/t".into(),
+        system: "sys".into(),
+        prompt: "hi".into(),
+    };
+    let mut acp = Acp::new(&job);
+
+    let (ev, _, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "agent_thought_chunk", "content": { "text": "thinking" } } }
+    }));
+    assert!(ev.is_empty() && !done);
+
+    let (ev, _, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "answer" } } }
+    }));
+    assert!(!done);
+    assert!(matches!(ev.as_slice(), [Ev::Log(LogKind::Thinking, t)] if t == "thinking"));
+
+    let (ev, _, done) = acp.on_message(&json!({
+        "jsonrpc": "2.0",
+        "id": ACP_PROMPT,
+        "result": { "stopReason": "end_turn", "usage": { "inputTokens": 12, "outputTokens": 7 } }
+    }));
+    assert!(done);
+    assert!(ev.iter().any(|e| matches!(e, Ev::Text(t) if t == "answer")));
+    assert!(ev.iter().any(|e| matches!(e, Ev::Usage { input: 12, output: 7, cost: None })));
+}
+
+#[test]
+fn apply_turn_events_refreshes_activity_on_empty_batches_without_bumping() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::Agy, 0., 0.);
+    let rt = offline(g);
+
+    let stale = Instant::now() - Duration::from_secs(10);
+    rt.lock().nodes.get_mut(&a).unwrap().last_activity = stale;
+    let ver_before = rt.version();
+
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut last_touch = Instant::now() - Duration::from_secs(2);
+    assert!(rt.apply_turn_events(a, vec![], &mut out, &mut last_touch));
+    assert_eq!(rt.version(), ver_before, "empty event batch must not bump UI version");
+    assert!(
+        rt.lock().nodes[&a].last_activity > stale,
+        "empty streaming batch after interval must refresh last_activity"
+    );
+
+    // Within the throttle window, empty batches skip locking and still don't bump.
+    let after_touch = rt.lock().nodes[&a].last_activity;
+    assert!(rt.apply_turn_events(a, vec![], &mut out, &mut last_touch));
+    assert_eq!(rt.lock().nodes[&a].last_activity, after_touch);
+    assert_eq!(rt.version(), ver_before);
+
+    // Non-empty batches refresh last_activity and bump UI version.
+    assert!(rt.apply_turn_events(a, vec![Ev::Text("hi".into())], &mut out, &mut last_touch));
+    assert_eq!(rt.version(), ver_before + 1);
+    assert_eq!(out.final_text, "hi");
+
+    // Deleted node returns false so the reader loop stops cleanly.
+    rt.lock().nodes.remove(&a);
+    last_touch = Instant::now() - Duration::from_secs(2);
+    assert!(!rt.apply_turn_events(a, vec![], &mut out, &mut last_touch));
+}
+
+#[test]
+fn stderr_tail_waits_for_drain_and_bounds_stalled_pipe() {
+    struct DelayedReader {
+        delay: Duration,
+        data: Vec<u8>,
+        sent: bool,
+    }
+    impl Read for DelayedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent {
+                return Ok(0);
+            }
+            std::thread::sleep(self.delay);
+            self.sent = true;
+            let n = self.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            Ok(n)
+        }
+    }
+
+    let tail = StderrTail::spawn_reader(DelayedReader {
+        delay: Duration::from_millis(25),
+        data: b"fatal: bad flag\n".to_vec(),
+        sent: false,
+    });
+    assert_eq!(tail.text(), "fatal: bad flag");
+
+    // Simulate a grandchild process holding the stderr pipe open after emitting one line.
+    struct StalledReader {
+        first: Option<Vec<u8>>,
+        unblock: mpsc::Receiver<()>,
+    }
+    impl Read for StalledReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(bytes) = self.first.take() {
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                return Ok(n);
+            }
+            let _ = self.unblock.recv();
+            Ok(0)
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let stalled = StderrTail::spawn_reader(StalledReader {
+        first: Some(b"partial stderr\n".to_vec()),
+        unblock: rx,
+    });
+    let start = Instant::now();
+    let text = stalled.text_with_timeout(Duration::from_millis(60));
+    let elapsed = start.elapsed();
+    let _ = tx.send(());
+    assert_eq!(text, "partial stderr");
+    assert!(elapsed < Duration::from_millis(500), "stalled stderr must return within bounded timeout");
+}
+
+fn spawn_blocking_child() -> (Child, std::process::ChildStdin) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("findstr");
+        c.arg("^");
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("cat");
+
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    configure_no_window(&mut cmd);
+    let mut child = cmd.spawn().expect("spawn test helper child");
+    let stdin = child.stdin.take().expect("piped stdin");
+    (child, stdin)
+}
+
+#[test]
+fn stop_while_running_without_process_kills_on_register() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g);
+
+    let req = {
+        let mut s = rt.lock();
+        let req = s.new_request(Party::User, a, "task".into(), None);
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.inbox.clear();
+        n.status = Status::Running;
+        n.active = Some(req);
+        // n.process is still None (race window between begin_turn and register_process).
+        req
+    };
+
+    rt.stop_node(a);
+    {
+        let s = rt.lock();
+        assert_eq!(s.nodes[&a].kill_reason, Some("stopped"));
+        assert!(s.requests[&req].open, "running turn will close the request in finish_turn");
+    }
+
+    let (child, _keep_stdin_open) = spawn_blocking_child();
+    let registered = rt.register_process(a, child);
+    let status = registered.lock().unwrap().wait().expect("reap killed child");
+    assert!(!status.success(), "register_process must kill child when stop raced ahead");
+}
+
+#[test]
+fn stop_all_sets_kill_reason_for_running_node_without_process() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g);
+
+    rt.lock().nodes.get_mut(&a).unwrap().status = Status::Running;
+    rt.stop_all();
+    assert_eq!(rt.lock().nodes[&a].kill_reason, Some("stopped"));
+}
+
+#[test]
+fn register_process_kills_orphan_for_deleted_node() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g);
+
+    // Node is deleted before the spawned process registers.
+    rt.sync_graph(&Graph::default());
+    assert!(!rt.lock().nodes.contains_key(&a));
+
+    let (child, _keep_stdin_open) = spawn_blocking_child();
+    let registered = rt.register_process(a, child);
+    let status = registered.lock().unwrap().wait().expect("reap orphan child");
+    assert!(!status.success(), "register_process must kill orphan child for deleted node");
+}
+
+#[test]
+fn claude_rate_limit_event_is_recorded_not_logged() {
+    let ev = json!({"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1}}
+    }});
+    assert!(parse_claude(&ev).is_empty());
+    let crate::quota::QuotaInfo::Available(q) = crate::quota::claude_quota() else { panic!("not recorded") };
+    assert_eq!(q.windows[0].label, "5시간");
+}
+
+#[test]
+fn shutdown_stops_scheduler_and_mcp_threads() {
+    let rt = AgentRuntime::start().expect("start runtime");
+    let port = rt.lock().port;
+    assert!(port > 0);
+    let handles: Vec<_> = rt.threads.lock().unwrap().drain(..).collect();
+    assert_eq!(handles.len(), 2);
+
+    let start = Instant::now();
+    rt.shutdown();
+    assert!(rt.is_shutdown());
+    for h in handles {
+        h.join().expect("runtime thread should exit cleanly");
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "shutdown should terminate scheduler and MCP threads promptly"
+    );
+}

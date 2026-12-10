@@ -1,0 +1,474 @@
+//! Turn scheduler loop, per-node turn lifecycle, and shared process/event helpers.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, Command};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::model::{AgentNode, Runtime as Rt};
+
+use super::cli::spawn_cli;
+use super::{AgentRuntime, InboxItem, LogKind, NodeState, Party, ReqId, State, Status};
+
+const SCHEDULER_POLL_MS: u64 = 100;
+const STDERR_TAIL_LIMIT: usize = 30;
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(200);
+const ACTIVITY_TOUCH_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(super) struct TurnJob {
+    pub(super) node: AgentNode,
+    pub(super) workdir: PathBuf,
+    pub(super) session: Option<String>,
+    pub(super) first_turn: bool,
+    pub(super) mcp_url: String,
+    pub(super) system: String,
+    pub(super) prompt: String,
+}
+
+impl TurnJob {
+    /// Resolve paths before starting a child process, whose working directory may differ.
+    pub(super) fn image_paths(&self) -> Vec<PathBuf> {
+        crate::attachments::extract_image_paths(&self.prompt)
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .collect()
+    }
+
+    /// Text-based runtimes can inspect attachments with their native file-reading tools.
+    pub(super) fn prompt_with_image_guidance(&self) -> String {
+        let images = self.image_paths();
+        if images.is_empty() {
+            return self.prompt.clone();
+        }
+        let mut prompt = self.prompt.clone();
+        prompt.push_str(
+            "\n\n[Attached local images]\n\
+             This message includes the following local images. Open each image directly with Read, \
+             read_file, or your image/file-reading tool before answering. Absolute image paths:\n",
+        );
+        for image in images {
+            prompt.push_str(&format!("- {}\n", image.display()));
+        }
+        prompt
+    }
+}
+
+pub(super) struct TurnOutcome {
+    pub(super) final_text: String,
+    pub(super) error: Option<String>,
+}
+
+pub(super) enum Ev {
+    Session(String),
+    Log(LogKind, String),
+    /// Assistant text; the last one is the turn's answer.
+    Text(String),
+    Final(String),
+    Failed(String),
+    /// Tokens (and cost, when the CLI reports it) used by the turn.
+    Usage { input: u64, output: u64, cost: Option<f64> },
+}
+
+/// Captures the trailing lines of a child process's `stderr` on a background thread.
+pub(super) struct StderrTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl StderrTail {
+    pub(super) fn spawn(stderr: Option<ChildStderr>) -> Self {
+        match stderr {
+            Some(stderr) => Self::spawn_reader(stderr),
+            None => Self {
+                lines: Arc::new(Mutex::new(VecDeque::new())),
+                done: Arc::new((Mutex::new(true), Condvar::new())),
+            },
+        }
+    }
+
+    pub(super) fn spawn_reader<R: Read + Send + 'static>(reader: R) -> Self {
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let buf = lines.clone();
+        let signal = done.clone();
+        std::thread::spawn(move || {
+            collect_tail_lines(reader, STDERR_TAIL_LIMIT, &buf);
+            let (lock, cvar) = &*signal;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        });
+        Self { lines, done }
+    }
+
+    /// Waits briefly for the stderr collector thread to finish draining, then returns the tail.
+    pub(super) fn text(&self) -> String {
+        self.text_with_timeout(STDERR_DRAIN_WAIT)
+    }
+
+    pub(super) fn text_with_timeout(&self, timeout: Duration) -> String {
+        let (lock, cvar) = &*self.done;
+        let finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cvar.wait_timeout_while(finished, timeout, |done| !*done);
+
+        let guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        let joined: Vec<&str> = guard.iter().map(String::as_str).collect();
+        joined.join("\n").trim().to_string()
+    }
+}
+
+pub(super) fn collect_tail_lines<R: Read>(reader: R, max_lines: usize, buf: &Mutex<VecDeque<String>>) {
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_back(line);
+        while guard.len() > max_lines {
+            guard.pop_front();
+        }
+    }
+}
+
+/// Prevents spawned CLI/ACP subprocesses from flashing a console window on Windows.
+pub(super) fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Applies parsed runtime events to a node's state and updates the turn outcome.
+pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &mut TurnOutcome) {
+    for event in events {
+        match event {
+            Ev::Session(sid) => {
+                node.session_id = Some(sid);
+                node.first_turn_done = true;
+            }
+            Ev::Log(kind, text) => node.push_log(kind, text),
+            Ev::Text(text) => {
+                node.push_log(LogKind::Assistant, text.clone());
+                out.final_text = text;
+            }
+            Ev::Final(text) => {
+                if !text.trim().is_empty() {
+                    out.final_text = text;
+                }
+            }
+            Ev::Failed(msg) => out.error = Some(msg),
+            Ev::Usage { input, output, cost } => node.usage.add(input, output, cost),
+        }
+    }
+}
+
+impl AgentRuntime {
+    pub(super) fn scheduler_loop(self) {
+        while !self.is_shutdown() {
+            std::thread::sleep(Duration::from_millis(SCHEDULER_POLL_MS));
+            if self.is_shutdown() {
+                break;
+            }
+            if self.tick() {
+                self.bump();
+            }
+        }
+    }
+
+    /// Starts turns for idle nodes with mail and enforces timeouts. Returns whether anything changed.
+    pub(super) fn tick(&self) -> bool {
+        let mut changed = false;
+        let mut s = self.lock();
+        let ids: Vec<u64> = s.nodes.keys().copied().collect();
+        for id in ids {
+            let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
+            let (running, has_mail) = {
+                let n = &s.nodes[&id];
+                (n.status == Status::Running, !n.inbox.is_empty())
+            };
+
+            if running {
+                if enforce_timeout(&mut s, id, node_cfg.timeout_min) {
+                    changed = true;
+                }
+                continue;
+            }
+            if !has_mail {
+                continue;
+            }
+
+            let item = s.nodes.get_mut(&id).unwrap().inbox.pop_front().unwrap();
+            changed = true;
+
+            if node_cfg.archived {
+                if let InboxItem::Request(r) = item {
+                    s.deliver_reply(r, "[system_error] 대상 에이전트가 보관(archived)됐어요".into(), true);
+                }
+                s.refresh_status(id);
+                continue;
+            }
+
+            if let Some(reason) = check_turn_budget(&s, id, &node_cfg) {
+                s.log(id, LogKind::Error, reason.clone());
+                fail_inbox_item(&mut s, item, &reason);
+                s.refresh_status(id);
+                continue;
+            }
+
+            let (active, prompt) = prepare_turn_prompt(&mut s, id, &item);
+            let job = begin_turn(&mut s, id, node_cfg, active, prompt);
+            let rt = self.clone();
+            std::thread::spawn(move || rt.run_turn(job));
+        }
+        changed
+    }
+
+    fn run_turn(&self, job: TurnJob) {
+        let id = job.node.id;
+        let outcome = if job.node.runtime == Rt::Agy {
+            self.drive_acp(&job)
+        } else {
+            match spawn_cli(&job) {
+                Ok(child) => self.drive_cli(id, job.node.runtime, child),
+                Err(e) => TurnOutcome { final_text: String::new(), error: Some(format!("실행 실패: {e:#}")) },
+            }
+        };
+        self.finish_turn(id, outcome);
+    }
+
+    /// Attaches a spawned child process to `id`, killing it immediately if a stop/timeout already
+    /// raced or if the node was deleted before the process finished starting.
+    pub(super) fn register_process(&self, id: u64, child: Child) -> Arc<Mutex<Child>> {
+        let child = Arc::new(Mutex::new(child));
+        let mut s = self.lock();
+        match s.nodes.get_mut(&id) {
+            Some(n) => {
+                n.process = Some(child.clone());
+                if n.kill_reason.is_some() {
+                    child.lock().unwrap().kill().ok();
+                }
+            }
+            None => {
+                child.lock().unwrap().kill().ok();
+            }
+        }
+        child
+    }
+
+    /// Refreshes `last_activity` for `id` without bumping UI version.
+    /// Returns `false` if the node was removed while the turn was running.
+    pub(super) fn touch_activity(&self, id: u64) -> bool {
+        let mut s = self.lock();
+        let Some(n) = s.nodes.get_mut(&id) else { return false };
+        n.last_activity = Instant::now();
+        true
+    }
+
+    /// Applies a batch of events to `id`, refreshing activity time and bumping runtime version.
+    /// When `events` is empty (e.g. buffered streaming chunks or non-parsed frames), still
+    /// refreshes `last_activity` at most once per `ACTIVITY_TOUCH_INTERVAL` without bumping UI
+    /// version so long streams never trigger false timeouts.
+    /// Returns `false` if the node was removed while the turn was running.
+    pub(super) fn apply_turn_events(
+        &self,
+        id: u64,
+        events: Vec<Ev>,
+        out: &mut TurnOutcome,
+        last_touch: &mut Instant,
+    ) -> bool {
+        if events.is_empty() {
+            if last_touch.elapsed() < ACTIVITY_TOUCH_INTERVAL {
+                return true;
+            }
+            *last_touch = Instant::now();
+            return self.touch_activity(id);
+        }
+        let mut s = self.lock();
+        let Some(n) = s.nodes.get_mut(&id) else { return false };
+        let now = Instant::now();
+        n.last_activity = now;
+        *last_touch = now;
+        apply_events_to_node(n, events, out);
+        drop(s);
+        self.bump();
+        true
+    }
+
+    pub(super) fn finish_turn(&self, id: u64, out: TurnOutcome) {
+        let mut s = self.lock();
+        let Some(n) = s.nodes.get_mut(&id) else { return };
+        n.process = None;
+        let active = n.active.take();
+        let killed = n.kill_reason.take();
+        n.status = Status::Idle;
+
+        match (killed, out.error) {
+            (Some(reason), _) => {
+                let msg = if reason == "timeout" { "응답 없음으로 시간 초과됐어요" } else { "사용자가 중지했어요" };
+                s.log(id, LogKind::Error, format!("■ {msg}"));
+                if let Some(r) = active {
+                    s.deliver_reply(r, format!("[system_error] {msg}"), true);
+                }
+                if reason == "timeout"
+                    && let Some(n) = s.nodes.get_mut(&id)
+                {
+                    n.status = Status::Error;
+                }
+            }
+            (None, Some(err)) => {
+                s.log(id, LogKind::Error, err.clone());
+                if let Some(r) = active {
+                    s.deliver_reply(r, format!("[system_error] {err}"), true);
+                }
+                if let Some(n) = s.nodes.get_mut(&id) {
+                    n.status = Status::Error;
+                }
+            }
+            (None, None) => {
+                if let Some(r) = active {
+                    let unread_reply = has_unread_reply_for(&s, id, r);
+                    let can_auto = !unread_reply && s.requests.get(&r).is_some_and(|q| q.open && q.pending == 0);
+                    if can_auto {
+                        let text = if out.final_text.trim().is_empty() {
+                            "(빈 응답)".to_string()
+                        } else {
+                            out.final_text
+                        };
+                        s.deliver_reply(r, text, false);
+                    }
+                }
+            }
+        }
+        s.refresh_status(id);
+        drop(s);
+        self.bump();
+    }
+}
+
+fn enforce_timeout(s: &mut State, id: u64, timeout_min: u32) -> bool {
+    let Some(n) = s.nodes.get_mut(&id) else { return false };
+    let limit = Duration::from_secs(u64::from(timeout_min.max(1)) * 60);
+    if n.last_activity.elapsed() > limit
+        && n.kill_reason.is_none()
+        && let Some(p) = &n.process
+    {
+        n.kill_reason = Some("timeout");
+        p.lock().unwrap().kill().ok();
+        return true;
+    }
+    false
+}
+
+/// Checks per-node, per-group, and global turn budgets; returns a human-readable error if exceeded.
+pub(super) fn check_turn_budget(s: &State, id: u64, node_cfg: &AgentNode) -> Option<String> {
+    if s.nodes[&id].turns >= node_cfg.max_turns {
+        return Some(format!("{} 의 턴 상한({})에 도달했어요", node_cfg.name, node_cfg.max_turns));
+    }
+    if let Some(g) = s.graph.group_of(id) {
+        let used = s.group_turns.get(&g.id).copied().unwrap_or(0);
+        if used >= g.max_turns {
+            return Some(format!("그룹 {} 의 턴 상한({})에 도달했어요", g.name, g.max_turns));
+        }
+    }
+    if s.total_turns >= s.max_total_turns {
+        return Some(format!("전체 턴 상한({})에 도달했어요", s.max_total_turns));
+    }
+    None
+}
+
+fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
+    match item {
+        InboxItem::Request(r) => {
+            s.deliver_reply(r, format!("[system_error] {reason}"), true);
+        }
+        InboxItem::Reply { child, .. } => {
+            if let Some(parent) = s.requests.get(&child).and_then(|c| c.parent)
+                && s.requests.get(&parent).is_some_and(|p| p.open)
+            {
+                s.deliver_reply(parent, format!("[system_error] {reason}"), true);
+            }
+        }
+    }
+}
+
+fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
+    match item {
+        InboxItem::Request(r) => {
+            let req = s.requests[r].clone();
+            let sender = s.party_name(req.from);
+            if req.from != Party::User {
+                s.log(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content));
+            }
+            let prompt = format!(
+                "[request {r} from {sender}]\n{}\n\n---\nWhen you are done, answer with reply_message(request_id={r}) or end your turn with the answer as your final message.",
+                req.content
+            );
+            (Some(*r), prompt)
+        }
+        InboxItem::Reply { child, from, content, error } => {
+            let parent = s.requests.get(child).and_then(|c| c.parent);
+            let who = s.name(*from);
+            let pending = parent.and_then(|p| s.requests.get(&p)).map(|p| p.pending).unwrap_or(0);
+            s.log(
+                id,
+                if *error { LogKind::Error } else { LogKind::ReplyIn },
+                format!("← {who} 답장 (req {child}): {content}"),
+            );
+            let tag = if *error { "error for" } else { "reply to" };
+            let parent_txt =
+                parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
+            let prompt = format!(
+                "[{tag} your request {child}, from {who}]{parent_txt}\n{content}\n\n---\nReplies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
+            );
+            (parent, prompt)
+        }
+    }
+}
+
+fn begin_turn(
+    s: &mut State,
+    id: u64,
+    mut node_cfg: AgentNode,
+    active: Option<ReqId>,
+    prompt: String,
+) -> TurnJob {
+    let system = s.system_text(&node_cfg);
+    let workdir = s.graph.workdir_for(&node_cfg);
+    node_cfg.model = s.graph.model_for(&node_cfg);
+    let port = s.port;
+
+    s.total_turns += 1;
+    if let Some(gid) = node_cfg.group {
+        *s.group_turns.entry(gid).or_insert(0) += 1;
+    }
+
+    let n = s.nodes.get_mut(&id).unwrap();
+    n.turns += 1;
+    n.status = Status::Running;
+    n.active = active;
+    n.kill_reason = None;
+    n.last_activity = Instant::now();
+
+    TurnJob {
+        node: node_cfg,
+        workdir,
+        session: n.session_id.clone(),
+        first_turn: !n.first_turn_done,
+        mcp_url: format!("http://127.0.0.1:{port}/mcp/{}", n.token),
+        system,
+        prompt,
+    }
+}
+
+/// Checks if a child reply for `req_id` arrived while the parent turn was still running,
+/// meaning the turn's text is interim and must not auto-close `req_id`.
+fn has_unread_reply_for(s: &State, node_id: u64, req_id: ReqId) -> bool {
+    s.nodes.get(&node_id).is_some_and(|n| {
+        n.inbox.iter().any(|item| match item {
+            InboxItem::Reply { child, .. } => s.requests.get(child).and_then(|c| c.parent) == Some(req_id),
+            InboxItem::Request(_) => false,
+        })
+    })
+}

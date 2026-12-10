@@ -1,0 +1,225 @@
+//! Shared runtime state, request/reply routing, and agent system-prompt assembly.
+
+use std::collections::HashMap;
+
+use crate::model::{AgentNode, Graph, Group, GroupKind};
+
+use super::types::{InboxItem, LogKind, NodeState, Party, ReqId, Request, RequestStatus, Status};
+
+pub struct State {
+    pub graph: Graph,
+    pub graph_rev: u64,
+    pub nodes: HashMap<u64, NodeState>,
+    pub requests: HashMap<ReqId, Request>,
+    pub(super) next_req: ReqId,
+    pub total_turns: u32,
+    /// Turns taken by each group's members in the current user task.
+    pub group_turns: HashMap<u64, u32>,
+    pub max_total_turns: u32,
+    pub port: u16,
+}
+
+impl State {
+    pub(super) fn name(&self, id: u64) -> String {
+        self.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}"))
+    }
+
+    pub(super) fn party_name(&self, p: Party) -> String {
+        match p {
+            Party::User => "user".into(),
+            Party::Node(id) => self.name(id),
+        }
+    }
+
+    pub(super) fn log(&mut self, node: u64, kind: LogKind, text: impl Into<String>) {
+        if let Some(n) = self.nodes.get_mut(&node) {
+            n.push_log(kind, text);
+        }
+    }
+
+    pub(super) fn new_request(
+        &mut self,
+        from: Party,
+        to: u64,
+        content: String,
+        parent: Option<ReqId>,
+    ) -> ReqId {
+        self.next_req += 1;
+        let id = self.next_req;
+        let now = chrono::Local::now();
+        self.requests.insert(
+            id,
+            Request {
+                id,
+                from,
+                to,
+                content,
+                parent,
+                pending: 0,
+                open: true,
+                status: RequestStatus::Open,
+                reply: None,
+                created_at: now.format("%H:%M:%S").to_string(),
+                created_ms: now.timestamp_millis(),
+                finished_ms: None,
+                late_replies: 0,
+            },
+        );
+        if let Some(p) = parent.and_then(|p| self.requests.get_mut(&p)) {
+            p.pending += 1;
+        }
+        if let Some(n) = self.nodes.get_mut(&to) {
+            n.inbox.push_back(InboxItem::Request(id));
+        }
+        id
+    }
+
+    /// Closes request `id` and delivers `content` to whoever sent it.
+    pub(super) fn deliver_reply(&mut self, id: ReqId, content: String, error: bool) {
+        let Some(req) = self.requests.get_mut(&id) else { return };
+        if !req.open {
+            return;
+        }
+        req.open = false;
+        req.status = if error { RequestStatus::Error } else { RequestStatus::Answered };
+        req.reply = Some(content.clone());
+        req.finished_ms = Some(chrono::Local::now().timestamp_millis());
+
+        let (from, to, parent) = (req.from, req.to, req.parent);
+        let kind = if error { LogKind::Error } else { LogKind::ReplyOut };
+        let target = self.party_name(from);
+        self.log(to, kind, format!("→ {target} (req {id}): {content}"));
+
+        if let Party::Node(sender) = from {
+            self.route_reply_to_sender(sender, id, to, parent, content, error);
+            self.refresh_status(sender);
+        }
+    }
+
+    fn route_reply_to_sender(
+        &mut self,
+        sender: u64,
+        child: ReqId,
+        from: u64,
+        parent: Option<ReqId>,
+        content: String,
+        error: bool,
+    ) {
+        let parent_open = parent.and_then(|p| self.requests.get(&p)).is_some_and(|p| p.open);
+        if parent_open {
+            let p = self.requests.get_mut(&parent.unwrap()).unwrap();
+            p.pending = p.pending.saturating_sub(1);
+            if let Some(n) = self.nodes.get_mut(&sender) {
+                n.inbox.push_back(InboxItem::Reply { child, from, content, error });
+            }
+            return;
+        }
+        if let Some(p) = parent.and_then(|p| self.requests.get_mut(&p)) {
+            p.late_replies += 1;
+        }
+        let who = self.name(from);
+        self.log(
+            sender,
+            LogKind::System,
+            format!("늦은 답장 (req {child}, {who}) — 원래 요청이 이미 끝나서 기록만 남겨요:\n{content}"),
+        );
+    }
+
+    pub(super) fn refresh_status(&mut self, node: u64) {
+        let archived = self.graph.node(node).is_some_and(|n| n.archived);
+        let waiting = self.requests.values().any(|r| r.to == node && r.open && r.pending > 0);
+        if let Some(n) = self.nodes.get_mut(&node)
+            && n.status != Status::Running
+            && n.status != Status::Error
+        {
+            n.status = if archived {
+                Status::Archived
+            } else if waiting {
+                Status::Waiting
+            } else {
+                Status::Idle
+            };
+        }
+    }
+
+    /// Text describing the agent's role and the communication rules.
+    pub(super) fn system_text(&self, node: &AgentNode) -> String {
+        let peers = self.format_peers_list(node.id);
+        let extra_rules = self.format_extra_rules(node);
+        format!(
+            "You are agent \"{name}\" (id {id}) inside a multi-agent graph.\n\
+             Role: {desc}\n{sys}\n\n\
+             How communication works:\n\
+             - Every message reaches you as a new turn tagged with a request id.\n\
+             - You may send requests only to your peers (use the list_peers tool). send_message is asynchronous: it returns a request id right away and the reply arrives later as a new turn. After sending, end your turn instead of waiting or polling.\n\
+             - Answer the request you are handling with reply_message, or simply end your turn with the answer as your final message.{extra_rules}\n\
+             Workspace: you work in the folder {ws}. {access}\n\
+             Your peers right now:\n{peers}",
+            ws = self.graph.workdir_for(node).display(),
+            access = if node.allow_shell {
+                "You may read and edit files there and run shell commands, like you normally would."
+            } else {
+                "You may only read files there; editing and shell are disabled."
+            },
+            name = node.name,
+            id = node.id,
+            desc = if node.description.is_empty() { "(none)" } else { &node.description },
+            sys = node.system_prompt,
+        )
+    }
+
+    fn format_peers_list(&self, node_id: u64) -> String {
+        let peers: Vec<String> = self
+            .graph
+            .peers(node_id)
+            .iter()
+            .filter(|p| !p.archived)
+            .map(|p| format!("- {} (id {}): {}", p.name, p.id, p.description))
+            .collect();
+        if peers.is_empty() { "(none)".to_string() } else { peers.join("\n") }
+    }
+
+    fn format_extra_rules(&self, node: &AgentNode) -> String {
+        let mut note = String::new();
+        if node.allow_spawn {
+            note.push_str(&format!(
+                "\n- You may create specialized child agents with `spawn_node` (and retire finished ones with `archive_node`). Children inherit at most your permissions and become your peers. Limits: {} live agents in total, {} live children each, depth {}.",
+                self.graph.limits.max_nodes, self.graph.limits.max_children, self.graph.limits.max_depth
+            ));
+        }
+        if let Some(group) = self.graph.group_of(node.id) {
+            note.push_str(&self.format_group_note(node.id, group));
+        }
+        note
+    }
+
+    fn format_group_note(&self, node_id: u64, group: &Group) -> String {
+        let leader = group.leader() == Some(node_id);
+        let mates: Vec<String> = group
+            .members
+            .iter()
+            .filter(|m| **m != node_id)
+            .filter_map(|m| self.graph.node(*m))
+            .map(|m| m.name.clone())
+            .collect();
+        let mates_str = if mates.is_empty() { "(nobody yet)".to_string() } else { mates.join(", ") };
+        let role_line = if leader {
+            "\n- You are the group's LEADER: requests from outside the group come to you, and only you can send to agents outside it. Split work among your group mates, collect their answers, then reply."
+        } else {
+            "\n- You are a group member, not the leader: you work on requests from your group mates and cannot reach agents outside the group."
+        };
+        let mut out = format!(
+            "\n- You are in the {} group \"{}\" with: {}. Group mates can always message each other; `post_group(content, mentions?)` sends the same request to all of them (or only the mentioned ones), and each reply comes back to you as a new turn.{role_line}",
+            group.kind.label(),
+            group.name,
+            mates_str,
+        );
+        if group.kind == GroupKind::Vector {
+            out.push_str(&format!(
+                "\n- This is a vector group: if the team needs another specialist, add one with `add_member` (up to {} members).",
+                group.max_members
+            ));
+        }
+        out
+    }
+}
