@@ -130,8 +130,9 @@ fn find_in(name: &str, paths: impl Iterator<Item = PathBuf>, extensions: &[Strin
 
 pub fn executable(runtime: Runtime) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
+    // No bare name: an extensionless sh shim (npm installs one next to the .cmd) must not win.
     #[cfg(windows)]
-    let extensions: Vec<String> = vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into(), String::new()];
+    let extensions: Vec<String> = vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()];
     #[cfg(not(windows))]
     let extensions = vec![String::new()];
     find_in(program(runtime), std::env::split_paths(&path), &extensions).or_else(|| {

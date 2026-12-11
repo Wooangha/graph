@@ -960,20 +960,12 @@ pub struct Project {
     pub dropped_entries: HashMap<u64, u64>,
 }
 
-/// Path of the Antigravity CLI: on PATH, else its default install folder.
-pub fn agy_path() -> std::path::PathBuf {
-    let local =
-        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("agy").join("bin").join("agy.exe"));
-    match local {
-        Some(p) if p.is_file() => p,
-        _ => std::path::PathBuf::from("agy"),
-    }
-}
-
 /// Models from `agy models` (one "id<TAB>name" per line). Run once, lazily.
 fn agy_models() -> Vec<(String, String)> {
     let mut out = vec![(String::new(), "기본값".to_string())];
-    let mut cmd = std::process::Command::new(agy_path());
+    // The same file the health check and the turns use.
+    let Some(agy) = crate::runtime::health::executable(Runtime::Agy) else { return out };
+    let mut cmd = std::process::Command::new(agy);
     cmd.arg("models");
     #[cfg(windows)]
     {

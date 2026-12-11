@@ -514,7 +514,10 @@ pub fn read_agy() -> QuotaInfo {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let mut cmd = Command::new(crate::model::agy_path());
+    let Some(agy) = crate::runtime::health::executable(crate::model::Runtime::Agy) else {
+        return QuotaInfo::Missing("Antigravity CLI(agy)를 찾지 못했어요.".into());
+    };
+    let mut cmd = Command::new(agy);
     cmd.args(["usage", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {

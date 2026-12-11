@@ -304,7 +304,7 @@ impl AgentRuntime {
         } else {
             match spawn_cli(&job) {
                 // The turn's files (its MCP config) stay until the CLI has exited.
-                Ok((child, _files)) => self.drive_cli(id, seq, job.node.runtime, child),
+                Ok((child, prompt, _files)) => self.drive_cli(id, seq, job.node.runtime, child, prompt),
                 Err(e) => TurnOutcome { final_text: String::new(), error: Some(format!("실행 실패: {e:#}")) },
             }
         };

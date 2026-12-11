@@ -29,7 +29,12 @@ impl AgentRuntime {
             return out;
         }
 
-        let mut cmd = Command::new(crate::model::agy_path());
+        // The same file the health check finds (a .exe, or the npm shim); none means not installed.
+        let Some(agy) = job.program.clone().or_else(|| super::health::executable(crate::model::Runtime::Agy)) else {
+            out.error = Some("Antigravity(agy) 실행 실패: program not found (PATH에 agy가 없어요)".into());
+            return out;
+        };
+        let mut cmd = Command::new(agy);
         cmd.arg("acp").current_dir(&job.workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         configure_no_window(&mut cmd);
         super::proc::tree_command(&mut cmd);

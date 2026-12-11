@@ -27,8 +27,24 @@ fn parse_token(url: &str) -> Option<&str> {
     url.strip_prefix("/mcp/")?.split(['?', '/']).next().filter(|t| !t.is_empty())
 }
 
+/// The caller's token: an `Authorization: Bearer` header (kept out of URLs and logs), or the
+/// older `/mcp/<token>` path.
+fn request_token(req: &tiny_http::Request) -> Option<String> {
+    if !req.url().starts_with("/mcp") {
+        return None;
+    }
+    let bearer = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    bearer.or_else(|| parse_token(req.url()).map(str::to_string))
+}
+
 fn handle_http(mut req: tiny_http::Request, rt: AgentRuntime) {
-    let Some(token) = parse_token(req.url()).map(str::to_string) else {
+    let Some(token) = request_token(&req) else {
         respond(req, 401, None);
         return;
     };
@@ -472,5 +488,48 @@ mod tests {
         let archived = success(rt, caller, "list_peers", json!({ "include_archived": true }));
         assert_eq!(archived["peers"].as_array().unwrap().len(), 1);
         assert_eq!(archived["peers"][0]["archived"], true);
+    }
+
+    /// One JSON-RPC call over HTTP; returns the status code.
+    fn post(port: u16, path: &str, auth: Option<&str>) -> u16 {
+        use std::io::{Read, Write};
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let auth = auth.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body.as_bytes()).unwrap();
+        // Only the status line matters; the server may keep the connection open after it.
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        while !out.windows(2).any(|w| w == b"\r\n") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&out).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_node_authenticates_by_bearer_header_or_its_path() {
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let rt = AgentRuntime::start().unwrap();
+        rt.sync_graph(&g);
+        let (port, token) = {
+            let s = rt.lock();
+            (s.port, s.nodes[&node].token.clone())
+        };
+        let _running = RunningMcp(rt);
+        assert_eq!(post(port, "/mcp", Some(&token)), 200, "token in a header, not the URL");
+        assert_eq!(post(port, &format!("/mcp/{token}"), None), 200, "the older path token still works");
+        assert_eq!(post(port, "/mcp", None), 401);
+        assert_eq!(post(port, "/mcp", Some("wrong")), 401);
+        assert_eq!(post(port, "/other", Some(&token)), 401, "only the MCP path takes it");
     }
 }

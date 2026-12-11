@@ -28,10 +28,19 @@ pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 3] = {
 
 impl AgentRuntime {
     /// Reads the CLI's JSON event stream until it exits.
-    pub(super) fn drive_cli(&self, id: u64, seq: u64, runtime: Rt, mut child: Child) -> TurnOutcome {
+    pub(super) fn drive_cli(&self, id: u64, seq: u64, runtime: Rt, mut child: Child, prompt: String) -> TurnOutcome {
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let err_tail = StderrTail::spawn(child.stderr.take());
+        // Registered before anything can block, so a stop always finds the process to kill.
         let child = self.register_process(id, seq, child);
+        // The prompt goes in on its own thread: a CLI that writes a lot before reading its input
+        // would otherwise fill the stdout pipe while we wait to finish writing (deadlock).
+        if let Some(mut stdin) = stdin {
+            std::thread::spawn(move || {
+                stdin.write_all(prompt.as_bytes()).ok();
+            });
+        }
 
         let mut out = TurnOutcome { final_text: String::new(), error: None };
         let mut last_touch = Instant::now();
@@ -88,7 +97,9 @@ fn is_batch(program: &Path) -> bool {
 
 /// Starts the turn's CLI and writes the prompt to it. The returned files must outlive the
 /// process.
-pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, Vec<TurnFile>)> {
+/// Starts the turn's CLI. Returns it with the text for its stdin (written by `drive_cli` once the
+/// process is registered) and the files that must outlive it.
+pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, String, Vec<TurnFile>)> {
     let workdir = &job.workdir;
     anyhow::ensure!(workdir.is_dir(), "작업 폴더가 없어요: {}", workdir.display());
 
@@ -109,17 +120,20 @@ pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, Vec<TurnFile>)>
     configure_no_window(&mut cmd);
     super::proc::tree_command(&mut cmd);
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("{} 실행 실패 ({}): {e}", job.node.runtime.label(), program.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt.as_bytes())?;
-    }
-    Ok((child, files))
+    Ok((child, prompt, files))
 }
 
+/// Claude's MCP config: the token goes in a header, not the URL.
 fn claude_mcp_config(job: &TurnJob) -> String {
-    json!({ "mcpServers": { "graph": { "type": "http", "url": job.mcp_url } } }).to_string()
+    let (url, token) = match job.mcp_url.rsplit_once('/') {
+        Some((base, token)) if base.ends_with("/mcp") => (base, token),
+        _ => (job.mcp_url.as_str(), ""),
+    };
+    let headers = if token.is_empty() { json!({}) } else { json!({ "Authorization": format!("Bearer {token}") }) };
+    json!({ "mcpServers": { "graph": { "type": "http", "url": url, "headers": headers } } }).to_string()
 }
 
 /// Where this process keeps its turns' files: `<store root>/turns/<pid>`, next to the token it
@@ -500,7 +514,12 @@ mod tests {
             program: Some(shim),
             turn_seq: 0,
         };
-        let (mut child, files) = super::spawn_cli(&job).expect("the shim starts");
+        let (mut child, prompt, files) = super::spawn_cli(&job).expect("the shim starts");
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            stdin.write_all(prompt.as_bytes()).ok();
+        });
         let mut out = String::new();
         child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
         assert!(child.wait().unwrap().success());
@@ -519,6 +538,25 @@ mod tests {
         drop(files);
         assert!(paths.iter().all(|p| !p.exists()), "and is removed after");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn claudes_mcp_config_carries_the_token_in_a_header_not_the_url() {
+        let job = TurnJob {
+            node: AgentNode::default(),
+            workdir: ".".into(),
+            session: None,
+            first_turn: true,
+            mcp_url: "http://127.0.0.1:9/mcp/sekret".into(),
+            system: String::new(),
+            prompt: String::new(),
+            program: None,
+            turn_seq: 0,
+        };
+        let v: serde_json::Value = serde_json::from_str(&super::claude_mcp_config(&job)).unwrap();
+        let graph = &v["mcpServers"]["graph"];
+        assert_eq!(graph["url"], "http://127.0.0.1:9/mcp");
+        assert_eq!(graph["headers"]["Authorization"], "Bearer sekret");
     }
 
     #[test]
