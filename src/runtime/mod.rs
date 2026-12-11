@@ -23,7 +23,7 @@ pub use state::State;
 pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
-pub use types::{LogEntry, LogKind, NodeState, Party, ReqId, Request, RequestStatus, Status};
+pub use types::{InboxItem, LogEntry, LogKind, NodeState, Party, ReqId, Request, RequestStatus, SavedQueue, Status};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,7 +31,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::model::{Graph, Project};
 
-use types::InboxItem;
 
 /// Graph MCP tool names exposed to agents.
 const OUR_TOOLS: [&str; 7] = [
@@ -148,7 +147,19 @@ impl AgentRuntime {
         }
     }
 
+    /// Loads a saved project. Open requests are closed as interrupted: use [`Self::resume_project`]
+    /// to continue them instead.
     pub fn load_project(&self, project: &Project) -> u64 {
+        self.load_inner(project, false)
+    }
+
+    /// Loads a saved project and continues its unfinished work: open requests stay open, queued
+    /// items are queued again, and a turn a shutdown cut off runs again (told that it resumed).
+    pub fn resume_project(&self, project: &Project) -> u64 {
+        self.load_inner(project, true)
+    }
+
+    fn load_inner(&self, project: &Project, resume: bool) -> u64 {
         let mut s = self.lock();
         for n in s.nodes.values() {
             if let Some(p) = &n.process {
@@ -161,13 +172,13 @@ impl AgentRuntime {
         s.graph_rev += 1;
         let rev = s.graph_rev;
         s.max_total_turns = project.graph.limits.max_total_turns.max(1);
-        s.total_turns = 0;
-        s.group_turns.clear();
+        s.total_turns = if resume { project.total_turns } else { 0 };
+        s.group_turns = if resume { project.group_turns.clone() } else { HashMap::new() };
 
         let now_ms = chrono::Local::now().timestamp_millis();
         let mut max_req_id = 0u64;
         for mut req in project.requests.clone() {
-            if req.open {
+            if req.open && !resume {
                 interrupt_request(&mut req, now_ms);
             }
             max_req_id = max_req_id.max(req.id);
@@ -184,7 +195,15 @@ impl AgentRuntime {
             for (i, e) in st.log.iter_mut().enumerate() {
                 e.seq = i as u64;
             }
-            if st.log.last().is_some_and(|l| l.kind != LogKind::System || !l.text.starts_with("──")) {
+            if resume {
+                if let Some(q) = project.queues.get(&n.id) {
+                    if let Some(item) = q.running.clone() {
+                        st.inbox.push_back(item);
+                        st.resumed = true;
+                    }
+                    st.inbox.extend(q.inbox.iter().cloned());
+                }
+            } else if st.log.last().is_some_and(|l| l.kind != LogKind::System || !l.text.starts_with("──")) {
                 st.push_log(
                     LogKind::System,
                     "── 프로젝트를 다시 열었어요. 진행 중이던 요청은 중단(interrupted)됐어요. ──",
@@ -192,25 +211,73 @@ impl AgentRuntime {
             }
             s.nodes.insert(n.id, st);
         }
+        if resume {
+            requeue_orphans(&mut s);
+            let ids: Vec<u64> = s.nodes.keys().copied().collect();
+            for id in ids {
+                let has_work = s.nodes.get(&id).is_some_and(|n| !n.inbox.is_empty())
+                    || s.requests.values().any(|r| r.open && r.to == id);
+                if has_work {
+                    s.log(id, LogKind::System, "── 다시 시작했어요. 멈췄던 작업을 이어서 진행해요. ──");
+                }
+                s.refresh_status(id);
+            }
+        }
         drop(s);
         self.bump();
         rev
     }
 
-    /// The graph with session ids filled in, plus logs and request timeline — for saving.
+    /// Whether any request is still open or any node has queued or running work.
+    pub fn has_unfinished_work(&self) -> bool {
+        let s = self.lock();
+        s.requests.values().any(|r| r.open)
+            || s.nodes.values().any(|n| !n.inbox.is_empty() || n.status == Status::Running)
+    }
+
+    /// Stops every running process for a backend shutdown without closing any request, so
+    /// [`Self::resume_project`] on the saved snapshot continues the work. Take the snapshot first.
+    pub fn suspend(&self) {
+        let mut s = self.lock();
+        for n in s.nodes.values_mut() {
+            if let Some(p) = &n.process {
+                n.kill_reason = Some("suspended");
+                p.lock().unwrap().kill().ok();
+            }
+        }
+        drop(s);
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(srv) = &self.server {
+            srv.unblock();
+        }
+    }
+
+    /// The graph with session ids filled in, plus logs, request timeline and unfinished work.
     pub fn snapshot(&self, graph: &Graph) -> Project {
         let s = self.lock();
         let mut graph = graph.clone();
         let mut logs = HashMap::new();
+        let mut queues = HashMap::new();
         for n in &mut graph.nodes {
             if let Some(st) = s.nodes.get(&n.id) {
                 n.session_id = st.session_id.clone();
                 logs.insert(n.id, st.log.clone());
+                let running = st.current.clone().filter(|_| st.status == Status::Running);
+                if running.is_some() || !st.inbox.is_empty() {
+                    queues.insert(n.id, SavedQueue { running, inbox: st.inbox.iter().cloned().collect() });
+                }
             }
         }
         let mut requests: Vec<Request> = s.requests.values().cloned().collect();
         requests.sort_by_key(|r| r.id);
-        Project { graph, logs, requests }
+        Project {
+            graph,
+            logs,
+            requests,
+            queues,
+            total_turns: s.total_turns,
+            group_turns: s.group_turns.clone(),
+        }
     }
 
     /// A chat message from the user to any node (edges don't apply to the user).
@@ -456,5 +523,32 @@ fn short(s: &str, max: usize) -> String {
         s.chars().take(max).collect::<String>() + "…"
     } else {
         s.to_string()
+    }
+}
+
+/// After a resume: an open request nobody is working on (not queued, not running, not waiting
+/// on children) would hang forever, e.g. from a save made before queues were saved. Queue it.
+fn requeue_orphans(s: &mut State) {
+    let queued: std::collections::HashSet<ReqId> = s
+        .nodes
+        .values()
+        .flat_map(|n| n.inbox.iter())
+        .filter_map(|i| match i {
+            InboxItem::Request(r) => Some(*r),
+            InboxItem::Reply { child, .. } => s.requests.get(child).and_then(|c| c.parent),
+        })
+        .collect();
+    let mut orphans: Vec<(ReqId, u64)> = s
+        .requests
+        .values()
+        .filter(|r| r.open && r.pending == 0 && !queued.contains(&r.id))
+        .map(|r| (r.id, r.to))
+        .collect();
+    orphans.sort_unstable();
+    for (rid, to) in orphans {
+        if let Some(n) = s.nodes.get_mut(&to) {
+            n.inbox.push_back(InboxItem::Request(rid));
+            n.resumed = true;
+        }
     }
 }

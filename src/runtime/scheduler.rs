@@ -226,7 +226,14 @@ impl AgentRuntime {
                 continue;
             }
 
-            let (active, prompt) = prepare_turn_prompt(&mut s, id, &item);
+            let (active, mut prompt) = prepare_turn_prompt(&mut s, id, &item);
+            if let Some(n) = s.nodes.get_mut(&id) {
+                if std::mem::take(&mut n.resumed) {
+                    prompt = format!("{RESUME_NOTE}\n\n{prompt}");
+                    n.push_log(LogKind::System, "↻ 재시작 전에 하던 작업을 이어서 진행해요");
+                }
+                n.current = Some(item.clone());
+            }
             let job = begin_turn(&mut s, id, node_cfg, active, prompt);
             let rt = self.clone();
             std::thread::spawn(move || rt.run_turn(job));
@@ -312,6 +319,11 @@ impl AgentRuntime {
         let active = n.active.take();
         let killed = n.kill_reason.take();
         n.status = Status::Idle;
+        n.current = None;
+        if killed == Some("suspended") {
+            // The backend is shutting down: leave requests open so a restart re-runs this turn.
+            return;
+        }
 
         match (killed, out.error) {
             (Some(reason), _) => {
@@ -401,6 +413,9 @@ fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
         }
     }
 }
+
+/// Prepended to a turn that re-runs work a backend shutdown interrupted.
+const RESUME_NOTE: &str = "[resumed] The app was shut down while you were handling the message below, and it has now restarted. Your earlier turn may have done part of the work already: check the workspace and your open requests (list_peers shows open_requests_from_me) before repeating anything, then continue from where you left off.";
 
 fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
     match item {

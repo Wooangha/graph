@@ -886,6 +886,15 @@ pub struct Project {
     pub logs: HashMap<u64, Vec<crate::runtime::LogEntry>>,
     #[serde(default)]
     pub requests: Vec<crate::runtime::Request>,
+    /// Unfinished work per node (inbox and the item a running turn was handling), so a
+    /// restarted backend continues where it stopped.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub queues: HashMap<u64, crate::runtime::SavedQueue>,
+    /// Graph-wide turn count of the task in progress.
+    #[serde(default)]
+    pub total_turns: u32,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub group_turns: HashMap<u64, u32>,
 }
 
 #[cfg(test)]

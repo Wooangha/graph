@@ -1332,3 +1332,87 @@ fn shutdown_stops_scheduler_and_mcp_threads() {
         "shutdown should terminate scheduler and MCP threads promptly"
     );
 }
+
+#[test]
+fn resume_continues_running_and_queued_work_after_restart() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let b = g.add_agent(Runtime::CodexCli, 0., 0.);
+    g.add_edge(a, b).unwrap();
+    let rt = offline(g.clone());
+    let (task, child) = {
+        let mut s = rt.lock();
+        let task = s.new_request(Party::User, a, "build it".into(), None);
+        // a is mid-turn on the user's task and has asked b for help, which b hasn't started.
+        let item = s.nodes.get_mut(&a).unwrap().inbox.pop_front().unwrap();
+        let na = s.nodes.get_mut(&a).unwrap();
+        na.status = Status::Running;
+        na.active = Some(task);
+        na.current = Some(item);
+        let child = s.new_request(Party::Node(a), b, "write tests".into(), Some(task));
+        s.total_turns = 3;
+        (task, child)
+    };
+    let saved = rt.snapshot(&g);
+    assert_eq!(saved.queues[&a].running, Some(InboxItem::Request(task)));
+    assert_eq!(saved.queues[&b].inbox, vec![InboxItem::Request(child)]);
+
+    // Round-trip through JSON as the store does, then restart.
+    let saved: crate::model::Project = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    let rt2 = offline(Graph::default());
+    rt2.resume_project(&saved);
+    let s = rt2.lock();
+    assert!(s.requests[&task].open && s.requests[&child].open);
+    assert_eq!(s.requests[&task].pending, 1);
+    assert_eq!(s.nodes[&a].inbox.front(), Some(&InboxItem::Request(task)));
+    assert!(s.nodes[&a].resumed);
+    assert_eq!(s.nodes[&b].inbox.front(), Some(&InboxItem::Request(child)));
+    assert!(!s.nodes[&b].resumed);
+    assert_eq!(s.total_turns, 3);
+    assert_eq!(s.next_req, child);
+    drop(s);
+
+    // A plain load still interrupts everything.
+    let rt3 = offline(Graph::default());
+    rt3.load_project(&saved);
+    let s = rt3.lock();
+    assert!(!s.requests[&task].open);
+    assert!(s.nodes[&a].inbox.is_empty());
+}
+
+#[test]
+fn resume_requeues_open_requests_nobody_is_working_on() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g.clone());
+    let task = rt.lock().new_request(Party::User, a, "hi".into(), None);
+    let mut saved = rt.snapshot(&g);
+    saved.queues.clear(); // e.g. saved by an older version
+    let rt2 = offline(Graph::default());
+    rt2.resume_project(&saved);
+    let s = rt2.lock();
+    assert_eq!(s.nodes[&a].inbox.front(), Some(&InboxItem::Request(task)));
+    assert!(s.nodes[&a].resumed);
+}
+
+#[test]
+fn suspended_turn_keeps_its_request_open() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g);
+    let task = {
+        let mut s = rt.lock();
+        let task = s.new_request(Party::User, a, "go".into(), None);
+        let item = s.nodes.get_mut(&a).unwrap().inbox.pop_front().unwrap();
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.status = Status::Running;
+        n.active = Some(task);
+        n.current = Some(item);
+        n.kill_reason = Some("suspended");
+        task
+    };
+    rt.finish_turn(a, TurnOutcome { final_text: String::new(), error: Some("killed".into()) });
+    let s = rt.lock();
+    assert!(s.requests[&task].open);
+    assert_eq!(s.requests[&task].status, RequestStatus::Open);
+}

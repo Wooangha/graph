@@ -120,11 +120,20 @@ pub struct Request {
     pub late_replies: u32,
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum InboxItem {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum InboxItem {
     Request(ReqId),
     /// An answer (or failure) for a request this node sent.
     Reply { child: ReqId, from: u64, content: String, error: bool },
+}
+
+/// A node's unfinished work, saved so a restarted backend can continue it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedQueue {
+    /// The item the node was working on when it was saved (runs again first).
+    pub running: Option<InboxItem>,
+    pub inbox: Vec<InboxItem>,
 }
 
 pub struct NodeState {
@@ -141,6 +150,12 @@ pub struct NodeState {
     /// Why the running process was killed, if we killed it.
     pub(super) kill_reason: Option<&'static str>,
     pub(super) first_turn_done: bool,
+    /// The inbox item the running turn is handling, so a restart can run it again.
+    pub(super) current: Option<InboxItem>,
+    /// The next turn re-runs an item that a shutdown cut off.
+    pub(super) resumed: bool,
+    /// Inbox length reported by a backend this state mirrors (0 in a real runtime).
+    pub mirror_queued: usize,
 }
 
 impl NodeState {
@@ -158,11 +173,14 @@ impl NodeState {
             last_activity: Instant::now(),
             kill_reason: None,
             first_turn_done: false,
+            current: None,
+            resumed: false,
+            mirror_queued: 0,
         }
     }
 
     pub fn queued(&self) -> usize {
-        self.inbox.len()
+        self.inbox.len() + self.mirror_queued
     }
 
     pub(super) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
