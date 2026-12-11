@@ -6,6 +6,7 @@ mod editor;
 mod mcp;
 mod model;
 mod quota;
+mod pty;
 mod remote;
 mod runtime;
 mod store;

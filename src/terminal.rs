@@ -213,11 +213,13 @@ impl TerminalRunner {
     }
 
     /// Clears output without changing the working directory, process, or history.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&self) {
         self.lock().lines.clear();
         self.bump();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn history_prev(&self, cursor: &mut Option<usize>) -> Option<String> {
         let state = self.lock();
         if state.history.is_empty() {
@@ -229,6 +231,7 @@ impl TerminalRunner {
         Some(state.history[index].clone())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn history_next(&self, cursor: &mut Option<usize>) -> Option<String> {
         let state = self.lock();
         let index = (*cursor)?;

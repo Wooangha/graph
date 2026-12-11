@@ -1,0 +1,292 @@
+//! A real terminal: a shell on a pseudo console (ConPTY on Windows) whose output feeds an
+//! `alacritty_terminal` screen. The UI reads the screen grid and writes keystrokes back.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::vte::ansi::Processor;
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+pub use alacritty_terminal::term::TermMode;
+
+type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Receives what the emulator wants to tell the outside: replies to queries, title changes.
+#[derive(Clone)]
+pub struct Listener {
+    writer: Writer,
+    title: Arc<Mutex<Option<String>>>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => {
+                if let Ok(mut w) = self.writer.lock() {
+                    let _ = w.write_all(text.as_bytes());
+                    let _ = w.flush();
+                }
+            }
+            Event::Title(t) => *self.title.lock().unwrap() = Some(t),
+            Event::ResetTitle => *self.title.lock().unwrap() = None,
+            _ => {}
+        }
+    }
+}
+
+pub struct PtyTerminal {
+    term: Arc<FairMutex<Term<Listener>>>,
+    writer: Writer,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    version: Arc<AtomicU64>,
+    exited: Arc<AtomicBool>,
+    title: Arc<Mutex<Option<String>>>,
+    size: Mutex<(u16, u16)>,
+    cwd: PathBuf,
+}
+
+/// The shell to start: PowerShell 7 when installed, else Windows PowerShell; `$SHELL` elsewhere.
+fn shell() -> CommandBuilder {
+    #[cfg(windows)]
+    {
+        let pwsh = which("pwsh.exe");
+        let mut cmd = CommandBuilder::new(pwsh.unwrap_or_else(|| "powershell.exe".into()));
+        cmd.arg("-NoLogo");
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()))
+    }
+}
+
+#[cfg(windows)]
+fn which(exe: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file()).map(|p| p.display().to_string())
+}
+
+impl PtyTerminal {
+    pub fn spawn(cwd: &Path, cols: u16, rows: u16) -> anyhow::Result<Self> {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
+        let mut cmd = shell();
+        if cwd.is_dir() {
+            cmd.cwd(cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        let mut child = pair.slave.spawn_command(cmd)?;
+        let killer = child.clone_killer();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader()?;
+        let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let title = Arc::new(Mutex::new(None));
+        let listener = Listener { writer: writer.clone(), title: title.clone() };
+        let config = Config { scrolling_history: 5_000, ..Config::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(cols as usize, rows as usize), listener)));
+        let version = Arc::new(AtomicU64::new(1));
+        let exited = Arc::new(AtomicBool::new(false));
+        {
+            let (term, version, exited) = (term.clone(), version.clone(), exited.clone());
+            std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
+                let mut parser: Processor = Processor::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut t = term.lock();
+                            parser.advance(&mut *t, &buf[..n]);
+                            drop(t);
+                            version.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+                exited.store(true, Ordering::Release);
+                version.fetch_add(1, Ordering::Release);
+            })?;
+        }
+        {
+            // ConPTY keeps the reader open after the shell ends, so watch the process itself.
+            let (version, exited) = (version.clone(), exited.clone());
+            std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
+                let _ = child.wait();
+                exited.store(true, Ordering::Release);
+                version.fetch_add(1, Ordering::Release);
+            })?;
+        }
+        Ok(Self {
+            term,
+            writer,
+            master: Mutex::new(pair.master),
+            killer: Mutex::new(killer),
+            version,
+            exited,
+            title,
+            size: Mutex::new((cols, rows)),
+            cwd: cwd.to_path_buf(),
+        })
+    }
+
+    /// Bumps whenever the screen may have changed.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().unwrap().clone()
+    }
+
+    pub fn write(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Typing jumps back to the live screen.
+        {
+            let mut t = self.term.lock();
+            if t.grid().display_offset() != 0 {
+                t.scroll_display(Scroll::Bottom);
+                self.version.fetch_add(1, Ordering::Release);
+            }
+        }
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    /// Sends pasted text, wrapped in bracketed-paste markers when the program asked for them.
+    pub fn paste(&self, text: &str) {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.mode().contains(TermMode::BRACKETED_PASTE) {
+            self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        } else {
+            self.write(text.as_bytes());
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        let mut size = self.size.lock().unwrap();
+        if *size == (cols, rows) {
+            return;
+        }
+        *size = (cols, rows);
+        let _ = self.master.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        self.term.lock().resize(TermSize::new(cols as usize, rows as usize));
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        *self.size.lock().unwrap()
+    }
+
+    /// Scrolls the view into history (positive = up).
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Clears the screen and scrollback, as `cls` + history wipe would.
+    pub fn clear(&self) {
+        {
+            let mut t = self.term.lock();
+            t.scroll_display(Scroll::Bottom);
+            t.grid_mut().clear_history();
+        }
+        // Let the shell redraw its prompt on a clean screen.
+        self.write(b"\x0c");
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Runs `f` with the locked emulator (for drawing).
+    pub fn with_term<R>(&self, f: impl FnOnce(&Term<Listener>) -> R) -> R {
+        f(&self.term.lock())
+    }
+
+    /// Every line of history and screen as plain text.
+    pub fn text(&self) -> String {
+        self.with_term(|t| {
+            let grid = t.grid();
+            let top = -(grid.history_size() as i32);
+            let bottom = grid.screen_lines() as i32;
+            let mut out = Vec::new();
+            for line in top..bottom {
+                let row = &grid[alacritty_terminal::index::Line(line)];
+                let mut s = String::new();
+                for col in 0..grid.columns() {
+                    let cell = &row[alacritty_terminal::index::Column(col)];
+                    if !cell.flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER) {
+                        s.push(cell.c);
+                    }
+                }
+                out.push(s.trim_end().to_string());
+            }
+            while out.last().is_some_and(|l| l.is_empty()) {
+                out.pop();
+            }
+            out.join("\n")
+        })
+    }
+}
+
+impl Drop for PtyTerminal {
+    fn drop(&mut self) {
+        let _ = self.killer.lock().unwrap().kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shell_runs_commands_and_keeps_state() {
+        let dir = std::env::temp_dir();
+        let t = PtyTerminal::spawn(&dir, 100, 30).expect("spawn shell");
+        let wait_for = |needle: &str| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                if t.text().contains(needle) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        };
+        // A variable set by one command is visible to the next: one live session.
+        t.write(b"$x = 'pty' + 'ok'\r");
+        t.write(b"Write-Output \"[$x]\"\r");
+        assert!(wait_for("[ptyok]"), "screen was:\n{}", t.text());
+        t.resize(60, 20);
+        assert_eq!(t.size(), (60, 20));
+        t.write(b"exit\r");
+        let start = Instant::now();
+        while !t.exited() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(t.exited());
+    }
+}

@@ -99,7 +99,7 @@ In the desktop app's **원격** tab:
 | Escape | Clear selection / cancel drag |
 | Ctrl+0 | Fit graph in view |
 | Ctrl+B | Toggle workspace sidebar |
-| Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기) |
+| Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기): a real PowerShell session. Ctrl+V or right-click pastes, Ctrl+Shift+C copies everything, Shift+PgUp/PgDn scrolls |
 | Ctrl+. | Stop all |
 
 ## Roadmap

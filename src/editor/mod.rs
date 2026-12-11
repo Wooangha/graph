@@ -11,6 +11,7 @@ mod nav;
 mod palette;
 mod remote_panel;
 mod sidebar;
+mod term_view;
 mod terminal_panel;
 mod theme;
 mod templates;
@@ -34,7 +35,7 @@ use crate::model::{Graph, GroupKind, NODE_H, NODE_W, Project, Runtime};
 use crate::runtime::AgentRuntime;
 use crate::client::{Backend, StoreClient};
 use crate::store::{StoreIndex, normalize_workspace};
-use crate::terminal::TerminalRunner;
+use term_view::TerminalView;
 use crate::text_input::{Changed, PasteImage, Submit, TextInput};
 
 use activity::ActivityFilter;
@@ -68,8 +69,6 @@ actions!(
         PaletteUp,
         PaletteDown,
         RenameSelected,
-        TermHistoryPrev,
-        TermHistoryNext,
     ]
 );
 
@@ -97,8 +96,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f1", ShowShortcuts, None),
         KeyBinding::new("escape", ClosePalette, Some("Palette")),
         // Registered after `text_input::bind_keys`, so these win over plain cursor movement.
-        KeyBinding::new("up", TermHistoryPrev, Some("TerminalInput > TextInput")),
-        KeyBinding::new("down", TermHistoryNext, Some("TerminalInput > TextInput")),
+        // The terminal gets these keys itself instead of the app shortcuts.
+        KeyBinding::new("delete", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("backspace", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-d", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("escape", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-z", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("shift-/", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-0", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-b", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-s", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-s", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-o", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-n", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-.", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-f", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-k", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("f1", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("f2", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("up", gpui::NoAction, Some("Terminal")),
+        KeyBinding::new("down", gpui::NoAction, Some("Terminal")),
         KeyBinding::new("up", PaletteUp, Some("Palette > TextInput")),
         KeyBinding::new("down", PaletteDown, Some("Palette > TextInput")),
     ]);
@@ -262,19 +279,11 @@ pub struct GraphEditor {
     pub(super) account_quota: Option<crate::quota::Snapshot>,
     pub(super) quota_loading: bool,
     /// Shared shell session shown in the bottom drawer.
-    pub(super) terminal: TerminalRunner,
+    pub(super) terminal: Entity<TerminalView>,
     pub(super) terminal_open: bool,
     pub(super) terminal_height: f32,
-    pub(super) terminal_input: Entity<TextInput>,
-    _terminal_sub: Subscription,
-    /// Selectable output buffer, rebuilt only when `terminal_view_version` falls behind.
-    pub(super) terminal_output: Entity<TextInput>,
-    pub(super) terminal_output_empty: bool,
-    pub(super) terminal_view_version: u64,
-    /// Runner version last seen by the poll loop (repaints while the drawer is closed, too).
-    terminal_poll_version: u64,
-    pub(super) terminal_scroll: ScrollHandle,
-    pub(super) terminal_history_cursor: Option<usize>,
+    /// Whether the shell had exited at the last poll (to refresh the drawer header).
+    terminal_exited_seen: bool,
     /// Remote control (host server + SSH client) panel state.
     remote: remote_panel::RemotePanelState,
     /// Backend settings (auto-resume), fetched at startup.
@@ -364,11 +373,7 @@ impl GraphEditor {
         let active_seen_version = runtime.version();
         let backend_settings = backend.settings().unwrap_or_default();
 
-        let terminal = TerminalRunner::new(workspace_dir(&graph));
-        let terminal_input = cx.new(|cx| TextInput::new(cx, "", "명령 입력… (↑/↓ 기록)").bare());
-        let terminal_sub =
-            cx.subscribe(&terminal_input, |this: &mut Self, _, _: &Submit, cx| this.run_terminal_command(cx));
-        let terminal_output = cx.new(|cx| TextInput::read_only_styled(cx, "", Vec::new()));
+        let terminal = cx.new(|cx| TerminalView::new(workspace_dir(&graph), cx));
         let remote = remote_panel::RemotePanelState::new(cx);
         let budget = budget_ui::BudgetUi::new(graph.limits, cx);
         let loaded_presets = templates::load_presets();
@@ -451,14 +456,7 @@ impl GraphEditor {
             terminal,
             terminal_open: false,
             terminal_height: TERMINAL_DEFAULT_H,
-            terminal_input,
-            _terminal_sub: terminal_sub,
-            terminal_output,
-            terminal_output_empty: true,
-            terminal_view_version: 0,
-            terminal_poll_version: 0,
-            terminal_scroll: ScrollHandle::new(),
-            terminal_history_cursor: None,
+            terminal_exited_seen: false,
             remote,
             backend_settings,
             home_backend: None,
@@ -485,9 +483,9 @@ impl GraphEditor {
             changed = true;
         }
 
-        let terminal_v = self.terminal.version();
-        if terminal_v != self.terminal_poll_version {
-            self.terminal_poll_version = terminal_v;
+        let terminal_exited = self.terminal.read(cx).exited();
+        if terminal_exited != self.terminal_exited_seen {
+            self.terminal_exited_seen = terminal_exited;
             changed = true;
         }
 
@@ -578,7 +576,6 @@ impl GraphEditor {
         }
         self.shutting_down = true;
         self.stop_remote_all_sync();
-        self.terminal.stop();
         self.runtime.shutdown();
     }
 
@@ -644,7 +641,8 @@ impl GraphEditor {
         if let Err(e) = self.store.set_active(&mut self.store_index, Some(target_id)) {
             self.notice(format!("활성 그래프 저장 실패: {e:#}"));
         }
-        self.terminal.set_cwd(workspace_dir(&self.graph));
+        let ws = workspace_dir(&self.graph);
+        self.terminal.update(cx, |t, _| t.set_cwd(ws));
         self.reset_view_state();
         self.reload_budget_inputs(cx);
         self.restore_chat_draft(cx);
@@ -1426,7 +1424,8 @@ impl GraphEditor {
                             let _ = this.store.toggle_workspace_collapsed(&mut this.store_index, &ws);
                         }
                         this.graph.workspace = ws.clone();
-                        this.terminal.set_cwd(workspace_dir(&this.graph));
+                        let dir = workspace_dir(&this.graph);
+                        this.terminal.update(cx, |t, _| t.set_cwd(dir));
                         this.sync();
                         if !this.active_graph_id.is_empty() {
                             if let Err(e) = this.store.move_graph_workspace(

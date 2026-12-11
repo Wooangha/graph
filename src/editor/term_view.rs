@@ -1,0 +1,564 @@
+//! The terminal screen: draws the emulator's cell grid and sends keys, text (IME included) and
+//! pastes to the shell. The drawer chrome around it lives in `terminal_panel.rs`.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
+    FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    ScrollWheelEvent, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, point,
+    prelude::*, px, rgb,
+};
+
+use crate::pty::{PtyTerminal, TermMode};
+
+use super::theme::{ACCENT, CODE_BG, FAINT, RED, TEXT, alpha};
+
+const FONT: &str = "Consolas";
+const FONT_SIZE: f32 = 13.0;
+const LINE_H: f32 = 17.0;
+const PAD_X: f32 = 10.0;
+const PAD_Y: f32 = 6.0;
+
+/// A dark palette close to Windows Terminal's "Campbell", tuned to the app's colours.
+const ANSI: [u32; 16] = [
+    0x1e1e1e, 0xe5534b, 0x6bc46d, 0xd7ba7d, 0x569cd6, 0xc586c0, 0x4ec9b0, 0xcccccc, //
+    0x767676, 0xf47067, 0x8ddb8c, 0xf2cc60, 0x6cb6ff, 0xdcbdfb, 0x76e3ea, 0xf2f2f2,
+];
+
+pub struct TerminalView {
+    pty: Option<Arc<PtyTerminal>>,
+    error: Option<String>,
+    cwd: PathBuf,
+    focus: FocusHandle,
+    cell_w: Option<f32>,
+    /// IME composition shown at the cursor until it is committed.
+    marked: Option<String>,
+    seen: u64,
+}
+
+impl TerminalView {
+    pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let v = this.pty.as_ref().map(|p| p.version()).unwrap_or(0);
+                    if v != this.seen {
+                        this.seen = v;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self { pty: None, error: None, cwd, focus: cx.focus_handle(), cell_w: None, marked: None, seen: 0 }
+    }
+
+    pub fn cwd(&self) -> &Path {
+        self.pty.as_ref().map(|p| p.cwd()).unwrap_or(&self.cwd)
+    }
+
+    /// Where the next shell starts (the running one keeps its own directory).
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
+    }
+
+    pub fn exited(&self) -> bool {
+        self.pty.as_ref().is_some_and(|p| p.exited())
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.pty.as_ref().and_then(|p| p.title())
+    }
+
+    /// Ends the shell; the next render starts a fresh one in the current directory.
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        self.pty = None;
+        self.error = None;
+        self.marked = None;
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.pty {
+            p.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn text(&self) -> String {
+        self.pty.as_ref().map(|p| p.text()).unwrap_or_default()
+    }
+
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if let (Some(p), Some(text)) = (&self.pty, cx.read_from_clipboard().and_then(|c| c.text())) {
+            p.paste(&text);
+        }
+    }
+
+    fn cell_width(&mut self, window: &mut Window) -> f32 {
+        *self.cell_w.get_or_insert_with(|| {
+            let ts = window.text_system();
+            let id = ts.resolve_font(&font(FONT));
+            ts.advance(id, px(FONT_SIZE), 'm').map(|s| f32::from(s.width)).unwrap_or(FONT_SIZE * 0.55)
+        })
+    }
+
+    /// Starts the shell once the drawer has a size, and keeps the grid matched to it.
+    fn fit(&mut self, bounds: Bounds<Pixels>, cell_w: f32) {
+        let cols = ((f32::from(bounds.size.width) - PAD_X * 2.) / cell_w).floor().max(10.) as u16;
+        let rows = ((f32::from(bounds.size.height) - PAD_Y * 2.) / LINE_H).floor().max(2.) as u16;
+        match &self.pty {
+            Some(p) => p.resize(cols, rows),
+            None if self.error.is_none() => match PtyTerminal::spawn(&self.cwd, cols, rows) {
+                Ok(p) => self.pty = Some(Arc::new(p)),
+                Err(e) => self.error = Some(format!("터미널을 시작하지 못했어요: {e:#}")),
+            },
+            None => {}
+        }
+    }
+
+    fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.pty.clone() else { return };
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        // Paste: Ctrl+V / Ctrl+Shift+V / Shift+Insert. Copy everything: Ctrl+Shift+C.
+        if (m.control && k.key == "v") || (m.shift && k.key == "insert") {
+            self.paste(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if m.control && m.shift && k.key == "c" {
+            cx.write_to_clipboard(ClipboardItem::new_string(p.text()));
+            cx.stop_propagation();
+            return;
+        }
+        if m.shift && (k.key == "pageup" || k.key == "pagedown") {
+            let (_, rows) = p.size();
+            p.scroll(if k.key == "pageup" { rows as i32 - 1 } else { 1 - rows as i32 });
+            cx.stop_propagation();
+            return;
+        }
+        if self.marked.is_some() {
+            return; // the IME owns keys while composing
+        }
+        if let Some(bytes) = key_bytes(&k.key, k.key_char.as_deref(), m.control, m.alt, m.shift, p.mode()) {
+            p.write(&bytes);
+            cx.stop_propagation();
+        }
+        // Plain characters fall through to the input handler (it also carries IME text).
+    }
+
+    fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.pty {
+            let dy = f32::from(e.delta.pixel_delta(px(LINE_H)).y);
+            let lines = (dy / LINE_H).round() as i32;
+            if lines != 0 {
+                if p.mode().contains(TermMode::ALT_SCREEN) {
+                    // Full-screen programs (less, vim) get arrow keys instead.
+                    let key = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                    for _ in 0..lines.unsigned_abs().min(10) {
+                        p.write(key);
+                    }
+                } else {
+                    p.scroll(lines);
+                }
+                cx.notify();
+            }
+        }
+    }
+}
+
+/// What a key press sends to the shell; `None` for plain text, which comes through the input handler.
+fn key_bytes(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool, mode: TermMode) -> Option<Vec<u8>> {
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let csi = |s: &str| format!("\x1b[{s}").into_bytes();
+    let arrow = |c: char| {
+        if ctrl {
+            format!("\x1b[1;5{c}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{c}").into_bytes()
+        } else {
+            format!("\x1b[{c}").into_bytes()
+        }
+    };
+    let out = match key {
+        "enter" => b"\r".to_vec(),
+        "backspace" if ctrl => b"\x17".to_vec(),
+        "backspace" => b"\x7f".to_vec(),
+        "tab" if shift => csi("Z"),
+        "tab" => b"\t".to_vec(),
+        "escape" => b"\x1b".to_vec(),
+        "up" => arrow('A'),
+        "down" => arrow('B'),
+        "right" => arrow('C'),
+        "left" => arrow('D'),
+        "home" => csi("H"),
+        "end" => csi("F"),
+        "insert" => csi("2~"),
+        "delete" => csi("3~"),
+        "pageup" => csi("5~"),
+        "pagedown" => csi("6~"),
+        "f1" => b"\x1bOP".to_vec(),
+        "f2" => b"\x1bOQ".to_vec(),
+        "f3" => b"\x1bOR".to_vec(),
+        "f4" => b"\x1bOS".to_vec(),
+        "f5" => csi("15~"),
+        "f6" => csi("17~"),
+        "f7" => csi("18~"),
+        "f8" => csi("19~"),
+        "f9" => csi("20~"),
+        "f10" => csi("21~"),
+        "f11" => csi("23~"),
+        "f12" => csi("24~"),
+        "space" if ctrl => vec![0],
+        k if ctrl && k.chars().count() == 1 => {
+            let c = k.chars().next()?.to_ascii_lowercase();
+            let b = match c {
+                'a'..='z' => c as u8 - b'a' + 1,
+                '[' => 0x1b,
+                '\\' => 0x1c,
+                ']' => 0x1d,
+                '^' | '6' => 0x1e,
+                '_' | '-' => 0x1f,
+                '@' | '2' => 0,
+                _ => return None,
+            };
+            if alt { vec![0x1b, b] } else { vec![b] }
+        }
+        _ if alt => {
+            let c = key_char.filter(|c| !c.is_empty()).map(str::to_string).or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
+            let mut v = vec![0x1b];
+            v.extend_from_slice(c.as_bytes());
+            v
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+fn to_hsla(c: Rgb) -> Hsla {
+    rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into()
+}
+
+fn indexed(i: u8) -> u32 {
+    match i {
+        0..=15 => ANSI[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            let v = |x: u8| if x == 0 { 0 } else { 55 + x as u32 * 40 };
+            (v(i / 36) << 16) | (v((i / 6) % 6) << 8) | v(i % 6)
+        }
+        _ => {
+            let g = 8 + (i as u32 - 232) * 10;
+            (g << 16) | (g << 8) | g
+        }
+    }
+}
+
+/// Resolves a cell colour; `None` means the terminal default (drawn by the panel itself).
+fn resolve(c: Color, colors: &alacritty_terminal::term::color::Colors, bold: bool) -> Option<Hsla> {
+    match c {
+        Color::Spec(rgb_) => Some(to_hsla(rgb_)),
+        Color::Indexed(i) => {
+            let i = if bold && i < 8 { i + 8 } else { i };
+            Some(colors[i as usize].map(to_hsla).unwrap_or_else(|| rgb(indexed(i)).into()))
+        }
+        Color::Named(n) => {
+            let idx = n as usize;
+            if idx < 16 {
+                let idx = if bold && idx < 8 { idx + 8 } else { idx };
+                return Some(colors[idx].map(to_hsla).unwrap_or_else(|| rgb(ANSI[idx]).into()));
+            }
+            match n {
+                NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Background => {
+                    colors[n].map(to_hsla)
+                }
+                NamedColor::DimForeground => Some(rgb(FAINT).into()),
+                NamedColor::Cursor => Some(rgb(ACCENT).into()),
+                _ => {
+                    // Dim variants: the normal colour at reduced strength.
+                    let base = idx.saturating_sub(NamedColor::DimBlack as usize).min(7);
+                    Some(alpha(ANSI[base], 0xaa).into())
+                }
+            }
+        }
+    }
+}
+
+struct Row {
+    text: String,
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cell_w = self.cell_width(window);
+        let focused = self.focus.is_focused(window);
+        let entity = cx.entity();
+
+        // Snapshot the visible grid into styled rows.
+        let mut rows: Vec<Row> = Vec::new();
+        let mut cursor: Option<(usize, usize, CursorShape)> = None;
+        if let Some(p) = &self.pty {
+            p.with_term(|t| {
+                let content = t.renderable_content();
+                let offset = content.display_offset as i32;
+                let colors = content.colors;
+                let n_rows = t.grid().screen_lines();
+                rows = (0..n_rows).map(|_| Row { text: String::new(), runs: Vec::new() }).collect();
+                for item in content.display_iter {
+                    let r = (item.point.line.0 + offset) as usize;
+                    let Some(row) = rows.get_mut(r) else { continue };
+                    let cell = item.cell;
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let bold = cell.flags.contains(Flags::BOLD);
+                    let mut fg = resolve(cell.fg, colors, bold);
+                    let mut bg = resolve(cell.bg, colors, false);
+                    if cell.flags.contains(Flags::INVERSE) {
+                        let dfg: Hsla = rgb(TEXT).into();
+                        let dbg: Hsla = rgb(CODE_BG).into();
+                        (fg, bg) = (Some(bg.unwrap_or(dbg)), Some(fg.unwrap_or(dfg)));
+                    }
+                    if cell.flags.contains(Flags::DIM) {
+                        fg = Some(fg.unwrap_or_else(|| rgb(TEXT).into()).opacity(0.6));
+                    }
+                    let start = row.text.len();
+                    let c = if cell.c == '\0' || cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
+                    row.text.push(c);
+                    let style = HighlightStyle {
+                        color: fg,
+                        background_color: bg,
+                        font_weight: bold.then_some(FontWeight::BOLD),
+                        font_style: cell.flags.contains(Flags::ITALIC).then_some(FontStyle::Italic),
+                        underline: cell.flags.intersects(Flags::ALL_UNDERLINES).then(|| UnderlineStyle {
+                            thickness: px(1.),
+                            color: fg,
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    };
+                    match row.runs.last_mut() {
+                        Some((range, s)) if *s == style && range.end == start => range.end = row.text.len(),
+                        _ => row.runs.push((start..row.text.len(), style)),
+                    }
+                }
+                let cur = content.cursor;
+                let r = cur.point.line.0 + offset;
+                if cur.shape != CursorShape::Hidden && r >= 0 && (r as usize) < n_rows {
+                    cursor = Some((r as usize, cur.point.column.0, cur.shape));
+                }
+            });
+        }
+        // Trailing blanks carry no colour worth keeping; trimming keeps layout cheap.
+        for row in &mut rows {
+            let trimmed = row.text.trim_end_matches(' ').len();
+            let has_bg_after = row.runs.iter().any(|(r, s)| r.end > trimmed && s.background_color.is_some());
+            if !has_bg_after {
+                row.text.truncate(trimmed);
+                row.runs.retain_mut(|(r, _)| {
+                    r.end = r.end.min(trimmed);
+                    r.start < r.end
+                });
+            }
+        }
+
+        let lines = rows.into_iter().enumerate().map(|(i, row)| {
+            let text = if row.text.is_empty() { " ".to_string() } else { row.text };
+            div()
+                .id(("term-row", i))
+                .h(px(LINE_H))
+                .whitespace_nowrap()
+                .child(StyledText::new(text).with_highlights(row.runs))
+        });
+
+        let marked = self.marked.clone();
+        let cursor_el = cursor.map(|(r, c, shape)| {
+            let x = PAD_X + c as f32 * cell_w;
+            let y = PAD_Y + r as f32 * LINE_H;
+            let base = div().absolute().left(px(x)).top(px(y));
+            match (&marked, focused, shape) {
+                (Some(m), _, _) => base
+                    .h(px(LINE_H))
+                    .px_0p5()
+                    .bg(rgb(CODE_BG))
+                    .border_b_1()
+                    .border_color(rgb(ACCENT))
+                    .text_color(rgb(TEXT))
+                    .child(m.clone()),
+                (None, true, CursorShape::Beam) => base.w(px(2.)).h(px(LINE_H)).bg(rgb(ACCENT)),
+                (None, true, CursorShape::Underline) => base.top(px(y + LINE_H - 2.)).w(px(cell_w)).h(px(2.)).bg(rgb(ACCENT)),
+                (None, true, _) => base.w(px(cell_w)).h(px(LINE_H)).bg(alpha(ACCENT, 0xaa)),
+                (None, false, _) => base.w(px(cell_w)).h(px(LINE_H)).border_1().border_color(alpha(ACCENT, 0x99)),
+            }
+        });
+
+        let error = self.error.clone();
+        let exited = self.exited();
+        let focus = self.focus.clone();
+        div()
+            .id("terminal-screen")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    this.paste(cx);
+                }),
+            )
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(CODE_BG))
+            .cursor_text()
+            .font_family(FONT)
+            .text_size(px(FONT_SIZE))
+            .line_height(px(LINE_H))
+            .text_color(rgb(TEXT))
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        entity.update(cx, |this, _| this.fit(bounds, cell_w));
+                        bounds
+                    },
+                    {
+                        let entity = cx.entity();
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(div().absolute().left(px(PAD_X)).top(px(PAD_Y)).flex().flex_col().children(lines))
+            .children(cursor_el)
+            .when_some(error, |d, e| {
+                d.child(div().absolute().left(px(PAD_X)).top(px(PAD_Y)).font_family("Malgun Gothic").text_sm().text_color(rgb(RED)).child(e))
+            })
+            .when(exited, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.))
+                        .right(px(10.))
+                        .font_family("Malgun Gothic")
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child("셸이 종료됐어요 · 헤더의 ↻로 새로 시작"),
+                )
+            })
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        Some(String::new())
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let len = self.marked.as_ref().map(|m| m.encode_utf16().count()).unwrap_or(0);
+        Some(UTF16Selection { range: len..len, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        if let Some(p) = &self.pty {
+            p.write(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(&mut self, _: Range<usize>, element: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        // Put the IME candidate window next to the cursor.
+        let (row, col) = self.pty.as_ref().map(|p| {
+            p.with_term(|t| {
+                let c = t.grid().cursor.point;
+                (c.line.0.max(0) as f32, c.column.0 as f32)
+            })
+        })?;
+        let w = self.cell_w.unwrap_or(7.);
+        let origin = element.origin + point(px(PAD_X + col * w), px(PAD_Y + row * LINE_H));
+        Some(Bounds::new(origin, gpui::size(px(w), px(LINE_H))))
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_map_to_terminal_bytes() {
+        let none = TermMode::empty();
+        assert_eq!(key_bytes("enter", None, false, false, false, none), Some(b"\r".to_vec()));
+        assert_eq!(key_bytes("c", Some("c"), true, false, false, none), Some(vec![3]));
+        assert_eq!(key_bytes("up", None, false, false, false, none), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key_bytes("up", None, false, false, false, TermMode::APP_CURSOR), Some(b"\x1bOA".to_vec()));
+        assert_eq!(key_bytes("left", None, true, false, false, none), Some(b"\x1b[1;5D".to_vec()));
+        assert_eq!(key_bytes("tab", None, false, false, true, none), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(key_bytes("b", Some("b"), false, true, false, none), Some(b"\x1bb".to_vec()));
+        // Plain text goes through the input handler.
+        assert_eq!(key_bytes("a", Some("a"), false, false, false, none), None);
+    }
+
+    #[test]
+    fn colour_cube_and_grey_ramp() {
+        assert_eq!(indexed(16), 0x000000);
+        assert_eq!(indexed(231), 0xffffff);
+        assert_eq!(indexed(232), 0x080808);
+        assert_eq!(indexed(1), ANSI[1]);
+    }
+}

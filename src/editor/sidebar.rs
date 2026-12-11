@@ -41,7 +41,6 @@ impl GraphEditor {
             folder_name(&self.graph.workspace)
         };
         let active_name = self.active_graph_name();
-        let terminal_running = self.terminal.is_running();
         let menu = self.toolbar_menu;
         let sep = || div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(BORDER));
 
@@ -232,7 +231,6 @@ impl GraphEditor {
                     .flex_none()
                     .whitespace_nowrap()
                     .when(self.terminal_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    .when(terminal_running, |d| d.child(dot(ACCENT, 6.)))
                     .child(">_ 터미널")
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_terminal(&ToggleTerminal, w, cx))),
             )
