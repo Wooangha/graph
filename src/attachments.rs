@@ -2,17 +2,12 @@
 
 use std::collections::HashSet;
 use std::fs;
-#[cfg(any(feature = "gui", test))]
 use std::fs::OpenOptions;
-#[cfg(any(feature = "gui", test))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "gui", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(feature = "gui", test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(any(feature = "gui", test))]
 use anyhow::{Context, bail};
 
 /// Whether the file name has one of the image extensions supported by chat.
@@ -27,7 +22,6 @@ pub fn is_image_path(path: &Path) -> bool {
 }
 
 /// Persistent clipboard storage, with a temporary-directory fallback.
-#[cfg(feature = "gui")]
 pub fn attachments_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
@@ -36,7 +30,6 @@ pub fn attachments_dir() -> PathBuf {
 }
 
 /// Save image bytes under a fresh name without replacing any existing file.
-#[cfg(any(feature = "gui", test))]
 pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -71,8 +64,7 @@ pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Path
     }
 }
 
-/// Store an image copied or pasted into chat.
-#[cfg(feature = "gui")]
+/// Store an image copied or pasted into chat (also used by the remote daemon's `/api/attachments`).
 pub fn save_clipboard_image(ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     save_bytes_in(&attachments_dir(), ext, bytes)
 }
@@ -94,7 +86,8 @@ pub fn compose_message_with_images(text: &str, images: &[PathBuf]) -> String {
         let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         let label = label.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]")
             .replace(['\r', '\n'], " ");
-        let absolute = if path.is_absolute() {
+        // A remote (POSIX) backend's path is absolute there even when this PC is Windows.
+        let absolute = if path.is_absolute() || path.to_string_lossy().starts_with('/') {
             path.clone()
         } else {
             std::env::current_dir().map(|root| root.join(path)).unwrap_or_else(|_| path.clone())
@@ -299,6 +292,12 @@ fn percent_decode(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_backends_upload_path_stays_its_own_absolute_path() {
+        let message = compose_message_with_images("see", &[PathBuf::from("/home/me/.ai-graph/attachments/a b.png")]);
+        assert!(message.ends_with("![a b.png](<file:///home/me/.ai-graph/attachments/a%20b.png>)"), "{message}");
+    }
 
     struct TempDir(PathBuf);
 

@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -37,6 +38,23 @@ pub struct Binding {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     connected: AtomicBool,
     last_error: Mutex<Option<String>>,
+    /// Actions and graph pushes waiting for the sender thread, so the UI never waits on the network.
+    outbox: Mutex<Outbox>,
+    outbox_ready: Condvar,
+    /// A job taken from the outbox is being sent.
+    sending: AtomicBool,
+}
+
+/// Queued work for the backend, sent in order. Graph pushes coalesce: only the newest is sent.
+#[derive(Default)]
+struct Outbox {
+    jobs: VecDeque<Job>,
+    graph: Option<(Graph, u64)>,
+}
+
+enum Job {
+    Post(String, Value),
+    PushGraph,
 }
 
 impl Binding {
@@ -44,9 +62,64 @@ impl Binding {
         format!("/api/g/{}{rest}", self.graph_id)
     }
 
-    /// POSTs an action; failures are remembered for the UI instead of panicking the caller.
-    pub(super) fn post(&self, rest: &str, body: Value) -> Option<Value> {
-        self.post_result(rest, body).ok()
+    /// Queues an action for the sender thread; failures are remembered for the UI.
+    pub(super) fn post(&self, rest: &str, body: Value) {
+        self.enqueue(Job::Post(rest.to_string(), body), None);
+    }
+
+    fn enqueue(&self, job: Job, graph: Option<(Graph, u64)>) {
+        let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let push = matches!(job, Job::PushGraph);
+        if let Some(g) = graph {
+            out.graph = Some(g);
+        }
+        // One queued push is enough: it sends whatever graph is newest when its turn comes.
+        if !(push && out.jobs.iter().any(|j| matches!(j, Job::PushGraph))) {
+            out.jobs.push_back(job);
+        }
+        self.outbox_ready.notify_one();
+    }
+
+    /// Next queued job, or `None` once the mirror is closed and everything queued was sent
+    /// (switching graphs right after an edit or a stop still delivers it).
+    fn next_job(&self) -> Option<(Job, Option<(Graph, u64)>)> {
+        let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = out.jobs.pop_front() {
+                let graph = matches!(job, Job::PushGraph).then(|| out.graph.take()).flatten();
+                self.sending.store(true, Ordering::Relaxed);
+                return Some((job, graph));
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            out = self.outbox_ready.wait_timeout(out, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Whether a newer graph is already waiting to be sent.
+    fn graph_waiting(&self) -> bool {
+        self.outbox.lock().unwrap_or_else(|e| e.into_inner()).graph.is_some()
+    }
+
+    /// Actions or edits not yet sent.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn unsent(&self) -> bool {
+        let out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        !out.jobs.is_empty() || out.graph.is_some()
+    }
+
+    /// Moves everything not yet sent to `to` (the same graph on a new connection).
+    fn hand_over(&self, to: &Binding) {
+        let taken = std::mem::take(&mut *self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut out = to.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        if taken.graph.is_some() {
+            out.graph = taken.graph;
+        }
+        let mut jobs = taken.jobs;
+        jobs.extend(std::mem::take(&mut out.jobs));
+        out.jobs = jobs;
+        to.outbox_ready.notify_one();
     }
 
     pub(super) fn post_result(&self, rest: &str, body: Value) -> anyhow::Result<Value> {
@@ -75,6 +148,33 @@ impl Binding {
 }
 
 impl AgentRuntime {
+    /// An empty stand-in for when no graph is shown (loading, no graphs, backend unreachable).
+    /// Unlike [`AgentRuntime::start`] it runs nothing: no scheduler, no MCP server, no agents.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn inert() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                graph: Graph::default(),
+                graph_rev: 0,
+                nodes: HashMap::new(),
+                requests: HashMap::new(),
+                next_req: 0,
+                total_turns: 0,
+                total_usage: super::Usage::default(),
+                group_turns: HashMap::new(),
+                max_total_turns: 200,
+                paused: false,
+                port: 0,
+            })),
+            version: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(AtomicBool::new(true)),
+            server: None,
+            remote: None,
+            #[cfg(test)]
+            threads: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     /// A runtime mirroring graph `graph_id` of the backend `client` talks to. Blocks for the first
     /// snapshot so callers start with real data.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -85,6 +185,9 @@ impl AgentRuntime {
             stop: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             last_error: Mutex::new(None),
+            outbox: Mutex::new(Outbox::default()),
+            outbox_ready: Condvar::new(),
+            sending: AtomicBool::new(false),
         });
         let rt = Self {
             state: Arc::new(Mutex::new(State {
@@ -110,6 +213,31 @@ impl AgentRuntime {
         let first = binding.client.call("POST", &binding.path("/mirror"), Some(&json!({ "wait_ms": 0 })))?;
         let mut backend_version = rt.apply_mirror(&first);
         binding.connected.store(true, Ordering::Relaxed);
+        let sender = rt.clone();
+        std::thread::spawn(move || {
+            let b = sender.remote.clone().expect("mirror binding");
+            loop {
+                // While the backend is unreachable, hold everything: it is sent when the
+                // connection comes back, or handed to the runtime of the next connection.
+                if !b.connected.load(Ordering::Relaxed) {
+                    if b.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                let Some((job, graph)) = b.next_job() else { break };
+                match job {
+                    Job::Post(rest, body) => drop(b.post_result(&rest, body)),
+                    Job::PushGraph => {
+                        if let Some((graph, seen_rev)) = graph {
+                            sender.send_graph(&b, graph, seen_rev);
+                        }
+                    }
+                }
+                b.sending.store(false, Ordering::Relaxed);
+            }
+        });
         let poller = rt.clone();
         std::thread::spawn(move || {
             let long = poller.remote.as_ref().unwrap().client.clone().with_timeout(Duration::from_secs(35));
@@ -150,6 +278,28 @@ impl AgentRuntime {
         Ok(rt)
     }
 
+    /// Takes over what `old` (the same graph, mirrored over a connection that dropped) could
+    /// not send yet, so edits and actions made just before a drop still arrive.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn adopt_unsent(&self, old: &AgentRuntime) {
+        if let (Some(from), Some(to)) = (&old.remote, &self.remote)
+            && from.graph_id == to.graph_id
+        {
+            from.hand_over(to);
+        }
+    }
+
+    /// Waits until everything queued for the backend has been sent (tests check the backend
+    /// right after an action).
+    #[cfg(test)]
+    pub fn wait_sent(&self) {
+        let Some(b) = &self.remote else { return };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (b.unsent() || b.sending.load(Ordering::Relaxed)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The backend binding, when this runtime is a mirror.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn binding(&self) -> Option<&Arc<Binding>> {
@@ -169,30 +319,37 @@ impl AgentRuntime {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
-    /// Sends the editor's graph to the backend and adopts the merged result.
+    /// Queues the editor's graph for the backend; the merged result comes back through the
+    /// runtime's version like any other backend change. The editor keeps its edit meanwhile.
     pub(super) fn push_graph(&self, b: &Binding, graph: &mut Graph, seen_rev: &mut u64) {
-        let body = json!({ "graph": graph, "seen_rev": *seen_rev });
+        self.lock().graph = graph.clone();
+        b.enqueue(Job::PushGraph, Some((graph.clone(), *seen_rev)));
+    }
+
+    /// Sends one graph (on the sender thread) and adopts the merged result, unless a newer edit
+    /// is already queued (that one's answer will be the truth).
+    fn send_graph(&self, b: &Binding, graph: Graph, seen_rev: u64) {
+        let body = json!({ "graph": graph, "seen_rev": seen_rev });
         match b.client.call("PUT", &b.path("/graph"), Some(&body)) {
             Ok(v) => {
+                *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let (Ok(merged), Some(rev)) = (serde_json::from_value::<Graph>(v["graph"].clone()), v["graph_rev"].as_u64())
                 else {
                     return;
                 };
-                *graph = merged.clone();
-                *seen_rev = rev;
+                if b.graph_waiting() {
+                    return;
+                }
                 let mut s = self.lock();
                 if rev >= s.graph_rev {
                     s.graph = merged;
                     s.graph_rev = rev;
                 }
                 drop(s);
-                *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.bump();
             }
             Err(e) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {e:#}"));
-                // Keep the edit locally so the UI doesn't jump back.
-                self.lock().graph = graph.clone();
                 self.bump();
             }
         }
@@ -263,5 +420,78 @@ impl AgentRuntime {
         drop(s);
         self.bump();
         v["version"].as_u64().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(graph_id: &str) -> Binding {
+        Binding {
+            client: RemoteClient::new(1, "t".into()),
+            graph_id: graph_id.into(),
+            stop: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            outbox: Mutex::new(Outbox::default()),
+            outbox_ready: Condvar::new(),
+            sending: AtomicBool::new(false),
+        }
+    }
+
+    fn graph(name: &str) -> Graph {
+        Graph { workspace: name.into(), ..Graph::default() }
+    }
+
+    #[test]
+    fn graph_pushes_coalesce_and_actions_keep_their_order() {
+        let b = binding("g");
+        b.enqueue(Job::PushGraph, Some((graph("a"), 1)));
+        b.post("/node/1/stop", json!({}));
+        b.enqueue(Job::PushGraph, Some((graph("b"), 1)));
+        b.enqueue(Job::PushGraph, Some((graph("c"), 2)));
+        // One push (with the newest graph), then the stop.
+        let (job, g) = b.next_job().unwrap();
+        assert!(matches!(job, Job::PushGraph));
+        assert_eq!(g.unwrap().0.workspace, "c");
+        let (job, g) = b.next_job().unwrap();
+        assert!(matches!(job, Job::Post(ref p, _) if p == "/node/1/stop"));
+        assert!(g.is_none());
+        assert!(!b.unsent());
+    }
+
+    #[test]
+    fn unsent_work_moves_to_the_next_connection_ahead_of_newer_work() {
+        let (old, new) = (binding("g"), binding("g"));
+        old.post("/node/1/stop", json!({}));
+        old.enqueue(Job::PushGraph, Some((graph("edit"), 3)));
+        new.post("/node/2/reset", json!({}));
+        old.hand_over(&new);
+        assert!(!old.unsent());
+        let (first, _) = new.next_job().unwrap();
+        assert!(matches!(first, Job::Post(ref p, _) if p == "/node/1/stop"));
+        let (second, g) = new.next_job().unwrap();
+        assert!(matches!(second, Job::PushGraph));
+        assert_eq!(g.unwrap().0.workspace, "edit");
+        let (third, _) = new.next_job().unwrap();
+        assert!(matches!(third, Job::Post(ref p, _) if p == "/node/2/reset"));
+    }
+
+    #[test]
+    fn a_closed_mirror_still_delivers_what_was_queued() {
+        let b = binding("g");
+        b.post("/stop_all", json!({}));
+        b.stop.store(true, Ordering::Relaxed);
+        assert!(b.next_job().is_some(), "a stop right before switching graphs must still go out");
+        assert!(b.next_job().is_none());
+    }
+
+    #[test]
+    fn an_inert_runtime_runs_nothing() {
+        let rt = AgentRuntime::inert();
+        assert!(rt.is_shutdown());
+        assert!(rt.binding().is_none());
+        assert!(rt.lock().graph.nodes.is_empty());
     }
 }

@@ -24,6 +24,9 @@ use gpui::{App, Application, Bounds, Focusable, WindowBounds, WindowOptions, pre
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = machines::run_askpass_if_invoked(&args) {
+        std::process::exit(code);
+    }
     if args.first().map(String::as_str) == Some("--filetest") {
         filetest(&args[1..]);
         return;
@@ -179,6 +182,7 @@ fn connect_info_command(args: &[String]) {
             token: info.token,
             pid: info.pid,
             build_id: info.version,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             proto: info.proto,
             os: std::env::consts::OS.to_string(),
             store_root: store::Store::open_default().root().display().to_string(),

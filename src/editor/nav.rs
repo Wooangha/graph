@@ -897,16 +897,24 @@ impl GraphEditor {
             );
         if !m.is_local() {
             row = row
-                .when(!installing, |d| {
+                .when(!installing && !connecting, |d| {
                     d.child(
                         self.machine_action(SharedString::from(format!("nav-m-retry-{mi}")), "↻", false)
-                            .when(connecting, |d| d.opacity(0.4))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.connect_machine(id_retry.clone(), cx);
                             })),
                     )
                 })
-                .when(m.connected() || connecting, |d| {
+                .when(connecting, |d| {
+                    let id_stop = id_off.clone();
+                    d.child(
+                        self.machine_action(SharedString::from(format!("nav-m-stop-{mi}")), "✕", false).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_connecting(id_stop.clone(), cx)),
+                        ),
+                    )
+                })
+                .when(m.connected(), |d| {
+                    let id_off = id_off.clone();
                     d.child(
                         self.machine_action(SharedString::from(format!("nav-m-off-{mi}")), "⏻", false).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| this.disconnect_machine(id_off.clone(), cx)),
@@ -915,7 +923,7 @@ impl GraphEditor {
                 })
                 .child(
                     self.machine_action(SharedString::from(format!("nav-m-edit-{mi}")), "✎", false).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.open_machine_form(Some(id_edit.clone()), cx)),
+                        cx.listener(move |this, _: &ClickEvent, w, cx| this.open_machine_dialog(Some(id_edit.clone()), w, cx)),
                     ),
                 )
                 .child(
@@ -1016,7 +1024,6 @@ impl GraphEditor {
             }
             sections.push(block.into_any_element());
         }
-        sections.extend(self.render_machine_form(cx));
 
         let nav_header = div()
             .flex_none()
@@ -1038,8 +1045,7 @@ impl GraphEditor {
                 div()
                     .flex()
                     .gap_1()
-                    .when(self.machine_form.is_none(), |d| {
-                        d.child(
+                    .child(
                             div()
                                 .id("nav-add-machine")
                                 .px_2()
@@ -1052,9 +1058,8 @@ impl GraphEditor {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT)))
                                 .child("+ 머신")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_machine_form(None, cx))),
+                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_machine_dialog(None, w, cx))),
                         )
-                    })
                     .child(
                 div()
                     .id("nav-add-folder")
@@ -1073,10 +1078,8 @@ impl GraphEditor {
                     })
                     .child("+ 폴더")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        // Folders are picked on this PC, so they belong to this PC's backend.
-                        if this.active_machine == MachineId::Local || this.open_graph(MachineId::Local, None, cx) {
-                            this.add_workspace_folder(cx);
-                        }
+                        // On a remote machine this browses that machine.s folders.
+                        this.add_workspace_folder(cx);
                     })),
                     ),
             );

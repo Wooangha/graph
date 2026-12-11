@@ -10,9 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LimitWindow {
     pub label: String,
     pub used_percent: f64,
@@ -20,7 +21,7 @@ pub struct LimitWindow {
     pub resets_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountQuota {
     pub windows: Vec<LimitWindow>,
     pub plan: Option<String>,
@@ -211,18 +212,48 @@ pub fn parse_claude_rate_limit(info: &Value) -> Option<AccountQuota> {
     Some(AccountQuota { windows, plan: None, note, observed_at: Some(now_secs()) })
 }
 
-/// Called by the runtime for every Claude `rate_limit_event`.
+fn claude_quota_file() -> std::path::PathBuf {
+    crate::store::Store::open_default().root().join("claude-quota.json")
+}
+
+/// Called by the runtime (inside the daemon) for every Claude `rate_limit_event`.
 pub fn record_claude_rate_limit(info: &Value) {
-    if let Some(q) = parse_claude_rate_limit(info)
-        && let Ok(mut slot) = CLAUDE_LATEST.lock()
+    if let Some(q) = parse_claude_rate_limit(info) {
+        if let Ok(bytes) = serde_json::to_vec(&q) {
+            let path = claude_quota_file();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            std::fs::write(&path, bytes).ok();
+        }
+        if let Ok(mut slot) = CLAUDE_LATEST.lock() {
+            *slot = Some(q);
+        }
+    }
+}
+
+/// Latest Claude quota observed by this process or persisted by the local daemon.
+pub fn claude_quota_latest() -> Option<AccountQuota> {
+    if let Ok(slot) = CLAUDE_LATEST.lock()
+        && let Some(q) = slot.clone()
     {
-        *slot = Some(q);
+        return Some(q);
+    }
+    let bytes = std::fs::read(claude_quota_file()).ok()?;
+    serde_json::from_slice::<AccountQuota>(&bytes).ok()
+}
+
+/// Updates the in-process cache from a backend's `/api/quota/claude` response.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn set_claude_quota_cache(quota: Option<AccountQuota>) {
+    if let Ok(mut slot) = CLAUDE_LATEST.lock() {
+        *slot = quota;
     }
 }
 
 #[cfg(any(feature = "gui", test))]
 pub fn claude_quota() -> QuotaInfo {
-    match CLAUDE_LATEST.lock().ok().and_then(|q| q.clone()) {
+    match claude_quota_latest() {
         Some(q) => QuotaInfo::Available(q),
         None => QuotaInfo::Missing(
             "Claude 에이전트가 한 턴 돌면 표시돼요".into(),

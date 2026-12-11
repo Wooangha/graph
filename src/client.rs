@@ -7,12 +7,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::daemon::{DaemonInfo, read_info};
 use crate::model::Project;
 use crate::remote::RemoteClient;
 use crate::store::{GraphMeta, Store, StoreIndex};
+
+/// A child directory returned by the backend's filesystem browser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: String,
+    pub has_ai_graph: bool,
+}
+
+/// A resolved backend directory and its visible child directories.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub dirs: Vec<DirEntry>,
+}
 
 /// A connection to a backend.
 #[derive(Clone, Debug)]
@@ -30,10 +47,6 @@ impl Backend {
         StoreClient { client: self.client.clone() }
     }
 
-    pub fn is_remote(&self) -> bool {
-        self.remote_label.is_some()
-    }
-
     /// Asks the backend to save everything and exit (agents' work is kept for a resume).
     pub fn shutdown(&self) -> Result<()> {
         self.client.call("POST", "/api/shutdown", Some(&json!({}))).map(drop)
@@ -41,6 +54,16 @@ impl Backend {
 
     pub fn graphs_status(&self) -> Result<Value> {
         self.client.call("GET", "/api/graphs", None)
+    }
+
+    /// Lists directories on this backend; an omitted or empty path uses its home directory.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn list_dir(&self, path: Option<&str>) -> Result<DirListing> {
+        let endpoint = match path {
+            Some(path) => format!("/api/fs/list?path={}", encode_query_component(path)),
+            None => "/api/fs/list".to_string(),
+        };
+        Ok(serde_json::from_value(self.client.call("GET", &endpoint, None)?)?)
     }
 
     #[allow(dead_code)] // Used by the phase-S runtime picker.
@@ -55,6 +78,39 @@ impl Backend {
     pub fn set_settings(&self, s: &crate::daemon::Settings) -> Result<()> {
         self.client.call("PUT", "/api/settings", Some(&serde_json::to_value(s)?)).map(drop)
     }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn daemon_log(&self, lines: usize) -> Result<String> {
+        let v = self.client.call("GET", &format!("/api/daemon/log?lines={}", lines.clamp(1, 500)), None)?;
+        Ok(v["lines"].as_str().unwrap_or_default().to_string())
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn upload_attachment(&self, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let encoded = crate::remote::encode_base64(bytes);
+        let v = self
+            .client
+            .clone()
+            .with_timeout(Duration::from_secs(15))
+            .call("POST", "/api/attachments", Some(&json!({ "ext": ext, "data_base64": encoded })))?;
+        let path = v["path"].as_str().ok_or_else(|| anyhow!("no attachment path returned"))?;
+        Ok(PathBuf::from(path))
+    }
+}
+
+fn encode_query_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[(byte >> 4) as usize]));
+            encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+        }
+    }
+    encoded
 }
 
 pub fn ping(info: &DaemonInfo) -> Result<()> {
@@ -155,6 +211,7 @@ pub fn connect_remote(local_port: u16, token: String, label: String) -> Result<B
         token,
         started_ms: v["started_ms"].as_i64().unwrap_or(0),
         version: v["build_id"].as_str().unwrap_or_default().to_string(),
+        app_version: v["app_version"].as_str().unwrap_or_default().to_string(),
         proto: v["proto"].as_u64().and_then(|p| p.try_into().ok()).unwrap_or(0),
     };
     Ok(Backend { client, remote_label: Some(label), info })
@@ -288,5 +345,17 @@ impl StoreClient {
 
     pub fn set_active(&self, index: &mut StoreIndex, id: Option<String>) -> Result<()> {
         self.op(index, "set_active", json!({ "id": id })).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_query_encodes_utf8_reserved_characters_and_windows_paths() {
+        assert_eq!(encode_query_component("한글 &=#?+%/\\:~_-.A0"), "%ED%95%9C%EA%B8%80%20%26%3D%23%3F%2B%25%2F%5C%3A~_-.A0");
+        assert_eq!(encode_query_component(r"C:\Users\A B\work&draft#1?+100%"), "C%3A%5CUsers%5CA%20B%5Cwork%26draft%231%3F%2B100%25");
+        assert_eq!(encode_query_component(""), "");
     }
 }

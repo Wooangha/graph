@@ -40,6 +40,32 @@ impl GraphEditor {
             folder_name(&self.graph.workspace)
         };
         let active_name = self.active_graph_name();
+        // Which machine this is, impossible to miss: clicking it goes back to this PC.
+        let remote_badge = self.machine(&self.active_machine).filter(|m| !m.is_local()).map(|m| {
+            let ok = m.connected();
+            let color = if ok { BLUE } else { RED };
+            div()
+                .id("remote-badge")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(1.))
+                .rounded_full()
+                .bg(alpha(color, 0x22))
+                .border_1()
+                .border_color(alpha(color, 0x88))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .cursor_pointer()
+                .child(format!("⇄ SSH · {}", m.label()))
+                .when(!ok, |d| d.child("· 끊김"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_graph(crate::machines::MachineId::Local, None, cx);
+                }))
+        });
         let menu = self.toolbar_menu;
         let sep = || div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(BORDER));
 
@@ -137,6 +163,7 @@ impl GraphEditor {
                     .whitespace_nowrap()
                     .child(dot(ACCENT, 9.))
                     .child(div().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("AI Graph"))
+                    .children(remote_badge)
                     .child(div().text_xs().text_color(rgb(FAINT)).child("/"))
                     .child(
                         div()
@@ -609,6 +636,7 @@ impl GraphEditor {
                         .child(card().gap_3().children(limit_rows).child(self.render_budget_rows())),
                 )
                 .child(self.render_backend_card(cx))
+                .children(self.render_remote_backend_card(cx))
                 .child(self.render_local_remote_access_card(cx))
                 .child(health_card)
                 .child(templates_card)
@@ -687,14 +715,14 @@ impl GraphEditor {
 
     /// The backend this window shows: where it runs, and what happens after a restart.
     fn render_backend_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let b = self.backend();
-        let connected = self.runtime.binding().is_none_or(|x| x.is_connected());
-        let where_ = match &b.remote_label {
-            Some(l) => format!("원격 PC · {l}"),
+        let m = self.machine(&self.active_machine);
+        let connected = m.is_some_and(|m| m.connected()) && self.runtime.binding().is_none_or(|x| x.is_connected());
+        let is_remote = m.is_some_and(|m| !m.is_local());
+        let where_ = match m.filter(|m| !m.is_local()) {
+            Some(m) => format!("원격 PC · {}", m.label()),
             None => "이 PC".to_string(),
         };
         let auto = self.backend_settings.auto_resume;
-        let is_remote = b.is_remote();
         div()
             .flex()
             .flex_col()

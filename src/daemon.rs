@@ -37,6 +37,8 @@ pub struct DaemonInfo {
     pub started_ms: i64,
     pub version: String,
     #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
     pub proto: u32,
 }
 
@@ -413,6 +415,7 @@ pub fn run(args: &[String]) {
         token: token.clone(),
         started_ms: hub.started_ms,
         version: crate::client::build_id(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         proto: PROTOCOL_VERSION,
     };
     std::fs::create_dir_all(&root).ok();

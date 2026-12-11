@@ -1,18 +1,32 @@
 //! Saved machines and SSH bootstrap, independent of the desktop UI.
 
-use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Backend, connect_remote};
 use crate::remote::{RemoteApiError, SshTunnel};
+
+mod askpass;
+mod ssh_input;
+mod ssh_support;
+#[allow(unused_imports)]
+pub use askpass::{AskpassEnv, AskpassKind, AskpassPrompt, AskpassRequest, AskpassServer, apply_askpass_env, run_askpass_if_invoked};
+#[allow(unused_imports)]
+pub use ssh_input::{ParsedSshInput, SshConfigEntry, local_ssh_keys, parse_ssh_input, ssh_config_entries};
+#[allow(unused_imports)]
+pub use ssh_support::{
+    ConnectStep, DiagnosisKind, SshAgentStatus, SshDiagnosis, check_ssh_agent, diagnose_ssh_error,
+    ensure_local_ssh_key, is_encrypted_ssh_key, key_setup_remote_command, remove_known_host,
+};
+#[cfg(test)]
+use ssh_input::parse_ssh_config_hosts;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -36,6 +50,7 @@ pub struct MachineCfg {
     pub target: String,
     pub ssh_port: Option<u16>,
     pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
     pub remote_cmd: Option<String>,
     pub manual: Option<ManualEndpoint>,
     pub auto_connect: bool,
@@ -50,6 +65,7 @@ impl Default for MachineCfg {
             target: String::new(),
             ssh_port: None,
             identity_file: None,
+            proxy_jump: None,
             remote_cmd: None,
             manual: None,
             auto_connect: true,
@@ -141,6 +157,8 @@ pub struct ConnectInfo {
     pub pid: u32,
     #[serde(default)]
     pub build_id: String,
+    #[serde(default)]
+    pub app_version: String,
     #[serde(default)]
     pub proto: u32,
     #[serde(default)]
@@ -237,58 +255,6 @@ pub fn save_machines(root: &Path, list: &[MachineCfg]) -> Result<()> {
     result
 }
 
-/// Lists concrete aliases from the user's SSH config, preserving their first occurrence.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
-pub fn ssh_config_hosts() -> Vec<String> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    home.and_then(|home| std::fs::read_to_string(std::path::PathBuf::from(home).join(".ssh").join("config")).ok())
-        .map(|config| parse_ssh_config_hosts(&config)).unwrap_or_default()
-}
-
-fn parse_ssh_config_hosts(config: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut hosts = Vec::new();
-    for line in config.lines() {
-        let line = line.trim();
-        let boundary = line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len());
-        if !line[..boundary].eq_ignore_ascii_case("host") {
-            continue;
-        }
-        let rest = line[boundary..].trim_start().trim_start_matches('=').trim_start();
-        // Quotes are allowed around an alias; comments start outside those quotes.
-        let mut tokens = Vec::new();
-        let mut token = String::new();
-        let mut quote = None;
-        for ch in rest.chars() {
-            if quote == Some(ch) {
-                quote = None;
-            } else if quote.is_none() && matches!(ch, '\'' | '"') {
-                quote = Some(ch);
-            } else if quote.is_none() && ch == '#' {
-                break;
-            } else if quote.is_none() && ch.is_whitespace() {
-                if !token.is_empty() {
-                    tokens.push(std::mem::take(&mut token));
-                }
-            } else {
-                token.push(ch);
-            }
-        }
-        if !token.is_empty() {
-            tokens.push(token);
-        }
-        for host in tokens {
-            if !host.contains(['*', '?', '!']) && !host.chars().any(char::is_whitespace) && seen.insert(host.clone()) {
-                hosts.push(host);
-            }
-        }
-    }
-    hosts
-}
-
 /// Login banners may precede the single-line JSON result from `connect-info --json`.
 pub fn parse_connect_info_stdout(stdout: &str) -> Result<ConnectInfo> {
     let line = stdout.lines().rev().map(|line| line.trim().trim_start_matches('\u{feff}'))
@@ -303,7 +269,7 @@ pub fn classify_ssh_error(exit_code: Option<i32>, stderr: &str) -> ConnState {
         stderr.trim().to_string()
     };
     let lowercase = message.to_ascii_lowercase();
-    if ["permission denied", "host key verification failed", "authentication failed"].iter().any(|needle| lowercase.contains(needle)) {
+    if ["permission denied", "host key verification failed", "remote host identification has changed", "authentication failed", "no more authentication methods"].iter().any(|needle| lowercase.contains(needle)) {
         ConnState::AuthErr(message)
     } else if exit_code == Some(127) || ["not recognized", "command not found"].iter().any(|needle| lowercase.contains(needle)) {
         ConnState::NotInstalled(message)
@@ -313,8 +279,24 @@ pub fn classify_ssh_error(exit_code: Option<i32>, stderr: &str) -> ConnState {
 }
 
 fn ssh_args(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>) -> Vec<String> {
-    let mut args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
-        .map(String::from).to_vec();
+    ssh_args_with_options(cfg, target, ssh_port, true)
+}
+
+fn ssh_args_with_options(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>, batch_mode: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if batch_mode {
+        args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
+    }
+    let timeout = if cfg.proxy_jump.as_deref().is_some_and(|s| !s.trim().is_empty()) { "15" } else { "8" };
+    args.extend([
+        "-o".to_string(),
+        format!("ConnectTimeout={timeout}"),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+    ]);
+    if let Some(jump) = cfg.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["-J".to_string(), jump.to_string()]);
+    }
     if let Some(port) = ssh_port {
         args.extend(["-p".to_string(), port.to_string()]);
     }
@@ -325,8 +307,13 @@ fn ssh_args(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>) -> Vec<String
     args
 }
 
+#[cfg(test)]
 fn bootstrap_args(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>) -> Vec<String> {
-    let mut args = ssh_args(cfg, target, ssh_port);
+    bootstrap_args_with_options(cfg, target, ssh_port, true)
+}
+
+fn bootstrap_args_with_options(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>, batch_mode: bool) -> Vec<String> {
+    let mut args = ssh_args_with_options(cfg, target, ssh_port, batch_mode);
     args.extend([
         remote_command(cfg.remote_cmd.as_deref()),
         "connect-info".to_string(),
@@ -607,34 +594,155 @@ fn parse_bootstrap_output(exit_code: Option<i32>, stdout: &str, stderr: &str) ->
 /// Starts or discovers a remote daemon, establishes its SSH tunnel, and connects the backend.
 /// The caller must keep the returned `Arc<SshTunnel>` alive for the connection's lifetime.
 pub fn bootstrap(cfg: &MachineCfg) -> std::result::Result<(Backend, Arc<SshTunnel>, ConnectInfo), ConnState> {
+    bootstrap_with_progress(cfg, |_| {}).map(|(backend, tunnel, info, _)| (backend, tunnel, info))
+}
+
+/// Connects with progress notifications and reports an automatically discovered executable.
+fn run_cancellable_command(mut command: Command, cancel: Option<&Arc<AtomicBool>>) -> std::result::Result<std::process::Output, ConnState> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(ConnState::Off);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| ConnState::Error(format!("SSH를 실행하지 못했어요: {e}")))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(ConnState::Off);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ConnState::Error(format!("SSH 상태 확인 실패: {e}")));
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn bootstrap_with_progress<F: FnMut(ConnectStep)>(
+    cfg: &MachineCfg,
+    on_step: F,
+) -> std::result::Result<(Backend, Arc<SshTunnel>, ConnectInfo, Option<String>), ConnState> {
+    bootstrap_with_options(cfg, on_step, None, None)
+}
+
+/// Starts or discovers a remote daemon, establishes its SSH tunnel, and connects the backend,
+/// optionally routing interactive prompts through `askpass` and supporting cooperative cancellation.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn bootstrap_with_options<F: FnMut(ConnectStep)>(
+    cfg: &MachineCfg,
+    mut on_step: F,
+    askpass: Option<&AskpassEnv>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> std::result::Result<(Backend, Arc<SshTunnel>, ConnectInfo, Option<String>), ConnState> {
     let (target, parsed_port) = parse_ssh_target(&cfg.target);
     let ssh_port = cfg.ssh_port.or(parsed_port);
     validate_target(&target, ssh_port).map_err(|e| ConnState::Error(e.to_string()))?;
     let manual = cfg.manual.is_some();
+    let mut discovered_command = None;
+    on_step(ConnectStep::SshProbe);
     let mut info = if let Some(endpoint) = &cfg.manual {
         if endpoint.port == 0 || endpoint.token.trim().is_empty() {
             return Err(ConnState::Error("the manual endpoint needs a nonzero port and a token".into()));
         }
         ConnectInfo {
             ok: true, port: endpoint.port, token: endpoint.token.clone(), pid: 0, build_id: String::new(),
-            proto: 0, os: String::new(), store_root: String::new(), error: None,
+            app_version: String::new(), proto: 0, os: String::new(), store_root: String::new(), error: None,
         }
     } else {
+        on_step(ConnectStep::RemoteDaemon);
         let mut command = Command::new("ssh");
-        command.args(bootstrap_args(cfg, &target, ssh_port)).stdin(Stdio::null());
+        command.args(bootstrap_args_with_options(cfg, &target, ssh_port, askpass.is_none())).stdin(Stdio::null());
+        if let Some(env) = askpass {
+            apply_askpass_env(&mut command, env);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let output = command.output().map_err(|e| ConnState::Error(format!("could not start SSH: {e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        parse_bootstrap_output(output.status.code(), &stdout, &stderr)?
+        let output = run_cancellable_command(command, cancel)?;
+        let (info, discovered) = daemon_info_with_fallback(cfg, &output, || {
+            let mut fallback = Command::new("ssh");
+            fallback
+                .args(ssh_args_with_options(cfg, &target, ssh_port, askpass.is_none()))
+                .arg(discover_daemon_command())
+                .stdin(Stdio::null());
+            if let Some(env) = askpass {
+                apply_askpass_env(&mut fallback, env);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                fallback.creation_flags(0x0800_0000);
+            }
+            run_cancellable_command(fallback, cancel)
+        })?;
+        discovered_command = discovered;
+        info
     };
-    let tunnel = Arc::new(SshTunnel::start(&target, info.port, None, ssh_port, cfg.identity_file.as_deref())
-        .map_err(|e| classify_ssh_error(None, &format!("{e:#}")))?);
-    tunnel.wait_ready(Duration::from_secs(12)).map_err(|e| classify_ssh_error(None, &format!("{e:#}")))?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(ConnState::Off);
+    }
+    on_step(ConnectStep::Tunnel);
+    let tunnel = Arc::new(
+        SshTunnel::start_with_options(
+            &target,
+            info.port,
+            None,
+            ssh_port,
+            cfg.identity_file.as_deref(),
+            cfg.proxy_jump.as_deref(),
+            askpass,
+        )
+        .map_err(|e| classify_ssh_error(None, &format!("{e:#}")))?,
+    );
+    let tunnel_timeout = if cfg.proxy_jump.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(12)
+    };
+    let deadline = Instant::now() + tunnel_timeout;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            tunnel.stop();
+            return Err(ConnState::Off);
+        }
+        match tunnel.wait_ready(Duration::from_millis(250)) {
+            Ok(()) => break,
+            Err(_) if tunnel.is_alive() && Instant::now() < deadline => continue,
+            Err(e) => {
+                tunnel.stop();
+                return Err(classify_ssh_error(None, &format!("{e:#}")));
+            }
+        }
+    }
+    on_step(ConnectStep::Verify);
     let label = if cfg.label.trim().is_empty() { target } else { cfg.label.clone() };
     let backend = connect_remote(tunnel.local_port(), info.token.clone(), label).map_err(|e| {
         if e.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 401 || e.status == 403) {
@@ -646,12 +754,47 @@ pub fn bootstrap(cfg: &MachineCfg) -> std::result::Result<(Backend, Arc<SshTunne
     if manual {
         info.pid = backend.info.pid;
         info.build_id = backend.info.version.clone();
+        info.app_version = backend.info.app_version.clone();
         info.proto = backend.info.proto;
         if let Ok(ping) = backend.client.call("GET", "/api/ping", None) {
             info.os = ping["os"].as_str().unwrap_or_default().to_string();
         }
     }
-    Ok((backend, tunnel, info))
+    Ok((backend, tunnel, info, discovered_command))
+}
+
+fn discover_daemon_command() -> String {
+    let script = r#"if [ -x "$HOME/.ai-graph/bin/ai-graph" ]; then
+printf '__AIG_CMD__=%s\n' "$HOME/.ai-graph/bin/ai-graph"
+exec "$HOME/.ai-graph/bin/ai-graph" connect-info --json
+else exit 127; fi"#;
+    format!("sh -c {}", posix_shell_quote(script))
+}
+
+fn daemon_info_with_fallback<F: FnOnce() -> std::result::Result<std::process::Output, ConnState>>(
+    cfg: &MachineCfg,
+    first: &std::process::Output,
+    discover: F,
+) -> std::result::Result<(ConnectInfo, Option<String>), ConnState> {
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    match parse_bootstrap_output(first.status.code(), &stdout, &stderr) {
+        Err(ConnState::NotInstalled(_)) if cfg.remote_cmd.as_deref().is_none_or(|command| command.trim().is_empty()) => {
+            let output = discover()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let info = parse_bootstrap_output(output.status.code(), &stdout, &stderr)?;
+            Ok((info, discovered_daemon_path(&stdout)))
+        }
+        result => result.map(|info| (info, None)),
+    }
+}
+
+fn discovered_daemon_path(stdout: &str) -> Option<String> {
+    stdout.lines().rev().find_map(|line| {
+        let path = line.strip_prefix("__AIG_CMD__=")?;
+        (path.starts_with('/') && path.ends_with("/.ai-graph/bin/ai-graph") && !path.chars().any(char::is_control)).then(|| path.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -673,6 +816,58 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).ok();
         }
+    }
+
+    fn ssh_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(code << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(code as u32)
+        };
+        std::process::Output { status, stdout: stdout.as_bytes().to_vec(), stderr: stderr.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn daemon_discovery_retries_only_unconfigured_missing_commands() {
+        let missing = ssh_output(127, "", "ai-graph: command not found");
+        let success = "{\"ok\":true,\"port\":7878,\"token\":\"secret\"}";
+        for remote_cmd in [None, Some("  ".into())] {
+            let cfg = MachineCfg { remote_cmd, ..Default::default() };
+            let mut attempts = 0;
+            let (info, found) = daemon_info_with_fallback(&cfg, &missing, || {
+                attempts += 1;
+                Ok(ssh_output(0, &format!("banner\n__AIG_CMD__=/home/O'Brien $work/.ai-graph/bin/ai-graph\n{success}\n"), ""))
+            }).unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(info.port, 7878);
+            assert_eq!(found.as_deref(), Some("/home/O'Brien $work/.ai-graph/bin/ai-graph"));
+        }
+        let configured = MachineCfg { remote_cmd: Some("/opt/custom/ai-graph".into()), ..Default::default() };
+        assert!(matches!(daemon_info_with_fallback(&configured, &missing, || panic!("explicit command must not fall back")), Err(ConnState::NotInstalled(_))));
+        for stderr in ["Permission denied (publickey)", "Connection timed out"] {
+            assert!(daemon_info_with_fallback(&MachineCfg::default(), &ssh_output(255, "", stderr), || panic!("SSH failure must not retry a command")).is_err());
+        }
+        let (_, found) = daemon_info_with_fallback(&MachineCfg::default(), &ssh_output(0, success, ""), || panic!("working default must not fall back")).unwrap();
+        assert!(found.is_none());
+        assert!(matches!(daemon_info_with_fallback(&MachineCfg::default(), &missing, || Ok(ssh_output(127, "", ""))), Err(ConnState::NotInstalled(_))));
+        for bad in ["__AIG_CMD__=relative/.ai-graph/bin/ai-graph", "__AIG_CMD__=/tmp/other", "banner /home/me/.ai-graph/bin/ai-graph"] {
+            assert!(discovered_daemon_path(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn progress_stops_at_validation_and_manual_connections_skip_daemon_startup() {
+        let mut steps = Vec::new();
+        assert!(bootstrap_with_progress(&MachineCfg::default(), |step| steps.push(step)).is_err());
+        assert!(steps.is_empty());
+        let cfg = MachineCfg { target: "workbox".into(), manual: Some(ManualEndpoint { port: 0, token: "secret".into() }), ..Default::default() };
+        assert!(bootstrap_with_progress(&cfg, |step| steps.push(step)).is_err());
+        assert_eq!(steps, [ConnectStep::SshProbe]);
     }
 
     #[test]
@@ -724,7 +919,7 @@ mod tests {
         assert!(load_machines(&dir.0).is_empty());
         let machines = vec![MachineCfg {
             id: "work".into(), label: "Work".into(), target: "me@host".into(), ssh_port: Some(2222),
-            identity_file: Some("C:\\my keys\\id".into()), remote_cmd: Some("custom-ai-graph".into()),
+            identity_file: Some("C:\\my keys\\id".into()), proxy_jump: Some("bastion".into()), remote_cmd: Some("custom-ai-graph".into()),
             manual: Some(ManualEndpoint { port: 7878, token: "secret".into() }), auto_connect: false, collapsed: true,
         }];
         save_machines(&dir.0, &machines).unwrap();
@@ -808,6 +1003,11 @@ mod tests {
         assert_eq!(bootstrap_args(&cfg, "me@box", Some(2222)), vec![
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
             "-p", "2222", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
+        ]);
+        let jumped = MachineCfg { proxy_jump: Some("bastion".into()), ..cfg };
+        assert_eq!(bootstrap_args(&jumped, "me@box", Some(2222)), vec![
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
+            "-J", "bastion", "-p", "2222", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
         ]);
         assert_eq!(&bootstrap_args(&MachineCfg::default(), "box", None)[6..], ["--", "box", "ai-graph", "connect-info", "--json"]);
         assert_eq!(remote_command(Some("/opt/my apps/ai-graph")), "'/opt/my apps/ai-graph'");

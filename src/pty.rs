@@ -81,16 +81,28 @@ impl PtyTerminal {
         Self::spawn_command(shell(), cwd, cols, rows)
     }
 
-    /// Opens an interactive SSH session in a pseudo terminal.
-    pub fn spawn_ssh(
+    /// Opens an interactive SSH session in a pseudo terminal, running `remote_cmd` there if given
+    /// (one-time key registration, or a `cd` into the workspace).
+    pub fn spawn_ssh_with_options(
         target: &str,
         ssh_port: Option<u16>,
         identity_file: Option<&str>,
+        proxy_jump: Option<&str>,
+        remote_cmd: Option<&str>,
         cols: u16,
         rows: u16,
     ) -> anyhow::Result<Self> {
         let mut cmd = CommandBuilder::new("ssh");
         cmd.arg("-t");
+        // A dropped network ends the session within ~45 s instead of leaving a frozen shell.
+        for opt in ["ServerAliveInterval=15", "ServerAliveCountMax=3", "ConnectTimeout=10"] {
+            cmd.arg("-o");
+            cmd.arg(opt);
+        }
+        if let Some(jump) = proxy_jump.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("-J");
+            cmd.arg(jump);
+        }
         if let Some(port) = ssh_port {
             cmd.arg("-p");
             cmd.arg(port.to_string());
@@ -101,6 +113,9 @@ impl PtyTerminal {
         }
         cmd.arg("--");
         cmd.arg(target);
+        if let Some(command) = remote_cmd {
+            cmd.arg(command);
+        }
         Self::spawn_command(cmd, &std::env::current_dir()?, cols, rows)
     }
 

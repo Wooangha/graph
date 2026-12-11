@@ -2,14 +2,18 @@
 //! (activity log + chat, settings, overview, timeline).
 
 mod activity;
+mod askpass_ui;
 mod canvas;
 mod budget_ui;
 mod components;
 mod health_ui;
+mod machine_dialog;
 mod machines_ui;
 mod markdown;
 mod nav;
 mod palette;
+mod remote_backend_card;
+mod remote_fs_modal;
 mod remote_panel;
 mod sidebar;
 mod term_view;
@@ -201,8 +205,34 @@ pub struct GraphEditor {
     /// Where `machines.json` lives.
     store_root: PathBuf,
     /// A graph to show as soon as its machine finishes connecting.
-    pub(super) pending_open: Option<(MachineId, Option<String>)>,
-    machine_form: Option<machines_ui::MachineForm>,
+    pending_open: Option<machines_ui::PendingOpen>,
+    /// Bumped on every navigation; a slow answer to an older one is dropped.
+    pub(super) nav_gen: u64,
+    /// What the canvas area shows (a graph, loading, empty, unavailable).
+    view: machines_ui::ViewState,
+    machine_dialog: Option<machine_dialog::MachineDialog>,
+    remote_folder_picker: Option<remote_fs_modal::RemoteFolderPicker>,
+    /// A remote folder picker to open at the next render (opening needs the window).
+    folder_picker_request: Option<remote_fs_modal::FolderPurpose>,
+    /// When "can't edit now" was last said, so typing doesn't repeat it every keystroke.
+    edit_block_noticed: Option<std::time::Instant>,
+    /// A chat message is on its way to the backend.
+    pub(super) sending_chat: bool,
+    /// The window title last set (it names the machine on screen).
+    window_title: String,
+    /// Answers SSH questions (passwords, passphrases, codes, host keys) for every `ssh` we start.
+    pub(super) askpass: Option<std::sync::Arc<crate::machines::AskpassServer>>,
+    /// An SSH question to show at the next render, and the one on screen.
+    askpass_next: Option<std::sync::Arc<crate::machines::AskpassRequest>>,
+    askpass_dialog: Option<askpass_ui::AskpassDialog>,
+    /// The remote backend card's daemon log.
+    remote_log: Option<remote_backend_card::RemoteLogView>,
+    /// A remote machine whose daemon update waits for a second click (agents are running).
+    pub(super) confirm_remote_update: Option<MachineId>,
+    /// Wall clock at the last tick: a big jump means the PC slept.
+    last_wall: std::time::SystemTime,
+    /// A one-off SSH session in the drawer (key setup), shown instead of the machine's shell.
+    pub(super) setup_terminal: Option<(String, Entity<TerminalView>)>,
     /// A saved machine waiting for its second delete click.
     pub(super) machine_confirm_delete: Option<MachineId>,
     pub(super) store: StoreClient,
@@ -400,23 +430,27 @@ impl GraphEditor {
                 Err(e) => notices.push(format!("기본 그래프를 만들지 못했어요: {e:#}")),
             }
         }
-        let active_graph_id = target.unwrap_or_default();
-        let runtime = AgentRuntime::attach(backend.client.clone(), &active_graph_id).unwrap_or_else(|e| {
-            notices.push(format!("그래프를 불러오지 못했어요: {e:#}"));
-            AgentRuntime::start().expect("failed to start a placeholder runtime")
-        });
-        if store_index.active_graph.as_deref() != Some(active_graph_id.as_str()) {
-            store.set_active(&mut store_index, Some(active_graph_id.clone())).ok();
+        // The graph opens in the background like any other; until then nothing runs here.
+        let runtime = AgentRuntime::inert();
+        {
+            let machine = active_machine.clone();
+            cx.spawn(async move |this, cx| {
+                this.update(cx, |this, cx| this.open_graph(machine, target, cx)).ok();
+            })
+            .detach();
         }
-        let (graph, graph_rev, unread) = {
-            let s = runtime.lock();
-            let mut u = nav::UnreadTracker::default();
-            u.seed_active(&active_graph_id, &s);
-            (s.graph.clone(), s.graph_rev, u)
-        };
+        let active_graph_id = String::new();
+        let (graph, graph_rev, unread) = (Graph::default(), 0, nav::UnreadTracker::default());
         let active_seen_version = runtime.version();
         let backend_settings = backend.settings().unwrap_or_default();
 
+        let askpass = match crate::machines::AskpassServer::start() {
+            Ok(s) => Some(std::sync::Arc::new(s)),
+            Err(e) => {
+                notices.push(format!("SSH 비밀번호 입력 창을 준비하지 못했어요 (키 인증만 쓸 수 있어요): {e:#}"));
+                None
+            }
+        };
         let budget = budget_ui::BudgetUi::new(graph.limits, cx);
         let loaded_presets = templates::load_presets();
         notices.extend(loaded_presets.warning.clone());
@@ -430,7 +464,21 @@ impl GraphEditor {
             active_machine,
             store_root,
             pending_open: None,
-            machine_form: None,
+            nav_gen: 0,
+            view: machines_ui::ViewState::Loading("그래프 여는 중…".into()),
+            machine_dialog: None,
+            remote_folder_picker: None,
+            folder_picker_request: None,
+            edit_block_noticed: None,
+            sending_chat: false,
+            window_title: String::new(),
+            askpass,
+            askpass_next: None,
+            askpass_dialog: None,
+            remote_log: None,
+            confirm_remote_update: None,
+            last_wall: std::time::SystemTime::now(),
+            setup_terminal: None,
             machine_confirm_delete: None,
             store,
             store_index,
@@ -558,6 +606,21 @@ impl GraphEditor {
         if ticks == 1 {
             self.connect_saved_machines(cx);
         }
+        if self.sync_connect_steps() || self.poll_askpass() {
+            changed = true;
+        }
+        // A jump of the wall clock between ticks means the PC slept: reconnect right away.
+        let wall = std::time::SystemTime::now();
+        let slept = wall.duration_since(self.last_wall).is_ok_and(|d| d > Duration::from_secs(10));
+        self.last_wall = wall;
+        if slept {
+            self.on_wake(cx);
+            changed = true;
+        }
+        // The disconnect banner counts down to the next retry.
+        if ticks % 12 == 0 && self.machine(&self.active_machine).is_some_and(|m| m.retry_at.is_some()) {
+            changed = true;
+        }
         if ticks % 25 == 0 {
             self.poll_machines(cx);
         }
@@ -565,11 +628,6 @@ impl GraphEditor {
         if changed {
             cx.notify();
         }
-    }
-
-    /// Store writes go through the backend; nothing to guard locally.
-    fn ensure_store_writable(&mut self) -> bool {
-        true
     }
 
     /// The backend saves continuously; this only reports whether it is reachable.
@@ -590,6 +648,13 @@ impl GraphEditor {
         }
         self.shutting_down = true;
         self.runtime.shutdown();
+        // Waiting SSH questions are cancelled so their `ssh` processes end.
+        if let Some(a) = &self.askpass {
+            a.stop();
+        }
+        for m in &mut self.machines {
+            m.cancel_connect();
+        }
         // The SSH tunnels go with the window; the remote backends keep running.
         for m in &mut self.machines {
             if let Some(t) = m.tunnel.take() {
@@ -627,55 +692,21 @@ impl GraphEditor {
         cx.notify();
     }
 
-    /// Shows `target_id`. The previous graph keeps running in the backend.
-    /// Returns `true` when `target_id` is now active.
-    pub(super) fn switch_graph(&mut self, target_id: String, cx: &mut Context<Self>) -> bool {
-        if target_id == self.active_graph_id {
-            return true;
-        }
-        self.renaming_graph = None;
-        let runtime = match AgentRuntime::attach(self.backend().client.clone(), &target_id) {
-            Ok(rt) => rt,
-            Err(e) => {
-                self.notice(format!("그래프를 불러오지 못했어요: {e:#}"));
-                cx.notify();
-                return false;
-            }
-        };
-        self.stash_chat_draft(cx);
-        let prev = std::mem::replace(&mut self.runtime, runtime);
-        prev.shutdown();
-        let prev_id = std::mem::replace(&mut self.active_graph_id, target_id.clone());
-        self.pans.insert((self.active_machine.clone(), prev_id), self.pan);
-        let key = (self.active_machine.clone(), target_id.clone());
-        self.fit_pending = !self.pans.contains_key(&key);
-        self.pan = self.pans.get(&key).copied().unwrap_or(point(px(60.), px(60.)));
-        {
-            let s = self.runtime.lock();
-            self.graph = s.graph.clone();
-            self.graph_rev = s.graph_rev;
-            self.unread.on_switch_graph(&self.active_graph_id, &s);
-        }
-        self.active_seen_version = self.runtime.version();
-        self.path = None;
-        if let Err(e) = self.store.set_active(&mut self.store_index, Some(target_id)) {
-            self.notice(format!("활성 그래프 저장 실패: {e:#}"));
-        }
-        self.follow_workspace_in_terminal(cx);
-        self.reset_view_state();
-        self.reload_budget_inputs(cx);
-        self.restore_chat_draft(cx);
-        cx.notify();
-        true
+    /// Shows `target_id` of the machine on screen. The previous graph keeps running in the backend.
+    pub(super) fn switch_graph(&mut self, target_id: String, cx: &mut Context<Self>) {
+        self.open_graph(self.active_machine.clone(), Some(target_id), cx);
     }
 
-    /// This PC's next drawer shell starts in the graph's workspace (an SSH shell keeps its own).
+    /// The drawer's next shell starts in the graph's workspace (this PC's directly, an SSH one
+    /// with a `cd` there).
     fn follow_workspace_in_terminal(&mut self, cx: &mut Context<Self>) {
-        if self.active_machine == MachineId::Local
-            && let Some(t) = self.terminals.get(&MachineId::Local)
-        {
+        let Some(t) = self.terminals.get(&self.active_machine) else { return };
+        if self.active_machine == MachineId::Local {
             let ws = workspace_dir(&self.graph);
             t.update(cx, |t, _| t.set_cwd(ws));
+        } else {
+            let ws = Some(self.graph.workspace.trim().to_string()).filter(|w| !w.is_empty());
+            t.update(cx, |t, _| t.set_ssh_initial_dir(ws));
         }
     }
 
@@ -694,85 +725,112 @@ impl GraphEditor {
     }
 
     pub(super) fn set_auto_resume(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend().cloned() else { return };
         let mut s = self.backend_settings.clone();
         s.auto_resume = on;
-        match self.backend().set_settings(&s) {
-            Ok(()) => self.backend_settings = s,
-            Err(e) => self.notice(format!("설정 저장 실패: {e:#}")),
-        }
-        cx.notify();
+        let machine = self.active_machine.clone();
+        cx.spawn(async move |this, cx| {
+            let sent = s.clone();
+            let got = cx.background_executor().spawn(async move { backend.set_settings(&sent) }).await;
+            this.update(cx, |this, cx| {
+                match got {
+                    Ok(()) if this.active_machine == machine => this.backend_settings = s,
+                    Ok(()) => {}
+                    Err(e) => this.notice(format!("설정 저장 실패: {e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Stops the backend itself (saving first). Unfinished work is kept for a later resume.
     /// This PC's: the window closes too, since it has nothing left to show. A remote one's: the
     /// window goes back to this PC.
     pub(super) fn shutdown_backend(&mut self, cx: &mut Context<Self>) {
-        match self.backend().shutdown() {
-            Ok(()) if self.active_machine != MachineId::Local => {
-                let id = self.active_machine.clone();
-                self.disconnect_machine(id, cx);
-                self.notice("원격 백엔드를 종료했어요.");
-            }
-            Ok(()) => {
-                self.save_and_stop_all();
-                cx.quit();
-            }
-            Err(e) => {
-                self.notice(format!("백엔드를 종료하지 못했어요: {e:#}"));
-                cx.notify();
-            }
-        }
+        let Some(backend) = self.backend().cloned() else { return };
+        let machine = self.active_machine.clone();
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async move { backend.shutdown() }).await;
+            this.update(cx, |this, cx| match got {
+                Ok(()) if machine != MachineId::Local => {
+                    this.disconnect_machine(machine, cx);
+                    this.notice("원격 백엔드를 종료했어요.");
+                }
+                Ok(()) => {
+                    this.save_and_stop_all();
+                    cx.quit();
+                }
+                Err(e) => {
+                    this.notice(format!("백엔드를 종료하지 못했어요: {e:#}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    pub(super) fn create_empty_graph_in_workspace(&mut self, workspace: String, cx: &mut Context<Self>) -> bool {
-        self.create_graph_in_workspace(workspace, None, cx)
+    pub(super) fn create_empty_graph_in_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
+        self.create_graph_in_workspace(workspace, None, cx);
     }
 
-    /// Makes a new graph in `workspace`, filled from `template` (an index into `TEMPLATES`) if given.
-    pub(super) fn create_graph_in_workspace(&mut self, workspace: String, template: Option<usize>, cx: &mut Context<Self>) -> bool {
-        let ws = self.store.ensure_workspace(&mut self.store_index, &workspace);
-        if self.store_index.workspace(&ws).is_some_and(|w| w.collapsed) {
-            let _ = self.store.toggle_workspace_collapsed(&mut self.store_index, &ws);
-        }
-        let mut graph = Graph {
-            workspace: ws.clone(),
-            default_models: load_app_defaults(),
-            ..Default::default()
-        };
+    /// Makes a new graph in `workspace` on the machine on screen, filled from `template` (an
+    /// index into `TEMPLATES`) if given.
+    pub(super) fn create_graph_in_workspace(&mut self, workspace: String, template: Option<usize>, cx: &mut Context<Self>) {
+        self.create_graph_with(self.active_machine.clone(), workspace, template, cx);
+    }
+
+    /// A new empty graph in `workspace` on `machine` (shown once it exists).
+    pub(super) fn create_graph_on(&mut self, machine: MachineId, workspace: String, cx: &mut Context<Self>) {
+        self.create_graph_with(machine, workspace, None, cx);
+    }
+
+    fn create_graph_with(&mut self, machine: MachineId, workspace: String, template: Option<usize>, cx: &mut Context<Self>) {
         let tpl = template.and_then(|i| templates::TEMPLATES.get(i));
+        let mut graph = Graph { default_models: load_app_defaults(), ..Default::default() };
         if let Some(t) = tpl {
             templates::apply(t, &mut graph);
         }
-        let project = Project { graph, ..Default::default() };
-        match self.store.create_graph(&mut self.store_index, &ws, tpl.map_or("", |t| t.name), &project) {
-            Ok(meta) => {
-                let id = meta.id.clone();
-                let name = meta.name.clone();
-                if self.switch_graph(id.clone(), cx) {
-                    self.notice(if tpl.is_some() {
-                        format!("템플릿으로 새 그래프 '{name}'을(를) 만들었어요.")
-                    } else {
-                        format!("새 그래프 '{name}'을(를) 만들었어요. 위에서 에이전트를 추가하세요.")
-                    });
-                    cx.notify();
-                    true
-                } else {
-                    let _ = self.store.delete_graph(&mut self.store_index, &id);
-                    cx.notify();
-                    false
+        let name = tpl.map_or("", |t| t.name).to_string();
+        let from_template = tpl.is_some();
+        let target = machine.clone();
+        self.store_op(
+            machine,
+            move |s, i| {
+                let ws = s.ensure_workspace(i, &workspace);
+                if i.workspace(&ws).is_some_and(|w| w.collapsed) {
+                    s.toggle_workspace_collapsed(i, &ws)?;
                 }
-            }
-            Err(e) => {
-                self.notice(format!("새 그래프 생성 실패: {e:#}"));
-                cx.notify();
-                false
-            }
-        }
+                graph.workspace = ws.clone();
+                let project = Project { graph, ..Default::default() };
+                s.create_graph(i, &ws, &name, &project)
+            },
+            move |this, got, cx| match got {
+                Ok(meta) => {
+                    this.notice(if from_template {
+                        format!("템플릿으로 새 그래프 '{}'을(를) 만들었어요.", meta.name)
+                    } else {
+                        format!("새 그래프 '{}'을(를) 만들었어요. 위에서 에이전트를 추가하세요.", meta.name)
+                    });
+                    this.open_graph(target, Some(meta.id), cx);
+                }
+                Err(e) => this.notice(format!("새 그래프 생성 실패: {e:#}")),
+            },
+            cx,
+        );
     }
 
-    /// Opens a folder as a workspace: graphs saved in its `.ai-graph/` come back automatically,
-    /// and the most recent one is shown (a new empty graph if it has none).
+    /// Adds a folder as a workspace: graphs saved in its `.ai-graph/` come back automatically,
+    /// and the most recent one is shown (a new empty graph if it has none). A remote machine's
+    /// folder is picked on that machine.
     pub(super) fn add_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        if self.active_machine != MachineId::Local {
+            self.folder_picker_request = Some(remote_fs_modal::FolderPurpose::AddWorkspace);
+            cx.notify();
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -788,66 +846,121 @@ impl GraphEditor {
         .detach();
     }
 
+    /// A folder chosen in the remote folder picker.
+    fn apply_picked_folder(&mut self, purpose: remote_fs_modal::FolderPurpose, path: String, cx: &mut Context<Self>) {
+        match purpose {
+            remote_fs_modal::FolderPurpose::AddWorkspace => self.open_workspace(path, cx),
+            remote_fs_modal::FolderPurpose::GraphWorkspace => self.set_graph_workspace(path, cx),
+            remote_fs_modal::FolderPurpose::NodeWorkdir(id) => {
+                if self.guard_edit(cx) {
+                    if let Some(n) = self.graph.node_mut(id) {
+                        n.workdir = path;
+                    }
+                    self.sync();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     pub(super) fn open_workspace(&mut self, path: String, cx: &mut Context<Self>) {
+        let machine = self.active_machine.clone();
+        let target = machine.clone();
         let before: HashSet<String> = self.store_index.graphs.iter().map(|g| g.id.clone()).collect();
-        match self.store.open_workspace(&mut self.store_index, &path) {
-            Ok(id) => {
-                let imported = self.store_index.graphs.iter().filter(|g| !before.contains(&g.id)).count();
-                if self.switch_graph(id, cx) {
-                    self.notice(if imported > 0 {
+        self.store_op(
+            machine,
+            {
+                let path = path.clone();
+                move |s, i| {
+                    let id = s.open_workspace(i, &path)?;
+                    let imported = i.graphs.iter().filter(|g| !before.contains(&g.id)).count();
+                    Ok((id, imported))
+                }
+            },
+            move |this, got, cx| match got {
+                Ok((id, imported)) => {
+                    this.notice(if imported > 0 {
                         format!("워크스페이스를 열고 그래프 {imported}개를 불러왔어요: {path}")
                     } else {
                         format!("워크스페이스를 열었어요: {path}")
                     });
+                    this.open_graph(target, Some(id), cx);
                 }
-            }
-            Err(e) => self.notice(format!("워크스페이스를 열지 못했어요: {e:#}")),
-        }
-        cx.notify();
+                Err(e) => this.notice(format!("워크스페이스를 열지 못했어요: {e:#}")),
+            },
+            cx,
+        );
     }
 
     pub(super) fn toggle_workspace_collapsed(&mut self, machine: MachineId, workspace: String, cx: &mut Context<Self>) {
-        let r = self.with_store(&machine, |s, i| s.toggle_workspace_collapsed(i, &workspace));
-        if let Some(Err(e)) = r {
-            self.notice(format!("워크스페이스 토글 실패: {e:#}"));
+        // Fold right away; the backend's answer confirms it.
+        let index = if machine == self.active_machine {
+            Some(&mut self.store_index)
+        } else {
+            self.machine_mut(&machine).map(|m| &mut m.index)
+        };
+        if let Some(w) = index.and_then(|i| i.workspaces.iter_mut().find(|w| w.path == workspace)) {
+            w.collapsed = !w.collapsed;
         }
         cx.notify();
+        self.store_op(
+            machine,
+            move |s, i| s.toggle_workspace_collapsed(i, &workspace),
+            |this, got, _| {
+                if let Err(e) = got {
+                    this.notice(format!("워크스페이스 토글 실패: {e:#}"));
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn remove_workspace(&mut self, machine: MachineId, workspace: String, cx: &mut Context<Self>) {
-        match self.with_store(&machine, |s, i| s.remove_workspace(i, &workspace)) {
-            Some(Ok(())) => self.notice("빈 워크스페이스를 제거했어요."),
-            Some(Err(e)) => self.notice_error(format!("{e:#}")),
-            None => self.notice("그 머신은 연결되어 있지 않아요."),
-        }
-        cx.notify();
+        self.store_op(
+            machine,
+            move |s, i| s.remove_workspace(i, &workspace),
+            |this, got, _| match got {
+                Ok(()) => this.notice("빈 워크스페이스를 제거했어요."),
+                Err(e) => this.notice_error(format!("{e:#}")),
+            },
+            cx,
+        );
     }
 
-    /// A new empty graph in `workspace` on `machine` (shown right away).
-    pub(super) fn create_graph_on(&mut self, machine: MachineId, workspace: String, cx: &mut Context<Self>) {
-        if machine == self.active_machine || self.open_graph(machine, None, cx) {
-            self.create_empty_graph_in_workspace(workspace, cx);
-        }
-    }
-
-    /// Deletes a graph of any machine; the one on screen gets a replacement.
+    /// Deletes a graph of any machine (the backend stops its agents and removes its file). If it
+    /// was on screen, another graph of that machine is shown, or the empty view.
     pub(super) fn delete_graph_on(&mut self, machine: MachineId, id: String, cx: &mut Context<Self>) {
-        if machine == self.active_machine {
-            self.delete_graph_by_id(id, cx);
-            return;
+        if self.renaming_graph.as_ref().is_some_and(|(rid, _, _)| rid == &id) && self.renaming_machine == machine {
+            self.renaming_graph = None;
         }
-        match self.with_store(&machine, |s, i| s.delete_graph(i, &id)) {
-            Some(Ok(())) => {
-                if let Some(m) = self.machine_mut(&machine) {
-                    m.status.remove(&id);
-                    m.unread.remove_graph(&id);
+        let target = machine.clone();
+        let deleted = id.clone();
+        self.store_op(
+            machine,
+            move |s, i| s.delete_graph(i, &id),
+            move |this, got, cx| {
+                if let Err(e) = got {
+                    this.notice(format!("그래프 삭제 실패: {e:#}"));
+                    return;
                 }
-                self.notice("그래프를 삭제했어요.");
-            }
-            Some(Err(e)) => self.notice(format!("그래프 삭제 실패: {e:#}")),
-            None => self.notice("그 머신은 연결되어 있지 않아요."),
-        }
-        cx.notify();
+                if target == this.active_machine {
+                    this.graph_status.remove(&deleted);
+                    this.unread.remove_graph(&deleted);
+                } else if let Some(m) = this.machine_mut(&target) {
+                    m.status.remove(&deleted);
+                    m.unread.remove_graph(&deleted);
+                    if m.last_graph.as_deref() == Some(deleted.as_str()) {
+                        m.last_graph = None;
+                    }
+                }
+                this.notice("그래프를 삭제했어요.");
+                if target == this.active_machine && deleted == this.active_graph_id {
+                    this.active_graph_id.clear();
+                    this.open_graph(target, None, cx);
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn start_rename(&mut self, machine: MachineId, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -875,6 +988,7 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// Sends the new name; the field stays open (with the text) until the backend agrees.
     pub(super) fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, input, _)) = self.renaming_graph.as_ref() else { return };
         let id = id.clone();
@@ -884,71 +998,27 @@ impl GraphEditor {
             cx.notify();
             return;
         }
-        if !self.ensure_store_writable() {
-            self.renaming_graph = None;
-            window.focus(&self.focus);
-            cx.notify();
-            return;
-        }
-        self.renaming_graph = None;
-        let machine = self.renaming_machine.clone();
-        match self.with_store(&machine, |s, i| s.rename_graph(i, &id, &new_name)) {
-            Some(Err(e)) => self.notice(format!("이름 변경 실패: {e:#}")),
-            None => self.notice("그 머신은 연결되어 있지 않아요."),
-            Some(Ok(())) => {}
-        }
         window.focus(&self.focus);
-        cx.notify();
+        let machine = self.renaming_machine.clone();
+        let renamed = id.clone();
+        self.store_op(
+            machine,
+            move |s, i| s.rename_graph(i, &id, &new_name),
+            move |this, got, _| match got {
+                Ok(()) => {
+                    if this.renaming_graph.as_ref().is_some_and(|(rid, _, _)| *rid == renamed) {
+                        this.renaming_graph = None;
+                    }
+                }
+                Err(e) => this.notice(format!("이름 변경 실패: {e:#}")),
+            },
+            cx,
+        );
     }
 
     pub(super) fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.renaming_graph.take().is_some() {
             window.focus(&self.focus);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn delete_graph_by_id(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.renaming_graph.as_ref().is_some_and(|(rid, _, _)| rid == &id) {
-            self.renaming_graph = None;
-        }
-        let fallback_ws = self
-            .store_index
-            .graph(&id)
-            .map(|m| m.workspace.clone())
-            .unwrap_or_else(|| self.graph.workspace.clone());
-        // The backend stops the graph's agents and removes its file.
-        if let Err(e) = self.store.delete_graph(&mut self.store_index, &id) {
-            self.notice(format!("그래프 삭제 실패: {e:#}"));
-            cx.notify();
-            return;
-        }
-        self.graph_status.remove(&id);
-        self.unread.remove_graph(&id);
-        if id != self.active_graph_id {
-            self.notice("그래프를 삭제했어요.");
-            cx.notify();
-            return;
-        }
-        let mut candidates = Vec::new();
-        if let Some(next_id) = self.store_index.active_graph.clone() {
-            candidates.push(next_id);
-        }
-        for meta in &self.store_index.graphs {
-            if !candidates.contains(&meta.id) {
-                candidates.push(meta.id.clone());
-            }
-        }
-        self.active_graph_id.clear();
-        for candidate in candidates {
-            if self.switch_graph(candidate, cx) {
-                self.notice("그래프를 삭제했어요.");
-                cx.notify();
-                return;
-            }
-        }
-        if !self.create_empty_graph_in_workspace(fallback_ws, cx) {
-            self.notice("그래프를 삭제했지만 새 그래프를 만들지 못했어요.");
             cx.notify();
         }
     }
@@ -961,9 +1031,23 @@ impl GraphEditor {
         }
         self.quota_loading = true;
         cx.notify();
+        let backend = self.backend().cloned();
         cx.spawn(async move |this, cx| {
-            let snap = cx.background_executor().spawn(async { crate::quota::read_snapshot() }).await;
+            let (snap, claude) = cx
+                .background_executor()
+                .spawn(async move {
+                    let claude = backend
+                        .and_then(|b| b.client.call("GET", "/api/quota/claude", None).ok())
+                        .and_then(|v| serde_json::from_value::<Option<crate::quota::AccountQuota>>(v).ok())
+                        .flatten();
+                    let snap = crate::quota::read_snapshot();
+                    (snap, claude)
+                })
+                .await;
             this.update(cx, |this, cx| {
+                if claude.is_some() {
+                    crate::quota::set_claude_quota_cache(claude);
+                }
                 this.account_quota = Some(snap);
                 this.quota_loading = false;
                 cx.notify();
@@ -1004,7 +1088,19 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// Sends the editor's graph to the backend. While nothing editable is on screen (loading,
+    /// or the machine is unreachable) the edit is undone instead of being kept only here and
+    /// lost on reconnect.
     pub(super) fn sync(&mut self) {
+        if !self.can_edit() {
+            self.graph = self.runtime.lock().graph.clone();
+            let now = std::time::Instant::now();
+            if self.edit_block_noticed.is_none_or(|t| now.duration_since(t) > Duration::from_secs(4)) {
+                self.edit_block_noticed = Some(now);
+                self.notice("지금은 편집할 수 없어요. 연결이 돌아오거나 그래프가 열리면 다시 시도하세요.");
+            }
+            return;
+        }
         self.runtime.sync_editor(&mut self.graph, &mut self.graph_rev);
     }
 
@@ -1202,6 +1298,9 @@ impl GraphEditor {
     }
 
     pub(super) fn add_agent(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
         self.pull_runtime_graph(cx);
         let (x, y) = self.free_spot(NODE_W, NODE_H);
         let id = self.graph.add_agent(runtime, x, y);
@@ -1211,6 +1310,9 @@ impl GraphEditor {
     }
 
     pub(super) fn add_group(&mut self, kind: GroupKind, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
         self.pull_runtime_graph(cx);
         let size = if kind == GroupKind::Array { 3 } else { 2 };
         let h = GROUP_HEAD + size as f32 * NODE_H + (size - 1) as f32 * crate::model::GROUP_GAP + GROUP_PAD;
@@ -1223,6 +1325,9 @@ impl GraphEditor {
     }
 
     pub(super) fn add_group_member(&mut self, gid: u64, rt: Runtime, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
         self.pull_runtime_graph(cx);
         let (x, y) = self.graph.next_member_pos(gid);
         self.graph.add_member(gid, rt, x, y);
@@ -1280,6 +1385,9 @@ impl GraphEditor {
     }
 
     pub(super) fn delete_selected(&mut self, _: &DeleteSelected, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
         self.request_delete_selected(cx);
     }
 
@@ -1291,31 +1399,63 @@ impl GraphEditor {
         if text.is_empty() && self.pending_images.is_empty() {
             return;
         }
+        if self.sending_chat || !self.guard_edit(cx) {
+            return;
+        }
         let key = (self.active_graph_id.clone(), sel);
-        let message = crate::attachments::compose_message_with_images(&text, &self.pending_images);
-        // The text and attachments stay put unless the backend accepted the message.
-        let receipt = match self.runtime.user_message(id, message) {
-            Ok(receipt) => receipt,
-            Err(e) => {
-                self.act.send_feedback = Some(activity::SendFeedback {
-                    key,
-                    error: true,
-                    message: format!("보내지 못했어요: {e}"),
-                    text: raw,
-                });
+        // The text and attachments stay put unless the backend accepted the message; sending
+        // happens off the UI thread (a remote backend may be slow to answer). A remote machine
+        // can't read this PC's files, so its images are uploaded there first.
+        self.sending_chat = true;
+        let runtime = self.runtime.clone();
+        let sent_images = self.pending_images.clone();
+        let upload_to = self.backend().filter(|_| self.active_machine != MachineId::Local).cloned();
+        cx.spawn(async move |this, cx| {
+            let images = sent_images.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    let images = match upload_to {
+                        Some(b) => upload_images(&b, &images)?,
+                        None => images,
+                    };
+                    runtime.user_message(id, crate::attachments::compose_message_with_images(&text, &images))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.sending_chat = false;
+                // The user moved to another graph meanwhile: the message went (or not) there.
+                let here = this.active_graph_id == key.0;
+                match got {
+                    Ok(receipt) => {
+                        if here && this.selected == Some(key.1) && this.chat.read(cx).text() == raw {
+                            this.chat.update(cx, |c, cx| c.set_text("", cx));
+                            this.pending_images.retain(|p| !sent_images.contains(p));
+                        }
+                        this.act.send_feedback = receipt.queued.then(|| activity::SendFeedback {
+                            key,
+                            error: false,
+                            message: format!("대기열 · 요청 #{} — 앞선 작업이 끝나면 처리돼요", receipt.request_id),
+                            text: String::new(),
+                        });
+                        if here {
+                            this.tab = Tab::Activity;
+                        }
+                    }
+                    Err(e) => {
+                        this.act.send_feedback = Some(activity::SendFeedback {
+                            key,
+                            error: true,
+                            message: format!("보내지 못했어요: {e}"),
+                            text: raw,
+                        });
+                    }
+                }
                 cx.notify();
-                return;
-            }
-        };
-        self.chat.update(cx, |c, cx| c.set_text("", cx));
-        self.act.send_feedback = receipt.queued.then(|| activity::SendFeedback {
-            key,
-            error: false,
-            message: format!("대기열 · 요청 #{} — 앞선 작업이 끝나면 처리돼요", receipt.request_id),
-            text: String::new(),
-        });
-        self.pending_images.clear();
-        self.tab = Tab::Activity;
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1402,8 +1542,20 @@ impl GraphEditor {
         cx.notify();
     }
 
-    /// Opens a folder dialog; `node: None` sets the project workspace.
+    /// Picks a folder: `node: None` sets the graph's workspace, `Some(id)` an agent's working
+    /// folder. On a remote machine the folder is picked on that machine.
     pub(super) fn pick_folder(&mut self, node: Option<u64>, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
+        if self.active_machine != MachineId::Local {
+            self.folder_picker_request = Some(match node {
+                None => remote_fs_modal::FolderPurpose::GraphWorkspace,
+                Some(id) => remote_fs_modal::FolderPurpose::NodeWorkdir(id),
+            });
+            cx.notify();
+            return;
+        }
         let expected_graph_id = self.active_graph_id.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -1421,46 +1573,51 @@ impl GraphEditor {
                     cx.notify();
                     return;
                 }
-                match node {
-                    None => {
-                        if !this.ensure_store_writable() {
-                            cx.notify();
-                            return;
-                        }
-                        let ws = this.store.ensure_workspace(&mut this.store_index, &path);
-                        if this.store_index.workspace(&ws).is_some_and(|w| w.collapsed) {
-                            let _ = this.store.toggle_workspace_collapsed(&mut this.store_index, &ws);
-                        }
-                        this.graph.workspace = ws.clone();
-                        this.follow_workspace_in_terminal(cx);
-                        this.sync();
-                        if !this.active_graph_id.is_empty() {
-                            if let Err(e) = this.store.move_graph_workspace(
-                                &mut this.store_index,
-                                &this.active_graph_id,
-                                &ws,
-                            ) {
-                                this.notice(format!("워크스페이스 이동 실패: {e:#}"));
-                            } else {
-                                this.save_active_to_store();
-                                this.notice(format!("워크스페이스: {ws}"));
-                            }
-                        } else {
-                            this.notice(format!("워크스페이스: {ws}"));
-                        }
-                    }
-                    Some(id) => {
-                        if let Some(n) = this.graph.node_mut(id) {
-                            n.workdir = path;
-                        }
-                        this.sync();
-                    }
-                }
-                cx.notify();
+                let purpose = match node {
+                    None => remote_fs_modal::FolderPurpose::GraphWorkspace,
+                    Some(id) => remote_fs_modal::FolderPurpose::NodeWorkdir(id),
+                };
+                this.apply_picked_folder(purpose, path, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Moves the graph on screen to the workspace folder `path` (of its own machine).
+    fn set_graph_workspace(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
+        let graph_id = self.active_graph_id.clone();
+        let machine = self.active_machine.clone();
+        self.store_op(
+            machine.clone(),
+            {
+                let graph_id = graph_id.clone();
+                move |s, i| {
+                    let ws = s.ensure_workspace(i, &path);
+                    if i.workspace(&ws).is_some_and(|w| w.collapsed) {
+                        s.toggle_workspace_collapsed(i, &ws)?;
+                    }
+                    if !graph_id.is_empty() {
+                        s.move_graph_workspace(i, &graph_id, &ws)?;
+                    }
+                    Ok(ws)
+                }
+            },
+            move |this, got, cx| match got {
+                Ok(ws) if this.active_machine == machine && this.active_graph_id == graph_id => {
+                    this.graph.workspace = ws.clone();
+                    this.follow_workspace_in_terminal(cx);
+                    this.sync();
+                    this.notice(format!("워크스페이스: {ws}"));
+                }
+                Ok(_) => this.notice("다른 그래프로 전환되어 폴더 변경을 취소했어요."),
+                Err(e) => this.notice(format!("워크스페이스 이동 실패: {e:#}")),
+            },
+            cx,
+        );
     }
 
     // ---- files ----
@@ -1531,10 +1688,6 @@ impl GraphEditor {
             this.update(cx, |this, cx| {
                 match loaded {
                     Ok(mut p) => {
-                        if !this.ensure_store_writable() {
-                            cx.notify();
-                            return;
-                        }
                         if p.graph.default_models.is_empty() {
                             p.graph.default_models = load_app_defaults();
                         }
@@ -1543,28 +1696,28 @@ impl GraphEditor {
                         } else {
                             this.graph.workspace.clone()
                         };
-                        let ws = this.store.ensure_workspace(&mut this.store_index, &raw_ws);
-                        if this.store_index.workspace(&ws).is_some_and(|w| w.collapsed) {
-                            let _ = this.store.toggle_workspace_collapsed(&mut this.store_index, &ws);
-                        }
-                        p.graph.workspace = ws.clone();
-                        let stem = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        match this.store.create_graph(&mut this.store_index, &ws, &stem, &p) {
-                            Ok(meta) => {
-                                let id = meta.id.clone();
-                                if this.switch_graph(id.clone(), cx) {
-                                    this.path = Some(path.clone());
-                                    this.notice(format!("열었어요: {}", path.display()));
-                                } else {
-                                    let _ = this.store.delete_graph(&mut this.store_index, &id);
+                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        let machine = this.active_machine.clone();
+                        let shown = path.display().to_string();
+                        this.store_op(
+                            machine.clone(),
+                            move |s, i| {
+                                let ws = s.ensure_workspace(i, &raw_ws);
+                                if i.workspace(&ws).is_some_and(|w| w.collapsed) {
+                                    s.toggle_workspace_collapsed(i, &ws)?;
                                 }
-                            }
-                            Err(e) => this.notice(format!("열기 실패: {e:#}")),
-                        }
+                                p.graph.workspace = ws.clone();
+                                s.create_graph(i, &ws, &stem, &p)
+                            },
+                            move |this, got, cx| match got {
+                                Ok(meta) => {
+                                    this.notice(format!("열었어요: {shown}"));
+                                    this.open_graph(machine, Some(meta.id), cx);
+                                }
+                                Err(e) => this.notice(format!("열기 실패: {e:#}")),
+                            },
+                            cx,
+                        );
                     }
                     Err(e) => this.notice(format!("열기 실패: {e:#}")),
                 }
@@ -1615,6 +1768,20 @@ impl GraphEditor {
     }
 }
 
+/// Copies this PC's images to a remote backend; returns where they are there.
+fn upload_images(backend: &Backend, images: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    images
+        .iter()
+        .map(|p| {
+            let bytes = std::fs::read(p).map_err(|e| anyhow::anyhow!("이미지를 읽지 못했어요 ({}): {e}", p.display()))?;
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png");
+            backend
+                .upload_attachment(ext, &bytes)
+                .map_err(|e| anyhow::anyhow!("원격 PC로 이미지를 올리지 못했어요: {e:#}"))
+        })
+        .collect()
+}
+
 /// A whole number within `min..=max`, or the reason it is not.
 fn parse_limit(text: &str, min: u32, max: u32) -> Result<u32, String> {
     let t = text.trim();
@@ -1659,6 +1826,21 @@ impl Focusable for GraphEditor {
 impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_overlay_requests(window, cx);
+        if let Some(purpose) = self.folder_picker_request.take() {
+            self.open_remote_folder_picker(purpose, window, cx);
+        }
+        if self.askpass_next.is_some() {
+            self.open_askpass_dialog(window, cx);
+        }
+        // The title names the machine, so a remote window is never mistaken for this PC's.
+        let title = match self.machine(&self.active_machine).filter(|m| !m.is_local()) {
+            Some(m) => format!("[SSH: {}] {} — AI Graph", m.label(), self.active_graph_name()),
+            None => format!("{} — AI Graph", self.active_graph_name()),
+        };
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
         let viewport_w = f32::from(window.viewport_size().width);
         if viewport_w >= SIDEBAR_MIN_W {
             self.sidebar_width = clamp_sidebar_width(self.sidebar_width, viewport_w, self.nav_open);
@@ -1673,12 +1855,21 @@ impl Render for GraphEditor {
         let canvas = self.render_canvas(cx);
         let terminal = self.terminal_open.then(|| self.render_terminal_panel(cx));
         let sidebar = self.render_sidebar(cx);
+        let banner = self.render_connection_banner(cx);
+        let view_overlay = self.render_view_overlay(cx);
+        let dialog = self.render_machine_dialog(cx);
+        let folder_picker = self.render_remote_folder_picker(cx);
+        let askpass = self.render_askpass_dialog(cx);
+        let remote_color = self.machine(&self.active_machine).filter(|m| !m.is_local()).map(|_| theme::BLUE);
         let center = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().flex().child(canvas))
+            // A thin colored line over a remote machine's canvas.
+            .children(remote_color.map(|c| div().flex_none().w_full().h(px(2.)).bg(rgb(c))))
+            .children(banner)
+            .child(div().flex_1().min_h_0().flex().relative().child(canvas).children(view_overlay))
             .children(terminal);
         div()
             .size_full()
@@ -1709,6 +1900,9 @@ impl Render for GraphEditor {
             .child(toolbar)
             .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
             .children(overlay)
+            .children(dialog)
+            .children(folder_picker)
+            .children(askpass)
     }
 }
 

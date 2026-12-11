@@ -4,15 +4,17 @@
 use std::path::Path;
 
 use gpui::{
-    ClickEvent, Context, CursorStyle, Focusable, FontWeight, MouseButton, MouseDownEvent, Window, div,
+    AnyElement, ClickEvent, Context, CursorStyle, Focusable, FontWeight, MouseButton, MouseDownEvent, Window, div,
     prelude::*, px, rgb,
 };
 
-use crate::terminal::open_external_terminal;
+use crate::machines::{MachineCfg, parse_ssh_target};
+use crate::terminal::{SshShell, open_external_ssh_terminal, open_external_terminal, posix_shell_quote};
 
 use super::components::{copy_button, icon_button};
 use super::nav::short_path;
-use super::theme::{ACCENT, BORDER, CODE_BG, FAINT, MUTED, PANEL, TEXT};
+use super::term_view::TerminalView;
+use super::theme::{ACCENT, BORDER, CODE_BG, FAINT, MUTED, PANEL, TEXT, alpha};
 use super::{Drag, GraphEditor, ToggleTerminal};
 
 pub(super) const TERMINAL_DEFAULT_H: f32 = 260.0;
@@ -34,17 +36,64 @@ pub(super) fn clamp_terminal_height(desired: f32, viewport_h: f32) -> f32 {
     desired.clamp(TERMINAL_MIN_H, max_h).round()
 }
 
+/// Builds a `cd '<quoted>'\r` line for an active POSIX SSH shell, or `None` when unsupported.
+fn ssh_cd_line(workspace: &str, remote_os: &str) -> Option<String> {
+    if remote_os.eq_ignore_ascii_case("windows") || remote_os.eq_ignore_ascii_case("windows_nt") {
+        return None;
+    }
+    if workspace.chars().any(char::is_control) {
+        return None;
+    }
+    let ws = workspace.trim();
+    if ws.is_empty() {
+        return None;
+    }
+    Some(format!("cd {}\r", posix_shell_quote(ws)))
+}
+
 impl GraphEditor {
     pub(super) fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
-            window.focus(&self.terminal(cx).focus_handle(cx));
+            let focus = match &self.setup_terminal {
+                Some((_, view)) => view.focus_handle(cx),
+                None => self.terminal(cx).focus_handle(cx),
+            };
+            window.focus(&focus);
         } else {
             if matches!(self.drag, Drag::ResizeTerminal { .. }) {
                 self.drag = Drag::None;
             }
             window.focus(&self.focus);
         }
+        cx.notify();
+    }
+
+    /// Runs a one-shot interactive SSH command (such as key registration) in the bottom drawer.
+    pub(super) fn run_ssh_setup_in_terminal(
+        &mut self,
+        cfg: MachineCfg,
+        remote_cmd: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, parsed_port) = parse_ssh_target(&cfg.target);
+        let label = if cfg.label.trim().is_empty() { target.clone() } else { cfg.label.clone() };
+        let shell = SshShell {
+            label,
+            target,
+            port: cfg.ssh_port.or(parsed_port),
+            identity_file: cfg.identity_file.clone(),
+            proxy_jump: cfg.proxy_jump.clone(),
+            initial_dir: None,
+            remote_os: String::new(),
+        };
+        let view = cx.new(|cx| TerminalView::new_ssh_command(shell, remote_cmd, cx));
+        let focus = view.focus_handle(cx);
+        self.setup_terminal = Some((title, view));
+        self.terminal_open = true;
+        window.focus(&focus);
         cx.notify();
     }
 
@@ -56,20 +105,16 @@ impl GraphEditor {
         }
     }
 
-    pub(super) fn render_terminal_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let view = self.terminal(cx).read(cx);
-        let cwd = view.cwd().to_path_buf();
-        // A program's own title wins, but not the shell announcing its exe path.
-        let title = view.title().filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"));
-        let label = match view.ssh_label() {
-            Some(machine) => match title {
-                Some(t) => format!("{machine} (ssh) · {t}"),
-                None => format!("{machine} (ssh)"),
-            },
-            None => title.unwrap_or_else(|| short_path(&cwd.display().to_string())),
-        };
-        let copied = self.copied_key.as_deref() == Some("terminal-output");
+    /// Opens an interactive external SSH console for `shell`, reporting failures as a notice.
+    pub(super) fn open_external_ssh_terminal_for(&mut self, shell: &SshShell, cx: &mut Context<Self>) {
+        if let Err(error) = open_external_ssh_terminal(shell) {
+            self.notice(format!("{error:#}"));
+            cx.notify();
+        }
+    }
 
+    pub(super) fn render_terminal_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let copied = self.copied_key.as_deref() == Some("terminal-output");
         let resizing = matches!(self.drag, Drag::ResizeTerminal { .. });
         let handle = div()
             .id("terminal-resize")
@@ -101,55 +146,141 @@ impl GraphEditor {
                     .hover(|s| s.h(px(2.)).bg(rgb(ACCENT))),
             );
 
-        let header = div()
-            .flex_none()
-            .h(px(30.))
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .bg(rgb(PANEL))
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
-                    .child("터미널"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .ml_2()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .child(label),
-            )
-            .child(copy_button("term-copy", copied).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let text = this.terminal(cx).read(cx).copy_text();
-                this.copy_text("terminal-output".into(), text, cx);
-            })))
-            .child(icon_button("term-clear", "⌫", "지우기").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.terminal(cx).update(cx, |t, cx| t.clear(cx));
-            })))
-            .child(icon_button("term-restart", "↻", "새 셸").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                this.terminal(cx).update(cx, |t, cx| t.restart(cx));
-                w.focus(&this.terminal(cx).focus_handle(cx));
-            })))
-            .child(icon_button("term-external", "↗", "외부 창").on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    let cwd = this.terminal(cx).read(cx).cwd().to_path_buf();
-                    this.open_external_terminal_at(&cwd, cx);
+        let (header, body): (AnyElement, AnyElement) = if let Some((setup_title, setup_view)) = self.setup_terminal.clone() {
+            let setup_view_copy = setup_view.clone();
+            let header = div()
+                .flex_none()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .bg(rgb(PANEL))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_sm()
+                        .bg(alpha(ACCENT, 0x24))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .child("SSH 설정"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT))
+                        .child(setup_title),
+                )
+                .child(copy_button("term-setup-copy", copied).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let text = setup_view_copy.read(cx).copy_text();
+                    this.copy_text("terminal-output".into(), text, cx);
+                })))
+                .child(icon_button("term-setup-close", "×", "닫기").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
+                        this.setup_terminal = None;
+                        window.focus(&this.focus);
+                        cx.notify();
+                    },
+                )))
+                .into_any_element();
+            (header, setup_view.into_any_element())
+        } else {
+            let term_entity = self.terminal(cx);
+            let view = term_entity.read(cx);
+            let cwd = view.cwd().to_path_buf();
+            let ssh_info = view.ssh().cloned();
+            // A program's own title wins, but not the shell announcing its exe path.
+            let title = view.title().filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"));
+            let label = match view.ssh_label() {
+                Some(machine) => match title {
+                    Some(t) => format!("{machine} (ssh) · {t}"),
+                    None => format!("{machine} (ssh)"),
                 },
-            )))
-            .child(icon_button("term-close", "×", "").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                this.toggle_terminal(&ToggleTerminal, w, cx)
-            })));
+                None => title.unwrap_or_else(|| short_path(&cwd.display().to_string())),
+            };
+            let cd_cmd = ssh_info.as_ref().and_then(|ssh| ssh_cd_line(&self.graph.workspace, &ssh.remote_os));
+
+            let header = div()
+                .flex_none()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_3()
+                .bg(rgb(PANEL))
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child("터미널"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .ml_2()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(label),
+                )
+                .when_some(cd_cmd, |d, cmd| {
+                    d.child(icon_button("term-ssh-cd", "📁", "cd").on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            let term = this.terminal(cx);
+                            term.read(cx).send_text(&cmd);
+                            window.focus(&term.focus_handle(cx));
+                        },
+                    )))
+                })
+                .child(copy_button("term-copy", copied).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let text = this.terminal(cx).read(cx).copy_text();
+                    this.copy_text("terminal-output".into(), text, cx);
+                })))
+                .child(icon_button("term-clear", "⌫", "지우기").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.terminal(cx).update(cx, |t, cx| t.clear(cx));
+                })))
+                .child(icon_button("term-restart", "↻", "새 셸").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.terminal(cx).update(cx, |t, cx| t.restart(cx));
+                    w.focus(&this.terminal(cx).focus_handle(cx));
+                })))
+                .child(icon_button("term-external", "↗", "외부 창").on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        let term = this.terminal(cx);
+                        let ssh = term.read(cx).ssh().cloned();
+                        if let Some(mut ssh) = ssh {
+                            if ssh.initial_dir.as_deref().is_none_or(|d| d.trim().is_empty())
+                                && !this.graph.workspace.trim().is_empty()
+                            {
+                                ssh.initial_dir = Some(this.graph.workspace.trim().to_string());
+                            }
+                            this.open_external_ssh_terminal_for(&ssh, cx);
+                        } else {
+                            let cwd = term.read(cx).cwd().to_path_buf();
+                            this.open_external_terminal_at(&cwd, cx);
+                        }
+                    },
+                )))
+                .child(icon_button("term-close", "×", "").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.toggle_terminal(&ToggleTerminal, w, cx)
+                })))
+                .into_any_element();
+            (header, term_entity.into_any_element())
+        };
 
         div()
             .flex_none()
@@ -161,7 +292,7 @@ impl GraphEditor {
             .text_color(rgb(MUTED))
             .child(handle)
             .child(header)
-            .child(div().flex_1().min_h_0().child(self.terminal(cx)))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -179,5 +310,13 @@ mod tests {
         // Too short for both: the drawer keeps its minimum.
         assert_eq!(clamp_terminal_height(300.0, 300.0), TERMINAL_MIN_H);
         assert_eq!(clamp_terminal_height(300.0, 0.0), 300.0);
+    }
+
+    #[test]
+    fn ssh_cd_line_quotes_posix_paths_and_skips_windows_or_invalid() {
+        assert_eq!(ssh_cd_line("/home/me/O'Brien", "linux").as_deref(), Some("cd '/home/me/O'\\''Brien'\r"));
+        assert_eq!(ssh_cd_line("", "linux"), None);
+        assert_eq!(ssh_cd_line("/home/me\nrm -rf /", "linux"), None);
+        assert_eq!(ssh_cd_line(r"C:\work", "windows"), None);
     }
 }

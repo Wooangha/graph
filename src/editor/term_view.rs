@@ -34,12 +34,16 @@ const ANSI: [u32; 16] = [
     0x767676, 0xf47067, 0x8ddb8c, 0xf2cc60, 0x6cb6ff, 0xdcbdfb, 0x76e3ea, 0xf2f2f2,
 ];
 
+pub use crate::terminal::SshShell;
+
 pub struct TerminalView {
     pty: Option<Arc<PtyTerminal>>,
     error: Option<String>,
     cwd: PathBuf,
     /// Set for another machine's drawer: the shell is an interactive `ssh` session there.
     ssh: Option<SshShell>,
+    /// Optional one-shot command to run instead of an interactive login shell (e.g. SSH key setup).
+    ssh_remote_cmd: Option<String>,
     focus: FocusHandle,
     cell_w: Option<f32>,
     /// IME composition shown at the cursor until it is committed.
@@ -51,15 +55,6 @@ pub struct TerminalView {
     selecting: bool,
 }
 
-/// Where an SSH drawer connects.
-#[derive(Clone)]
-pub struct SshShell {
-    pub label: String,
-    pub target: String,
-    pub port: Option<u16>,
-    pub identity_file: Option<String>,
-}
-
 impl TerminalView {
     /// A drawer whose shell is an interactive SSH session on another machine.
     pub fn new_ssh(shell: SshShell, cx: &mut Context<Self>) -> Self {
@@ -68,9 +63,37 @@ impl TerminalView {
         view
     }
 
+    /// A drawer that runs a one-shot interactive SSH command (e.g. key registration).
+    pub fn new_ssh_command(shell: SshShell, remote_cmd: String, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(std::env::current_dir().unwrap_or_default(), cx);
+        view.ssh = Some(shell);
+        view.ssh_remote_cmd = Some(remote_cmd);
+        view
+    }
+
+    /// The SSH connection details of an SSH drawer, if any.
+    pub fn ssh(&self) -> Option<&SshShell> {
+        self.ssh.as_ref()
+    }
+
     /// The machine label of an SSH drawer.
     pub fn ssh_label(&self) -> Option<&str> {
         self.ssh.as_ref().map(|s| s.label.as_str())
+    }
+
+    /// Where the next SSH shell starts on POSIX remotes (the running shell keeps its own directory).
+    #[allow(dead_code)] // Called by GraphEditor::follow_workspace_in_terminal once wired.
+    pub fn set_ssh_initial_dir(&mut self, dir: Option<String>) {
+        if let Some(ssh) = &mut self.ssh {
+            ssh.initial_dir = dir;
+        }
+    }
+
+    /// Writes text directly into the running PTY (e.g. `cd '<dir>'\r`).
+    pub fn send_text(&self, text: &str) {
+        if let Some(p) = &self.pty {
+            p.write(text.as_bytes());
+        }
     }
 
     pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -90,7 +113,19 @@ impl TerminalView {
             }
         })
         .detach();
-        Self { pty: None, error: None, cwd, ssh: None, focus: cx.focus_handle(), cell_w: None, marked: None, seen: 0, bounds: None, selecting: false }
+        Self {
+            pty: None,
+            error: None,
+            cwd,
+            ssh: None,
+            ssh_remote_cmd: None,
+            focus: cx.focus_handle(),
+            cell_w: None,
+            marked: None,
+            seen: 0,
+            bounds: None,
+            selecting: false,
+        }
     }
 
     pub fn cwd(&self) -> &Path {
@@ -224,7 +259,21 @@ impl TerminalView {
         match &self.pty {
             Some(p) => p.resize(cols, rows),
             None if self.error.is_none() => match match &self.ssh {
-                Some(s) => PtyTerminal::spawn_ssh(&s.target, s.port, s.identity_file.as_deref(), cols, rows),
+                Some(s) => {
+                    let remote_cmd = self
+                        .ssh_remote_cmd
+                        .clone()
+                        .or_else(|| crate::terminal::ssh_initial_dir_command(s.initial_dir.as_deref(), &s.remote_os));
+                    PtyTerminal::spawn_ssh_with_options(
+                        &s.target,
+                        s.port,
+                        s.identity_file.as_deref(),
+                        s.proxy_jump.as_deref(),
+                        remote_cmd.as_deref(),
+                        cols,
+                        rows,
+                    )
+                }
                 None => PtyTerminal::spawn(&self.cwd, cols, rows),
             } {
                 Ok(p) => self.pty = Some(Arc::new(p)),

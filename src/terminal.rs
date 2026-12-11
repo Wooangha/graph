@@ -485,6 +485,162 @@ pub fn strip_ansi(s: &str) -> String {
     output
 }
 
+/// Connection details for an SSH terminal session (embedded drawer or external window).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshShell {
+    pub label: String,
+    pub target: String,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub initial_dir: Option<String>,
+    pub remote_os: String,
+}
+
+/// Quotes a single POSIX shell argument using single quotes (`'` → `'\''`).
+pub fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Builds a POSIX remote command that `cd`s into `dir` (best-effort) before starting a login shell.
+/// Returns `None` for empty/invalid paths or Windows remote hosts.
+pub fn ssh_initial_dir_command(dir: Option<&str>, remote_os: &str) -> Option<String> {
+    if remote_os.eq_ignore_ascii_case("windows") || remote_os.eq_ignore_ascii_case("windows_nt") {
+        return None;
+    }
+    let raw = dir?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let dir = raw.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    Some(format!("cd {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", posix_shell_quote(dir)))
+}
+
+/// Validates SSH fields and builds the argument list for `ssh -t ...`.
+pub fn build_external_ssh_args(shell: &SshShell) -> anyhow::Result<Vec<String>> {
+    if shell.target.chars().any(char::is_control) {
+        anyhow::bail!("올바르지 않은 SSH 대상이에요: {:?}", shell.target);
+    }
+    let target = shell.target.trim();
+    if target.is_empty() || target.starts_with('-') || target.chars().any(char::is_whitespace) {
+        anyhow::bail!("올바르지 않은 SSH 대상이에요: {target:?}");
+    }
+    if shell.port == Some(0) {
+        anyhow::bail!("SSH 포트는 1~65535 사이여야 해요.");
+    }
+    let identity = match shell.identity_file.as_deref() {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                anyhow::bail!("올바르지 않은 SSH 키 경로예요: {raw:?}");
+            }
+            let path = raw.trim();
+            if path.is_empty() {
+                None
+            } else if path.starts_with('-') {
+                anyhow::bail!("올바르지 않은 SSH 키 경로예요: {path:?}");
+            } else {
+                Some(path)
+            }
+        }
+        None => None,
+    };
+
+    let proxy_jump = match shell.proxy_jump.as_deref() {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                anyhow::bail!("올바르지 않은 ProxyJump 설정이에요: {raw:?}");
+            }
+            let jump = raw.trim();
+            if jump.is_empty() {
+                None
+            } else if jump.starts_with('-') || jump.chars().any(char::is_whitespace) {
+                anyhow::bail!("올바르지 않은 ProxyJump 설정이에요: {jump:?}");
+            } else {
+                Some(jump)
+            }
+        }
+        None => None,
+    };
+
+    let mut args = vec!["-t".to_string()];
+    if let Some(jump) = proxy_jump {
+        args.push("-J".into());
+        args.push(jump.to_string());
+    }
+    if let Some(port) = shell.port {
+        args.push("-p".into());
+        args.push(port.to_string());
+    }
+    if let Some(identity) = identity {
+        args.push("-i".into());
+        args.push(identity.to_string());
+    }
+    args.push("--".into());
+    args.push(target.to_string());
+    if let Some(cmd) = ssh_initial_dir_command(shell.initial_dir.as_deref(), &shell.remote_os) {
+        args.push(cmd);
+    }
+    Ok(args)
+}
+
+fn sanitize_terminal_title(label: &str, fallback: &str) -> String {
+    let clean: String = label.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    if clean.is_empty() || clean.starts_with('-') {
+        let fb: String = fallback.chars().filter(|c| !c.is_control()).collect();
+        let fb = fb.trim();
+        if fb.is_empty() { "SSH".to_string() } else { fb.to_string() }
+    } else {
+        clean.to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn escape_wt_arg(arg: &str) -> String {
+    // Windows Terminal (`wt.exe`) treats `;` as a subcommand delimiter unless escaped as `\;`.
+    arg.replace(';', r"\;")
+}
+
+/// Opens a separate interactive SSH terminal window, preferring Windows Terminal on Windows.
+pub fn open_external_ssh_terminal(shell: &SshShell) -> anyhow::Result<()> {
+    let ssh_args = build_external_ssh_args(shell)?;
+    let title = sanitize_terminal_title(&shell.label, &shell.target);
+    #[cfg(windows)]
+    {
+        let mut wt = Command::new("wt.exe");
+        wt.args(["new-tab", "--title", &escape_wt_arg(&title), "ssh"]);
+        for arg in &ssh_args {
+            wt.arg(escape_wt_arg(arg));
+        }
+        if wt.spawn().is_ok() {
+            return Ok(());
+        }
+        // Spawn `ssh` directly in a fresh console window to avoid `cmd.exe` metacharacter hazards.
+        if Command::new("ssh")
+            .args(&ssh_args)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        Command::new("cmd.exe")
+            .args(["/c", "start", "", "ssh"])
+            .args(&ssh_args)
+            .spawn()
+            .map_err(|error| anyhow::anyhow!("외부 SSH 터미널을 열지 못했어요: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ssh_args, title);
+        anyhow::bail!("외부 터미널 열기는 Windows에서만 지원해요.");
+    }
+}
+
 /// Opens a separate interactive console, preferring Windows Terminal.
 pub fn open_external_terminal(dir: &Path) -> anyhow::Result<()> {
     let dir = directory_path(dir).ok_or_else(|| anyhow::anyhow!("폴더가 없어요: {}", dir.display()))?;
@@ -761,5 +917,76 @@ mod tests {
         let root = TestDirectory::new();
         let error = open_external_terminal(&root.0.join("missing")).unwrap_err();
         assert!(error.to_string().starts_with("폴더가 없어요:"));
+    }
+
+    #[test]
+    fn posix_shell_quote_escapes_single_quotes_and_preserves_special_chars() {
+        assert_eq!(posix_shell_quote("/home/user/proj"), "'/home/user/proj'");
+        assert_eq!(posix_shell_quote("/home/O'Brien/my proj"), r"'/home/O'\''Brien/my proj'");
+        assert_eq!(posix_shell_quote("$(rm -rf /) `id` $HOME"), "'$(rm -rf /) `id` $HOME'");
+        assert_eq!(posix_shell_quote("'''"), r"''\'''\'''\'''");
+    }
+
+    #[test]
+    fn ssh_initial_dir_command_skips_windows_empty_and_control_chars() {
+        assert_eq!(ssh_initial_dir_command(None, "linux"), None);
+        assert_eq!(ssh_initial_dir_command(Some("   "), "linux"), None);
+        assert_eq!(ssh_initial_dir_command(Some("/work/a\nb"), "linux"), None);
+        assert_eq!(ssh_initial_dir_command(Some(r"C:\work"), "windows"), None);
+        assert_eq!(ssh_initial_dir_command(Some(r"C:\work"), "Windows"), None);
+        let cmd = ssh_initial_dir_command(Some("/srv/O'Brien/app"), "linux").unwrap();
+        assert_eq!(cmd, r#"cd '/srv/O'\''Brien/app' 2>/dev/null; exec "${SHELL:-/bin/sh}" -l"#);
+    }
+
+    #[test]
+    fn build_external_ssh_args_validates_inputs_and_builds_command() {
+        let valid = SshShell {
+            label: "prod".into(),
+            target: "alice@example.com".into(),
+            port: Some(2222),
+            identity_file: Some(r"C:\Users\me\.ssh\id_ed25519".into()),
+            proxy_jump: Some("bastion@jump.internal:2200".into()),
+            initial_dir: Some("/srv/app".into()),
+            remote_os: "linux".into(),
+        };
+        let args = build_external_ssh_args(&valid).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-t",
+                "-J",
+                "bastion@jump.internal:2200",
+                "-p",
+                "2222",
+                "-i",
+                r"C:\Users\me\.ssh\id_ed25519",
+                "--",
+                "alice@example.com",
+                r#"cd '/srv/app' 2>/dev/null; exec "${SHELL:-/bin/sh}" -l"#,
+            ]
+        );
+        // Windows remote omits POSIX cd wrapper.
+        let win = SshShell { remote_os: "windows".into(), proxy_jump: None, ..valid.clone() };
+        assert_eq!(build_external_ssh_args(&win).unwrap().len(), 7);
+
+        // Rejects option injection and control characters.
+        for bad in [
+            SshShell { target: "-oProxyCommand=calc".into(), ..valid.clone() },
+            SshShell { target: "alice@host extra".into(), ..valid.clone() },
+            SshShell { target: "alice@host\n".into(), ..valid.clone() },
+            SshShell { target: "".into(), ..valid.clone() },
+            SshShell { port: Some(0), ..valid.clone() },
+            SshShell { identity_file: Some("-badkey".into()), ..valid.clone() },
+            SshShell { identity_file: Some("key\x00path".into()), ..valid.clone() },
+            SshShell { proxy_jump: Some("-oProxyCommand=calc".into()), ..valid.clone() },
+            SshShell { proxy_jump: Some("hop1 hop2".into()), ..valid.clone() },
+            SshShell { proxy_jump: Some("hop1\n".into()), ..valid.clone() },
+        ] {
+            assert!(build_external_ssh_args(&bad).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(escape_wt_arg("cd '/a'; exec sh"), r"cd '/a'\; exec sh");
+        assert_eq!(sanitize_terminal_title("-bad", "host"), "host");
+        assert_eq!(sanitize_terminal_title("prod\nbox", "host"), "prodbox");
     }
 }

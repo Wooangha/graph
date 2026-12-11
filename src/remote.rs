@@ -7,6 +7,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
 use crate::model::{NODE_H, Runtime};
+use crate::client::{DirEntry, DirListing};
 use crate::daemon::Hub;
 use crate::runtime::{AgentRuntime, Party};
 use crate::terminal::{TermLineKind, TerminalRunner};
@@ -29,6 +31,8 @@ const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STATE_REQUESTS: usize = 200;
 /// Terminal lines returned by `/api/terminal`.
 const MAX_TERM_LINES: usize = 1000;
+/// Child directories returned by the backend filesystem browser.
+const MAX_FS_DIRS: usize = 200;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -187,12 +191,19 @@ fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String,
                 "started_ms": hub.started_ms,
                 "proto": crate::daemon::PROTOCOL_VERSION,
                 "build_id": crate::client::build_id(),
+                "app_version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
             }));
         }
         (Get, ["api", "health"]) => {
             return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
         }
+        (Get, ["api", "fs", "list"]) => return list_directory(query),
+        (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
+        (Get, ["api", "quota", "claude"]) => {
+            return Ok(serde_json::to_value(crate::quota::claude_quota_latest()).unwrap_or(Value::Null));
+        }
+        (Post, ["api", "attachments"]) => return upload_attachment(body),
         (Get, ["api", "graphs"]) => {
             return Ok(json!({ "index": hub.index(), "status": hub.graphs_status() }));
         }
@@ -275,6 +286,59 @@ fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String,
         (tiny_http::Method::Delete, ["api", "edge"]) => edit_edge(rt, body, false),
         _ => Err(api_err(404, "not found")),
     }
+}
+
+fn directory_error(error: std::io::Error, path: &Path) -> (u16, String) {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => 404,
+        std::io::ErrorKind::PermissionDenied => 403,
+        std::io::ErrorKind::NotADirectory | std::io::ErrorKind::InvalidInput => 400,
+        _ => 500,
+    };
+    api_err(code, format!("cannot list directory {}: {error}", path.display()))
+}
+
+fn list_directory(query: &[(String, String)]) -> ApiResult {
+    let requested = match query_get(query, "path").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            #[cfg(windows)]
+            const HOME_VAR: &str = "USERPROFILE";
+            #[cfg(not(windows))]
+            const HOME_VAR: &str = "HOME";
+            let home = std::env::var_os(HOME_VAR).filter(|home| !home.is_empty())
+                .ok_or_else(|| api_err(500, format!("the backend's {HOME_VAR} is not set")))?;
+            PathBuf::from(home)
+        }
+    };
+    let path = requested.canonicalize().map_err(|error| directory_error(error, &requested))?;
+    let entries = std::fs::read_dir(&path).map_err(|error| directory_error(error, &path))?;
+    let include_hidden = query_get(query, "hidden") == Some("1");
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| directory_error(error, &path))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let child = entry.path();
+        // Follow directory symlinks so they can be browsed like other directories.
+        if child.is_dir() {
+            dirs.push(DirEntry {
+                name,
+                has_ai_graph: child.join(".ai-graph").is_dir(),
+                path: child.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    dirs.sort_by(|left, right| left.name.cmp(&right.name));
+    dirs.truncate(MAX_FS_DIRS);
+    let listing = DirListing {
+        parent: path.parent().map(|parent| parent.to_string_lossy().into_owned()),
+        path: path.to_string_lossy().into_owned(),
+        dirs,
+    };
+    serde_json::to_value(listing).map_err(|error| api_err(500, format!("serializing directory listing: {error}")))
 }
 
 /// Long-poll for a client mirroring a graph: waits (up to `wait_ms`, at most 25 s) until the
@@ -591,6 +655,83 @@ fn terminal_json(terminal: &TerminalRunner, since: u64) -> Value {
     })
 }
 
+fn read_daemon_log(hub: &Hub, query: &[(String, String)]) -> ApiResult {
+    let limit = query_get(query, "lines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(100).clamp(1, 500);
+    let path = hub.store.root().join("daemon.log");
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let tail: Vec<&str> = raw.lines().rev().take(limit).collect::<Vec<_>>().into_iter().rev().collect();
+    Ok(json!({
+        "path": path.display().to_string(),
+        "lines": tail.join("\n"),
+    }))
+}
+
+fn upload_attachment(body: &Value) -> ApiResult {
+    let ext = body["ext"].as_str().map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+        return Err(api_err(400, "unsupported image extension"));
+    }
+    let b64 = body["data_base64"].as_str().unwrap_or_default();
+    if b64.is_empty() {
+        return Err(api_err(400, "`data_base64` is required"));
+    }
+    let bytes = decode_base64(b64).map_err(|e| api_err(400, format!("invalid base64: {e}")))?;
+    if bytes.is_empty() || bytes.len() > 3 * 1024 * 1024 {
+        return Err(api_err(400, "attachment size out of bounds"));
+    }
+    let path = crate::attachments::save_clipboard_image(&ext, &bytes)
+        .map_err(|e| api_err(500, format!("saving attachment: {e:#}")))?;
+    Ok(json!({ "path": path.display().to_string() }))
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let v = val(b).ok_or("invalid character")?;
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
 fn authorized(req: &tiny_http::Request, query: &[(String, String)], token: &str) -> bool {
     let header = req
         .headers()
@@ -746,6 +887,7 @@ impl SshTunnel {
     /// `local_port: None` picks a free port. Fails right away if `ssh` can't start or exits at once
     /// (bad host, auth, or the forward can't be set up); use [`SshTunnel::wait_ready`] to wait until
     /// the forward accepts connections.
+    #[cfg(test)]
     pub fn start(
         ssh_target: &str,
         remote_port: u16,
@@ -753,15 +895,38 @@ impl SshTunnel {
         ssh_port: Option<u16>,
         identity_file: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_options(ssh_target, remote_port, local_port, ssh_port, identity_file, None, None)
+    }
+
+    pub fn start_with_options(
+        ssh_target: &str,
+        remote_port: u16,
+        local_port: Option<u16>,
+        ssh_port: Option<u16>,
+        identity_file: Option<&str>,
+        proxy_jump: Option<&str>,
+        askpass: Option<&crate::machines::AskpassEnv>,
+    ) -> anyhow::Result<Self> {
         let target = ssh_target.trim();
         validate_ssh_target(target)?;
         let local_port = match local_port {
             Some(p) if p != 0 => p,
             _ => free_local_port()?,
         };
-        let args = ssh_args(target, remote_port, local_port, ssh_port, identity_file.map(str::trim).filter(|s| !s.is_empty()));
+        let args = ssh_args(
+            target,
+            remote_port,
+            local_port,
+            ssh_port,
+            identity_file.map(str::trim).filter(|s| !s.is_empty()),
+            proxy_jump.map(str::trim).filter(|s| !s.is_empty()),
+            askpass.is_none(),
+        );
         let mut cmd = Command::new("ssh");
         cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        if let Some(env) = askpass {
+            crate::machines::apply_askpass_env(&mut cmd, env);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -846,11 +1011,34 @@ fn validate_ssh_target(target: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ssh_args(target: &str, remote_port: u16, local_port: u16, ssh_port: Option<u16>, identity: Option<&str>) -> Vec<String> {
+fn ssh_args(
+    target: &str,
+    remote_port: u16,
+    local_port: u16,
+    ssh_port: Option<u16>,
+    identity: Option<&str>,
+    proxy_jump: Option<&str>,
+    batch_mode: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = ["-N", "-T", "-C"].map(String::from).to_vec();
-    for opt in ["ExitOnForwardFailure=yes", "BatchMode=yes", "ServerAliveInterval=30", "ServerAliveCountMax=3"] {
+    let mut opts = vec![
+        "ExitOnForwardFailure=yes",
+        "ServerAliveInterval=5",
+        "ServerAliveCountMax=3",
+        "TCPKeepAlive=yes",
+        "ConnectTimeout=10",
+        "StrictHostKeyChecking=accept-new",
+    ];
+    if batch_mode {
+        opts.push("BatchMode=yes");
+    }
+    for opt in opts {
         args.push("-o".into());
         args.push(opt.into());
+    }
+    if let Some(jump) = proxy_jump {
+        args.push("-J".into());
+        args.push(jump.to_string());
     }
     if let Some(p) = ssh_port {
         args.push("-p".into());
@@ -1414,6 +1602,148 @@ mod tests {
         RemoteClient::new(f.server.port(), f.server.token().to_string())
     }
 
+    fn fs_endpoint(path: &Path) -> String {
+        // Encode every byte here so the HTTP tests are independent of the client's encoder.
+        let encoded: String = path.to_string_lossy().bytes().map(|byte| format!("%{byte:02X}")).collect();
+        format!("/api/fs/list?path={encoded}")
+    }
+
+    #[test]
+    fn fs_list_filters_sorts_and_marks_directories_without_an_active_graph() {
+        let f = fixture();
+        let browse = f.dir.join("browse");
+        std::fs::create_dir(&browse).unwrap();
+        for name in ["z-last", "alpha", "Bravo", "project", "marker-file", ".secret"] {
+            std::fs::create_dir(browse.join(name)).unwrap();
+        }
+        std::fs::create_dir(browse.join("project").join(".ai-graph")).unwrap();
+        std::fs::write(browse.join("marker-file").join(".ai-graph"), b"not a directory").unwrap();
+        std::fs::write(browse.join("ordinary-file"), b"not a directory").unwrap();
+
+        let graph = f.hub.active().unwrap().id.clone();
+        f.hub.store_op("delete_graph", &json!({ "id": graph })).unwrap();
+        assert!(f.hub.active().is_err(), "filesystem routes must not require a graph");
+
+        let listing: DirListing = serde_json::from_value(client(&f).call("GET", &fs_endpoint(&browse.join(".")), None).unwrap()).unwrap();
+        let resolved = browse.canonicalize().unwrap();
+        assert_eq!(listing.path, resolved.to_string_lossy());
+        assert_eq!(listing.parent.as_deref(), resolved.parent().and_then(Path::to_str));
+        assert_eq!(listing.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["Bravo", "alpha", "marker-file", "project", "z-last"]);
+        for entry in &listing.dirs {
+            assert_eq!(entry.path, resolved.join(&entry.name).to_string_lossy());
+            assert!(Path::new(&entry.path).is_absolute());
+            assert_eq!(entry.has_ai_graph, entry.name == "project");
+        }
+
+        let hidden: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{}&hidden=1", fs_endpoint(&browse)), None).unwrap()).unwrap();
+        assert_eq!(hidden.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), [".secret", "Bravo", "alpha", "marker-file", "project", "z-last"]);
+        for flag in ["0", "true"] {
+            let visible: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{}&hidden={flag}", fs_endpoint(&browse)), None).unwrap()).unwrap();
+            assert_eq!(visible, listing, "only hidden=1 reveals dot directories");
+        }
+    }
+
+    #[test]
+    fn fs_list_caps_after_sorting_and_applying_the_hidden_filter() {
+        let f = fixture();
+        let browse = f.dir.join("many");
+        std::fs::create_dir(&browse).unwrap();
+        for i in (0..205).rev() {
+            std::fs::create_dir(browse.join(format!("dir-{i:03}"))).unwrap();
+        }
+        std::fs::create_dir(browse.join(".hidden-dir")).unwrap();
+        std::fs::write(browse.join("000-file"), b"ignored").unwrap();
+        let endpoint = fs_endpoint(&browse);
+        let visible: DirListing = serde_json::from_value(client(&f).call("GET", &endpoint, None).unwrap()).unwrap();
+        assert_eq!(visible.dirs.len(), 200);
+        assert_eq!(visible.dirs.iter().map(|entry| entry.name.clone()).collect::<Vec<_>>(), (0..200).map(|i| format!("dir-{i:03}")).collect::<Vec<_>>());
+        let hidden: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{endpoint}&hidden=1"), None).unwrap()).unwrap();
+        assert_eq!(hidden.dirs.len(), 200);
+        assert_eq!(hidden.dirs.first().unwrap().name, ".hidden-dir");
+        assert_eq!(hidden.dirs.last().unwrap().name, "dir-198");
+    }
+
+    #[test]
+    fn fs_list_authenticates_before_access_and_reports_missing_or_file_paths() {
+        let f = fixture();
+        let missing = fs_endpoint(&f.dir.join("missing"));
+        for token in [String::new(), "wrong-token".into()] {
+            let anonymous = RemoteClient::new(f.server.port(), token);
+            let (code, body) = anonymous.request_raw("GET", &missing, None).unwrap();
+            assert_eq!(code, 401);
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "error": "unauthorized" }));
+        }
+        let (code, body) = client(&f).request_raw("GET", &missing, None).unwrap();
+        assert_eq!(code, 404);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].as_str().unwrap().contains("missing"));
+        let file = f.dir.join("file");
+        std::fs::write(&file, b"file").unwrap();
+        let (code, body) = client(&f).request_raw("GET", &fs_endpoint(&file), None).unwrap();
+        assert_eq!(code, 400);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+
+        let query_auth = format!("{}&token={}", fs_endpoint(&f.dir), f.server.token());
+        let anonymous = RemoteClient::new(f.server.port(), String::new());
+        assert_eq!(anonymous.request_raw("GET", &query_auth, None).unwrap().0, 200);
+    }
+
+    #[test]
+    fn fs_list_client_roundtrips_unicode_reserved_characters_and_resolved_paths() {
+        let f = fixture();
+        let browse = f.dir.join("한글 space & # + %");
+        let child = browse.join("sub & = # + % 한글");
+        std::fs::create_dir_all(child.join(".ai-graph")).unwrap();
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let input = browse.join(".").to_string_lossy().into_owned();
+        let listing = backend.list_dir(Some(&input)).unwrap();
+        assert_eq!(listing, DirListing {
+            path: browse.canonicalize().unwrap().to_string_lossy().into_owned(),
+            parent: browse.canonicalize().unwrap().parent().map(|path| path.to_string_lossy().into_owned()),
+            dirs: vec![DirEntry {
+                name: "sub & = # + % 한글".into(),
+                path: child.canonicalize().unwrap().to_string_lossy().into_owned(),
+                has_ai_graph: true,
+            }],
+        });
+        // Canonical Windows paths contain the reserved query character in `\\?\`.
+        assert_eq!(backend.list_dir(Some(&listing.path)).unwrap(), listing);
+        let entered = backend.list_dir(Some(&listing.dirs[0].path)).unwrap();
+        assert_eq!(entered.parent.as_deref(), Some(listing.path.as_str()));
+        assert!(entered.dirs.is_empty(), "the .ai-graph marker remains hidden by default");
+    }
+
+    #[test]
+    fn fs_list_uses_the_backend_home_and_returns_no_parent_for_roots() {
+        let f = fixture();
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        // Read the real process environment without changing it, so parallel tests stay safe.
+        if let Some(home) = home.filter(|home| !home.is_empty()) {
+            let requested = PathBuf::from(home);
+            match requested.canonicalize().and_then(|path| std::fs::read_dir(&path).map(|_| path)) {
+                Ok(home) => {
+                    assert_eq!(backend.list_dir(None).unwrap().path, home.to_string_lossy());
+                    assert_eq!(backend.list_dir(Some("")).unwrap().path, home.to_string_lossy());
+                }
+                Err(_) => {
+                    assert!(backend.list_dir(None).is_err());
+                    assert!(backend.list_dir(Some("")).is_err());
+                }
+            }
+        } else {
+            assert_eq!(client(&f).request_raw("GET", "/api/fs/list", None).unwrap().0, 500);
+            assert_eq!(client(&f).request_raw("GET", "/api/fs/list?path=", None).unwrap().0, 500);
+        }
+        let resolved = f.dir.canonicalize().unwrap();
+        let root = resolved.ancestors().last().unwrap().to_string_lossy().into_owned();
+        let listing = backend.list_dir(Some(&root)).unwrap();
+        assert!(listing.parent.is_none());
+        assert!(Path::new(&listing.path).is_absolute());
+    }
+
     #[test]
     fn receipts_retry_cancel_and_live_fields_roundtrip_through_mirror() {
         use crate::runtime::{InboxItem, LogEntry, RequestStatus};
@@ -1477,6 +1807,7 @@ mod tests {
         cursors.insert(f.node.to_string(), json!(old_cursor));
         let body = json!({"logs": cursors});
         mirror.clear_log(f.node);
+        mirror.wait_sent();
         let cleared_cursor = f.rt.lock().nodes[&f.node].log_next_seq();
         assert!(cleared_cursor > old_cursor);
         let response = mirror_json(&f.rt, &body);
@@ -1514,6 +1845,7 @@ mod tests {
         let mut rev = mirror.lock().graph_rev;
         edited.node_mut(f.node).unwrap().x = 234.;
         mirror.sync_editor(&mut edited, &mut rev);
+        mirror.wait_sent();
         assert!(mirror.binding().unwrap().last_error().is_none());
         assert_eq!(f.rt.lock().graph.node(f.node).unwrap().x, 234.);
         mirror.shutdown();
@@ -1710,16 +2042,19 @@ mod tests {
 
     #[test]
     fn ssh_tunnel_args_and_validation() {
-        let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"));
+        let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"), Some("bastion"), true);
         let joined = args.join(" ");
-        assert!(joined.starts_with("-N -T -C -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3"));
-        assert!(joined.contains("-p 2222") && joined.contains("-i C:\\keys\\id"));
+        assert!(joined.starts_with("-N -T -C -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o BatchMode=yes"));
+        assert!(joined.contains("-J bastion") && joined.contains("-p 2222") && joined.contains("-i C:\\keys\\id"));
         assert!(joined.ends_with("-L 127.0.0.1:5000:127.0.0.1:7878 -- me@box"));
+        let askpass_args = ssh_args("me@box", 7878, 5000, None, None, None, false);
+        assert!(!askpass_args.iter().any(|a| a.contains("BatchMode")));
         assert!(validate_ssh_target("me@box").is_ok());
         assert!(SshTunnel::start("-oProxyCommand=calc", 7878, None, None, None).is_err());
         assert!(SshTunnel::start("me@box evil", 7878, None, None, None).is_err());
         assert!(SshTunnel::start("", 7878, None, None, None).is_err());
         assert!(free_local_port().unwrap() > 0);
+        assert_eq!(decode_base64(&encode_base64(b"hello world")).unwrap(), b"hello world");
     }
 }
 
@@ -1769,6 +2104,8 @@ mod backend_tests {
         let second = edited.add_agent(Runtime::CodexCli, 100.0, 0.0);
         edited.node_mut(second).unwrap().name = "helper".into();
         mirror.sync_editor(&mut edited, &mut rev);
+        mirror.wait_sent();
+        mirror.take_graph_update(&mut rev);
         assert!(backend_rt.lock().graph.node(second).is_some_and(|n| n.name == "helper"));
         assert_eq!(rev, backend_rt.lock().graph_rev);
         assert!(edited.node(second).is_some());
