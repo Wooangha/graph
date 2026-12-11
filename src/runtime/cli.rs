@@ -100,6 +100,9 @@ fn build_claude_command(job: &TurnJob) -> Command {
     if !n.model.trim().is_empty() {
         cmd.args(["--model", n.model.trim()]);
     }
+    if let Some(effort) = crate::capabilities::cli_effort(n.runtime, &n.effort) {
+        cmd.args(["--effort", effort]);
+    }
     if let Some(sid) = &job.session {
         cmd.args(["--resume", sid]);
     }
@@ -128,6 +131,9 @@ pub(super) fn build_codex_command(job: &TurnJob) -> (Command, String) {
     }
     if !model.is_empty() {
         cmd.args(["-m", model]);
+    }
+    if let Some(effort) = crate::capabilities::cli_effort(n.runtime, &n.effort) {
+        cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
     }
     // Both `exec` and `exec resume` accept repeated -i flags in their own option scope.
     for image in job.image_paths() {

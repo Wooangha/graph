@@ -325,6 +325,7 @@ fn agent_schema() -> Value {
             "system_prompt": { "type": "string", "description": "Instructions for the new agent." },
             "runtime": { "type": "string", "enum": ["claude", "codex", "agy"], "description": "Which CLI runs it. Defaults to yours." },
             "model": { "type": "string", "description": "Model id. Defaults to yours when the runtime is the same." },
+            "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Reasoning effort (agy: up to xhigh). Higher = deeper but slower and costlier. Defaults to yours when the runtime is the same." },
             "allow_shell": { "type": "boolean", "description": "Let it edit files and run commands (never more than you)." },
             "allow_spawn": { "type": "boolean", "description": "Let it create child agents or groups within spawn limits and group leadership rules (never more than you)." }
         },

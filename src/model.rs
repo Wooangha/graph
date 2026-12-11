@@ -115,6 +115,8 @@ pub struct AgentNode {
     pub runtime: Runtime,
     /// Empty = the CLI's default (Codex: `Runtime::default_model`).
     pub model: String,
+    /// Reasoning effort (low, medium, high, xhigh, max). Empty = the model's default.
+    pub effort: String,
     /// Working folder override. Empty = the project workspace.
     pub workdir: String,
     /// Let the agent edit files and run shell commands in its workspace (on by default).
@@ -146,6 +148,7 @@ impl Default for AgentNode {
             system_prompt: String::new(),
             runtime: Runtime::ClaudeCli,
             model: String::new(),
+            effort: String::new(),
             workdir: String::new(),
             allow_shell: true,
             allow_spawn: false,
@@ -254,6 +257,8 @@ pub struct Graph {
     pub workspace: String,
     /// Model used by agents of each runtime whose own model is left empty ("" = the CLI's default).
     pub default_models: HashMap<Runtime, String>,
+    /// Reasoning effort used by agents of each runtime whose own effort is left empty.
+    pub default_efforts: HashMap<Runtime, String>,
     pub limits: Limits,
     /// Monotonic id watermark so deleted ids are never reused or resurrected by `absorb`.
     pub next_id_hint: u64,
@@ -267,6 +272,7 @@ pub struct NewAgent {
     pub system_prompt: String,
     pub runtime: Option<Runtime>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub allow_shell: Option<bool>,
     pub allow_spawn: Option<bool>,
 }
@@ -308,6 +314,15 @@ impl Graph {
     }
 
     /// The model a node runs with: its own, else the project default for its runtime, else "" (CLI default).
+    /// The reasoning effort a node runs with: its own, else the project default for its runtime.
+    pub fn effort_for(&self, node: &AgentNode) -> String {
+        let own = node.effort.trim();
+        if !own.is_empty() {
+            return own.to_string();
+        }
+        self.default_efforts.get(&node.runtime).map(|e| e.trim().to_string()).unwrap_or_default()
+    }
+
     pub fn model_for(&self, node: &AgentNode) -> String {
         let own = node.model.trim();
         if !own.is_empty() {
@@ -570,6 +585,7 @@ impl Graph {
     fn child_of(&self, parent: &AgentNode, spec: NewAgent, depth: u32) -> AgentNode {
         let runtime = spec.runtime.unwrap_or(parent.runtime);
         let model = spec.model.unwrap_or_else(|| if runtime == parent.runtime { parent.model.clone() } else { String::new() });
+        let effort = spec.effort.unwrap_or_else(|| if runtime == parent.runtime { parent.effort.clone() } else { String::new() });
         AgentNode {
             id: self.next_id(),
             name: self.unique_name(spec.name.as_deref().map(str::trim).unwrap_or("").replace(' ', "-").as_str()),
@@ -577,6 +593,7 @@ impl Graph {
             system_prompt: spec.system_prompt,
             runtime,
             model,
+            effort,
             workdir: parent.workdir.clone(),
             allow_shell: parent.allow_shell && spec.allow_shell.unwrap_or(true),
             allow_spawn: parent.allow_spawn && spec.allow_spawn.unwrap_or(false) && depth < self.limits.max_depth,

@@ -155,7 +155,11 @@ impl State {
              - `list_peers(include_archived?)` hides archived peers by default and reports live activity: active_request, inbox_len, turns/max_turns, idle_for_s, last_tool, and open_requests_from_me. Use include_archived=true when you need retired peers.\n\
              - Answer the request you are handling with reply_message, or simply end your turn with the answer as your final message.{extra_rules}\n\
              Workspace: you work in the folder {ws}. {access}\n\
+             Your own profile: {me}\n\
+             {guide}\n\
              Your peers right now:\n{peers}",
+            me = crate::capabilities::node_profile(&self.graph, node).one_line(),
+            guide = crate::capabilities::DELEGATION_GUIDE,
             ws = self.graph.workdir_for(node).display(),
             access = if node.allow_shell {
                 "You may read and edit files there and run shell commands, like you normally would."
@@ -175,7 +179,15 @@ impl State {
             .peers(node_id)
             .iter()
             .filter(|p| !p.archived)
-            .map(|p| format!("- {} (id {}): {}", p.name, p.id, p.description))
+            .map(|p| {
+                format!(
+                    "- {} (id {}): {}\n  profile: {}",
+                    p.name,
+                    p.id,
+                    p.description,
+                    crate::capabilities::node_profile(&self.graph, p).one_line()
+                )
+            })
             .collect();
         if peers.is_empty() { "(none)".to_string() } else { peers.join("\n") }
     }

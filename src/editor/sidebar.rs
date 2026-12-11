@@ -664,7 +664,22 @@ impl GraphEditor {
                             .child(dot(rt.color(), 7.5))
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(rt.label())),
                     )
-                    .child(chips),
+                    .child(chips)
+                    .child({
+                        let current = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
+                        let mut row = div().flex().flex_wrap().gap_1p5();
+                        let efforts = std::iter::once("").chain(crate::capabilities::effort_options(rt).iter().copied());
+                        for (i, value) in efforts.enumerate() {
+                            let label = if value.is_empty() { "effort 기본값".to_string() } else { value.to_string() };
+                            row = row.child(
+                                chip(SharedString::from(format!("de-{}-{i}", rt.label())), label, current == value)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_default_effort(rt, value.to_string(), cx)
+                                    })),
+                            );
+                        }
+                        row
+                    }),
             );
         }
         let line = |s: &'static str| div().text_sm().line_height(relative(1.5)).text_color(rgb(MUTED)).child(s);
@@ -1134,6 +1149,44 @@ impl GraphEditor {
             )));
         }
 
+        // Effort: chips, then what this runtime/model/effort is good at.
+        let default_effort = self.graph.default_efforts.get(&node.runtime).cloned().unwrap_or_default();
+        let mut effort_chips = div().flex().flex_wrap().gap_1p5();
+        let efforts = std::iter::once("").chain(crate::capabilities::effort_options(node.runtime).iter().copied());
+        for (i, value) in efforts.enumerate() {
+            let label = match value {
+                "" if default_effort.is_empty() => "기본값".to_string(),
+                "" => format!("기본값 · {default_effort}"),
+                v => v.to_string(),
+            };
+            effort_chips = effort_chips.child(chip(("effort", i), label, node.effort == value).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    if let Some(n) = this.graph.node_mut(id) {
+                        n.effort = value.to_string();
+                    }
+                    this.sync();
+                    cx.notify();
+                },
+            )));
+        }
+        let profile = crate::capabilities::node_profile(&self.graph, node);
+        let effort_box = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(effort_chips)
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgb(BG))
+                    .text_sm()
+                    .line_height(relative(1.5))
+                    .text_color(rgb(MUTED))
+                    .child(profile.one_line()),
+            );
+
         // Workspace.
         let own = !node.workdir.trim().is_empty();
         let workdir = self.graph.workdir_for(node);
@@ -1314,6 +1367,7 @@ impl GraphEditor {
             .children(origin)
             .child(setting("실행 환경", seg))
             .child(setting("모델", chips))
+            .child(setting("생각 강도 (effort)", effort_box))
             .child(setting("작업 폴더", workspace))
             .child(setting("권한", div().flex().flex_col().gap_2().child(permission).child(spawn).child(archive)))
             .children(fields)

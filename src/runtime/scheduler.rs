@@ -448,6 +448,11 @@ fn begin_turn(
     let system = s.system_text(&node_cfg);
     let workdir = s.graph.workdir_for(&node_cfg);
     node_cfg.model = s.graph.model_for(&node_cfg);
+    node_cfg.effort = s.graph.effort_for(&node_cfg);
+    if node_cfg.runtime == crate::model::Runtime::Agy {
+        // Antigravity encodes effort in the model id (e.g. gemini-4-neon-high).
+        node_cfg.model = crate::capabilities::agy_model_with_effort(&node_cfg.model, &node_cfg.effort);
+    }
     let port = s.port;
 
     s.total_turns += 1;

@@ -54,6 +54,9 @@ impl AgentRuntime {
                     "name": p.name,
                     "description": p.description,
                     "runtime": p.runtime.label(),
+                    "model": s.graph.model_for(p),
+                    "effort": s.graph.effort_for(p),
+                    "profile": crate::capabilities::node_profile(&s.graph, p).to_json(),
                     "status": status,
                     "archived": p.archived,
                     "spawned_by": p.spawned_by,
@@ -414,6 +417,7 @@ fn new_agent_spec(args: &Value) -> Result<NewAgent, String> {
         system_prompt: text("system_prompt").or_else(|| text("instructions")).unwrap_or_default(),
         runtime,
         model: text("model"),
+        effort: text("effort"),
         allow_shell: args["allow_shell"].as_bool(),
         allow_spawn: args["allow_spawn"].as_bool(),
     })

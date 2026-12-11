@@ -1186,6 +1186,17 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// Project-wide effort for agents of `rt` that leave their own effort empty.
+    pub(super) fn set_default_effort(&mut self, rt: Runtime, effort: String, cx: &mut Context<Self>) {
+        if effort.is_empty() {
+            self.graph.default_efforts.remove(&rt);
+        } else {
+            self.graph.default_efforts.insert(rt, effort);
+        }
+        self.sync();
+        cx.notify();
+    }
+
     /// Label of the model a runtime falls back to, for "기본값" chips.
     pub(super) fn default_label(&self, rt: Runtime) -> Option<String> {
         let m = self.graph.default_models.get(&rt).filter(|m| !m.is_empty())?;

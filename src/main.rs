@@ -1,4 +1,5 @@
 mod attachments;
+mod capabilities;
 mod editor;
 mod mcp;
 mod model;
