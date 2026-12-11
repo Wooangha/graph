@@ -161,7 +161,7 @@ impl GraphEditor {
         if self.undo_deletes.len() > MAX_UNDO {
             self.undo_deletes.remove(0);
         }
-        self.notice_action(format!("{msg} · Ctrl+Z로 되돌릴 수 있어요"), "되돌리기", ToastAction::UndoDelete);
+        self.notice_action(format!("{msg} · Ctrl+Z로 되돌릴 수 있어요"), "되돌리기", ToastAction::Undo);
     }
 
     /// Brings back the most recent delete (toast button or Ctrl+Z on the canvas).
@@ -174,7 +174,7 @@ impl GraphEditor {
         self.pull_runtime_graph(cx);
         let report = undo.restore(&mut self.graph);
         self.sync();
-        self.toasts.clear_action(&ToastAction::UndoDelete);
+        self.toasts.clear_action(&ToastAction::Undo);
         self.notice(report.message());
         cx.notify();
     }

@@ -1,28 +1,111 @@
-//! Toast stack: up to three messages over the canvas. Info toasts close by themselves after a few
-//! seconds; errors stay until dismissed, so a later message never hides an earlier failure.
+//! Toast stack: up to three messages over the canvas. Info and warning toasts close by
+//! themselves after a few seconds; errors stay until dismissed, so a later message never
+//! hides an earlier failure.
 
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, ClickEvent, Context, MouseButton, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, MouseButton, div, prelude::*, px, relative, rgb};
 
 use super::GraphEditor;
-use super::theme::{BORDER_STRONG, MUTED, RED, SURFACE, TEXT, alpha};
+use super::components::dot;
+use super::theme::{
+    ACCENT, ACCENT_SOFT, AMBER, BORDER, BORDER_STRONG, CODE_BG, FAINT, MUTED, RED, SURFACE, TEXT, alpha,
+};
 
 pub const MAX_TOASTS: usize = 3;
 pub const INFO_LIFETIME: Duration = Duration::from_secs(5);
+pub const WARN_LIFETIME: Duration = Duration::from_secs(8);
 
-/// A button on a toast (for example "되돌리기").
+/// Explicit toast severity. Keyword guessing (`looks_like_error`) is only used as a fallback
+/// for legacy `notice(msg)` callers that do not pass a severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Severity {
+    pub fn lifetime(self) -> Option<Duration> {
+        match self {
+            Self::Info => Some(INFO_LIFETIME),
+            Self::Warn => Some(WARN_LIFETIME),
+            Self::Error => None,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::Error)
+    }
+}
+
+/// Identifies a node across backends and graphs for toast navigation and retry actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Constructed by upcoming O4/V2/R3 callers and unit tests.
+pub struct NodeRef {
+    pub backend_key: String,
+    pub graph_id: String,
+    pub node_id: u64,
+}
+
+/// A button on a toast (for example "열기", "다시 시도", "되돌리기", "복사").
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Variants are consumed by upcoming O4/V2/R3/O2 callers.
 pub enum ToastAction {
-    /// Restores the last deleted node/group (#28).
-    UndoDelete,
+    /// Switches to the node's backend/graph if needed and selects the node.
+    Open(NodeRef),
+    /// Switches to the node's backend/graph if needed and retries its last failed request.
+    Retry(NodeRef),
+    /// Restores the last deleted node/group.
+    Undo,
+    /// Copies the payload text to the clipboard.
+    Copy(String),
+}
+
+/// Input specification for pushing a toast onto [`ToastStack`].
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Builder methods are used by upcoming O4/V2/R3 callers.
+pub struct ToastSpec {
+    pub key: Option<String>,
+    pub severity: Severity,
+    pub message: String,
+    pub details: Option<String>,
+    pub action: Option<(String, ToastAction)>,
+}
+
+#[allow(dead_code)]
+impl ToastSpec {
+    pub fn new(severity: Severity, message: impl Into<String>) -> Self {
+        Self { key: None, severity, message: message.into(), details: None, action: None }
+    }
+
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.key = (!key.trim().is_empty()).then_some(key);
+        self
+    }
+
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        let details = details.into();
+        self.details = (!details.trim().is_empty()).then_some(details);
+        self
+    }
+
+    pub fn with_action(mut self, label: impl Into<String>, action: ToastAction) -> Self {
+        self.action = Some((label.into(), action));
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub id: u64,
+    pub key: Option<String>,
+    pub severity: Severity,
     pub message: String,
-    pub error: bool,
+    pub details: Option<String>,
+    pub details_open: bool,
     pub created: Instant,
     pub action: Option<(String, ToastAction)>,
 }
@@ -40,43 +123,85 @@ pub fn looks_like_error(msg: &str) -> bool {
     MARKERS.iter().any(|m| msg.contains(m))
 }
 
+/// Fallback classification used only when a caller does not specify [`Severity`].
+pub fn fallback_severity(msg: &str) -> Severity {
+    if looks_like_error(msg) { Severity::Error } else { Severity::Info }
+}
+
 impl ToastStack {
-    pub fn push(&mut self, message: impl Into<String>, error: bool, now: Instant) {
-        self.push_with(message, error, None, now);
+    pub fn push(&mut self, message: impl Into<String>, severity: Severity, now: Instant) {
+        self.push_spec(ToastSpec::new(severity, message), now);
     }
 
-    /// Adds a toast; the same message again refreshes the old one instead of piling up.
-    /// Past `MAX_TOASTS` the oldest info toast goes first (an error only when all are errors).
     pub fn push_with(
         &mut self,
         message: impl Into<String>,
-        error: bool,
+        severity: Severity,
         action: Option<(String, ToastAction)>,
         now: Instant,
     ) {
-        let message = message.into();
-        if let Some(existing) = self.items.iter_mut().find(|t| t.message == message && t.error == error) {
+        let mut spec = ToastSpec::new(severity, message);
+        spec.action = action;
+        self.push_spec(spec, now);
+    }
+
+    /// Adds a toast, refreshing in place when an existing toast shares the same `key` (or when
+    /// both are unkeyed with identical message and severity). Past `MAX_TOASTS`, oldest `Info`
+    /// is evicted first, then oldest `Warn`, then oldest `Error`.
+    pub fn push_spec(&mut self, spec: ToastSpec, now: Instant) {
+        let existing = if let Some(ref key) = spec.key {
+            self.items.iter_mut().find(|t| t.key.as_deref() == Some(key.as_str()))
+        } else {
+            self.items.iter_mut().find(|t| t.key.is_none() && t.message == spec.message && t.severity == spec.severity)
+        };
+        if let Some(existing) = existing {
+            existing.severity = spec.severity;
+            existing.message = spec.message;
+            if spec.details.is_none() {
+                existing.details_open = false;
+            }
+            existing.details = spec.details;
+            existing.action = spec.action;
             existing.created = now;
-            existing.action = action;
             return;
         }
         self.next_id += 1;
-        self.items.push(Toast { id: self.next_id, message, error, created: now, action });
+        self.items.push(Toast {
+            id: self.next_id,
+            key: spec.key,
+            severity: spec.severity,
+            message: spec.message,
+            details: spec.details,
+            details_open: false,
+            created: now,
+            action: spec.action,
+        });
         while self.items.len() > MAX_TOASTS {
-            let victim = self.items.iter().position(|t| !t.error).unwrap_or(0);
+            let victim = self
+                .items
+                .iter()
+                .position(|t| t.severity == Severity::Info)
+                .or_else(|| self.items.iter().position(|t| t.severity == Severity::Warn))
+                .unwrap_or(0);
             self.items.remove(victim);
         }
     }
 
-    /// Drops info toasts past their lifetime. True when something went away.
+    /// Drops non-sticky toasts past their lifetime. True when something went away.
     pub fn expire(&mut self, now: Instant) -> bool {
         let before = self.items.len();
-        self.items.retain(|t| t.error || now.duration_since(t.created) < INFO_LIFETIME);
+        self.items.retain(|t| t.severity.lifetime().is_none_or(|ttl| now.duration_since(t.created) < ttl));
         self.items.len() != before
     }
 
     pub fn dismiss(&mut self, id: u64) {
         self.items.retain(|t| t.id != id);
+    }
+
+    pub fn toggle_details(&mut self, id: u64) {
+        if let Some(toast) = self.items.iter_mut().find(|t| t.id == id) {
+            toast.details_open = !toast.details_open;
+        }
     }
 
     /// Drops the toasts that carry `action` (it no longer applies).
@@ -94,33 +219,56 @@ impl GraphEditor {
         }
         let cards = self.toasts.items.iter().map(|t| {
             let id = t.id;
-            let color = if t.error { RED } else { BORDER_STRONG };
+            let border = match t.severity {
+                Severity::Error => alpha(RED, 0xaa),
+                Severity::Warn => alpha(AMBER, 0xaa),
+                Severity::Info => rgb(BORDER_STRONG),
+            };
+            let badge_dot = match t.severity {
+                Severity::Error => Some(RED),
+                Severity::Warn => Some(AMBER),
+                Severity::Info => None,
+            };
             let action = t.action.clone();
-            div()
-                .max_w(px(560.))
+            let has_details = t.details.is_some();
+            let details_open = t.details_open;
+            let details_body = details_open.then(|| t.details.clone()).flatten();
+
+            let header = div()
+                .w_full()
                 .min_w_0()
                 .flex()
                 .items_start()
-                .gap_3()
-                .px_3p5()
-                .py_2()
-                .rounded_lg()
-                .bg(rgb(SURFACE))
-                .border_1()
-                .border_color(if t.error { alpha(RED, 0xaa) } else { rgb(color) })
-                .shadow_md()
-                .text_sm()
-                .text_color(rgb(TEXT))
+                .gap_2p5()
+                .when_some(badge_dot, |d, color| d.child(div().pt(px(6.)).child(dot(color, 7.))))
                 .child(div().flex_1().min_w_0().overflow_hidden().child(t.message.clone()))
+                .when(has_details, |d| {
+                    d.child(
+                        div()
+                            .id(("toast-details-toggle", id))
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_xs()
+                            .pt(px(2.))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .child(if details_open { "접기" } else { "자세히" })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.toasts.toggle_details(id);
+                                cx.notify();
+                            })),
+                    )
+                })
                 .when_some(action, |d, (label, action)| {
                     d.child(
                         div()
                             .id(("toast-action", id))
                             .flex_none()
                             .cursor_pointer()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(super::theme::ACCENT))
-                            .hover(|s| s.text_color(rgb(super::theme::ACCENT_SOFT)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT))
+                            .hover(|s| s.text_color(rgb(ACCENT_SOFT)))
                             .child(label)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -141,7 +289,68 @@ impl GraphEditor {
                             this.toasts.dismiss(id);
                             cx.notify();
                         })),
-                )
+                );
+
+            div()
+                .max_w(px(560.))
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_3p5()
+                .py_2()
+                .rounded_lg()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .child(header)
+                .when_some(details_body, |d, raw| {
+                    let copy_raw = raw.clone();
+                    d.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id(("toast-details-body", id))
+                                    .w_full()
+                                    .max_h(px(160.))
+                                    .overflow_y_scroll()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(CODE_BG))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .line_height(relative(1.4))
+                                    .text_color(rgb(MUTED))
+                                    .child(raw),
+                            )
+                            .child(
+                                div().flex().justify_end().child(
+                                    div()
+                                        .id(("toast-details-copy", id))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(FAINT))
+                                        .hover(|s| s.text_color(rgb(TEXT)))
+                                        .child("오류 원문 복사")
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.copy_text(format!("toast-details-{id}"), copy_raw.clone(), cx);
+                                        })),
+                                ),
+                            ),
+                    )
+                })
                 .into_any_element()
         });
         Some(
@@ -165,32 +374,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn info_expires_but_errors_stay() {
+    fn info_and_warn_expire_but_errors_stay() {
         let t0 = Instant::now();
         let mut s = ToastStack::default();
-        s.push("저장 실패: 디스크", true, t0);
-        s.push("붙여넣었어요", false, t0);
+        s.push("저장 실패: 디스크", Severity::Error, t0);
+        s.push("예산 80% 도달", Severity::Warn, t0);
+        s.push("붙여넣었어요", Severity::Info, t0);
         assert!(!s.expire(t0 + Duration::from_secs(4)));
-        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.items.len(), 3);
+        // After 6 s: Info expires, Warn and Error stay.
         assert!(s.expire(t0 + Duration::from_secs(6)));
+        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.items[0].severity, Severity::Error);
+        assert_eq!(s.items[1].severity, Severity::Warn);
+        // After 9 s: Warn expires too, Error stays.
+        assert!(s.expire(t0 + Duration::from_secs(9)));
         assert_eq!(s.items.len(), 1);
-        assert!(s.items[0].error);
+        assert!(s.items[0].severity.is_error());
     }
 
     #[test]
-    fn keeps_at_most_three_dropping_info_before_errors() {
+    fn keeps_at_most_three_dropping_info_then_warn_before_errors() {
         let t0 = Instant::now();
         let mut s = ToastStack::default();
-        s.push("오류 A", true, t0);
-        s.push("정보 1", false, t0);
-        s.push("오류 B", true, t0);
-        s.push("정보 2", false, t0);
+        s.push("오류 A", Severity::Error, t0);
+        s.push("정보 1", Severity::Info, t0);
+        s.push("경고 1", Severity::Warn, t0);
+        s.push("오류 B", Severity::Error, t0);
         let msgs: Vec<_> = s.items.iter().map(|t| t.message.as_str()).collect();
-        assert_eq!(msgs, vec!["오류 A", "오류 B", "정보 2"]);
-        s.push("오류 C", true, t0);
-        s.push("오류 D", true, t0);
+        assert_eq!(msgs, vec!["오류 A", "경고 1", "오류 B"]);
+        s.push("오류 C", Severity::Error, t0);
+        let msgs: Vec<_> = s.items.iter().map(|t| t.message.as_str()).collect();
+        assert_eq!(msgs, vec!["오류 A", "오류 B", "오류 C"]);
+        s.push("오류 D", Severity::Error, t0);
         assert_eq!(s.items.len(), 3);
-        assert!(s.items.iter().all(|t| t.error));
+        assert!(s.items.iter().all(|t| t.severity.is_error()));
         assert_eq!(s.items[0].message, "오류 B"); // all errors: the oldest goes
     }
 
@@ -198,8 +416,8 @@ mod tests {
     fn same_message_refreshes_and_dismiss_removes() {
         let t0 = Instant::now();
         let mut s = ToastStack::default();
-        s.push("복사했어요", false, t0);
-        s.push("복사했어요", false, t0 + Duration::from_secs(4));
+        s.push("복사했어요", Severity::Info, t0);
+        s.push("복사했어요", Severity::Info, t0 + Duration::from_secs(4));
         assert_eq!(s.items.len(), 1);
         assert!(!s.expire(t0 + Duration::from_secs(8)));
         let id = s.items[0].id;
@@ -208,20 +426,44 @@ mod tests {
     }
 
     #[test]
-    fn classifies_failures_as_errors() {
-        assert!(looks_like_error("저장 실패: x"));
-        assert!(looks_like_error("그래프를 불러오지 못했어요: x"));
-        assert!(!looks_like_error("저장했어요: a.json"));
-        assert!(!looks_like_error("에이전트가 새 에이전트를 만들었어요"));
+    fn keyed_toast_dedupes_updating_message_severity_details_and_timestamp() {
+        let t0 = Instant::now();
+        let mut s = ToastStack::default();
+        s.push_spec(ToastSpec::new(Severity::Warn, "예산 80% 도달").with_key("budget:g1"), t0);
+        let first_id = s.items[0].id;
+        s.push_spec(
+            ToastSpec::new(Severity::Error, "예산 100% 초과")
+                .with_key("budget:g1")
+                .with_details("cost=5.02 / limit=5.00"),
+            t0 + Duration::from_secs(7),
+        );
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[0].id, first_id);
+        assert_eq!(s.items[0].severity, Severity::Error);
+        assert_eq!(s.items[0].message, "예산 100% 초과");
+        assert_eq!(s.items[0].details.as_deref(), Some("cost=5.02 / limit=5.00"));
+        assert!(!s.items[0].details_open);
+        s.toggle_details(first_id);
+        assert!(s.items[0].details_open);
+        // Upgraded to Error, so it no longer expires.
+        assert!(!s.expire(t0 + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn fallback_severity_classifies_failures_as_errors() {
+        assert_eq!(fallback_severity("저장 실패: x"), Severity::Error);
+        assert_eq!(fallback_severity("그래프를 불러오지 못했어요: x"), Severity::Error);
+        assert_eq!(fallback_severity("저장했어요: a.json"), Severity::Info);
+        assert_eq!(fallback_severity("에이전트가 새 에이전트를 만들었어요"), Severity::Info);
     }
 
     #[test]
     fn clearing_an_action_removes_its_toasts() {
         let t0 = Instant::now();
         let mut s = ToastStack::default();
-        s.push_with("노드를 삭제했어요", false, Some(("되돌리기".into(), ToastAction::UndoDelete)), t0);
-        s.push("다른 알림", false, t0);
-        s.clear_action(&ToastAction::UndoDelete);
+        s.push_with("노드를 삭제했어요", Severity::Info, Some(("되돌리기".into(), ToastAction::Undo)), t0);
+        s.push("다른 알림", Severity::Info, t0);
+        s.clear_action(&ToastAction::Undo);
         assert_eq!(s.items.len(), 1);
     }
 }

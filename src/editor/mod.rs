@@ -325,6 +325,8 @@ pub struct GraphEditor {
     /// Log search, filters, team feed and timeline search/focus state.
     pub(super) act: activity::ActivityUi,
     pub(super) toasts: toast::ToastStack,
+    /// Deferred node selection/retry waiting for an async graph/machine switch from a toast action.
+    pub(super) pending_toast_nav: Option<(toast::NodeRef, bool)>,
     /// Token/cost budget inputs of the overview.
     pub(super) budget: budget_ui::BudgetUi,
     /// The budget level last announced, so each crossing is said once.
@@ -566,10 +568,11 @@ impl GraphEditor {
             toasts: {
                 let mut t = toast::ToastStack::default();
                 for n in &notices {
-                    t.push(n.clone(), toast::looks_like_error(n), std::time::Instant::now());
+                    t.push(n.clone(), toast::fallback_severity(n), std::time::Instant::now());
                 }
                 t
             },
+            pending_toast_nav: None,
             path: None,
             account_quota: None,
             quota_loading: false,
@@ -1099,29 +1102,123 @@ impl GraphEditor {
         .detach();
     }
 
-    /// Shows a message: failures stay until dismissed, anything else closes after a few seconds.
+    /// Shows a message: severity falls back to keyword classification (`looks_like_error`).
     pub(super) fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        let error = toast::looks_like_error(&msg);
-        self.toasts.push(msg, error, std::time::Instant::now());
+        let severity = toast::fallback_severity(&msg);
+        self.toasts.push(msg, severity, std::time::Instant::now());
+    }
+
+    /// Shows a toast with an explicit severity.
+    #[allow(dead_code)] // Used by O4/V2/R3 callers.
+    pub(super) fn notice_with(&mut self, severity: toast::Severity, msg: impl Into<String>) {
+        self.toasts.push(msg, severity, std::time::Instant::now());
+    }
+
+    /// Shows a warning toast (amber style, auto-expires).
+    #[allow(dead_code)] // Used by O4/V2/R3 callers.
+    pub(super) fn notice_warn(&mut self, msg: impl Into<String>) {
+        self.toasts.push(msg, toast::Severity::Warn, std::time::Instant::now());
     }
 
     /// A message that stays until dismissed.
     pub(super) fn notice_error(&mut self, msg: impl Into<String>) {
-        self.toasts.push(msg, true, std::time::Instant::now());
+        self.toasts.push(msg, toast::Severity::Error, std::time::Instant::now());
+    }
+
+    /// An error toast with collapsible raw error details ("자세히").
+    #[allow(dead_code)] // Used by O4/V2/O2 callers.
+    pub(super) fn notice_error_details(&mut self, msg: impl Into<String>, details: impl Into<String>) {
+        self.toasts.push_spec(
+            toast::ToastSpec::new(toast::Severity::Error, msg).with_details(details),
+            std::time::Instant::now(),
+        );
+    }
+
+    /// Shows a keyed toast: updates in place if a toast with the same `key` is already visible.
+    #[allow(dead_code)] // Used by O4/V2/R3 callers.
+    pub(super) fn notice_keyed(&mut self, key: impl Into<String>, severity: toast::Severity, msg: impl Into<String>) {
+        self.toasts.push_spec(toast::ToastSpec::new(severity, msg).with_key(key), std::time::Instant::now());
+    }
+
+    /// Pushes a fully specified toast (severity, optional key, details, and action).
+    #[allow(dead_code)] // Used by O4/V2/R3 callers.
+    pub(super) fn notice_spec(&mut self, spec: toast::ToastSpec) {
+        self.toasts.push_spec(spec, std::time::Instant::now());
     }
 
     /// Like `notice`, with a button (for example "되돌리기").
     pub(super) fn notice_action(&mut self, msg: impl Into<String>, label: &str, action: toast::ToastAction) {
-        self.toasts.push_with(msg, false, Some((label.to_string(), action)), std::time::Instant::now());
+        self.toasts.push_with(msg, toast::Severity::Info, Some((label.to_string(), action)), std::time::Instant::now());
     }
+
     /// A toast button was clicked.
     pub(super) fn run_toast_action(&mut self, id: u64, action: &toast::ToastAction, cx: &mut Context<Self>) {
         self.toasts.dismiss(id);
         match action {
-            toast::ToastAction::UndoDelete => self.undo_last_delete(cx),
+            toast::ToastAction::Undo => self.undo_last_delete(cx),
+            toast::ToastAction::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.notice_with(toast::Severity::Info, "클립보드에 복사했어요.");
+            }
+            toast::ToastAction::Open(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), false, cx),
+            toast::ToastAction::Retry(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), true, cx),
         }
         cx.notify();
+    }
+
+    fn machine_for_backend_key(&self, backend_key: &str) -> Option<MachineId> {
+        if backend_key.is_empty() || backend_key == self.backend_key() {
+            return Some(self.active_machine.clone());
+        }
+        self.machines.iter().find_map(|m| {
+            let b = m.backend.as_ref()?;
+            let key = format!("{}:{}", b.remote_label.as_deref().unwrap_or("local"), b.client.port());
+            (key == backend_key).then(|| m.id.clone())
+        })
+    }
+
+    fn open_or_retry_node_ref(&mut self, target: toast::NodeRef, retry: bool, cx: &mut Context<Self>) {
+        let Some(machine) = self.machine_for_backend_key(&target.backend_key) else {
+            self.notice_with(toast::Severity::Warn, "대상 백엔드가 연결되어 있지 않아요.");
+            return;
+        };
+        let same_graph = target.graph_id.is_empty() || target.graph_id == self.active_graph_id;
+        if machine == self.active_machine && same_graph && self.view == machines_ui::ViewState::Ready {
+            self.apply_node_ref_action(target.node_id, retry, cx);
+            return;
+        }
+        let graph = (!target.graph_id.is_empty()).then(|| target.graph_id.clone());
+        self.pending_toast_nav = Some((target, retry));
+        self.open_graph(machine, graph, cx);
+    }
+
+    /// Finishes a toast `Open`/`Retry` action once `open_graph` commits the target graph.
+    pub(super) fn complete_pending_toast_nav(&mut self, cx: &mut Context<Self>) {
+        let Some((target, retry)) = self.pending_toast_nav.take() else { return };
+        let graph_matches = target.graph_id.is_empty() || target.graph_id == self.active_graph_id;
+        let backend_matches = target.backend_key.is_empty() || target.backend_key == self.backend_key();
+        if graph_matches && backend_matches {
+            self.apply_node_ref_action(target.node_id, retry, cx);
+        }
+    }
+
+    fn apply_node_ref_action(&mut self, node_id: u64, retry: bool, cx: &mut Context<Self>) {
+        if self.graph.node(node_id).is_none() {
+            self.notice_with(toast::Severity::Warn, "해당 노드를 찾을 수 없어요 (삭제되었을 수 있어요).");
+            return;
+        }
+        self.select(Some(node_id), cx);
+        if retry {
+            let rid = {
+                let s = self.runtime.lock();
+                activity::retryable_request(node_id, s.requests.values()).map(|(id, _)| id)
+            };
+            match rid {
+                Some(rid) => self.retry_request(rid, cx),
+                None => self.notice_with(toast::Severity::Info, "다시 시도할 실패 요청이 없어요."),
+            }
+        }
     }
 
     pub(super) fn copy_text(&mut self, key: String, text: String, cx: &mut Context<Self>) {

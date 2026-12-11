@@ -1132,6 +1132,7 @@ impl GraphEditor {
                 format!("{label}의 그래프를 보고 있어요.")
             });
         }
+        self.complete_pending_toast_nav(cx);
         cx.notify();
     }
 
