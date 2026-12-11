@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Graph, Group, GroupKind, NewAgent, Runtime as Rt};
+use crate::model::{Graph, Group, GroupKind, NewAgent, NewGroup, Runtime as Rt};
 
-use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, new_token};
+use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, Status, new_token, stop_node_locked};
 
 impl AgentRuntime {
     /// The graph tools `node` may use right now (others are hidden from its tool list).
@@ -14,7 +14,7 @@ impl AgentRuntime {
         let mut out = vec!["list_peers", "send_message", "reply_message"];
         let Some(n) = g.node(node) else { return out };
         if n.allow_spawn && !n.archived && (n.group.is_none() || g.is_leader(node)) {
-            out.extend(["spawn_node", "archive_node"]);
+            out.extend(["spawn_node", "archive_node", "spawn_group", "archive_group", "peek_log"]);
         }
         if let Some(grp) = g.group_of(node) {
             out.push("post_group");
@@ -30,14 +30,25 @@ impl AgentRuntime {
         s.nodes.iter().find(|(_, n)| n.token == token).map(|(id, _)| *id)
     }
 
-    pub fn tool_list_peers(&self, node: u64) -> Value {
+    pub fn tool_list_peers(&self, node: u64, include_archived: bool) -> Value {
         let s = self.lock();
         let peers: Vec<Value> = s
             .graph
             .peers(node)
             .iter()
+            .filter(|p| include_archived || !p.archived)
             .map(|p| {
-                let status = s.nodes.get(&p.id).map(|n| n.status.label()).unwrap_or("idle");
+                let state = s.nodes.get(&p.id);
+                let status = state.map(|n| n.status.label())
+                    .unwrap_or(if p.archived { "archived" } else { "idle" });
+                let last_tool = state.and_then(|n| n.log.iter().rev()
+                    .find(|entry| entry.kind == LogKind::Tool)
+                    .map(|entry| summarize(&entry.text, 100)));
+                let mut open_requests_from_me: Vec<ReqId> = s.requests.values()
+                    .filter(|r| r.open && r.from == Party::Node(node) && r.to == p.id)
+                    .map(|r| r.id)
+                    .collect();
+                open_requests_from_me.sort_unstable();
                 json!({
                     "id": p.id,
                     "name": p.name,
@@ -48,6 +59,13 @@ impl AgentRuntime {
                     "spawned_by": p.spawned_by,
                     "group": p.group.and_then(|g| s.graph.group(g)).map(|g| g.name.clone()),
                     "leader": s.graph.is_leader(p.id),
+                    "active_request": state.and_then(|n| n.active),
+                    "inbox_len": state.map_or(0, NodeState::queued),
+                    "turns": state.map_or(0, |n| n.turns),
+                    "max_turns": p.max_turns,
+                    "idle_for_s": state.map_or(0, |n| n.last_activity.elapsed().as_secs()),
+                    "last_tool": last_tool,
+                    "open_requests_from_me": open_requests_from_me,
                 })
             })
             .collect();
@@ -122,6 +140,114 @@ impl AgentRuntime {
         }))
     }
 
+    /// Creates the whole team before exposing any member to the scheduler.
+    pub fn tool_spawn_group(&self, parent: u64, args: &Value) -> Result<Value, String> {
+        let spec = new_group_spec(args)?;
+        let mut s = self.lock();
+        let (gid, member_ids) = s.graph.spawn_group(parent, spec)?;
+        let group = s.graph.group(gid).unwrap().clone();
+        let parent_name = s.name(parent);
+        let mut members = Vec::with_capacity(member_ids.len());
+        for id in member_ids {
+            let child = s.graph.node(id).unwrap().clone();
+            let mut state = NodeState::new(new_token());
+            state.push_log(LogKind::System, format!("Created by {parent_name} in group {}", group.name));
+            s.nodes.insert(id, state);
+            members.push(json!({
+                "id": child.id,
+                "name": child.name,
+                "runtime": child.runtime.label(),
+                "allow_shell": child.allow_shell,
+                "allow_spawn": child.allow_spawn,
+                "spawn_depth": child.spawn_depth,
+            }));
+        }
+        s.graph_rev += 1;
+        s.log(parent, LogKind::System, format!("Created {} group {} (id {gid})", group.kind.label(), group.name));
+        drop(s);
+        self.bump();
+        Ok(json!({
+            "id": group.id,
+            "name": group.name,
+            "kind": group.kind.label(),
+            "leader": group.leader(),
+            "members": members,
+            "max_members": group.max_members,
+            "max_turns": group.max_turns,
+            "note": "Created and connected as your peer. Send requests to the group's name or id to reach its leader."
+        }))
+    }
+
+    pub fn tool_archive_group(&self, caller: u64, target: &str) -> Result<Value, String> {
+        let mut s = self.lock();
+        require_spawn_privileges(&s.graph, caller)?;
+        let target = target.trim();
+        let group = target.parse::<u64>().ok().and_then(|id| s.graph.group(id))
+            .or_else(|| s.graph.groups.iter().find(|g| g.name == target))
+            .cloned().ok_or_else(|| format!("unknown group: {target}"))?;
+        if group.members.is_empty() || !group.members.iter().all(|id| {
+            s.graph.node(*id).is_some_and(|n| n.spawned_by == Some(caller))
+        }) {
+            return Err("you can only archive groups whose members were all spawned by you".into());
+        }
+
+        // Validate ownership before changing any member, then keep the batch under one lock.
+        for &id in &group.members {
+            s.graph.node_mut(id).unwrap().archived = true;
+        }
+        for &id in &group.members {
+            stop_node_locked(&mut s, id);
+            if let Some(state) = s.nodes.get_mut(&id) {
+                if state.status != Status::Running {
+                    state.status = Status::Archived;
+                }
+                state.push_log(LogKind::System, format!("Archived with group {}", group.name));
+            }
+        }
+        // A running member may have queued requests beyond its active turn. Stopping the
+        // process clears that queue, so close every remaining request before losing it.
+        let pending: Vec<ReqId> = s.requests.values()
+            .filter(|r| r.open && group.members.contains(&r.to))
+            .map(|r| r.id)
+            .collect();
+        for request in pending {
+            s.deliver_reply(request, "[system_error] group was archived".into(), true);
+        }
+        // Replies between members may have been queued while closing their requests.
+        for &id in &group.members {
+            if let Some(state) = s.nodes.get_mut(&id) {
+                state.inbox.clear();
+            }
+        }
+        s.graph_rev += 1;
+        s.log(caller, LogKind::System, format!("Archived group {} (id {})", group.name, group.id));
+        drop(s);
+        self.bump();
+        Ok(json!({ "ok": true, "archived": group.name, "members": group.members }))
+    }
+
+    pub fn tool_peek_log(&self, caller: u64, target: &str, limit: Option<usize>) -> Result<Value, String> {
+        let s = self.lock();
+        require_spawn_privileges(&s.graph, caller)?;
+        let child = s.graph.resolve(target).ok_or_else(|| format!("unknown agent: {target}"))?;
+        if child.spawned_by != Some(caller) {
+            return Err(format!("you can only inspect logs of agents you spawned ({} was not spawned by you)", child.name));
+        }
+        let state = s.nodes.get(&child.id);
+        let status = state.map(|n| n.status.label())
+            .unwrap_or(if child.archived { "archived" } else { "idle" });
+        let limit = limit.unwrap_or(10).min(50);
+        let entries: Vec<Value> = state.map(|n| n.log.iter()
+            .skip(n.log.len().saturating_sub(limit))
+            .map(|entry| json!({
+                "time": entry.time,
+                "kind": entry.kind,
+                "text": summarize(&entry.text, 300),
+            }))
+            .collect()).unwrap_or_default();
+        Ok(json!({ "target": child.name, "status": status, "entries": entries }))
+    }
+
     /// `add_member`: a member of a vector group adds a new member.
     pub fn tool_add_member(&self, caller: u64, args: &Value) -> Result<Value, String> {
         let spec = new_agent_spec(args)?;
@@ -193,6 +319,59 @@ impl AgentRuntime {
         self.bump();
         Ok(json!({ "ok": true, "archived": target_name }))
     }
+}
+
+fn require_spawn_privileges(graph: &Graph, caller: u64) -> Result<(), String> {
+    let node = graph.node(caller).ok_or_else(|| format!("unknown agent: {caller}"))?;
+    if node.archived {
+        return Err("archived agents cannot manage children".into());
+    }
+    if !node.allow_spawn {
+        return Err("you are not allowed to manage children (allow_spawn is off)".into());
+    }
+    if node.group.is_some() && !graph.is_leader(caller) {
+        return Err("only the group leader may manage children".into());
+    }
+    Ok(())
+}
+
+/// Truncate by Unicode scalar values, without adding characters beyond the requested cap.
+fn summarize(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn new_group_spec(args: &Value) -> Result<NewGroup, String> {
+    let kind = match args["kind"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("vector") => GroupKind::Vector,
+        Some("array") => GroupKind::Array,
+        _ => return Err("spawn_group needs `kind`: vector or array".into()),
+    };
+    let members = match args.get("members") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(members)) => members.iter().map(|member| {
+            if !member.is_object() {
+                return Err("each group member must be an agent specification object".into());
+            }
+            new_agent_spec(member)
+        }).collect::<Result<Vec<_>, String>>()?,
+        Some(_) => return Err("`members` must be an array of agent specifications".into()),
+    };
+    let cap = |key: &str| -> Result<Option<u32>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0).map(Some)
+                .ok_or_else(|| format!("`{key}` must be a positive 32-bit integer")),
+        }
+    };
+    Ok(NewGroup {
+        kind,
+        name: args["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        description: args["description"].as_str().unwrap_or_default().trim().to_string(),
+        members,
+        max_members: cap("max_members")?,
+        max_turns: cap("max_turns")?,
+    })
 }
 
 fn select_group_targets(graph: &Graph, group: &Group, caller: u64, mentions: &[String]) -> Vec<u64> {

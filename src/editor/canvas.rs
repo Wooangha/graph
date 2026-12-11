@@ -10,12 +10,12 @@ use gpui::{
 };
 
 use crate::model::{GroupKind, NODE_H, NODE_W};
-use crate::runtime::{Party, Status};
+use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
 use super::components::{dot, ghost, port_dot, status_pill};
 use super::theme::{
-    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE, RED,
-    SURFACE, TEXT, add, alpha, preview, status_color, sub,
+    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE, RAISED,
+    RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
 };
 use super::{Drag, FitView, GraphEditor};
 
@@ -26,10 +26,30 @@ impl GraphEditor {
         sub(sub(window_pos, self.canvas_origin.get()), self.pan)
     }
 
+    fn is_endpoint_hidden(&self, id: u64) -> bool {
+        if !self.hide_archived {
+            return false;
+        }
+        if let Some(g) = self.graph.group(id) {
+            return g
+                .members
+                .iter()
+                .filter_map(|m| self.graph.node(*m))
+                .all(|n| n.archived);
+        }
+        self.graph.node(id).is_some_and(|n| n.archived)
+    }
+
     /// An edge endpoint's box in graph coordinates: an agent card or a group frame.
+    /// Returns `None` for nodes/groups hidden by `hide_archived`.
     pub(super) fn endpoint_rect(&self, id: u64) -> Option<(f32, f32, f32, f32)> {
         if let Some(g) = self.graph.group(id) {
-            let ms: Vec<_> = g.members.iter().filter_map(|m| self.graph.node(*m)).collect();
+            let ms: Vec<_> = g
+                .members
+                .iter()
+                .filter_map(|m| self.graph.node(*m))
+                .filter(|n| !(self.hide_archived && n.archived))
+                .collect();
             if ms.is_empty() {
                 return None;
             }
@@ -44,7 +64,10 @@ impl GraphEditor {
                 y1 - y0 + GROUP_HEAD + GROUP_PAD,
             ));
         }
-        self.graph.node(id).map(|n| (n.x, n.y, NODE_W, NODE_H))
+        self.graph
+            .node(id)
+            .filter(|n| !(self.hide_archived && n.archived))
+            .map(|n| (n.x, n.y, NODE_W, NODE_H))
     }
 
     fn in_port(&self, id: u64) -> Option<Point<Pixels>> {
@@ -127,6 +150,57 @@ impl GraphEditor {
         self.sync();
         self.fit_view(cx);
         self.notice("그래프를 DAG 순서대로 정렬했어요.");
+        cx.notify();
+    }
+
+    pub(super) fn toggle_hide_archived(&mut self, cx: &mut Context<Self>) {
+        self.hide_archived = !self.hide_archived;
+        if self.hide_archived {
+            if self.selected.is_some_and(|id| self.is_endpoint_hidden(id)) {
+                self.select(None, cx);
+            }
+            let hidden: Vec<u64> = self
+                .multi
+                .iter()
+                .copied()
+                .filter(|id| self.is_endpoint_hidden(*id))
+                .collect();
+            for id in hidden {
+                self.multi.remove(&id);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn delete_archived_nodes(&mut self, cx: &mut Context<Self>) {
+        let archived_ids: Vec<u64> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| n.archived)
+            .map(|n| n.id)
+            .collect();
+        let count = archived_ids.len();
+        if count == 0 {
+            return;
+        }
+        if self.selected.is_some_and(|id| archived_ids.contains(&id)) {
+            self.select(None, cx);
+        }
+        for id in &archived_ids {
+            self.multi.remove(id);
+        }
+        for id in archived_ids {
+            self.graph.remove_node(id);
+        }
+        if self
+            .selected
+            .is_some_and(|id| self.graph.node(id).is_none() && self.graph.group(id).is_none())
+        {
+            self.select(None, cx);
+        }
+        self.sync();
+        self.notice(format!("보관된 에이전트 {count}개를 삭제했어요"));
         cx.notify();
     }
 
@@ -481,10 +555,14 @@ impl GraphEditor {
             .graph
             .nodes
             .iter()
+            .filter(|n| !(self.hide_archived && n.archived))
             .map(|n| n.id)
             .filter(|id| Some(*id) != self.selected)
             .collect();
-        order.extend(self.selected.filter(|id| self.graph.node(*id).is_some()));
+        order.extend(
+            self.selected
+                .filter(|id| self.graph.node(*id).is_some_and(|n| !(self.hide_archived && n.archived))),
+        );
         let nodes: Vec<_> = order.into_iter().map(|id| self.render_node(id, cx)).collect();
         let gids: Vec<u64> = self.graph.groups.iter().map(|g| g.id).collect();
         let groups: Vec<AnyElement> = gids.into_iter().filter_map(|g| self.render_group(g, cx)).collect();
@@ -626,8 +704,12 @@ impl GraphEditor {
             )
     }
 
-    /// Floating `자동 정렬 | 화면 맞추기` bar; never shrinks, so the hint beside it yields instead.
+    /// Floating `[보관 숨김/표시 | 보관 삭제 |] 자동 정렬 | 화면 맞추기` bar; never shrinks,
+    /// so the hint beside it yields instead.
     fn render_canvas_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let archived_count = self.graph.nodes.iter().filter(|n| n.archived).count();
+        let hide_archived = self.hide_archived;
+        let sep = || div().flex_none().w(px(1.)).h(px(14.)).bg(rgb(BORDER));
         div()
             .flex_none()
             .flex()
@@ -640,6 +722,35 @@ impl GraphEditor {
             .border_color(rgb(BORDER))
             .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(archived_count > 0, |d| {
+                d.child(
+                    ghost("canvas-toggle-archived")
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .when(hide_archived, |b| b.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .child(if hide_archived {
+                            format!("보관 표시 ({archived_count})")
+                        } else {
+                            format!("보관 숨김 ({archived_count})")
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_hide_archived(cx))),
+                )
+                .child(
+                    ghost("canvas-delete-archived")
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(rgb(RED))
+                        .child("보관 삭제")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.delete_archived_nodes(cx))),
+                )
+                .child(sep())
+            })
             .child(
                 ghost("canvas-layout")
                     .flex_none()
@@ -650,7 +761,7 @@ impl GraphEditor {
                     .child("자동 정렬")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.auto_layout(cx))),
             )
-            .child(div().flex_none().w(px(1.)).h(px(14.)).bg(rgb(BORDER)))
+            .child(sep())
             .child(
                 ghost("canvas-fit")
                     .flex_none()
@@ -665,12 +776,40 @@ impl GraphEditor {
 
     fn render_node(&self, id: u64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let n = self.graph.node(id).expect("node exists").clone();
-        let (status, queued, turns) = {
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let (status, queued, turns, live_line) = {
             let s = self.runtime.lock();
-            s.nodes
-                .get(&id)
-                .map(|st| (st.status, st.queued(), st.turns))
-                .unwrap_or((Status::Idle, 0, 0))
+            match s.nodes.get(&id) {
+                Some(st) => {
+                    let live_line = match st.status {
+                        Status::Running => {
+                            let active_created_ms = st
+                                .active
+                                .and_then(|rid| s.requests.get(&rid).map(|r| r.created_ms))
+                                .or_else(|| {
+                                    s.requests
+                                        .values()
+                                        .filter(|r| r.to == id && r.open)
+                                        .map(|r| r.created_ms)
+                                        .max()
+                                });
+                            Some((running_telemetry_text(&st.log, active_created_ms, now_ms), ACCENT))
+                        }
+                        Status::Waiting => {
+                            let pending: usize = s
+                                .requests
+                                .values()
+                                .filter(|r| r.to == id && r.open && r.pending > 0)
+                                .map(|r| r.pending)
+                                .sum();
+                            Some((waiting_telemetry_text(pending), BLUE))
+                        }
+                        _ => None,
+                    };
+                    (st.status, st.queued(), st.turns, live_line)
+                }
+                None => (Status::Idle, 0, 0, None),
+            }
         };
         let selected = self.selected == Some(id) || self.multi.contains(&id);
         let border = if selected {
@@ -689,11 +828,16 @@ impl GraphEditor {
         let ports = n.group.is_none();
         let leader = self.graph.is_leader(id);
         let spawned_by = n.spawned_by.and_then(|p| self.graph.node(p)).map(|p| p.name.clone());
-        let has_desc = !n.description.trim().is_empty();
-        let desc_text = if has_desc {
-            preview(&n.description, 32)
-        } else {
-            "역할 설명 없음".to_string()
+        let (desc_text, desc_color) = match live_line {
+            Some((text, color)) => (text, color),
+            None => {
+                let has_desc = !n.description.trim().is_empty();
+                if has_desc {
+                    (preview(&n.description, 32), MUTED)
+                } else {
+                    ("역할 설명 없음".to_string(), FAINT)
+                }
+            }
         };
 
         div()
@@ -776,11 +920,11 @@ impl GraphEditor {
                     .child(div().flex_1())
                     .child(status_pill(status)),
             )
-            // Role description row
+            // Role description / live telemetry row
             .child(
                 div()
                     .text_xs()
-                    .text_color(if has_desc { rgb(MUTED) } else { rgb(FAINT) })
+                    .text_color(rgb(desc_color))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .h(px(17.))
@@ -884,5 +1028,88 @@ fn paint_arrow(window: &mut Window, tip: Point<Pixels>, color: Hsla) {
     builder.close();
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
+    }
+}
+
+// ---- live node telemetry ----
+
+/// Summarizes the current turn's latest `Tool` / `Thinking` / `SendOut` activity and elapsed
+/// request time for a running node card.
+fn running_telemetry_text(log: &[LogEntry], active_created_ms: Option<i64>, now_ms: i64) -> String {
+    let mut last_activity = None;
+    for e in log.iter().rev() {
+        match e.kind {
+            LogKind::Tool | LogKind::SendOut => {
+                let s = preview(&e.text, 24);
+                if !s.is_empty() {
+                    last_activity = Some(s);
+                    break;
+                }
+            }
+            LogKind::Thinking => {
+                let s = preview(&e.text, 24);
+                if !s.is_empty() {
+                    last_activity = Some(format!("생각: {s}"));
+                    break;
+                }
+            }
+            LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn => break,
+            _ => {}
+        }
+    }
+    let summary = last_activity.unwrap_or_else(|| "작업 중".to_string());
+    match active_created_ms.filter(|&ms| ms > 0) {
+        Some(ms) => format!("⚙ {summary} · {}", format_duration_ms((now_ms - ms).max(0))),
+        None => format!("⚙ {summary}"),
+    }
+}
+
+fn waiting_telemetry_text(pending_children: usize) -> String {
+    format!("⏳ 자식 응답 {pending_children}건 대기")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(kind: LogKind, text: &str) -> LogEntry {
+        LogEntry { time: "12:00:00".into(), kind, text: text.into(), seq: 0 }
+    }
+
+    #[test]
+    fn running_telemetry_uses_latest_turn_activity_and_duration() {
+        let log = vec![
+            entry(LogKind::Tool, "old_tool(prev.rs)"),
+            entry(LogKind::UserIn, "new turn"),
+        ];
+        // Does not leak stale tool from the previous turn.
+        assert_eq!(
+            running_telemetry_text(&log, Some(10_000), 22_000),
+            format!("⚙ 작업 중 · {}", format_duration_ms(12_000))
+        );
+
+        let log2 = vec![
+            entry(LogKind::UserIn, "new turn"),
+            entry(LogKind::Thinking, "analyzing"),
+            entry(LogKind::Tool, "read_file(canvas.rs)"),
+        ];
+        assert_eq!(
+            running_telemetry_text(&log2, Some(10_000), 34_000),
+            format!("⚙ read_file(canvas.rs) · {}", format_duration_ms(24_000))
+        );
+
+        let log3 = vec![
+            entry(LogKind::RequestIn, "req"),
+            entry(LogKind::Thinking, "계획 세우는 중"),
+        ];
+        assert_eq!(
+            running_telemetry_text(&log3, Some(1_000), 66_000),
+            format!("⚙ 생각: 계획 세우는 중 · {}", format_duration_ms(65_000))
+        );
+    }
+
+    #[test]
+    fn waiting_telemetry_formats_pending_count() {
+        assert_eq!(waiting_telemetry_text(3), "⏳ 자식 응답 3건 대기");
     }
 }

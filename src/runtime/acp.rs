@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use super::cli::OUR_TOOLS;
 use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window};
-use super::{AgentRuntime, LogKind, OUR_TOOLS, short};
+use super::{AgentRuntime, LogKind, short};
 
 pub(super) const ACP_INIT: u64 = 1;
 pub(super) const ACP_OPEN: u64 = 2;
@@ -431,4 +432,39 @@ fn is_lazy_graph_mcp_call(tool: &Value) -> bool {
     let server = raw["ServerName"].as_str().or_else(|| raw["server_name"].as_str());
     let tool_name = raw["ToolName"].as_str().or_else(|| raw["tool_name"].as_str());
     server == Some("graph") && tool_name.is_some_and(|t| OUR_TOOLS.contains(&t))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::model::{AgentNode, Runtime};
+
+    use super::{Acp, TurnJob};
+
+    #[test]
+    fn read_only_acp_approves_new_graph_tools_in_direct_and_lazy_forms() {
+        let job = TurnJob {
+            node: AgentNode { runtime: Runtime::Agy, allow_shell: false, ..AgentNode::default() },
+            workdir: ".".into(),
+            session: None,
+            first_turn: true,
+            mcp_url: "http://127.0.0.1:1/mcp/test".into(),
+            system: String::new(),
+            prompt: String::new(),
+        };
+        let acp = Acp::new(&job);
+        for tool in ["spawn_group", "archive_group", "peek_log"] {
+            assert!(acp.approve(&json!({ "kind": "other", "name": format!("mcp__graph__{tool}") })));
+            assert!(acp.approve(&json!({
+                "kind": "other", "name": "call_mcp_tool",
+                "rawInput": { "ServerName": "graph", "ToolName": tool }
+            })));
+            assert!(!acp.approve(&json!({
+                "kind": "other", "name": "call_mcp_tool",
+                "rawInput": { "ServerName": "other", "ToolName": tool }
+            })));
+        }
+        assert!(!acp.approve(&json!({ "kind": "execute", "name": "shell" })));
+    }
 }

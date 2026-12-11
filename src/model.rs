@@ -271,6 +271,31 @@ pub struct NewAgent {
     pub allow_spawn: Option<bool>,
 }
 
+/// Fields an agent gives when it creates an array or vector of agents.
+#[derive(Clone, Debug)]
+pub struct NewGroup {
+    pub kind: GroupKind,
+    pub name: Option<String>,
+    pub description: String,
+    /// Empty means two members with inherited runtime and permissions.
+    pub members: Vec<NewAgent>,
+    pub max_members: Option<u32>,
+    pub max_turns: Option<u32>,
+}
+
+impl Default for NewGroup {
+    fn default() -> Self {
+        Self {
+            kind: GroupKind::Array,
+            name: None,
+            description: String::new(),
+            members: Vec::new(),
+            max_members: None,
+            max_turns: None,
+        }
+    }
+}
+
 impl Graph {
     /// The folder a node works in: its own override, else the project workspace, else the app's folder.
     pub fn workdir_for(&self, node: &AgentNode) -> std::path::PathBuf {
@@ -605,6 +630,69 @@ impl Graph {
         Ok(id)
     }
 
+    /// `spawn_group`: create a group atomically and connect the parent's endpoint to it.
+    pub fn spawn_group(&mut self, parent: u64, spec: NewGroup) -> Result<(u64, Vec<u64>), String> {
+        let p = self.node(parent).cloned().ok_or("unknown parent")?;
+        if p.archived {
+            return Err("archived agents cannot create groups".into());
+        }
+        if !p.allow_spawn {
+            return Err("you are not allowed to create agents (allow_spawn is off for you)".into());
+        }
+        if p.group.is_some() && !self.is_leader(parent) {
+            return Err("group members other than the leader cannot spawn groups".into());
+        }
+        let depth = p.spawn_depth.checked_add(1).ok_or("creation depth limit reached")?;
+        let limits = self.limits;
+        if depth > limits.max_depth {
+            return Err(format!("creation depth limit reached (max depth {})", limits.max_depth));
+        }
+        let member_count = if spec.members.is_empty() { 2 } else { spec.members.len() };
+        if member_count > (limits.max_nodes as usize).saturating_sub(self.live_nodes()) {
+            return Err(format!("agent limit reached ({} live agents)", limits.max_nodes));
+        }
+        let kids = self.nodes.iter().filter(|n| n.spawned_by == Some(parent) && !n.archived).count();
+        if member_count > (limits.max_children as usize).saturating_sub(kids) {
+            return Err(format!("creating {member_count} members would exceed your live children limit ({})", limits.max_children));
+        }
+        let max_members = spec.max_members.unwrap_or_else(|| Group::default().max_members.max(member_count as u32));
+        if member_count > max_members as usize {
+            return Err(format!("group size {member_count} exceeds max_members {max_members}"));
+        }
+
+        // All fallible checks precede allocation. A fresh endpoint has no edges, so linking
+        // this group cannot create a duplicate edge or a cycle.
+        let src = self.endpoint_of(parent);
+        let gid = self.next_id();
+        self.next_id_hint = gid + 1;
+        let name = spec.name.as_deref().map(str::trim).unwrap_or("").replace(' ', "-");
+        let name = if name.is_empty() { self.numbered_name(spec.kind.label()) } else { self.unique_name(&name) };
+        self.groups.push(Group {
+            id: gid,
+            kind: spec.kind,
+            name,
+            description: spec.description,
+            max_members,
+            max_turns: spec.max_turns.unwrap_or_else(|| Group::default().max_turns),
+            ..Default::default()
+        });
+        let members = if spec.members.is_empty() { vec![NewAgent::default(); 2] } else { spec.members };
+        let mut member_ids = Vec::with_capacity(member_count);
+        for (i, member) in members.into_iter().enumerate() {
+            let mut child = self.child_of(&p, member, depth);
+            child.allow_spawn = false;
+            child.group = Some(gid);
+            child.x = p.x + NODE_W + 90.0;
+            child.y = p.y + (kids + i) as f32 * (NODE_H + GROUP_GAP);
+            member_ids.push(child.id);
+            self.next_id_hint = child.id + 1;
+            self.nodes.push(child);
+        }
+        self.group_mut(gid).unwrap().members.clone_from(&member_ids);
+        self.add_edge(src, gid).expect("fresh group and validated parent are valid endpoints");
+        Ok((gid, member_ids))
+    }
+
     /// `add_member`: a member of a vector group grows the group.
     pub fn grow_group(&mut self, caller: u64, spec: NewAgent) -> Result<u64, String> {
         let p = self.node(caller).cloned().ok_or("unknown caller")?;
@@ -649,6 +737,8 @@ impl Graph {
                         mine.members.push(*m);
                     }
                 }
+            } else if g.id >= fresh {
+                self.groups.push(g.clone());
             }
         }
         for e in &rt.edges {
@@ -848,6 +938,119 @@ mod tests {
     }
 
     #[test]
+    fn spawning_groups_inherits_members_and_links_the_group_endpoint() {
+        let mut g = Graph::default();
+        let parent = g.add_agent(Runtime::CodexCli, 25., 40.);
+        let p = g.node_mut(parent).unwrap();
+        p.allow_spawn = true;
+        p.allow_shell = false;
+        p.model = "parent-model".into();
+        p.workdir = "workdir".into();
+        p.max_turns = 12;
+        p.timeout_min = 7;
+        let (gid, members) = g.spawn_group(parent, NewGroup {
+            kind: GroupKind::Vector,
+            name: Some("Worker team".into()),
+            description: "Review and implement".into(),
+            members: vec![
+                NewAgent { name: Some("leader".into()), allow_shell: Some(true), allow_spawn: Some(true), ..Default::default() },
+                NewAgent { name: Some("worker".into()), runtime: Some(Runtime::ClaudeCli), ..Default::default() },
+            ],
+            max_members: Some(3),
+            max_turns: Some(24),
+        }).unwrap();
+        let group = g.group(gid).unwrap();
+        assert_eq!(group.kind, GroupKind::Vector);
+        assert_eq!(group.name, "Worker-team");
+        assert_eq!(group.description, "Review and implement");
+        assert_eq!(group.members, members);
+        assert_eq!(group.leader(), Some(members[0]));
+        assert_eq!((group.max_members, group.max_turns), (3, 24));
+        for (i, id) in members.iter().enumerate() {
+            let member = g.node(*id).unwrap();
+            assert_eq!(member.spawned_by, Some(parent));
+            assert_eq!(member.group, Some(gid));
+            assert_eq!(member.spawn_depth, 1);
+            assert!(!member.allow_shell && !member.allow_spawn);
+            assert_eq!(member.workdir, "workdir");
+            assert_eq!((member.max_turns, member.timeout_min), (12, 7));
+            assert_eq!(member.x, 25. + NODE_W + 90.);
+            assert_eq!(member.y, 40. + i as f32 * (NODE_H + GROUP_GAP));
+        }
+        assert_eq!(g.node(members[0]).unwrap().model, "parent-model");
+        assert_eq!(g.node(members[1]).unwrap().model, "");
+        assert_eq!(g.node(members[1]).unwrap().runtime, Runtime::ClaudeCli);
+        assert!(g.edges.contains(&Edge { from: parent, to: gid }));
+        assert!(g.can_send(parent, members[0]));
+        assert!(!g.can_send(parent, members[1]));
+    }
+
+    #[test]
+    fn spawning_array_defaults_to_two_and_group_leaders_spawn_from_their_endpoint() {
+        let mut g = Graph::default();
+        let parent_group = g.add_group(GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+        let parent = g.group(parent_group).unwrap().leader().unwrap();
+        g.node_mut(parent).unwrap().allow_spawn = true;
+        let (gid, members) = g.spawn_group(parent, NewGroup::default()).unwrap();
+        let group = g.group(gid).unwrap();
+        assert_eq!(group.kind, GroupKind::Array);
+        assert_eq!(members.len(), 2);
+        assert_eq!(group.members, members);
+        assert_eq!((group.max_members, group.max_turns), (6, 60));
+        assert!(g.edges.contains(&Edge { from: parent_group, to: gid }));
+        assert!(g.can_send(parent, members[0]));
+    }
+
+    #[test]
+    fn spawning_groups_rejects_permissions_and_caps_without_partial_creation() {
+        fn rejected_without_changes(graph: &mut Graph, parent: u64, spec: NewGroup) {
+            let before = serde_json::to_value(&*graph).unwrap();
+            assert!(graph.spawn_group(parent, spec).is_err());
+            assert_eq!(serde_json::to_value(&*graph).unwrap(), before, "rejection must leave ids, nodes, groups and edges unchanged");
+        }
+
+        let mut base = Graph::default();
+        let parent = base.add_agent(Runtime::ClaudeCli, 0., 0.);
+        rejected_without_changes(&mut base, parent, NewGroup::default());
+        base.node_mut(parent).unwrap().allow_spawn = true;
+        let mut archived = base.clone();
+        archived.node_mut(parent).unwrap().archived = true;
+        rejected_without_changes(&mut archived, parent, NewGroup::default());
+        let mut depth = base.clone();
+        depth.limits.max_depth = 0;
+        rejected_without_changes(&mut depth, parent, NewGroup::default());
+        let mut nodes = base.clone();
+        nodes.limits.max_nodes = 2;
+        rejected_without_changes(&mut nodes, parent, NewGroup::default());
+        let mut children = base.clone();
+        children.spawn_child(parent, NewAgent::default()).unwrap();
+        children.limits.max_children = 2;
+        rejected_without_changes(&mut children, parent, NewGroup::default());
+        rejected_without_changes(&mut base, parent, NewGroup { max_members: Some(1), ..Default::default() });
+        rejected_without_changes(&mut base, u64::MAX, NewGroup::default());
+
+        let mut grouped = base.clone();
+        let gid = grouped.add_group(GroupKind::Vector, 2, Runtime::ClaudeCli, 0., 0.);
+        let other = grouped.group(gid).unwrap().members[1];
+        grouped.node_mut(other).unwrap().allow_spawn = true;
+        rejected_without_changes(&mut grouped, other, NewGroup::default());
+    }
+
+    #[test]
+    fn spawning_groups_counts_only_live_agents_and_accepts_exact_caps() {
+        let mut g = Graph::default();
+        let parent = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        g.node_mut(parent).unwrap().allow_spawn = true;
+        let archived_child = g.spawn_child(parent, NewAgent::default()).unwrap();
+        g.node_mut(archived_child).unwrap().archived = true;
+        g.limits.max_nodes = 3;
+        g.limits.max_children = 2;
+        let (_, members) = g.spawn_group(parent, NewGroup::default()).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(g.live_nodes(), 3);
+    }
+
+    #[test]
     fn empty_model_falls_back_to_the_runtime_default() {
         let mut g = Graph::default();
         let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
@@ -903,6 +1106,45 @@ mod tests {
         assert!(editor.node(b).is_none(), "deleted node must not be resurrected");
         assert!(editor.node(c).is_some(), "runtime-spawned node must be absorbed");
         assert!(editor.can_send(a, c));
+    }
+
+    #[test]
+    fn absorb_includes_runtime_created_groups_members_and_edges() {
+        let mut editor = Graph::default();
+        let parent = editor.add_agent(Runtime::ClaudeCli, 0., 0.);
+        editor.node_mut(parent).unwrap().allow_spawn = true;
+        let mut rt = editor.clone();
+        editor.node_mut(parent).unwrap().description = "user edit".into();
+        let (gid, members) = rt.spawn_group(parent, NewGroup {
+            kind: GroupKind::Vector,
+            name: Some("runtime-group".into()),
+            description: "created while running".into(),
+            max_members: Some(4),
+            max_turns: Some(15),
+            ..Default::default()
+        }).unwrap();
+        rt.node_mut(members[1]).unwrap().archived = true;
+
+        editor.absorb(&rt);
+        let group = editor.group(gid).expect("runtime-created group is absorbed");
+        assert_eq!(group.kind, GroupKind::Vector);
+        assert_eq!(group.name, "runtime-group");
+        assert_eq!(group.description, "created while running");
+        assert_eq!(group.members, members);
+        assert_eq!((group.max_members, group.max_turns), (4, 15));
+        for member in &members {
+            let node = editor.node(*member).expect("runtime-created member is absorbed");
+            assert_eq!(node.group, Some(gid));
+            assert_eq!(node.spawned_by, Some(parent));
+        }
+        assert!(editor.node(members[1]).unwrap().archived);
+        assert_eq!(editor.node(parent).unwrap().description, "user edit");
+        assert!(editor.edges.contains(&Edge { from: parent, to: gid }));
+        assert!(editor.can_send(parent, members[0]));
+        assert_eq!(editor.next_id(), rt.next_id());
+        editor.absorb(&rt);
+        assert_eq!(editor.groups.len(), 1, "repeated absorption does not duplicate groups");
+        assert_eq!(editor.edges.len(), 1);
     }
 
     #[test]

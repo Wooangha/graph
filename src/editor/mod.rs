@@ -6,6 +6,7 @@ mod canvas;
 mod components;
 mod markdown;
 mod nav;
+mod remote_panel;
 mod sidebar;
 mod terminal_panel;
 mod theme;
@@ -104,6 +105,7 @@ pub(super) enum Tab {
 pub(super) enum OverviewTab {
     Overview,
     Timeline,
+    Remote,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +159,8 @@ pub struct GraphEditor {
     pub(super) selected: Option<u64>,
     /// Endpoints (ungrouped agents, groups) picked with a rubber band; moved and deleted together.
     pub(super) multi: HashSet<u64>,
+    /// When true, archived nodes (and their edges) are hidden from the canvas and `fit_view()`.
+    pub(super) hide_archived: bool,
     pub(super) drag: Drag,
     pub(super) canvas_origin: Rc<Cell<Point<Pixels>>>,
     pub(super) canvas_size: Rc<Cell<gpui::Size<Pixels>>>,
@@ -200,6 +204,8 @@ pub struct GraphEditor {
     terminal_poll_version: u64,
     pub(super) terminal_scroll: ScrollHandle,
     pub(super) terminal_history_cursor: Option<usize>,
+    /// Remote control (host server + SSH client) panel state.
+    remote: remote_panel::RemotePanelState,
 }
 
 impl GraphEditor {
@@ -327,6 +333,7 @@ impl GraphEditor {
         let terminal_sub =
             cx.subscribe(&terminal_input, |this: &mut Self, _, _: &Submit, cx| this.run_terminal_command(cx));
         let terminal_output = cx.new(|cx| TextInput::read_only_styled(cx, "", Vec::new()));
+        let remote = remote_panel::RemotePanelState::new(cx);
 
         Self {
             graph,
@@ -345,6 +352,7 @@ impl GraphEditor {
             shutting_down: false,
             selected: None,
             multi: HashSet::new(),
+            hide_archived: false,
             drag: Drag::None,
             canvas_origin: Rc::new(Cell::new(point(px(0.), px(0.)))),
             canvas_size: Rc::new(Cell::new(gpui::size(px(1100.), px(820.)))),
@@ -384,6 +392,7 @@ impl GraphEditor {
             terminal_poll_version: 0,
             terminal_scroll: ScrollHandle::new(),
             terminal_history_cursor: None,
+            remote,
         }
     }
 
@@ -416,18 +425,23 @@ impl GraphEditor {
             changed = true;
         }
 
-        if !changed
-            && ticks % 12 == 0
-            && self.selected.is_none()
-            && self.multi.is_empty()
-            && self.overview_tab == OverviewTab::Timeline
-            && self.runtime.lock().requests.values().any(|r| r.open)
-        {
-            changed = true;
+        if !changed && ticks % 12 == 0 {
+            let s = self.runtime.lock();
+            let timeline_tick = self.selected.is_none()
+                && self.multi.is_empty()
+                && self.overview_tab == OverviewTab::Timeline
+                && s.requests.values().any(|r| r.open);
+            let running_tick = s.nodes.values().any(|n| n.status == crate::runtime::Status::Running);
+            if timeline_tick || running_tick {
+                changed = true;
+            }
         }
 
-        if ticks % 25 == 0 && self.flush_dirty_to_store() {
-            changed = true;
+        if ticks % 25 == 0 {
+            if self.flush_dirty_to_store() {
+                changed = true;
+            }
+            self.poll_remote_client(cx);
         }
 
         if changed {
@@ -519,6 +533,7 @@ impl GraphEditor {
         }
         self.shutting_down = true;
 
+        self.stop_remote_all_sync();
         self.terminal.stop();
         self.runtime.stop_all();
         for bg in self.bg_graphs.values() {
@@ -654,6 +669,7 @@ impl GraphEditor {
         }
         self.terminal.set_cwd(workspace_dir(&self.graph));
         self.reset_view_state();
+        self.rebind_remote_server_if_running(cx);
         cx.notify();
         true
     }
@@ -1078,6 +1094,15 @@ impl GraphEditor {
         self.multi.clear();
         self.select(None, cx);
         self.overview_tab = if already_open { OverviewTab::Overview } else { OverviewTab::Timeline };
+        cx.notify();
+    }
+
+    pub(super) fn toggle_remote(&mut self, cx: &mut Context<Self>) {
+        let already_open =
+            self.selected.is_none() && self.multi.is_empty() && self.overview_tab == OverviewTab::Remote;
+        self.multi.clear();
+        self.select(None, cx);
+        self.overview_tab = if already_open { OverviewTab::Overview } else { OverviewTab::Remote };
         cx.notify();
     }
 

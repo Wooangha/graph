@@ -9,7 +9,21 @@ use serde_json::{Value, json};
 use crate::model::Runtime as Rt;
 
 use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window};
-use super::{AgentRuntime, LogKind, OUR_TOOLS, short};
+use super::{AgentRuntime, LogKind, OUR_TOOLS as BASE_TOOLS, short};
+
+/// Complete graph tool registry shared by CLI allowlists and ACP permissions.
+pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 3] = {
+    let mut tools = [""; BASE_TOOLS.len() + 3];
+    let mut i = 0;
+    while i < BASE_TOOLS.len() {
+        tools[i] = BASE_TOOLS[i];
+        i += 1;
+    }
+    tools[i] = "spawn_group";
+    tools[i + 1] = "archive_group";
+    tools[i + 2] = "peek_log";
+    tools
+};
 
 impl AgentRuntime {
     /// Reads the CLI's JSON event stream until it exits.
@@ -311,5 +325,36 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
             out.push(Ev::Log(LogKind::System, short(m, 300)));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{AgentNode, Runtime};
+
+    use super::{TurnJob, build_claude_command, build_codex_command};
+
+    #[test]
+    fn orchestration_tools_are_allowed_in_claude_and_codex_commands() {
+        let job = TurnJob {
+            node: AgentNode { runtime: Runtime::CodexCli, allow_shell: false, ..AgentNode::default() },
+            workdir: ".".into(),
+            session: None,
+            first_turn: true,
+            mcp_url: "http://127.0.0.1:1/mcp/test".into(),
+            system: String::new(),
+            prompt: "Inspect orchestration tools".into(),
+        };
+        let claude = build_claude_command(&job);
+        let claude_args: Vec<_> = claude.get_args().map(|arg| arg.to_string_lossy()).collect();
+        let allowlist = claude_args.windows(2)
+            .find(|pair| pair[0] == "--allowedTools").unwrap()[1].split(',').collect::<Vec<_>>();
+        let (codex, _) = build_codex_command(&job);
+        let codex_args: Vec<_> = codex.get_args().map(|arg| arg.to_string_lossy()).collect();
+        for tool in ["spawn_group", "archive_group", "peek_log"] {
+            assert!(allowlist.contains(&format!("mcp__graph__{tool}").as_str()));
+            let setting = format!("mcp_servers.graph.tools.{tool}.approval_mode=\"approve\"");
+            assert!(codex_args.windows(2).any(|pair| pair[0] == "-c" && pair[1] == setting));
+        }
     }
 }

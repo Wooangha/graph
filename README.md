@@ -11,6 +11,7 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. The full 
 - **MCP server:** the app runs a local MCP server with a per-node token URL. Tools: `list_peers`, `send_message`, `reply_message`, plus `post_group` / `add_member` for group members and `spawn_node` / `archive_node` for agents allowed to spawn. Each node only sees the tools it may use.
 - **Click a node** to see its live log (tools, thinking, messages) and a multiline chat box (`Enter` to send, `Shift+Enter` for newline). You can message any node.
 - **Request↔reply timeline:** click **타임라인** in the toolbar (or switch tabs in the overview sidebar) to inspect the parent→child request tree, live durations, statuses, late replies, and jump straight to any agent's log.
+- **Remote control (SSH):** click **원격** in the toolbar to share this PC's graph over a bearer-authenticated local HTTP API + web console, or connect to another PC's `ai-graph` through an SSH tunnel to inspect agents, view logs, and send messages.
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) centers the graph in view.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. **■ Stop all** (Ctrl+.) stops every agent.
 
@@ -41,6 +42,27 @@ To check that every runtime can write files in a folder:
 ```powershell
 cargo run -- --filetest C:\temp\ws-test
 ```
+
+## Remote Control (SSH)
+
+Run `ai-graph` headlessly as a remote server (binds to `127.0.0.1:7878` by default and prints the generated bearer token and SSH command):
+
+```powershell
+cargo run -- --serve
+# Optional custom bind address and fixed token:
+cargo run -- --serve 127.0.0.1:7878 --token <your-token>
+```
+
+You can also start/stop the host server from the desktop app under the toolbar **원격** button (or the **원격** tab in the overview sidebar).
+
+From another machine, connect via SSH port forwarding and open the web console in a browser:
+
+```powershell
+ssh -N -L 7878:127.0.0.1:7878 user@remote-host
+# Then open http://127.0.0.1:7878/?token=<token>
+```
+
+Or use the **다른 PC 원격 접속 (SSH 클라이언트)** section inside the desktop app's **원격** tab to open the SSH tunnel automatically, inspect remote agents/logs, send messages, or launch the remote web console.
 
 ## Shortcuts
 

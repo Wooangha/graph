@@ -14,7 +14,7 @@ use super::components::{
     status_pill, tab_button, toggle_row,
 };
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, MUTED, PANEL, PURPLE, RAISED, RED,
+    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
     SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name,
 };
 use super::{
@@ -34,6 +34,9 @@ impl GraphEditor {
         };
         let timeline_active =
             self.selected.is_none() && self.multi.is_empty() && self.overview_tab == OverviewTab::Timeline;
+        let remote_active =
+            self.selected.is_none() && self.multi.is_empty() && self.overview_tab == OverviewTab::Remote;
+        let remote_connected = self.is_remote_active();
         let ws = if self.graph.workspace.trim().is_empty() {
             "폴더 선택".to_string()
         } else {
@@ -205,6 +208,15 @@ impl GraphEditor {
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
                         this.toggle_terminal(&ToggleTerminal, w, cx)
                     })),
+            )
+            .child(
+                ghost("remote-btn")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .when(remote_active, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
+                    .child("원격")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_remote(cx))),
             )
             .child(
                 div()
@@ -473,10 +485,41 @@ impl GraphEditor {
                         this.overview_tab = OverviewTab::Timeline;
                         cx.notify();
                     })),
+            )
+            .child(
+                div()
+                    .id("root-remote")
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_sm()
+                    .font_weight(if self.overview_tab == OverviewTab::Remote {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .border_b_2()
+                    .cursor_pointer()
+                    .when(self.overview_tab == OverviewTab::Remote, |d| {
+                        d.border_color(rgb(ACCENT)).text_color(rgb(TEXT))
+                    })
+                    .when(self.overview_tab != OverviewTab::Remote, |d| {
+                        d.border_color(gpui::transparent_black())
+                            .text_color(rgb(FAINT))
+                            .hover(|s| s.text_color(rgb(MUTED)))
+                    })
+                    .when(self.is_remote_active(), |d| d.child(dot(GREEN, 6.)))
+                    .child("원격")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.overview_tab = OverviewTab::Remote;
+                        cx.notify();
+                    })),
             );
         let body = match self.overview_tab {
             OverviewTab::Overview => self.render_overview(cx).into_any_element(),
             OverviewTab::Timeline => self.render_timeline(cx).into_any_element(),
+            OverviewTab::Remote => self.render_remote_panel(cx).into_any_element(),
         };
         vec![header.into_any_element(), body]
     }

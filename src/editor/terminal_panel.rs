@@ -12,7 +12,7 @@ use crate::text_input::TextStyleSpan;
 
 use super::components::{copy_button, dot, ghost, icon_button};
 use super::nav::short_path;
-use super::theme::{ACCENT, BORDER, CODE_BG, FAINT, MUTED, PANEL, RAISED, RED, TEXT, alpha};
+use super::theme::{ACCENT, BORDER, CODE_BG, FAINT, MUTED, PANEL, RED, TEXT, alpha};
 use super::{Drag, GraphEditor, TermHistoryNext, TermHistoryPrev, ToggleTerminal};
 
 pub(super) const TERMINAL_DEFAULT_H: f32 = 230.0;

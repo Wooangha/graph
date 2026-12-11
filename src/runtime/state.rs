@@ -152,6 +152,7 @@ impl State {
              How communication works:\n\
              - Every message reaches you as a new turn tagged with a request id.\n\
              - You may send requests only to your peers (use the list_peers tool). send_message is asynchronous: it returns a request id right away and the reply arrives later as a new turn. After sending, end your turn instead of waiting or polling.\n\
+             - `list_peers(include_archived?)` hides archived peers by default and reports live activity: active_request, inbox_len, turns/max_turns, idle_for_s, last_tool, and open_requests_from_me. Use include_archived=true when you need retired peers.\n\
              - Answer the request you are handling with reply_message, or simply end your turn with the answer as your final message.{extra_rules}\n\
              Workspace: you work in the folder {ws}. {access}\n\
              Your peers right now:\n{peers}",
@@ -183,7 +184,7 @@ impl State {
         let mut note = String::new();
         if node.allow_spawn {
             note.push_str(&format!(
-                "\n- You may create specialized child agents with `spawn_node` (and retire finished ones with `archive_node`). Children inherit at most your permissions and become your peers. Limits: {} live agents in total, {} live children each, depth {}.",
+                "\n- You may create specialized child agents with `spawn_node` or whole vector/array teams with `spawn_group(kind, description, name?, members?, max_members?, max_turns?)`. An omitted or empty members array creates two agents; its first member is the leader. Children inherit at most your permissions and become your peers, with groups reached through their leader. Only a group's leader may spawn. Retire agents you created with `archive_node`, or every member of a group you created with `archive_group(target)`. Inspect recent logs of your own spawned agents with `peek_log(target, limit?)` (default 10, at most 50 entries). Limits: {} live agents in total, {} live children each, depth {}.",
                 self.graph.limits.max_nodes, self.graph.limits.max_children, self.graph.limits.max_depth
             ));
         }

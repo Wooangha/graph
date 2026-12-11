@@ -123,7 +123,11 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                 Err(format!("tool {name} is not available to you"))
             } else {
                 match name {
-                    "list_peers" => Ok(rt.tool_list_peers(node)),
+                    "list_peers" => match args.get("include_archived") {
+                        None => Ok(rt.tool_list_peers(node, false)),
+                        Some(Value::Bool(include)) => Ok(rt.tool_list_peers(node, *include)),
+                        Some(_) => Err("list_peers `include_archived` must be a boolean".to_string()),
+                    },
                     "send_message" => match (args["target"].as_str().or(args["to"].as_str()), content) {
                         (Some(t), Some(c)) => rt.tool_send(node, t, c),
                         _ => Err("send_message needs `target` and `content`".to_string()),
@@ -150,9 +154,18 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                     },
                     "add_member" => rt.tool_add_member(node, args),
                     "spawn_node" => rt.tool_spawn_node(node, args),
+                    "spawn_group" => rt.tool_spawn_group(node, args),
                     "archive_node" => match args["target"].as_str().or(args["name"].as_str()) {
                         Some(t) => rt.tool_archive_node(node, t),
                         None => Err("archive_node needs `target`".to_string()),
+                    },
+                    "archive_group" => match args["target"].as_str().or(args["name"].as_str()) {
+                        Some(t) => rt.tool_archive_group(node, t),
+                        None => Err("archive_group needs `target`".to_string()),
+                    },
+                    "peek_log" => match args["target"].as_str().or(args["name"].as_str()) {
+                        Some(t) => log_limit(args).and_then(|limit| rt.tool_peek_log(node, t, limit)),
+                        None => Err("peek_log needs `target`".to_string()),
                     },
                     other => Err(format!("unknown tool {other}")),
                 }
@@ -169,12 +182,29 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+fn log_limit(args: &Value) -> Result<Option<usize>, String> {
+    match args.get("limit") {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| "peek_log `limit` must be a non-negative integer".to_string()),
+    }
+}
+
 fn tool_defs() -> Value {
     json!([
         {
             "name": "list_peers",
-            "description": "List the agents you can send requests to (your outgoing edges), with their role and status.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "List reachable peers with role, status, active request, inbox length, turn usage, idle time, last tool, and your open request ids. Archived peers are hidden by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_archived": { "type": "boolean", "default": false, "description": "Include archived peers." }
+                },
+                "additionalProperties": false
+            }
         },
         {
             "name": "send_message",
@@ -226,6 +256,11 @@ fn tool_defs() -> Value {
             "inputSchema": agent_schema()
         },
         {
+            "name": "spawn_group",
+            "description": "Create a vector or array group for a sub-task, connected to you automatically. Members inherit at most your permissions and start with spawning disabled; the first member is the leader. Empty or omitted members create two default agents. Only a group leader may spawn from inside a group.",
+            "inputSchema": group_schema()
+        },
+        {
             "name": "archive_node",
             "description": "Retire an agent you created when its work is done. It keeps its log but receives nothing more, and stops counting toward your limits.",
             "inputSchema": {
@@ -234,8 +269,50 @@ fn tool_defs() -> Value {
                 "required": ["target"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "archive_group",
+            "description": "Stop and archive every member of a group you created. Logs are kept, and archived members stop counting toward spawn limits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "target": { "type": "string", "description": "Name or id of a group whose members you spawned." } },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "peek_log",
+            "description": "Read recent log entries of an agent you spawned, including your spawned group members. Requires spawn permission; each entry is summarized to at most 300 characters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Name or id of an agent you spawned." },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 50, "default": 10, "description": "Number of recent entries to return (at most 50)." }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
         }
     ])
+}
+
+fn group_schema() -> Value {
+    let mut member = agent_schema();
+    member.as_object_mut().unwrap().remove("required");
+    member["properties"]["allow_spawn"]["description"] = json!("New group members start with spawning disabled, including the leader.");
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["vector", "array"] },
+            "name": { "type": "string", "description": "Short unique group name. Generated if omitted." },
+            "description": { "type": "string", "description": "The group's task or role." },
+            "members": { "type": "array", "items": member, "description": "Member specifications in leader-first order. Omit fields for inherited defaults; omit the array or use [] to create two default members." },
+            "max_members": { "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Group size cap." },
+            "max_turns": { "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Total group turn budget." }
+        },
+        "required": ["kind", "description"],
+        "additionalProperties": false
+    })
 }
 
 /// Arguments for creating an agent (`spawn_node`, `add_member`).
@@ -249,7 +326,7 @@ fn agent_schema() -> Value {
             "runtime": { "type": "string", "enum": ["claude", "codex", "agy"], "description": "Which CLI runs it. Defaults to yours." },
             "model": { "type": "string", "description": "Model id. Defaults to yours when the runtime is the same." },
             "allow_shell": { "type": "boolean", "description": "Let it edit files and run commands (never more than you)." },
-            "allow_spawn": { "type": "boolean", "description": "Let it create agents too (spawn_node only; within the depth limit)." }
+            "allow_spawn": { "type": "boolean", "description": "Let it create child agents or groups within spawn limits and group leadership rules (never more than you)." }
         },
         "required": ["name", "description"],
         "additionalProperties": false
@@ -258,7 +335,33 @@ fn agent_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_token;
+    use serde_json::{Value, json};
+
+    use crate::model::{Graph, Runtime};
+    use crate::runtime::AgentRuntime;
+
+    use super::{agent_schema, group_schema, handle, log_limit, parse_token, tool_defs};
+
+    struct RunningMcp(AgentRuntime);
+
+    impl Drop for RunningMcp {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+
+    fn call(rt: &AgentRuntime, node: u64, name: &str, args: Value) -> Value {
+        handle(rt, node, json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })).unwrap()["result"].clone()
+    }
+
+    fn success(rt: &AgentRuntime, node: u64, name: &str, args: Value) -> Value {
+        let result = call(rt, node, name, args);
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
 
     #[test]
     fn parse_token_requires_mcp_prefix() {
@@ -268,5 +371,86 @@ mod tests {
         assert_eq!(parse_token("/mcp/"), None);
         assert_eq!(parse_token("/other/abc123"), None);
         assert_eq!(parse_token("abc123"), None);
+    }
+
+    #[test]
+    fn group_members_allow_inherited_defaults_without_weakening_agent_schema() {
+        let schema = group_schema();
+        assert_eq!(schema["required"], json!(["kind", "description"]));
+        assert_eq!(schema["properties"]["kind"]["enum"], json!(["vector", "array"]));
+        assert!(schema["properties"]["members"]["items"].get("required").is_none());
+        assert_eq!(agent_schema()["required"], json!(["name", "description"]));
+    }
+
+    #[test]
+    fn orchestration_tools_expose_optional_activity_and_log_arguments() {
+        let tools = tool_defs();
+        let defs = tools.as_array().unwrap();
+        let schema = |name| {
+            &defs.iter().find(|tool| tool["name"] == name).expect("tool registered")["inputSchema"]
+        };
+        let peers = schema("list_peers");
+        assert_eq!(peers["properties"]["include_archived"]["type"], "boolean");
+        assert_eq!(peers["properties"]["include_archived"]["default"], false);
+        assert!(peers.get("required").is_none());
+        assert_eq!(schema("spawn_group"), &group_schema());
+        assert_eq!(schema("archive_group")["required"], json!(["target"]));
+        let logs = schema("peek_log");
+        assert_eq!(logs["properties"]["limit"]["default"], 10);
+        assert_eq!(logs["properties"]["limit"]["maximum"], 50);
+        assert_eq!(logs["required"], json!(["target"]));
+    }
+
+    #[test]
+    fn peek_log_limit_rejects_invalid_types_and_preserves_runtime_clamping() {
+        assert_eq!(log_limit(&json!({})).unwrap(), None);
+        assert_eq!(log_limit(&json!({"limit": 0})).unwrap(), Some(0));
+        assert_eq!(log_limit(&json!({"limit": 100})).unwrap(), Some(100));
+        for limit in [json!(-1), json!(1.5), json!("10"), json!(null), json!(true)] {
+            assert!(log_limit(&json!({"limit": limit})).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_orchestration_dispatch_and_visibility_follow_permissions() {
+        let runtime = RunningMcp(AgentRuntime::start().expect("start MCP test runtime"));
+        let rt = &runtime.0;
+        let mut graph = Graph::default();
+        let caller = graph.add_agent(Runtime::CodexCli, 0., 0.);
+        graph.node_mut(caller).unwrap().allow_spawn = true;
+        rt.sync_graph(&graph);
+
+        let listed = handle(rt, caller, json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        })).unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for name in ["spawn_group", "archive_group", "peek_log"] {
+            assert!(tools.iter().any(|tool| tool["name"] == name));
+        }
+
+        let group = success(rt, caller, "spawn_group", json!({
+            "kind": "vector", "description": "Wire-test team", "name": "wire-team"
+        }));
+        assert_eq!(group["members"].as_array().unwrap().len(), 2);
+        let leader = group["leader"].as_u64().unwrap();
+        let gid = group["id"].as_u64().unwrap().to_string();
+        let target = leader.to_string();
+        let logs = success(rt, caller, "peek_log", json!({ "target": target }));
+        assert_eq!(logs["entries"].as_array().unwrap().len(), 1);
+        let empty = success(rt, caller, "peek_log", json!({ "name": target, "limit": 0 }));
+        assert_eq!(empty["entries"], json!([]));
+        assert_eq!(call(rt, caller, "peek_log", json!({ "target": target, "limit": -1 }))["isError"], true);
+        assert_eq!(call(rt, caller, "list_peers", json!({ "include_archived": "true" }))["isError"], true);
+        assert_eq!(call(rt, leader, "spawn_group", json!({ "kind": "array", "description": "Denied" }))["isError"], true);
+
+        let peers = success(rt, caller, "list_peers", json!({}));
+        assert_eq!(peers["peers"].as_array().unwrap().len(), 1);
+        assert!(peers["peers"][0].get("active_request").is_some());
+        assert!(peers["peers"][0].get("open_requests_from_me").is_some());
+        success(rt, caller, "archive_group", json!({ "name": gid }));
+        assert_eq!(success(rt, caller, "list_peers", json!({}))["peers"], json!([]));
+        let archived = success(rt, caller, "list_peers", json!({ "include_archived": true }));
+        assert_eq!(archived["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(archived["peers"][0]["archived"], true);
     }
 }

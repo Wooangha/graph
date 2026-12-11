@@ -364,6 +364,405 @@ fn group_tools_route_and_gate() {
 }
 
 #[test]
+fn spawn_group_tools_create_connected_vector_and_array_members() {
+    for kind in ["vector", "array"] {
+        let mut graph = Graph::default();
+        let caller = graph.add_agent(Runtime::ClaudeCli, 40., 60.);
+        let parent = graph.node_mut(caller).unwrap();
+        parent.allow_spawn = true;
+        parent.allow_shell = false;
+        parent.max_turns = 7;
+        let rt = offline(graph);
+        let revision = rt.lock().graph_rev;
+        let args = if kind == "vector" {
+            json!({
+                "kind": kind, "name": "specialists", "description": "Delegated work",
+                "max_members": 4, "max_turns": 17,
+                "members": [
+                    {"name": "lead", "runtime": "codex", "allow_shell": true, "allow_spawn": true},
+                    {"name": "reviewer", "description": "Review the result"}
+                ]
+            })
+        } else {
+            json!({"kind": kind, "name": "fixed-team", "members": []})
+        };
+        let created = rt.tool_spawn_group(caller, &args).unwrap();
+        let gid = created["id"].as_u64().unwrap();
+        let ids: Vec<_> = created["members"].as_array().unwrap().iter()
+            .map(|member| member["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids.len(), 2, "empty member specifications create two defaults");
+        assert_eq!(created["kind"], kind);
+        assert_eq!(created["leader"], ids[0]);
+        {
+            let state = rt.lock();
+            let group = state.graph.group(gid).unwrap();
+            assert_eq!(group.members, ids);
+            assert_eq!(group.kind.label(), kind);
+            assert!(state.graph.can_send(caller, ids[0]));
+            assert!(!state.graph.can_send(caller, ids[1]));
+            assert!(state.graph_rev > revision);
+            for &id in &ids {
+                let member = state.graph.node(id).unwrap();
+                assert_eq!(member.spawned_by, Some(caller));
+                assert_eq!(member.group, Some(gid));
+                assert_eq!(member.spawn_depth, 1);
+                assert_eq!(member.max_turns, 7);
+                assert!(!member.allow_shell, "members cannot gain the parent's shell permission");
+                assert!(!member.allow_spawn, "new group members cannot recursively spawn");
+                let live = &state.nodes[&id];
+                assert!(!live.token.is_empty());
+                assert!(!live.log.is_empty());
+                assert_eq!(live.status, Status::Idle);
+            }
+            assert_ne!(state.nodes[&ids[0]].token, state.nodes[&ids[1]].token);
+            if kind == "vector" {
+                assert_eq!(group.description, "Delegated work");
+                assert_eq!(group.max_members, 4);
+                assert_eq!(group.max_turns, 17);
+                assert_eq!(state.graph.node(ids[0]).unwrap().runtime, Runtime::CodexCli);
+            }
+        }
+        for tool in ["spawn_group", "archive_group", "peek_log"] {
+            assert!(rt.tools_for(caller).contains(&tool));
+            assert!(!rt.tools_for(ids[0]).contains(&tool));
+        }
+        let sent = rt.tool_send(caller, created["name"].as_str().unwrap(), "delegate").unwrap();
+        let request = sent["request_id"].as_u64().unwrap();
+        assert_eq!(rt.lock().requests[&request].to, ids[0]);
+    }
+}
+
+#[test]
+fn spawn_group_tool_rejects_invalid_specs_and_limits_without_runtime_changes() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    let rt = offline(graph);
+    for args in [
+        json!({"kind": "unknown"}),
+        json!({"kind": "vector", "members": "not an array"}),
+        json!({"kind": "array", "members": [{"runtime": "unknown"}]}),
+        json!({"kind": "vector", "max_members": 1}),
+    ] {
+        let before = {
+            let state = rt.lock();
+            (serde_json::to_value(&state.graph).unwrap(), state.nodes.len(), state.graph_rev)
+        };
+        assert!(rt.tool_spawn_group(caller, &args).is_err(), "invalid specification: {args}");
+        let state = rt.lock();
+        assert_eq!(serde_json::to_value(&state.graph).unwrap(), before.0);
+        assert_eq!(state.nodes.len(), before.1);
+        assert_eq!(state.graph_rev, before.2);
+    }
+    rt.lock().graph.limits.max_children = 1;
+    assert!(rt.tool_spawn_group(caller, &json!({"kind": "array"})).is_err());
+    let state = rt.lock();
+    assert_eq!(state.graph.nodes.len(), 1);
+    assert!(state.graph.groups.is_empty());
+    assert!(state.graph.edges.is_empty());
+    assert_eq!(state.nodes.len(), 1);
+}
+
+#[test]
+fn archive_group_tool_archives_every_member_and_fails_queued_requests() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    let rt = offline(graph);
+    let created = rt.tool_spawn_group(caller, &json!({"kind": "vector", "name": "workers"})).unwrap();
+    let gid = created["id"].as_u64().unwrap();
+    let members = rt.lock().graph.group(gid).unwrap().members.clone();
+    let (requests, revision) = {
+        let mut state = rt.lock();
+        let requests = members.iter().map(|&member| {
+            state.new_request(Party::Node(caller), member, "queued work".into(), None)
+        }).collect::<Vec<_>>();
+        (requests, state.graph_rev)
+    };
+    let result = rt.tool_archive_group(caller, "workers").unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["archived"], "workers");
+    assert_eq!(result["members"], json!(members));
+    {
+        let state = rt.lock();
+        assert!(state.graph_rev > revision);
+        for &member in &members {
+            assert!(state.graph.node(member).unwrap().archived);
+            assert_eq!(state.nodes[&member].status, Status::Archived);
+            assert!(state.nodes[&member].inbox.is_empty());
+        }
+        for request in requests {
+            assert!(!state.requests[&request].open);
+            assert_eq!(state.requests[&request].status, RequestStatus::Error);
+        }
+    }
+    assert!(rt.tool_list_peers(caller, false)["peers"].as_array().unwrap().is_empty());
+    let all = rt.tool_list_peers(caller, true);
+    assert_eq!(all["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(all["peers"][0]["archived"], true);
+}
+
+#[test]
+fn archive_group_tool_closes_running_and_queued_requests_without_duplicate_replies() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    let rt = offline(graph);
+    let created = rt.tool_spawn_group(caller, &json!({"kind": "vector"})).unwrap();
+    let gid = created["id"].as_u64().unwrap();
+    let member = created["members"][0]["id"].as_u64().unwrap();
+    let (root, active, queued) = {
+        let mut state = rt.lock();
+        let root = state.new_request(Party::User, caller, "root task".into(), None);
+        let parent = state.nodes.get_mut(&caller).unwrap();
+        parent.inbox.clear();
+        parent.active = Some(root);
+        parent.status = Status::Running;
+        let active = state.new_request(Party::Node(caller), member, "active work".into(), Some(root));
+        let child = state.nodes.get_mut(&member).unwrap();
+        child.inbox.clear();
+        child.active = Some(active);
+        child.status = Status::Running;
+        let queued = state.new_request(Party::Node(caller), member, "queued work".into(), Some(root));
+        assert_eq!(state.requests[&root].pending, 2);
+        (root, active, queued)
+    };
+
+    rt.tool_archive_group(caller, &gid.to_string()).unwrap();
+    let replies_before_finish = {
+        let state = rt.lock();
+        assert!(state.requests[&root].open);
+        assert_eq!(state.requests[&root].pending, 0);
+        assert_eq!(state.nodes[&member].kill_reason, Some("stopped"));
+        assert!(state.nodes[&member].inbox.is_empty());
+        for id in [active, queued] {
+            assert!(!state.requests[&id].open);
+            assert_eq!(state.requests[&id].status, RequestStatus::Error);
+            assert!(state.requests[&id].reply.is_some());
+        }
+        let mut reply_ids = state.nodes[&caller].inbox.iter().map(|item| {
+            let InboxItem::Reply { child, from, error, .. } = item else {
+                panic!("the caller should receive only archive error replies");
+            };
+            assert_eq!(*from, member);
+            assert!(*error);
+            *child
+        }).collect::<Vec<_>>();
+        reply_ids.sort_unstable();
+        assert_eq!(reply_ids, vec![active, queued]);
+        [state.requests[&active].reply.clone(), state.requests[&queued].reply.clone()]
+    };
+
+    rt.finish_turn(member, TurnOutcome { final_text: "late result".into(), error: None });
+    let state = rt.lock();
+    assert_eq!(state.nodes[&member].status, Status::Archived);
+    assert_eq!(state.nodes[&member].active, None);
+    assert_eq!(state.nodes[&member].kill_reason, None);
+    assert!(state.nodes[&member].inbox.is_empty());
+    assert_eq!(state.requests[&root].pending, 0);
+    assert!(state.requests[&root].open);
+    assert_eq!(state.nodes[&caller].inbox.len(), 2, "finish_turn must not deliver duplicate replies");
+    for (id, reply) in [active, queued].into_iter().zip(replies_before_finish) {
+        assert!(!state.requests[&id].open);
+        assert_eq!(state.requests[&id].status, RequestStatus::Error);
+        assert_eq!(state.requests[&id].reply, reply);
+    }
+}
+
+#[test]
+fn archive_group_tool_checks_all_member_owners_before_changing_any_member() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    let outsider = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(graph);
+    let created = rt.tool_spawn_group(caller, &json!({"kind": "array"})).unwrap();
+    let gid = created["id"].as_u64().unwrap();
+    let (members, request, revision) = {
+        let mut state = rt.lock();
+        let members = state.graph.group(gid).unwrap().members.clone();
+        state.graph.node_mut(members[1]).unwrap().spawned_by = Some(outsider);
+        let request = state.new_request(Party::Node(caller), members[0], "still queued".into(), None);
+        (members, request, state.graph_rev)
+    };
+    assert!(rt.tool_archive_group(caller, &gid.to_string()).is_err());
+    assert!(rt.tool_archive_group(caller, &outsider.to_string()).is_err(), "an agent is not a group");
+    let state = rt.lock();
+    for member in members {
+        assert!(!state.graph.node(member).unwrap().archived);
+        assert_eq!(state.nodes[&member].status, Status::Idle);
+    }
+    assert!(state.requests[&request].open);
+    assert_eq!(state.graph_rev, revision);
+}
+
+#[test]
+fn list_peers_reports_live_activity_and_only_my_open_requests() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let peer = graph.add_agent(Runtime::CodexCli, 0., 0.);
+    let archived = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.add_edge(caller, peer).unwrap();
+    graph.add_edge(caller, archived).unwrap();
+    graph.node_mut(peer).unwrap().max_turns = 13;
+    graph.node_mut(archived).unwrap().archived = true;
+    let rt = offline(graph);
+    let last_tool = "도구".repeat(80);
+    let (active, open, inbox_len) = {
+        let mut state = rt.lock();
+        let active = state.new_request(Party::User, peer, "active".into(), None);
+        let node = state.nodes.get_mut(&peer).unwrap();
+        node.inbox.clear();
+        node.active = Some(active);
+        node.status = Status::Running;
+        node.turns = 4;
+        node.last_activity = Instant::now() - Duration::from_secs(8);
+        node.push_log(LogKind::Tool, "older tool");
+        node.push_log(LogKind::Tool, last_tool.clone());
+        node.push_log(LogKind::ToolResult, "tool result is not the last tool");
+        let first = state.new_request(Party::Node(caller), peer, "first".into(), None);
+        let closed = state.new_request(Party::Node(caller), peer, "closed".into(), None);
+        state.deliver_reply(closed, "done".into(), false);
+        let second = state.new_request(Party::Node(caller), peer, "second".into(), None);
+        state.new_request(Party::User, peer, "from someone else".into(), None);
+        (active, vec![first, second], state.nodes[&peer].inbox.len())
+    };
+    let listed = rt.tool_list_peers(caller, false);
+    let peers = listed["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    let observed = &peers[0];
+    assert_eq!(observed["id"], peer);
+    assert_eq!(observed["status"], "running");
+    assert_eq!(observed["active_request"], active);
+    assert_eq!(observed["inbox_len"], inbox_len);
+    assert_eq!(observed["turns"], 4);
+    assert_eq!(observed["max_turns"], 13);
+    assert!(observed["idle_for_s"].as_u64().unwrap() >= 8);
+    assert_eq!(observed["open_requests_from_me"], json!(open));
+    let summary = observed["last_tool"].as_str().unwrap();
+    assert!(summary.chars().count() <= 100);
+    assert!(summary.starts_with(&last_tool.chars().take(90).collect::<String>()));
+
+    let all = rt.tool_list_peers(caller, true);
+    let archived_peer = all["peers"].as_array().unwrap().iter()
+        .find(|entry| entry["id"] == archived).unwrap();
+    assert_eq!(all["peers"].as_array().unwrap().len(), 2);
+    assert_eq!(archived_peer["archived"], true);
+    assert!(archived_peer["active_request"].is_null());
+    assert!(archived_peer["last_tool"].is_null());
+    assert_eq!(archived_peer["open_requests_from_me"], json!([]));
+}
+
+#[test]
+fn peek_log_tool_returns_recent_child_entries_with_bounded_unicode_text() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    let rt = offline(graph);
+    let created = rt.tool_spawn_group(caller, &json!({"kind": "vector"})).unwrap();
+    let member = created["members"][1]["id"].as_u64().unwrap();
+    let (name, expected_time) = {
+        let mut state = rt.lock();
+        let name = state.graph.node(member).unwrap().name.clone();
+        let node = state.nodes.get_mut(&member).unwrap();
+        node.log.clear();
+        node.status = Status::Waiting;
+        for index in 0..60 {
+            let kind = if index % 2 == 0 { LogKind::Assistant } else { LogKind::Tool };
+            node.push_log(kind, format!("entry-{index}:{}", "한글".repeat(200)));
+        }
+        (name, node.log[59].time.clone())
+    };
+    let recent = rt.tool_peek_log(caller, &name, None).unwrap();
+    assert_eq!(recent["target"], name);
+    assert_eq!(recent["status"], "waiting");
+    let entries = recent["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 10);
+    assert!(entries[0]["text"].as_str().unwrap().starts_with("entry-50:"));
+    assert!(entries[9]["text"].as_str().unwrap().starts_with("entry-59:"));
+    assert_eq!(entries[9]["kind"], serde_json::to_value(LogKind::Tool).unwrap());
+    assert_eq!(entries[9]["time"], expected_time);
+    for entry in entries {
+        assert!(entry["text"].as_str().unwrap().chars().count() <= 300);
+    }
+    let two = rt.tool_peek_log(caller, &member.to_string(), Some(2)).unwrap();
+    assert_eq!(two["entries"].as_array().unwrap().len(), 2);
+    assert!(two["entries"][0]["text"].as_str().unwrap().starts_with("entry-58:"));
+    let capped = rt.tool_peek_log(caller, &name, Some(500)).unwrap();
+    assert_eq!(capped["entries"].as_array().unwrap().len(), 50);
+    assert!(capped["entries"][0]["text"].as_str().unwrap().starts_with("entry-10:"));
+}
+
+#[test]
+fn orchestration_tools_require_a_live_spawn_capable_group_leader() {
+    let mut graph = Graph::default();
+    let gid = graph.add_group(GroupKind::Vector, 2, Runtime::ClaudeCli, 0., 0.);
+    let members = graph.group(gid).unwrap().members.clone();
+    let caller = members[0];
+    let nonleader = members[1];
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    graph.node_mut(nonleader).unwrap().allow_spawn = true;
+    let stranger = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.add_edge(gid, stranger).unwrap();
+    let rt = offline(graph);
+    let created = rt.tool_spawn_group(caller, &json!({"kind": "array"})).unwrap();
+    let child_group = created["id"].as_u64().unwrap();
+    let child = created["members"][0]["id"].as_u64().unwrap();
+    assert!(rt.tool_peek_log(caller, &child.to_string(), None).is_ok());
+    assert!(rt.tool_peek_log(caller, &stranger.to_string(), None).is_err(), "reachable peers are private");
+    assert!(rt.tool_peek_log(caller, &caller.to_string(), None).is_err(), "the caller is not its child");
+    // An indirect descendant is not a direct child of this caller.
+    rt.lock().graph.node_mut(stranger).unwrap().spawned_by = Some(child);
+    assert!(rt.tool_peek_log(caller, &stranger.to_string(), None).is_err());
+
+    for denied in [nonleader, stranger] {
+        for tool in ["spawn_group", "archive_group", "peek_log"] {
+            assert!(!rt.tools_for(denied).contains(&tool));
+        }
+        assert!(rt.tool_spawn_group(denied, &json!({"kind": "vector"})).is_err());
+        assert!(rt.tool_archive_group(denied, &child_group.to_string()).is_err());
+        assert!(rt.tool_peek_log(denied, &child.to_string(), None).is_err());
+    }
+    rt.lock().graph.node_mut(caller).unwrap().allow_spawn = false;
+    assert!(rt.tool_archive_group(caller, &child_group.to_string()).is_err());
+    assert!(rt.tool_peek_log(caller, &child.to_string(), None).is_err());
+    {
+        let mut state = rt.lock();
+        let parent = state.graph.node_mut(caller).unwrap();
+        parent.allow_spawn = true;
+        parent.archived = true;
+    }
+    for tool in ["spawn_group", "archive_group", "peek_log"] {
+        assert!(!rt.tools_for(caller).contains(&tool));
+    }
+    assert!(rt.tool_spawn_group(caller, &json!({"kind": "vector"})).is_err());
+    assert!(rt.tool_archive_group(caller, &child_group.to_string()).is_err());
+    assert!(rt.tool_peek_log(caller, &child.to_string(), None).is_err());
+    let state = rt.lock();
+    assert!(state.graph.group(child_group).unwrap().members.iter()
+        .all(|&id| !state.graph.node(id).unwrap().archived));
+}
+
+#[test]
+fn orchestration_tools_are_registered_for_codex_and_acp_without_shell_access() {
+    let mut job = image_test_job("Inspect the children.".into());
+    job.node.allow_shell = false;
+    let (command, _) = build_codex_command(&job);
+    let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let acp = Acp::new(&job);
+    for tool in ["spawn_group", "archive_group", "peek_log"] {
+        assert!(args.contains(&format!("mcp_servers.graph.tools.{tool}.approval_mode=\"approve\"")));
+        assert!(acp.approve(&json!({
+            "kind": "other", "title": format!("mcp__graph__{tool}")
+        })));
+        assert!(acp.approve(&json!({
+            "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": "graph", "ToolName": tool, "Arguments": {}}
+        })));
+    }
+}
+
+#[test]
 fn early_child_reply_keeps_parent_open() {
     let mut g = Graph::default();
     let boss = g.add_agent(Runtime::ClaudeCli, 0., 0.);

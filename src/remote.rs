@@ -81,7 +81,6 @@ impl RemoteServer {
     }
 
     /// Whether the listener is still up (false after `stop`).
-    #[allow(dead_code)]
     pub fn is_running(&self) -> bool {
         !self.shutdown.load(Ordering::Relaxed)
     }
@@ -575,7 +574,6 @@ fn respond_html(req: tiny_http::Request) {
 
 /// An `ssh -N -L` child process forwarding a local port to the remote machine's API port.
 /// The process is killed on `stop` or drop.
-#[allow(dead_code)]
 pub struct SshTunnel {
     target: String,
     local_port: u16,
@@ -584,7 +582,6 @@ pub struct SshTunnel {
     stderr: Arc<Mutex<String>>,
 }
 
-#[allow(dead_code)]
 impl SshTunnel {
     /// Starts `ssh` forwarding `127.0.0.1:<local_port>` → the target's `127.0.0.1:<remote_port>`.
     /// `local_port: None` picks a free port. Fails right away if `ssh` can't start or exits at once
@@ -748,7 +745,6 @@ fn drain_stderr(mut pipe: impl std::io::Read, sink: Arc<Mutex<String>>) {
 
 /// A dependency-free HTTP/1.1 JSON client for a [`RemoteServer`] on `127.0.0.1:<port>`
 /// (usually the local end of an [`SshTunnel`]).
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RemoteClient {
     host: String,
@@ -757,12 +753,12 @@ pub struct RemoteClient {
     timeout: Duration,
 }
 
-#[allow(dead_code)]
 impl RemoteClient {
     pub fn new(base_port: u16, token: String) -> Self {
         Self { host: "127.0.0.1".into(), port: base_port, token: token.trim().to_string(), timeout: Duration::from_secs(5) }
     }
 
+    #[allow(dead_code)]
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -783,10 +779,12 @@ impl RemoteClient {
         self.call("POST", &format!("/api/node/{node_id}/stop"), Some(&json!({}))).map(drop)
     }
 
+    #[allow(dead_code)]
     pub fn reset_node(&self, node_id: u64) -> anyhow::Result<()> {
         self.call("POST", &format!("/api/node/{node_id}/reset"), Some(&json!({}))).map(drop)
     }
 
+    #[allow(dead_code)]
     pub fn set_archived(&self, node_id: u64, archived: bool) -> anyhow::Result<()> {
         self.call("POST", &format!("/api/node/{node_id}/archive"), Some(&json!({ "archived": archived }))).map(drop)
     }
@@ -796,26 +794,32 @@ impl RemoteClient {
     }
 
     /// Adds an agent; returns `{id, name, runtime}`.
+    #[allow(dead_code)]
     pub fn add_agent(&self, runtime: &str, name: Option<&str>, description: Option<&str>) -> anyhow::Result<Value> {
         self.call("POST", "/api/agent", Some(&json!({ "runtime": runtime, "name": name, "description": description })))
     }
 
+    #[allow(dead_code)]
     pub fn add_edge(&self, from: u64, to: u64) -> anyhow::Result<()> {
         self.call("POST", "/api/edge", Some(&json!({ "from": from, "to": to }))).map(drop)
     }
 
+    #[allow(dead_code)]
     pub fn remove_edge(&self, from: u64, to: u64) -> anyhow::Result<()> {
         self.call("DELETE", "/api/edge", Some(&json!({ "from": from, "to": to }))).map(drop)
     }
 
+    #[allow(dead_code)]
     pub fn run_terminal(&self, command: &str) -> anyhow::Result<()> {
         self.call("POST", "/api/terminal/run", Some(&json!({ "command": command }))).map(drop)
     }
 
+    #[allow(dead_code)]
     pub fn stop_terminal(&self) -> anyhow::Result<()> {
         self.call("POST", "/api/terminal/stop", Some(&json!({}))).map(drop)
     }
 
+    #[allow(dead_code)]
     pub fn fetch_terminal(&self) -> anyhow::Result<Value> {
         self.call("GET", "/api/terminal", None)
     }
