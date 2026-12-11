@@ -121,9 +121,45 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  build-desktop-windows:
+    name: Build Windows desktop zip
+    needs: prepare
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out resolved commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Build desktop binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin ai-graph
+
+      - name: Package desktop zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/ai-graph.exe dist/pkg/ai-graph.exe
+          Copy-Item README.md dist/pkg/README.md
+          Compress-Archive -Path dist/pkg/* -DestinationPath dist/ai-graph-desktop-windows-x86_64.zip -Force
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ai-graph-desktop-windows-x86_64.zip
+          path: dist/ai-graph-desktop-windows-x86_64.zip
+          archive: false
+          if-no-files-found: error
+
   release:
     name: Publish tagged release
-    needs: [prepare, build]
+    needs: [prepare, build, build-desktop-windows]
     if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -152,6 +188,7 @@ jobs:
             dist/ai-graph-macos-arm64
             dist/ai-graph-macos-x86_64
             dist/ai-graph-windows-x86_64.exe
+            dist/ai-graph-desktop-windows-x86_64.zip
           )
           for asset in "${assets[@]}"; do
             test -s "$asset"
