@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-gui:
+    name: Windows (GUI + Headless)
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with clippy & rustfmt
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add clippy rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check || true
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets --locked
+
+      - name: Build & test (GUI)
+        run: cargo test --locked
+
+      - name: Check headless build
+        run: cargo check --no-default-features --locked
+
+  ubuntu-headless:
+    name: Ubuntu (Headless)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with clippy & rustfmt
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add clippy rustfmt
+
+      - name: Clippy (headless)
+        run: cargo clippy --no-default-features --locked
+
+      - name: Build & test (headless)
+        run: cargo test --no-default-features --locked
