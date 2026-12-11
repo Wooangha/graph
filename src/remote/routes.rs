@@ -1,0 +1,690 @@
+//! The API's routes and handlers: graphs, nodes, the store, files, logs and attachments.
+
+use super::*;
+
+pub(super) type ApiResult = Result<Value, (u16, String)>;
+
+pub(super) fn api_err(code: u16, msg: impl Into<String>) -> (u16, String) {
+    (code, msg.into())
+}
+
+pub(super) fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String, String)], body: &Value) -> ApiResult {
+    use tiny_http::Method::{Get, Post, Put};
+    let hub = &ctx.hub;
+    let internal = |e: anyhow::Error| api_err(400, format!("{e:#}"));
+    // Backend-wide routes.
+    match (method, segs) {
+        (Get, ["api", "ping"]) => {
+            return Ok(json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "started_ms": hub.started_ms,
+                "proto": crate::daemon::PROTOCOL_VERSION,
+                "build_id": crate::client::build_id(),
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+            }));
+        }
+        (Get, ["api", "health"]) => {
+            return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
+        }
+        (Get, ["api", "fs", "list"]) => return list_directory(query),
+        (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
+        (Get, ["api", "quota", "claude"]) => {
+            return Ok(serde_json::to_value(crate::quota::claude_quota_latest()).unwrap_or(Value::Null));
+        }
+        (Post, ["api", "attachments"]) => return upload_attachment(body),
+        (Get, ["api", "graphs"]) => {
+            return Ok(json!({ "index": hub.index(), "status": hub.graphs_status() }));
+        }
+        (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),
+        (Get, ["api", "settings"]) => return Ok(serde_json::to_value(hub.settings()).unwrap_or_default()),
+        (Put, ["api", "settings"]) => {
+            let s: crate::daemon::Settings = serde_json::from_value(body.clone()).map_err(|e| api_err(400, e.to_string()))?;
+            hub.set_settings(s).map_err(internal)?;
+            return Ok(serde_json::to_value(hub.settings()).unwrap_or_default());
+        }
+        (Post, ["api", "shutdown"]) => {
+            hub.request_quit();
+            return Ok(json!({ "ok": true }));
+        }
+        (Get, ["api", "terminal"]) => {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            return Ok(terminal_json(&hub.terminal, since));
+        }
+        (Post, ["api", "terminal", "run"]) => {
+            let command = body["command"].as_str().map(str::trim).unwrap_or_default();
+            if command.is_empty() {
+                return Err(api_err(400, "`command` is required"));
+            }
+            hub.terminal.run_command(command).map_err(|e| api_err(409, e))?;
+            return Ok(json!({ "ok": true }));
+        }
+        (Post, ["api", "terminal", "stop"]) => {
+            hub.terminal.stop();
+            return Ok(json!({ "ok": true }));
+        }
+        _ => {}
+    }
+    // Graph routes: `/api/g/<id>/...` for a given graph, plain `/api/...` for the active one.
+    let (loaded, rest): (_, Vec<&str>) = match segs {
+        ["api", "g", gid, rest @ ..] => {
+            (hub.graph(gid).map_err(|e| api_err(404, format!("{e:#}")))?, std::iter::once("api").chain(rest.iter().copied()).collect())
+        }
+        _ => (hub.active().map_err(|e| api_err(404, format!("{e:#}")))?, segs.to_vec()),
+    };
+    let rt = &loaded.rt;
+    match (method, rest.as_slice()) {
+        (Get, ["api", "state"]) => Ok(state_json(rt, &hub.terminal, &loaded.id)),
+        (Post, ["api", "mirror"]) => Ok(mirror_json(rt, body)),
+        (Put, ["api", "graph"]) => put_graph(rt, body),
+        (Get, ["api", "node", id, "log"]) => {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            node_log(rt, parse_id(id)?, since)
+        }
+        (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
+        (Post, ["api", "request", id, "retry"]) => {
+            let receipt = rt.retry_request(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+        }
+        (Post, ["api", "request", id, "cancel"]) => {
+            rt.cancel_queued(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "stop_all"]) => {
+            rt.stop_all();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "continue"]) => {
+            rt.continue_paused();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "discard"]) => {
+            rt.discard_paused();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "reset_all_sessions"]) => {
+            rt.reset_all_sessions();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "clear_completed_requests"]) => {
+            rt.clear_completed_requests();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "agent"]) => add_agent(rt, body),
+        (Post, ["api", "edge"]) => edit_edge(rt, body, true),
+        (tiny_http::Method::Delete, ["api", "edge"]) => edit_edge(rt, body, false),
+        _ => Err(api_err(404, "not found")),
+    }
+}
+
+pub(super) fn directory_error(error: std::io::Error, path: &Path) -> (u16, String) {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => 404,
+        std::io::ErrorKind::PermissionDenied => 403,
+        std::io::ErrorKind::NotADirectory | std::io::ErrorKind::InvalidInput => 400,
+        _ => 500,
+    };
+    api_err(code, format!("cannot list directory {}: {error}", path.display()))
+}
+
+pub(super) fn strip_windows_verbatim(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s.into_owned()
+}
+
+pub(super) fn list_directory(query: &[(String, String)]) -> ApiResult {
+    let requested = match query_get(query, "path").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            #[cfg(windows)]
+            const HOME_VAR: &str = "USERPROFILE";
+            #[cfg(not(windows))]
+            const HOME_VAR: &str = "HOME";
+            let home = std::env::var_os(HOME_VAR).filter(|home| !home.is_empty())
+                .ok_or_else(|| api_err(500, format!("the backend's {HOME_VAR} is not set")))?;
+            PathBuf::from(home)
+        }
+    };
+    let path = requested.canonicalize().map_err(|error| directory_error(error, &requested))?;
+    let entries = std::fs::read_dir(&path).map_err(|error| directory_error(error, &path))?;
+    let include_hidden = query_get(query, "hidden") == Some("1");
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| directory_error(error, &path))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let child = entry.path();
+        // Follow directory symlinks so they can be browsed like other directories.
+        if child.is_dir() {
+            dirs.push(DirEntry {
+                name,
+                has_ai_graph: child.join(".ai-graph").is_dir(),
+                path: strip_windows_verbatim(&child),
+            });
+        }
+    }
+    dirs.sort_by(|left, right| left.name.cmp(&right.name));
+    dirs.truncate(MAX_FS_DIRS);
+    let listing = DirListing {
+        parent: path.parent().map(strip_windows_verbatim),
+        path: strip_windows_verbatim(&path),
+        dirs,
+    };
+    serde_json::to_value(listing).map_err(|error| api_err(500, format!("serializing directory listing: {error}")))
+}
+
+/// Long-poll for a client mirroring a graph: waits (up to `wait_ms`, at most 25 s) until the
+/// runtime version differs from `version`, then returns everything a UI shows. Logs are sent
+/// incrementally from each node's `logs[id]` (next seq the client lacks); `reset` means the client
+/// must replace that node's log.
+pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
+    let known = body["version"].as_u64();
+    let wait = Duration::from_millis(body["wait_ms"].as_u64().unwrap_or(0).min(25_000));
+    let deadline = Instant::now() + wait;
+    while known == Some(rt.version()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let version = rt.version();
+    let s = rt.lock();
+    let nodes: Vec<Value> = s
+        .nodes
+        .iter()
+        .map(|(id, st)| {
+            let next = st.log_next_seq();
+            let first = st.log.first().map_or(next, |l| l.seq);
+            let have = body["logs"][id.to_string()].as_u64();
+            let (reset, entries): (bool, Vec<&crate::runtime::LogEntry>) = match have {
+                Some(h) if h >= first && h <= next => (false, st.log.iter().filter(|e| e.seq >= h).collect()),
+                _ => (true, st.log.iter().collect()),
+            };
+            json!({
+                "id": id,
+                "status": st.status.label(),
+                "turns": st.turns,
+                "usage": {
+                    "input_tokens": st.usage.input_tokens,
+                    "output_tokens": st.usage.output_tokens,
+                    "cost_usd": st.usage.cost_usd,
+                    "has_usage": st.usage.has_usage,
+                    "has_cost": st.usage.has_cost,
+                },
+                "active": st.active,
+                "session_id": st.session_id,
+                "queued": st.queued(),
+                "inbox": st.inbox,
+                "current": st.current,
+                "dropped_entries": st.dropped_entries,
+                "resumed": st.resumed,
+                "failure_kind": st.failure_kind,
+                "first_seq": first,
+                "next_seq": next,
+                "idle_ms": st.idle_ms(),
+                "reset": reset,
+                "log": entries,
+                "draft": st.draft,
+            })
+        })
+        .collect();
+    let mut requests: Vec<&crate::runtime::Request> = s.requests.values().collect();
+    requests.sort_by_key(|r| r.id);
+    json!({
+        "version": version,
+        "graph_rev": s.graph_rev,
+        "graph": s.graph,
+        "paused": s.paused,
+        "total_turns": s.total_turns,
+        "total_usage": s.total_usage,
+        "budget_fraction": s.budget_fraction(),
+        "budget_warning": s.budget_fraction().is_some_and(|fraction| fraction >= 0.8),
+        "max_total_turns": s.max_total_turns,
+        "group_turns": s.group_turns,
+        "nodes": nodes,
+        "requests": requests,
+    })
+}
+
+/// A client's edited graph: folds in what agents changed since `seen_rev` (like the desktop
+/// editor always did), applies it, and bumps the revision so other clients pick it up.
+pub(super) fn put_graph(rt: &AgentRuntime, body: &Value) -> ApiResult {
+    let mut graph: crate::model::Graph =
+        serde_json::from_value(body["graph"].clone()).map_err(|e| api_err(400, format!("invalid graph: {e}")))?;
+    let seen = body["seen_rev"].as_u64().unwrap_or(0);
+    let rev = rt.apply_editor_graph(&mut graph, seen).map_err(|e| api_err(400, e.to_string()))?;
+    Ok(json!({ "graph": graph, "graph_rev": rev }))
+}
+
+pub(super) fn parse_id(s: &str) -> Result<u64, (u16, String)> {
+    s.parse().map_err(|_| api_err(400, format!("invalid id {s:?}")))
+}
+
+/// Bumps the runtime's UI version after a direct graph edit (`bump` is private to the runtime;
+/// clearing the log of a node that can't exist changes nothing else).
+pub(super) fn nudge(rt: &AgentRuntime) {
+    rt.clear_log(u64::MAX);
+}
+
+pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> Value {
+    let version = rt.version();
+    let s = rt.lock();
+    let name_of = |p: Party| match p {
+        Party::User => "user".to_string(),
+        Party::Node(id) => s.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}")),
+    };
+    let nodes: Vec<Value> = s
+        .graph
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut v = serde_json::to_value(n).unwrap_or_else(|_| json!({ "id": n.id, "name": n.name }));
+            v["runtime_label"] = json!(n.runtime.label());
+            match s.nodes.get(&n.id) {
+                Some(st) => {
+                    v["status"] = json!(st.status.label());
+                    v["queued"] = json!(st.queued());
+                    v["inbox"] = json!(st.inbox);
+                    v["current"] = json!(st.current);
+                    v["dropped_entries"] = json!(st.dropped_entries);
+                    v["failure_kind"] = json!(st.failure_kind);
+                    v["turns"] = json!(st.turns);
+                    v["usage"] = json!({
+                        "input_tokens": st.usage.input_tokens,
+                        "output_tokens": st.usage.output_tokens,
+                        "cost_usd": st.usage.cost_usd,
+                        "has_usage": st.usage.has_usage,
+                        "has_cost": st.usage.has_cost,
+                    });
+                    v["session_id"] = json!(st.session_id);
+                    v["log_len"] = json!(st.log.len());
+                    v["log_next_seq"] = json!(st.log_next_seq());
+                }
+                None => {
+                    v["status"] = json!(if n.archived { "archived" } else { "idle" });
+                    v["queued"] = json!(0);
+                    v["turns"] = json!(0);
+                    v["usage"] = json!(null);
+                    v["log_len"] = json!(0);
+                    v["log_next_seq"] = json!(0);
+                }
+            }
+            v
+        })
+        .collect();
+    let mut reqs: Vec<_> = s.requests.values().collect();
+    reqs.sort_by_key(|r| r.id);
+    let skip = reqs.len().saturating_sub(MAX_STATE_REQUESTS);
+    let requests: Vec<Value> = reqs[skip..]
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({ "id": r.id }));
+            v["from_name"] = json!(name_of(r.from));
+            v["from_id"] = json!(match r.from {
+                Party::User => None,
+                Party::Node(id) => Some(id),
+            });
+            v["to_name"] = json!(name_of(Party::Node(r.to)));
+            v
+        })
+        .collect();
+    let out = json!({
+        "nodes": nodes,
+        "edges": s.graph.edges,
+        "groups": s.graph.groups,
+        "workspace": s.graph.workspace,
+        "limits": s.graph.limits,
+        "requests": requests,
+        "total_turns": s.total_turns,
+        "total_usage": s.total_usage,
+        "budget_fraction": s.budget_fraction(),
+        "budget_warning": s.budget_fraction().is_some_and(|fraction| fraction >= 0.8),
+        "max_total_turns": s.max_total_turns,
+        "graph_rev": s.graph_rev,
+        "version": version,
+        "graph_id": graph_id,
+        "paused": s.paused,
+    });
+    drop(s);
+    let mut out = out;
+    out["terminal"] = json!({
+        "cwd": terminal.cwd().display().to_string(),
+        "running": terminal.is_running(),
+        "version": terminal.version(),
+    });
+    out
+}
+
+pub(super) fn node_log(rt: &AgentRuntime, id: u64, since: u64) -> ApiResult {
+    let s = rt.lock();
+    let st = s.nodes.get(&id).ok_or_else(|| api_err(404, format!("unknown node {id}")))?;
+    let entries: Vec<&crate::runtime::LogEntry> = st.log.iter().filter(|e| e.seq >= since).collect();
+    Ok(json!({
+        "node": id,
+        "entries": entries,
+        "first_seq": st.log.first().map_or(st.log_next_seq(), |l| l.seq),
+        "next_seq": st.log_next_seq(),
+        "reset": since < st.log.first().map_or(st.log_next_seq(), |l| l.seq) || since > st.log_next_seq(),
+        "log_len": st.log.len(),
+        "dropped_entries": st.dropped_entries,
+    }))
+}
+
+pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value) -> ApiResult {
+    if rt.lock().graph.node(id).is_none() {
+        return Err(api_err(404, format!("대상 에이전트가 없어요 (#{id})")));
+    }
+    match action {
+        "message" => {
+            let content = body["content"].as_str().unwrap_or_default();
+            if content.trim().is_empty() {
+                return Err(api_err(400, "메시지를 입력해 주세요"));
+            }
+            let receipt = rt.user_message(id, content.to_string()).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+        }
+        "stop" => {
+            rt.stop_node(id);
+            Ok(json!({ "ok": true }))
+        }
+        "reset" => {
+            rt.reset_session(id);
+            Ok(json!({ "ok": true }))
+        }
+        "clear_log" => {
+            rt.clear_log(id);
+            Ok(json!({ "ok": true }))
+        }
+        "archive" => {
+            let archived = body["archived"].as_bool().unwrap_or(true);
+            rt.set_archived(id, archived);
+            Ok(json!({ "ok": true, "archived": archived }))
+        }
+        other => Err(api_err(404, format!("unknown action {other:?}"))),
+    }
+}
+
+pub(super) fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
+    let runtime_name = body["runtime"].as_str().unwrap_or("claude");
+    let runtime = Runtime::parse(runtime_name).ok_or_else(|| api_err(400, format!("unknown runtime {runtime_name:?}")))?;
+    let text = |k: &str| body[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (name, description, system_prompt, model) = (text("name"), text("description"), text("system_prompt"), text("model"));
+    let effort = text("effort");
+
+    let mut s = rt.lock();
+    if let Some(raw) = body["name"].as_str() {
+        s.graph.validate_name(raw, None).map_err(|e| api_err(409, e))?;
+    }
+    let x = s.graph.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+    let y = s.graph.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
+    let (x, y) = if s.graph.nodes.is_empty() { (40.0, 40.0) } else { (x, y + NODE_H + 40.0) };
+    let id = s.graph.add_agent(runtime, x, y);
+    let node = s.graph.node_mut(id).expect("just added");
+    if let Some(v) = name {
+        node.name = v;
+    }
+    if let Some(v) = description {
+        node.description = v;
+    }
+    if let Some(v) = system_prompt {
+        node.system_prompt = v;
+    }
+    if let Some(v) = model {
+        node.model = v;
+    }
+    if let Some(v) = effort {
+        node.effort = v;
+    }
+    let out = json!({ "id": id, "name": node.name, "runtime": runtime.label() });
+    s.graph_rev += 1;
+    let graph = s.graph.clone();
+    drop(s);
+    // Creates the node's runtime state (inbox, token) the same way an editor sync would.
+    rt.sync_graph(&graph);
+    nudge(rt);
+    Ok(out)
+}
+
+pub(super) fn edit_edge(rt: &AgentRuntime, body: &Value, add: bool) -> ApiResult {
+    let (Some(from), Some(to)) = (body["from"].as_u64(), body["to"].as_u64()) else {
+        return Err(api_err(400, "`from` and `to` ids are required"));
+    };
+    let mut s = rt.lock();
+    if add {
+        s.graph.add_edge(from, to).map_err(|e| api_err(400, e))?;
+    } else {
+        let before = s.graph.edges.len();
+        s.graph.edges.retain(|e| !(e.from == from && e.to == to));
+        if s.graph.edges.len() == before {
+            return Err(api_err(404, format!("no edge {from} → {to}")));
+        }
+    }
+    s.graph_rev += 1;
+    drop(s);
+    nudge(rt);
+    Ok(json!({ "ok": true }))
+}
+
+pub(super) fn terminal_json(terminal: &TerminalRunner, since: u64) -> Value {
+    let (cwd, running, lines) = terminal.snapshot(MAX_TERM_LINES);
+    let next_seq = lines.last().map_or(0, |l| l.seq + 1);
+    let lines: Vec<Value> = lines
+        .iter()
+        .filter(|l| l.seq >= since)
+        .map(|l| {
+            let kind = match l.kind {
+                TermLineKind::Command => "command",
+                TermLineKind::Stdout => "stdout",
+                TermLineKind::Stderr => "stderr",
+                TermLineKind::System => "system",
+            };
+            json!({ "seq": l.seq, "kind": kind, "text": l.text })
+        })
+        .collect();
+    json!({
+        "cwd": cwd.display().to_string(),
+        "running": running,
+        "version": terminal.version(),
+        "lines": lines,
+        "next_seq": next_seq,
+    })
+}
+
+/// Redacts bearer tokens and `?token=...` query parameters from log text before returning it.
+pub(super) fn redact_log_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let matched = if rest.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("token=")) {
+            Some((6, "token=***"))
+        } else if rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) {
+            Some((7, "Bearer ***"))
+        } else {
+            None
+        };
+        if let Some((prefix_len, replacement)) = matched {
+            out.push_str(replacement);
+            i += prefix_len;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'&' | b'"' | b'\'' | b')' | b'>' | b',')
+            {
+                i += 1;
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+pub(super) fn read_tail_string(path: &Path, max_bytes: u64) -> String {
+    use std::io::Seek as _;
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = file.seek(std::io::SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    // If we seeked mid-line, drop the partial first line unless it was the only line.
+    if len > max_bytes
+        && let Some((_, rest)) = text.split_once('\n')
+        && !rest.is_empty()
+    {
+        return rest.to_string();
+    }
+    text
+}
+
+pub(super) fn read_daemon_log(hub: &Hub, query: &[(String, String)]) -> ApiResult {
+    let limit = query_get(query, "lines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(100).clamp(1, 500);
+    let path = hub.store.root().join("daemon.log");
+    let raw = read_tail_string(&path, MAX_DAEMON_LOG_TAIL_BYTES);
+    let tail: Vec<&str> = raw.lines().rev().take(limit).collect::<Vec<_>>().into_iter().rev().collect();
+    let redacted = redact_log_secrets(&tail.join("\n"));
+    Ok(json!({
+        "path": path.display().to_string(),
+        "lines": redacted,
+    }))
+}
+
+pub(super) fn allowed_attachment_roots(hub: &Hub) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(att) = crate::attachments::attachments_dir().canonicalize() {
+        roots.push(att);
+    }
+    let index = hub.index();
+    for ws in &index.workspaces {
+        if !ws.path.trim().is_empty()
+            && let Ok(canon) = PathBuf::from(&ws.path).canonicalize()
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    }
+    for g in &index.graphs {
+        if !g.workspace.trim().is_empty()
+            && let Ok(canon) = PathBuf::from(&g.workspace).canonicalize()
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+pub(super) fn content_type_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(super) fn read_allowed_attachment_bytes(hub: &Hub, query: &[(String, String)]) -> Result<(Vec<u8>, &'static str), (u16, String)> {
+    let raw_path = query_get(query, "path").map(str::trim).filter(|p| !p.is_empty())
+        .ok_or_else(|| api_err(400, "`path` query parameter is required"))?;
+    if raw_path.chars().any(char::is_control) {
+        return Err(api_err(400, "invalid attachment path"));
+    }
+    let canonical = PathBuf::from(raw_path).canonicalize()
+        .map_err(|e| api_err(404, format!("attachment not found: {e}")))?;
+    if !canonical.is_file() {
+        return Err(api_err(400, "attachment path is not a file"));
+    }
+    let roots = allowed_attachment_roots(hub);
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(api_err(403, "attachment path is outside allowed workspaces and attachments directory"));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| api_err(500, format!("reading attachment metadata: {e}")))?;
+    if meta.len() > MAX_RAW_ATTACHMENT_BYTES {
+        return Err(api_err(413, "attachment exceeds maximum allowed size"));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| api_err(500, format!("reading attachment: {e}")))?;
+    Ok((bytes, content_type_for_path(&canonical)))
+}
+
+pub(super) fn upload_attachment(body: &Value) -> ApiResult {
+    let ext = body["ext"].as_str().map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+        return Err(api_err(400, "unsupported image extension"));
+    }
+    let b64 = body["data_base64"].as_str().unwrap_or_default();
+    if b64.is_empty() {
+        return Err(api_err(400, "`data_base64` is required"));
+    }
+    let bytes = decode_base64(b64).map_err(|e| api_err(400, format!("invalid base64: {e}")))?;
+    if bytes.is_empty() || bytes.len() > 3 * 1024 * 1024 {
+        return Err(api_err(400, "attachment size out of bounds"));
+    }
+    let path = crate::attachments::save_clipboard_image(&ext, &bytes)
+        .map_err(|e| api_err(500, format!("saving attachment: {e:#}")))?;
+    Ok(json!({ "path": path.display().to_string() }))
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let v = val(b).ok_or("invalid character")?;
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+

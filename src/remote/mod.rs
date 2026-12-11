@@ -1,0 +1,672 @@
+//! Remote control: an authenticated HTTP/JSON API with an embedded web console, an SSH tunnel
+//! manager, and a tiny HTTP client for driving another machine's `ai-graph`.
+//!
+//! The server listens on 127.0.0.1 by default; reach it from elsewhere through
+//! `ssh -N -L <port>:127.0.0.1:<port> user@host`. Every `/api/*` call needs the bearer token
+//! (`Authorization: Bearer <token>` or `?token=<token>`).
+
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+use serde_json::{Value, json};
+
+use crate::model::{NODE_H, Runtime};
+use crate::client::{DirEntry, DirListing};
+use crate::daemon::Hub;
+use crate::runtime::{AgentRuntime, Party};
+use crate::terminal::{TermLineKind, TerminalRunner};
+
+/// Default bind address: loopback only, so the API is reached through an SSH tunnel.
+pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
+/// Maximum request body size (5 MiB so a 3 MiB base64 image + JSON wrapper fits cleanly).
+const MAX_BODY_BYTES: u64 = 5 * 1024 * 1024;
+/// Maximum HTTP response size accepted by `RemoteClient` (16 MiB).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum file size served by `GET /api/attachments/raw` (8 MiB).
+const MAX_RAW_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum bytes read from the tail of `daemon.log`.
+const MAX_DAEMON_LOG_TAIL_BYTES: u64 = 128 * 1024;
+/// Requests returned by `/api/state` (most recent).
+const MAX_STATE_REQUESTS: usize = 200;
+/// Terminal lines returned by `/api/terminal`.
+const MAX_TERM_LINES: usize = 1000;
+/// Child directories returned by the backend filesystem browser.
+const MAX_FS_DIRS: usize = 200;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+mod client;
+mod routes;
+mod server;
+mod tunnel;
+
+pub use client::*;
+use routes::*;
+pub(crate) use routes::encode_base64;
+pub use server::*;
+pub use tunnel::*;
+
+// ───────────────────────────── tests ─────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Graph;
+    use crate::runtime::LogKind;
+
+    struct Fixture {
+        rt: AgentRuntime,
+        server: RemoteServer,
+        node: u64,
+        hub: Arc<Hub>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.stop();
+            self.hub.shutdown();
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// One agent with `max_turns = 0`, so messages are recorded but no CLI is ever launched.
+    fn fixture() -> Fixture {
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
+        let n = g.node_mut(node).unwrap();
+        n.name = "boss".into();
+        n.max_turns = 0;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("aig-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let store = crate::store::Store::in_dir(dir.clone());
+        let mut index = crate::store::StoreIndex::default();
+        let project = crate::model::Project { graph: g, ..Default::default() };
+        let meta = store.create_graph(&mut index, "", "test", &project).unwrap();
+        store.set_active(&mut index, Some(meta.id)).unwrap();
+        let hub = Hub::open(store).expect("hub");
+        let rt = hub.active().unwrap().rt.clone();
+        let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).expect("server");
+        Fixture { rt, server, node, hub, dir }
+    }
+
+    fn client(f: &Fixture) -> RemoteClient {
+        RemoteClient::new(f.server.port(), f.server.token().to_string())
+    }
+
+    fn fs_endpoint(path: &Path) -> String {
+        // Encode every byte here so the HTTP tests are independent of the client's encoder.
+        let encoded: String = path.to_string_lossy().bytes().map(|byte| format!("%{byte:02X}")).collect();
+        format!("/api/fs/list?path={encoded}")
+    }
+
+    #[test]
+    fn fs_list_filters_sorts_and_marks_directories_without_an_active_graph() {
+        let f = fixture();
+        let browse = f.dir.join("browse");
+        std::fs::create_dir(&browse).unwrap();
+        for name in ["z-last", "alpha", "Bravo", "project", "marker-file", ".secret"] {
+            std::fs::create_dir(browse.join(name)).unwrap();
+        }
+        std::fs::create_dir(browse.join("project").join(".ai-graph")).unwrap();
+        std::fs::write(browse.join("marker-file").join(".ai-graph"), b"not a directory").unwrap();
+        std::fs::write(browse.join("ordinary-file"), b"not a directory").unwrap();
+
+        let graph = f.hub.active().unwrap().id.clone();
+        f.hub.store_op("delete_graph", &json!({ "id": graph })).unwrap();
+        assert!(f.hub.active().is_err(), "filesystem routes must not require a graph");
+
+        let listing: DirListing = serde_json::from_value(client(&f).call("GET", &fs_endpoint(&browse.join(".")), None).unwrap()).unwrap();
+        let resolved = browse.canonicalize().unwrap();
+        assert_eq!(listing.path, strip_windows_verbatim(&resolved));
+        assert_eq!(listing.parent, resolved.parent().map(strip_windows_verbatim));
+        assert_eq!(listing.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["Bravo", "alpha", "marker-file", "project", "z-last"]);
+        for entry in &listing.dirs {
+            assert_eq!(entry.path, strip_windows_verbatim(&resolved.join(&entry.name)));
+            assert!(Path::new(&entry.path).is_absolute());
+            assert_eq!(entry.has_ai_graph, entry.name == "project");
+        }
+
+        let hidden: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{}&hidden=1", fs_endpoint(&browse)), None).unwrap()).unwrap();
+        assert_eq!(hidden.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), [".secret", "Bravo", "alpha", "marker-file", "project", "z-last"]);
+        for flag in ["0", "true"] {
+            let visible: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{}&hidden={flag}", fs_endpoint(&browse)), None).unwrap()).unwrap();
+            assert_eq!(visible, listing, "only hidden=1 reveals dot directories");
+        }
+    }
+
+    #[test]
+    fn fs_list_caps_after_sorting_and_applying_the_hidden_filter() {
+        let f = fixture();
+        let browse = f.dir.join("many");
+        std::fs::create_dir(&browse).unwrap();
+        for i in (0..205).rev() {
+            std::fs::create_dir(browse.join(format!("dir-{i:03}"))).unwrap();
+        }
+        std::fs::create_dir(browse.join(".hidden-dir")).unwrap();
+        std::fs::write(browse.join("000-file"), b"ignored").unwrap();
+        let endpoint = fs_endpoint(&browse);
+        let visible: DirListing = serde_json::from_value(client(&f).call("GET", &endpoint, None).unwrap()).unwrap();
+        assert_eq!(visible.dirs.len(), 200);
+        assert_eq!(visible.dirs.iter().map(|entry| entry.name.clone()).collect::<Vec<_>>(), (0..200).map(|i| format!("dir-{i:03}")).collect::<Vec<_>>());
+        let hidden: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{endpoint}&hidden=1"), None).unwrap()).unwrap();
+        assert_eq!(hidden.dirs.len(), 200);
+        assert_eq!(hidden.dirs.first().unwrap().name, ".hidden-dir");
+        assert_eq!(hidden.dirs.last().unwrap().name, "dir-198");
+    }
+
+    #[test]
+    fn fs_list_authenticates_before_access_and_reports_missing_or_file_paths() {
+        let f = fixture();
+        let missing = fs_endpoint(&f.dir.join("missing"));
+        for token in [String::new(), "wrong-token".into()] {
+            let anonymous = RemoteClient::new(f.server.port(), token);
+            let (code, body) = anonymous.request_raw("GET", &missing, None).unwrap();
+            assert_eq!(code, 401);
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "error": "unauthorized" }));
+        }
+        let (code, body) = client(&f).request_raw("GET", &missing, None).unwrap();
+        assert_eq!(code, 404);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].as_str().unwrap().contains("missing"));
+        let file = f.dir.join("file");
+        std::fs::write(&file, b"file").unwrap();
+        let (code, body) = client(&f).request_raw("GET", &fs_endpoint(&file), None).unwrap();
+        assert_eq!(code, 400);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+
+        let query_auth = format!("{}&token={}", fs_endpoint(&f.dir), f.server.token());
+        let anonymous = RemoteClient::new(f.server.port(), String::new());
+        assert_eq!(anonymous.request_raw("GET", &query_auth, None).unwrap().0, 200);
+    }
+
+    #[test]
+    fn fs_list_client_roundtrips_unicode_reserved_characters_and_resolved_paths() {
+        let f = fixture();
+        let browse = f.dir.join("한글 space & # + %");
+        let child = browse.join("sub & = # + % 한글");
+        std::fs::create_dir_all(child.join(".ai-graph")).unwrap();
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let input = browse.join(".").to_string_lossy().into_owned();
+        let listing = backend.list_dir(Some(&input), false).unwrap();
+        assert_eq!(listing, DirListing {
+            path: strip_windows_verbatim(&browse.canonicalize().unwrap()),
+            parent: browse.canonicalize().unwrap().parent().map(strip_windows_verbatim),
+            dirs: vec![DirEntry {
+                name: "sub & = # + % 한글".into(),
+                path: strip_windows_verbatim(&child.canonicalize().unwrap()),
+                has_ai_graph: true,
+            }],
+        });
+        assert_eq!(backend.list_dir(Some(&listing.path), false).unwrap(), listing);
+        let entered = backend.list_dir(Some(&listing.dirs[0].path), false).unwrap();
+        assert_eq!(entered.parent.as_deref(), Some(listing.path.as_str()));
+        assert!(entered.dirs.is_empty(), "the .ai-graph marker remains hidden by default");
+        let entered_hidden = backend.list_dir(Some(&listing.dirs[0].path), true).unwrap();
+        assert!(entered_hidden.dirs.iter().any(|d| d.name == ".ai-graph"));
+    }
+
+    #[test]
+    fn fs_list_uses_the_backend_home_and_returns_no_parent_for_roots() {
+        let f = fixture();
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        // Read the real process environment without changing it, so parallel tests stay safe.
+        if let Some(home) = home.filter(|home| !home.is_empty()) {
+            let requested = PathBuf::from(home);
+            match requested.canonicalize().and_then(|path| std::fs::read_dir(&path).map(|_| path)) {
+                Ok(home) => {
+                    let expected = strip_windows_verbatim(&home);
+                    assert_eq!(backend.list_dir(None, false).unwrap().path, expected);
+                    assert_eq!(backend.list_dir(Some(""), false).unwrap().path, expected);
+                }
+                Err(_) => {
+                    assert!(backend.list_dir(None, false).is_err());
+                    assert!(backend.list_dir(Some(""), false).is_err());
+                }
+            }
+        } else {
+            assert_eq!(client(&f).request_raw("GET", "/api/fs/list", None).unwrap().0, 500);
+            assert_eq!(client(&f).request_raw("GET", "/api/fs/list?path=", None).unwrap().0, 500);
+        }
+        let resolved = f.dir.canonicalize().unwrap();
+        let root = resolved.ancestors().last().unwrap().to_string_lossy().into_owned();
+        let listing = backend.list_dir(Some(&root), false).unwrap();
+        assert!(listing.parent.is_none());
+        assert!(Path::new(&listing.path).is_absolute());
+    }
+
+    #[test]
+    fn receipts_retry_cancel_and_live_fields_roundtrip_through_mirror() {
+        use crate::runtime::{InboxItem, LogEntry, RequestStatus};
+        let f = fixture();
+        f.rt.lock().paused = true;
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let first = mirror.user_message(f.node, "first".into()).unwrap();
+        assert!(first.queued);
+        let second = mirror.user_message(f.node, "second".into()).unwrap();
+        mirror.cancel_queued(second.request_id).unwrap();
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            s.requests.get(&second.request_id).is_some_and(|r| r.status == RequestStatus::Cancelled)
+                && s.nodes[&f.node].inbox.len() == 1 && s.nodes[&f.node].queued() == 1
+        }));
+        f.rt.stop_node(f.node);
+        let retried = mirror.retry_request(first.request_id).unwrap();
+        assert_ne!(retried.request_id, first.request_id);
+        let entry = LogEntry { seq: 500, time: "12:00:00".into(), ms: 1_712_345_678_901, kind: LogKind::Assistant, text: "kept".into() };
+        {
+            let mut s = f.rt.lock();
+            let n = s.nodes.get_mut(&f.node).unwrap();
+            n.dropped_entries = 500;
+            n.log = vec![entry.clone()];
+            n.draft = Some(LogEntry { seq: 501, text: "streamed draft".into(), ..entry });
+            n.current = Some(InboxItem::Request(first.request_id));
+        }
+        nudge(&f.rt);
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            let n = &s.nodes[&f.node];
+            n.dropped_entries == 500 && n.current == Some(InboxItem::Request(first.request_id))
+                && n.draft.as_ref().is_some_and(|d| d.text == "streamed draft")
+                && n.log.len() == 1 && n.log[0].seq == 500 && n.log[0].ms == 1_712_345_678_901
+                && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
+        }));
+        f.rt.set_archived(f.node, true);
+        let error = client(&f).send_message(f.node, "rejected" ).unwrap_err();
+        let api = error.downcast_ref::<RemoteApiError>().unwrap();
+        assert_eq!(api.status, 409);
+        assert_eq!(api.message, "보관한 에이전트예요. 먼저 복원해 주세요");
+        assert_eq!(mirror.user_message(f.node, "rejected".into()).unwrap_err().to_string(), "보관한 에이전트예요. 먼저 복원해 주세요");
+        assert_eq!(mirror.user_message(999, "missing".into()).unwrap_err().to_string(), "대상 에이전트가 없어요 (#999)");
+        assert_eq!(mirror.binding().unwrap().last_error().unwrap(), "대상 에이전트가 없어요 (#999)");
+        mirror.shutdown();
+        let health: crate::runtime::health::HealthReport = serde_json::from_value(client(&f).call("GET", "/api/health", None).unwrap()).unwrap();
+        assert_eq!(health.runtimes.len(), 3);
+        assert!(health.workdirs.iter().any(|w| w.node_id == f.node));
+    }
+
+    #[test]
+    fn mirror_resets_after_clear_even_with_an_empty_or_repopulated_log() {
+        let f = fixture();
+        f.rt.lock().paused = true;
+        f.rt.user_message(f.node, "old".into()).unwrap();
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let old_cursor = mirror.lock().nodes[&f.node].log_next_seq();
+        let mut cursors = serde_json::Map::new();
+        cursors.insert(f.node.to_string(), json!(old_cursor));
+        let body = json!({"logs": cursors});
+        mirror.clear_log(f.node);
+        mirror.wait_sent();
+        let cleared_cursor = f.rt.lock().nodes[&f.node].log_next_seq();
+        assert!(cleared_cursor > old_cursor);
+        let response = mirror_json(&f.rt, &body);
+        let node = response["nodes"].as_array().unwrap().iter().find(|n| n["id"] == f.node).unwrap();
+        assert_eq!(node["reset"], true);
+        assert_eq!(node["next_seq"], cleared_cursor);
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            s.nodes[&f.node].log.is_empty() && s.nodes[&f.node].log_next_seq() == cleared_cursor
+        }));
+        f.rt.user_message(f.node, "replacement".into()).unwrap();
+        let response = mirror_json(&f.rt, &body);
+        let node = response["nodes"].as_array().unwrap().iter().find(|n| n["id"] == f.node).unwrap();
+        assert_eq!(node["reset"], true);
+        assert_eq!(node["log"][0]["seq"], cleared_cursor);
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            let n = &s.nodes[&f.node];
+            n.log.len() == 1 && n.log[0].text == "replacement" && n.log[0].seq == cleared_cursor
+        }));
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn mirror_can_move_nodes_in_a_legacy_graph_with_duplicate_names() {
+        let f = fixture();
+        f.rt.lock().paused = true;
+        let mut graph = f.rt.lock().graph.clone();
+        let duplicate = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        graph.node_mut(duplicate).unwrap().name = "boss".into();
+        f.rt.sync_graph(&graph);
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let mut edited = mirror.lock().graph.clone();
+        let mut rev = mirror.lock().graph_rev;
+        edited.node_mut(f.node).unwrap().x = 234.;
+        mirror.sync_editor(&mut edited, &mut rev);
+        mirror.wait_sent();
+        assert!(mirror.binding().unwrap().last_error().is_none());
+        assert_eq!(f.rt.lock().graph.node(f.node).unwrap().x, 234.);
+        mirror.shutdown();
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn generates_hex_token_and_helpers() {
+        let f = fixture();
+        let tok = f.server.token();
+        assert_eq!(tok.len(), 64);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tok, random_token());
+        let p = f.server.port();
+        assert!(p > 0);
+        assert_eq!(f.server.addr(), format!("127.0.0.1:{p}"));
+        assert_eq!(f.server.ssh_command("me@box"), format!("ssh -N -L {p}:127.0.0.1:{p} me@box"));
+        assert_eq!(f.server.web_url(), format!("http://127.0.0.1:{p}/?token={tok}"));
+        assert_eq!(client(&f).web_url(), f.server.web_url());
+    }
+
+    #[test]
+    fn ping_exposes_protocol_build_and_os_without_changing_legacy_fields() {
+        let f = fixture();
+        let ping = client(&f).call("GET", "/api/ping", None).unwrap();
+        assert_eq!(ping["ok"], true);
+        assert_eq!(ping["pid"], std::process::id());
+        assert_eq!(ping["started_ms"], f.hub.started_ms);
+        assert_eq!(ping["proto"], crate::daemon::PROTOCOL_VERSION);
+        assert_eq!(ping["build_id"], crate::client::build_id());
+        assert_eq!(ping["os"], std::env::consts::OS);
+
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "test remote".into()).unwrap();
+        assert_eq!(backend.info.proto, ping["proto"].as_u64().unwrap() as u32);
+        assert_eq!(backend.info.version, ping["build_id"].as_str().unwrap());
+        assert_eq!(backend.remote_label.as_deref(), Some("test remote"));
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_token() {
+        let f = fixture();
+        let none = RemoteClient::new(f.server.port(), String::new());
+        assert_eq!(none.request_raw("GET", "/api/state", None).unwrap().0, 401);
+        let wrong = RemoteClient::new(f.server.port(), "0".repeat(64));
+        assert_eq!(wrong.request_raw("GET", "/api/state", None).unwrap().0, 401);
+        assert!(wrong.fetch_state().is_err());
+        assert_eq!(wrong.request_raw("POST", "/api/stop_all", Some(&json!({}))).unwrap().0, 401);
+        // The query-string form works too.
+        let path = format!("/api/state?token={}", f.server.token());
+        assert_eq!(none.request_raw("GET", &path, None).unwrap().0, 200);
+    }
+
+    #[test]
+    fn state_message_log_and_stop_all() {
+        let f = fixture();
+        let c = client(&f);
+        let state = c.fetch_state().unwrap();
+        let nodes = state["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"], "boss");
+        assert!(nodes[0]["status"].is_string());
+        assert!(state["terminal"]["cwd"].is_string());
+        assert!(state["version"].is_u64());
+
+        c.send_message(f.node, "hello remote").unwrap();
+        {
+            let s = f.rt.lock();
+            assert!(s.requests.values().any(|r| r.from == Party::User && r.to == f.node && r.content == "hello remote"));
+            assert!(s.nodes[&f.node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hello remote"));
+        }
+        let log = c.fetch_node_log(f.node, 0).unwrap();
+        let entries = log["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["kind"] == "UserIn" && e["text"] == "hello remote"));
+        let next = log["next_seq"].as_u64().unwrap();
+        assert!(c.fetch_node_log(f.node, next).unwrap()["entries"].as_array().unwrap().iter().all(|e| e["seq"].as_u64().unwrap() >= next));
+        let state = c.fetch_state().unwrap();
+        assert!(state["requests"].as_array().unwrap().iter().any(|r| r["content"] == "hello remote" && r["from_name"] == "user"));
+
+        assert!(c.send_message(f.node, "   ").is_err());
+        assert!(c.send_message(9999, "x").is_err());
+
+        c.stop_all().unwrap();
+        assert!(f.rt.lock().nodes[&f.node].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("전체 정지")));
+        assert!(wait_for(|| f.rt.lock().requests.values().all(|r| !r.open)));
+    }
+
+    #[test]
+    fn graph_edits_and_node_actions() {
+        let f = fixture();
+        let c = client(&f);
+        let rev = f.rt.lock().graph_rev;
+        let added = c.add_agent("codex", Some("helper"), Some("does math")).unwrap();
+        let helper = added["id"].as_u64().unwrap();
+        {
+            let s = f.rt.lock();
+            assert!(s.graph_rev > rev);
+            assert!(s.nodes.contains_key(&helper), "runtime state created for the new agent");
+            assert_eq!(s.graph.node(helper).unwrap().description, "does math");
+        }
+        assert!(c.add_agent("codex", Some("helper"), None).is_err(), "duplicate name");
+        assert!(c.add_agent("nope", None, None).is_err());
+
+        c.add_edge(f.node, helper).unwrap();
+        assert!(f.rt.lock().graph.can_send(f.node, helper));
+        assert!(c.add_edge(helper, f.node).is_err(), "cycle");
+        c.remove_edge(f.node, helper).unwrap();
+        assert!(c.remove_edge(f.node, helper).is_err());
+
+        c.set_archived(helper, true).unwrap();
+        assert!(f.rt.lock().graph.node(helper).unwrap().archived);
+        c.set_archived(helper, false).unwrap();
+        c.reset_node(f.node).unwrap();
+        c.stop_node(f.node).unwrap();
+        assert_eq!(c.fetch_state().unwrap()["nodes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn terminal_endpoints() {
+        let f = fixture();
+        let c = client(&f);
+        let t = c.fetch_terminal().unwrap();
+        assert!(t["cwd"].is_string());
+        assert_eq!(t["running"], false);
+        assert!(c.run_terminal("").is_err());
+        c.stop_terminal().unwrap();
+    }
+
+    #[test]
+    fn serves_web_console_and_404s() {
+        let f = fixture();
+        let anon = RemoteClient::new(f.server.port(), String::new());
+        let (code, html) = anon.request_raw("GET", "/", None).unwrap();
+        assert_eq!(code, 200);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("AI Graph") && html.contains("#d97757"));
+        assert!(!html.contains(f.server.token()));
+        assert_eq!(anon.request_raw("GET", "/nope", None).unwrap().0, 404);
+        assert_eq!(client(&f).request_raw("GET", "/api/nope", None).unwrap().0, 404);
+    }
+
+    #[test]
+    fn stop_releases_port_and_thread() {
+        let f = fixture();
+        let c = client(&f);
+        c.fetch_state().unwrap();
+        let start = Instant::now();
+        f.server.stop();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!f.server.is_running());
+        f.server.stop(); // idempotent
+        let addr = SocketAddr::from(([127, 0, 0, 1], f.server.port()));
+        assert!(
+            wait_for(|| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err()),
+            "port should stop accepting connections"
+        );
+        assert!(c.fetch_state().is_err());
+    }
+
+    #[test]
+    fn rejects_bad_body_and_large_body() {
+        let f = fixture();
+        let c = client(&f);
+        let big = "x".repeat(MAX_BODY_BYTES as usize + 10);
+        let r = c.request_raw("POST", &format!("/api/node/{}/message", f.node), Some(&json!({ "content": big })));
+        // The server may close before reading everything; either a 413 or a broken connection is fine.
+        if let Ok((code, _)) = r {
+            assert_eq!(code, 413);
+        }
+        assert!(!f.rt.lock().requests.values().any(|r| r.content.len() > 1000));
+    }
+
+    #[test]
+    fn helpers() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(!ct_eq(b"", b"a"));
+        assert_eq!(percent_decode("a%20b+c%2"), "a b c%2");
+        assert_eq!(parse_query("since=5&token=ab%3D"), vec![("since".into(), "5".into()), ("token".into(), "ab=".into())]);
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
+        let (code, body) = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!((code, body.as_str()), (200, "{}"));
+    }
+
+    #[test]
+    fn ssh_tunnel_args_and_validation() {
+        let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"), Some("bastion"), true);
+        let joined = args.join(" ");
+        assert!(joined.starts_with("-N -T -C -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o BatchMode=yes"));
+        assert!(joined.contains("-J bastion") && joined.contains("-p 2222") && joined.contains("-o IdentitiesOnly=yes -i C:\\keys\\id"));
+        assert!(joined.ends_with("-L 127.0.0.1:5000:127.0.0.1:7878 -- me@box"));
+        let askpass_args = ssh_args("me@box", 7878, 5000, None, None, None, false);
+        assert!(!askpass_args.iter().any(|a| a.contains("BatchMode")));
+        assert!(validate_ssh_target("me@box").is_ok());
+        assert!(SshTunnel::start("-oProxyCommand=calc", 7878, None, None, None).is_err());
+        assert!(SshTunnel::start("me@box evil", 7878, None, None, None).is_err());
+        assert!(SshTunnel::start("", 7878, None, None, None).is_err());
+        assert!(free_local_port().unwrap() > 0);
+        assert_eq!(decode_base64(&encode_base64(b"hello world")).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn daemon_log_redacts_tokens_and_reads_tail() {
+        let redacted = redact_log_secrets("url: http://127.0.0.1:7878/?token=abcdef0123456789&x=1\nAuth: Bearer secret123");
+        assert!(!redacted.contains("abcdef0123456789"));
+        assert!(!redacted.contains("secret123"));
+        assert!(redacted.contains("token=***&x=1"));
+        assert!(redacted.contains("Bearer ***"));
+
+        let f = fixture();
+        let log_path = f.dir.join("big.log");
+        let content = format!("{}final-line\n", "log-entry-line\n".repeat(15_000));
+        std::fs::write(&log_path, content).unwrap();
+        let tail = read_tail_string(&log_path, 4096);
+        assert!(tail.ends_with("final-line\n"));
+        assert!(tail.len() <= 4096);
+    }
+
+    #[test]
+    fn raw_attachment_endpoint_allows_uploaded_and_blocks_outside_paths() {
+        let f = fixture();
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "att".into()).unwrap();
+        let saved = backend.upload_attachment("png", b"\x89PNG\r\n\x1a\ntest").unwrap();
+        let fetched = backend.fetch_file(&saved.to_string_lossy()).unwrap();
+        assert_eq!(fetched, b"\x89PNG\r\n\x1a\ntest");
+        let _ = std::fs::remove_file(&saved);
+
+        // Outside file (in fixture dir, not a registered workspace or attachments_dir) is rejected with 403.
+        let secret = f.dir.join("outside.txt");
+        std::fs::write(&secret, b"nope").unwrap();
+        assert!(backend.fetch_file(&secret.to_string_lossy()).is_err());
+        let (code, _) = RemoteClient::new(f.server.port(), "wrong-token".into())
+            .request_raw("GET", "/api/attachments/raw?path=/etc/passwd", None)
+            .unwrap();
+        assert_eq!(code, 401);
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::model::Graph;
+    use crate::runtime::LogKind;
+
+    /// The desktop app's view of a backend: a mirror runtime plus store operations over HTTP.
+    #[test]
+    fn mirror_follows_backend_and_forwards_edits() {
+        let dir = std::env::temp_dir().join(format!("aig-mirror-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::Store::in_dir(dir.clone());
+        let mut index = crate::store::StoreIndex::default();
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
+        g.node_mut(node).unwrap().max_turns = 0; // never launches a CLI
+        let meta = store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
+        store.set_active(&mut index, Some(meta.id.clone())).unwrap();
+        let hub = Hub::open(store).unwrap();
+        let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
+        let backend = crate::client::Backend {
+            client: RemoteClient::new(server.port(), server.token().to_string()),
+            remote_label: None,
+            info: Default::default(),
+        };
+        let backend_rt = hub.graph(&meta.id).unwrap().rt.clone();
+
+        let mirror = AgentRuntime::attach(backend.client.clone(), &meta.id).unwrap();
+        assert_eq!(mirror.lock().graph.nodes.len(), 1);
+
+        // A chat message goes to the backend and its log comes back through the long poll.
+        mirror.user_message(node, "hi from the app".into()).unwrap();
+        assert!(backend_rt.lock().nodes[&node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hi from the app"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mirror.lock().nodes.get(&node).is_some_and(|n| n.log.iter().any(|e| e.text == "hi from the app")) {
+            assert!(Instant::now() < deadline, "mirror never saw the log entry");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(mirror.lock().requests.values().any(|r| r.content == "hi from the app"));
+
+        // Graph edits are applied by the backend and adopted by the mirror.
+        let mut edited = mirror.lock().graph.clone();
+        let mut rev = mirror.lock().graph_rev;
+        let second = edited.add_agent(Runtime::CodexCli, 100.0, 0.0);
+        edited.node_mut(second).unwrap().name = "helper".into();
+        mirror.sync_editor(&mut edited, &mut rev);
+        mirror.wait_sent();
+        mirror.take_graph_update(&mut rev);
+        assert!(backend_rt.lock().graph.node(second).is_some_and(|n| n.name == "helper"));
+        assert_eq!(rev, backend_rt.lock().graph_rev);
+        assert!(edited.node(second).is_some());
+
+        // Store operations go through the backend too.
+        let sc = backend.store();
+        let mut idx = sc.load_index().unwrap();
+        let created = sc.create_graph(&mut idx, "", "second", &crate::model::Project::default()).unwrap();
+        assert!(idx.graph(&created.id).is_some());
+        sc.rename_graph(&mut idx, &created.id, "renamed").unwrap();
+        assert_eq!(hub.index().graph(&created.id).unwrap().name, "renamed");
+        sc.delete_graph(&mut idx, &created.id).unwrap();
+        assert!(hub.index().graph(&created.id).is_none());
+
+        // Closing the app's mirror leaves the backend's agents alone.
+        mirror.shutdown();
+        assert!(!backend_rt.is_shutdown());
+
+        // Saving writes the graph file.
+        hub.save_changed();
+        let saved = hub.store.load_graph(&meta.id).unwrap();
+        assert!(saved.graph.node(second).is_some());
+        server.stop();
+        hub.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

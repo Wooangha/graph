@@ -1,0 +1,556 @@
+//! The HTTP/JSON server: listening, authentication, request parsing and responses, plus the
+//! embedded web console.
+
+use super::*;
+
+// ───────────────────────────── server ─────────────────────────────
+
+pub(super) struct Ctx {
+    pub(super) token: String,
+    pub(super) hub: Arc<Hub>,
+}
+
+pub struct RemoteServer {
+    server: Mutex<Option<Arc<tiny_http::Server>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown: Arc<AtomicBool>,
+    addr: SocketAddr,
+    token: String,
+}
+
+impl RemoteServer {
+    /// Binds `bind_addr` (e.g. `127.0.0.1:7878`, `0.0.0.0:7878`, or port 0 for any free port) and
+    /// serves the API on a background thread. `token` defaults to 32 random bytes (64 hex chars).
+    pub fn start(bind_addr: &str, token: Option<String>, hub: Arc<Hub>) -> anyhow::Result<Self> {
+        let token = match token.map(|t| t.trim().to_string()) {
+            Some(t) if t.is_empty() => bail!("the remote token must not be empty"),
+            Some(t) => t,
+            None => random_token(),
+        };
+        let server = Arc::new(tiny_http::Server::http(bind_addr).map_err(|e| anyhow::anyhow!("binding {bind_addr}: {e}"))?);
+        let addr = server.server_addr().to_ip().context("the remote server has no IP address")?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::new(Ctx { token: token.clone(), hub });
+        let thread = {
+            let (server, shutdown) = (server.clone(), shutdown.clone());
+            std::thread::spawn(move || serve(server, ctx, shutdown))
+        };
+        Ok(Self { server: Mutex::new(Some(server)), thread: Mutex::new(Some(thread)), shutdown, addr, token })
+    }
+
+    /// The bound address, e.g. `127.0.0.1:7878`.
+    pub fn addr(&self) -> String {
+        self.addr.to_string()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    #[allow(dead_code)]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Whether the listener is still up (false after `stop`).
+    #[allow(dead_code)]
+    pub fn is_running(&self) -> bool {
+        !self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// The port-forwarding command to run on the controlling machine.
+    pub fn ssh_command(&self, user_host: &str) -> String {
+        let p = self.port();
+        format!("ssh -N -L {p}:127.0.0.1:{p} {user_host}")
+    }
+
+    /// The console URL as seen through the tunnel (or locally).
+    #[allow(dead_code)]
+    pub fn web_url(&self) -> String {
+        format!("http://127.0.0.1:{}/?token={}", self.port(), self.token)
+    }
+
+    /// Stops accepting requests, joins the server thread and releases the port. Idempotent.
+    pub fn stop(&self) {
+        if self.shutdown.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let server = self.server.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(server) = &server {
+            server.unblock();
+        }
+        if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            t.join().ok();
+        }
+        // Last reference: tiny_http closes its listener on drop.
+        drop(server);
+        // tiny_http wakes its accept thread by connecting to the bound address; on Windows a
+        // 0.0.0.0 bind can't be connected to, so nudge it through loopback as well.
+        let nudge = SocketAddr::from(([127, 0, 0, 1], self.addr.port()));
+        TcpStream::connect_timeout(&nudge, Duration::from_millis(200)).ok();
+    }
+}
+
+impl Drop for RemoteServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(super) fn serve(server: Arc<tiny_http::Server>, ctx: Arc<Ctx>, shutdown: Arc<AtomicBool>) {
+    // `recv` fails once `unblock` is called.
+    while let Ok(req) = server.recv() {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let ctx = ctx.clone();
+        std::thread::spawn(move || handle_http(req, &ctx));
+    }
+}
+
+
+pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let query = parse_query(query);
+    let method = req.method().clone();
+
+    if path != "/api" && !path.starts_with("/api/") {
+        match (&method, path) {
+            (tiny_http::Method::Get, "/" | "/index.html") => respond_html(req),
+            (tiny_http::Method::Get, "/favicon.ico") => respond_bytes(req, 204, Vec::new(), None),
+            _ => respond_json(req, 404, &json!({ "error": "not found" })),
+        }
+        return;
+    }
+    if !authorized(&req, &query, &ctx.token) {
+        respond_json(req, 401, &json!({ "error": "unauthorized" }));
+        return;
+    }
+    if method == tiny_http::Method::Get && path == "/api/attachments/raw" {
+        match read_allowed_attachment_bytes(&ctx.hub, &query) {
+            Ok((bytes, content_type)) => respond_bytes(req, 200, bytes, Some(content_type)),
+            Err((code, msg)) => respond_json(req, code, &json!({ "error": msg })),
+        }
+        return;
+    }
+    let body = match method {
+        tiny_http::Method::Post | tiny_http::Method::Delete | tiny_http::Method::Put => read_body(&mut req),
+        _ => Ok(Value::Null),
+    };
+    let result = body.and_then(|body| {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        route(ctx, &method, &segs, &query, &body)
+    });
+    match result {
+        Ok(v) => respond_json(req, 200, &v),
+        Err((code, msg)) => respond_json(req, code, &json!({ "error": msg })),
+    }
+}
+
+
+pub(super) fn authorized(req: &tiny_http::Request, query: &[(String, String)], token: &str) -> bool {
+    let header = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| {
+            let v = h.value.as_str().trim();
+            v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(str::trim)
+        });
+    if let Some(given) = header
+        && ct_eq(given.as_bytes(), token.as_bytes())
+    {
+        return true;
+    }
+    query_get(query, "token").is_some_and(|given| ct_eq(given.as_bytes(), token.as_bytes()))
+}
+
+/// Constant-time comparison: the time taken doesn't depend on where the inputs differ.
+pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// 32 bytes as 64 hex chars, from SipHash keyed by the OS-seeded `RandomState`.
+pub(crate) fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut out = String::with_capacity(64);
+    for i in 0..4u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        h.write_u64(i);
+        h.write_u32(std::process::id());
+        h.write_usize(&out as *const String as usize);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+pub(super) fn read_body(req: &mut tiny_http::Request) -> Result<Value, (u16, String)> {
+    let mut buf = Vec::new();
+    if req.as_reader().take(MAX_BODY_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return Err(api_err(400, "could not read the request body"));
+    }
+    if buf.len() as u64 > MAX_BODY_BYTES {
+        return Err(api_err(413, "request too large"));
+    }
+    if buf.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&buf).map_err(|e| api_err(400, format!("invalid JSON: {e}")))
+}
+
+pub(super) fn parse_query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+pub(super) fn query_get<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+pub(super) fn percent_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' => match (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (Some(h), Some(l)) => {
+                    out.push(h * 16 + l);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) fn header(s: &str) -> tiny_http::Header {
+    s.parse().expect("static header")
+}
+
+pub(super) fn respond_bytes(req: tiny_http::Request, code: u16, body: Vec<u8>, content_type: Option<&str>) {
+    let mut resp = tiny_http::Response::from_data(body)
+        .with_status_code(code)
+        .with_header(header("Cache-Control: no-store"))
+        .with_header(header("X-Content-Type-Options: nosniff"))
+        .with_header(header("Referrer-Policy: no-referrer"));
+    if let Some(ct) = content_type {
+        resp = resp.with_header(header(&format!("Content-Type: {ct}")));
+    }
+    if code == 401 {
+        resp = resp.with_header(header("WWW-Authenticate: Bearer"));
+    }
+    req.respond(resp).ok();
+}
+
+pub(super) fn respond_json(req: tiny_http::Request, code: u16, v: &Value) {
+    respond_bytes(req, code, v.to_string().into_bytes(), Some("application/json; charset=utf-8"));
+}
+
+pub(super) fn respond_html(req: tiny_http::Request) {
+    let resp = tiny_http::Response::from_data(CONSOLE_HTML.as_bytes().to_vec())
+        .with_header(header("Content-Type: text/html; charset=utf-8"))
+        .with_header(header("Cache-Control: no-store"))
+        .with_header(header("X-Content-Type-Options: nosniff"))
+        .with_header(header("Referrer-Policy: no-referrer"))
+        .with_header(header("X-Frame-Options: DENY"))
+        .with_header(header(
+            "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ));
+    req.respond(resp).ok();
+}
+
+
+// ───────────────────────────── web console ─────────────────────────────
+
+pub(super) const CONSOLE_HTML: &str = r###"<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>AI Graph 원격 콘솔</title>
+<style>
+:root{--bg:#1a1918;--panel:#201f1e;--card:#262624;--line:#363431;--text:#ebe7e1;--muted:#9b958c;--accent:#d97757;--ok:#7bc47f;--warn:#e0b252;--err:#e0685a;--blue:#7ea6f0}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif}
+button,select,input,textarea{font:inherit;color:inherit}
+button{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px 11px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#1a1918;font-weight:600}
+button.danger{background:#3a2420;border-color:#6b3a30;color:#f0a596}
+button.danger:hover{border-color:var(--err)}
+input,select,textarea{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:6px 9px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+header{display:flex;align-items:center;gap:12px;height:52px;padding:0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0;font-weight:600}
+header h1 span{color:var(--accent)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
+.dot.on{background:var(--ok)}.dot.off{background:var(--err)}
+.stat{color:var(--muted);font-size:12px}
+.spacer{flex:1}
+main{display:grid;grid-template-columns:290px 1fr;height:calc(100% - 52px)}
+aside{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+aside h2{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:14px 14px 6px}
+#agents{flex:1;overflow:auto;padding:0 8px 8px}
+.agent{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.agent:hover{background:var(--card)}
+.agent.sel{background:var(--card);border-color:var(--accent)}
+.agent .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent .rt{font-size:11px;color:var(--muted)}
+.agent.archived .nm{color:var(--muted);text-decoration:line-through}
+.badge{font-size:11px;padding:1px 8px;border-radius:99px;background:#34322f;color:var(--muted);white-space:nowrap}
+.badge.running{background:var(--accent);color:#1a1918}
+.badge.waiting{background:#2b3550;color:var(--blue)}
+.badge.error{background:#43241f;color:var(--err)}
+.badge.answered{background:#263a28;color:var(--ok)}
+.badge.interrupted{background:#3d3420;color:var(--warn)}
+.badge.open{background:#3a2a22;color:var(--accent)}
+.newagent{border-top:1px solid var(--line);padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.newagent input{grid-column:1/3}
+section{display:flex;flex-direction:column;min-height:0;min-width:0}
+.tabs{display:flex;gap:2px;padding:8px 12px 0;border-bottom:1px solid var(--line);background:var(--panel)}
+.tab{border:none;background:none;border-radius:7px 7px 0 0;padding:7px 14px;color:var(--muted)}
+.tab.on{background:var(--bg);color:var(--text);box-shadow:inset 0 2px 0 var(--accent)}
+.view{display:none;flex:1;flex-direction:column;min-height:0}
+.view.on{display:flex}
+.bar{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.bar .title{font-weight:600}
+.scroll{flex:1;overflow:auto;padding:10px 16px;min-height:0}
+.empty{color:var(--muted);padding:30px;text-align:center}
+.e{padding:6px 10px;margin:4px 0;border-radius:8px;background:var(--panel);border-left:3px solid var(--line);white-space:pre-wrap;word-break:break-word}
+.e .k{font-size:11px;color:var(--muted);margin-right:6px}
+.e.UserIn{border-left-color:var(--accent);background:#2a2320}
+.e.Assistant,.e.ReplyOut{border-left-color:var(--ok)}
+.e.Thinking{color:var(--muted);font-style:italic}
+.e.Tool,.e.ToolResult{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#c9c3ba}
+.e.SendOut,.e.RequestIn,.e.ReplyIn{border-left-color:var(--blue)}
+.e.System{color:var(--muted);background:transparent}
+.e.Error{border-left-color:var(--err);color:#f0a596}
+.composer{display:flex;gap:8px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel)}
+.composer textarea{flex:1;resize:none;height:58px}
+.req{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 12px;margin:6px 0}
+.req .hd{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:4px}
+.req .hd b{color:var(--text)}
+.req .c{white-space:pre-wrap;word-break:break-word}
+.req .r{white-space:pre-wrap;word-break:break-word;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);color:#cfd8c9}
+#term{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-all}
+#term .command{color:var(--accent)}#term .stderr{color:var(--err)}#term .system{color:var(--muted)}
+.composer input{flex:1;font-family:ui-monospace,Consolas,monospace}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:10}
+.modal.on{display:flex}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;width:min(420px,92vw);display:flex;flex-direction:column;gap:10px}
+.modal .box p{margin:0;color:var(--muted);font-size:13px}
+#toast{position:fixed;right:16px;bottom:16px;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:9px 14px;display:none;max-width:60vw;z-index:20}
+#toast.on{display:block}
+@media(max-width:760px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{max-height:36vh}}
+</style>
+</head>
+<body>
+<header>
+  <div class="dot" id="conn"></div>
+  <h1>AI Graph <span>원격</span></h1>
+  <span class="stat" id="stats"></span>
+  <div class="spacer"></div>
+  <button class="danger" id="stopAll">■ 모두 정지</button>
+</header>
+<main>
+  <aside>
+    <h2>에이전트</h2>
+    <div id="agents"></div>
+    <div class="newagent">
+      <select id="newRt"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select>
+      <button class="primary" id="addAgent">+ 추가</button>
+      <input id="newName" placeholder="이름 (선택)">
+    </div>
+  </aside>
+  <section>
+    <div class="tabs">
+      <button class="tab on" data-tab="log">로그 · 채팅</button>
+      <button class="tab" data-tab="timeline">타임라인</button>
+      <button class="tab" data-tab="term">터미널</button>
+    </div>
+    <div class="view on" id="v-log">
+      <div class="bar" id="nodeBar"><span class="stat">왼쪽에서 에이전트를 선택하세요.</span></div>
+      <div class="scroll" id="log"></div>
+      <div class="composer">
+        <textarea id="msg" placeholder="메시지 입력 — Enter 전송, Shift+Enter 줄바꿈"></textarea>
+        <button class="primary" id="send">전송</button>
+      </div>
+    </div>
+    <div class="view" id="v-timeline">
+      <div class="scroll" id="timeline"></div>
+    </div>
+    <div class="view" id="v-term">
+      <div class="bar"><span class="stat" id="termCwd"></span><span class="spacer"></span><span class="badge" id="termState">idle</span></div>
+      <div class="scroll" id="term"></div>
+      <div class="composer">
+        <input id="cmd" placeholder="명령 입력 후 Enter">
+        <button class="primary" id="run">실행</button>
+        <button class="danger" id="termStop">중지</button>
+      </div>
+    </div>
+  </section>
+</main>
+<div class="modal" id="tokModal"><div class="box">
+  <b>접속 토큰</b>
+  <p id="tokMsg">서버를 띄운 콘솔에 표시된 토큰을 입력하세요.</p>
+  <input id="tokIn" type="password" placeholder="64자리 토큰" autocomplete="off">
+  <button class="primary" id="tokOk">연결</button>
+</div></div>
+<div id="toast"></div>
+<script>
+"use strict";
+pub(super) const $=s=>document.getElementById(s);
+let token=null,sel=null,tab="log",st=null,busy=false;
+let logNode=null,logNext=0,termNext=0;
+pub(super) const KIND={UserIn:"사용자",RequestIn:"요청 수신",ReplyIn:"답장 수신",Assistant:"응답",Thinking:"생각",Tool:"도구",ToolResult:"도구 결과",SendOut:"요청 전송",ReplyOut:"답장",System:"시스템",Error:"오류"};
+pub(super) const STATUS={idle:"대기",running:"실행 중",waiting:"답장 대기",error:"오류",archived:"보관됨"};
+(function(){const u=new URL(location.href);const t=u.searchParams.get("token");if(t){token=t;u.searchParams.delete("token");history.replaceState(null,"",u.pathname+u.search+u.hash);}})();
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;}
+let toastT=null;
+function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),3500);}
+function askToken(m){$("tokMsg").textContent=m||"서버를 띄운 콘솔에 표시된 토큰을 입력하세요.";$("tokModal").classList.add("on");$("tokIn").focus();}
+$("tokOk").onclick=()=>{const v=$("tokIn").value.trim();if(!v)return;token=v;$("tokIn").value="";$("tokModal").classList.remove("on");poll();};
+$("tokIn").onkeydown=e=>{if(e.key==="Enter")$("tokOk").click();};
+async function api(method,path,body){
+  const h={"Authorization":"Bearer "+token};
+  if(body!==undefined)h["Content-Type"]="application/json";
+  const r=await fetch(path,{method,headers:h,body:body!==undefined?JSON.stringify(body):undefined,cache:"no-store"});
+  if(r.status===401){token=null;askToken("토큰이 올바르지 않아요. 다시 입력하세요.");throw new Error("401");}
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||("HTTP "+r.status));
+  return j;
+}
+async function act(method,path,body,ok){try{await api(method,path,body);if(ok)toast(ok);poll();}catch(e){if(e.message!=="401")toast("실패: "+e.message);}}
+function setConn(on){$("conn").className="dot "+(on?"on":"off");}
+function node(id){return st&&st.nodes.find(n=>n.id===id);}
+function renderHeader(){
+  const run=st.nodes.filter(n=>n.status==="running").length;
+  $("stats").textContent=`에이전트 ${st.nodes.length} · 실행 중 ${run} · 턴 ${st.total_turns}/${st.max_total_turns} · v${st.version}`;
+}
+function renderAgents(){
+  const box=$("agents");box.replaceChildren();
+  if(!st.nodes.length){box.append(el("div","empty","에이전트가 없어요"));return;}
+  for(const n of st.nodes){
+    const a=el("div","agent"+(n.id===sel?" sel":"")+(n.archived?" archived":""));
+    const t=el("div","nm");t.append(el("div",null,n.name));t.append(el("div","rt",n.runtime_label+(n.queued?` · 대기열 ${n.queued}`:"")+(n.turns?` · ${n.turns}턴`:"")));
+    a.append(t,el("span","badge "+n.status,STATUS[n.status]||n.status));
+    a.onclick=()=>{sel=n.id;setTab("log");renderAgents();poll();};
+    box.append(a);
+  }
+}
+function renderNodeBar(n){
+  const bar=$("nodeBar");bar.replaceChildren();
+  if(!n){bar.append(el("span","stat","왼쪽에서 에이전트를 선택하세요."));return;}
+  bar.append(el("span","title",n.name),el("span","badge "+n.status,STATUS[n.status]||n.status));
+  if(n.usage&&n.usage.has_usage)bar.append(el("span","stat",`토큰 ${n.usage.input_tokens}/${n.usage.output_tokens}`+(n.usage.has_cost?` · $${n.usage.cost_usd.toFixed(3)}`:"")));
+  bar.append(el("span","spacer"));
+  const b1=el("button","danger","■ 중지");b1.onclick=()=>act("POST",`/api/node/${n.id}/stop`,{},"중지했어요");
+  const b2=el("button",null,"세션 초기화");b2.onclick=()=>{if(confirm(n.name+" 의 세션을 초기화할까요?"))act("POST",`/api/node/${n.id}/reset`,{},"세션을 초기화했어요");};
+  const b3=el("button",null,n.archived?"복원":"보관");b3.onclick=()=>act("POST",`/api/node/${n.id}/archive`,{archived:!n.archived});
+  bar.append(b1,b2,b3);
+}
+async function pollLog(){
+  const n=sel!=null?node(sel):null;renderNodeBar(n);
+  const box=$("log");
+  if(!n){if(logNode!==null){box.replaceChildren();logNode=null;}if(!box.childNodes.length)box.append(el("div","empty","선택된 에이전트가 없어요"));return;}
+  if(logNode!==sel){box.replaceChildren();logNode=sel;logNext=0;}
+  if(n.log_next_seq===logNext&&box.childNodes.length)return;
+  const j=await api("GET",`/api/node/${sel}/log?since=${logNext}`);
+  if(logNode!==sel)return;
+  if(j.reset||j.next_seq<logNext){box.replaceChildren();}
+  const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
+  const empty=box.querySelector(".empty");if(empty&&j.entries.length)empty.remove();
+  for(const e of j.entries){const d=el("div","e "+e.kind);d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}`),document.createTextNode(e.text));box.append(d);}
+  while(box.childNodes.length>2000)box.firstChild.remove();
+  if(!box.childNodes.length)box.append(el("div","empty","로그가 없어요"));
+  logNext=j.next_seq;
+  if(atBottom||j.entries.length===box.childNodes.length)box.scrollTop=box.scrollHeight;
+}
+function short(s,n){s=s||"";return s.length>n?s.slice(0,n)+"…":s;}
+function renderTimeline(){
+  const box=$("timeline");box.replaceChildren();
+  const reqs=st.requests.slice().reverse();
+  if(!reqs.length){box.append(el("div","empty","요청이 아직 없어요"));return;}
+  const LBL={Open:"진행 중",Answered:"응답함",Error:"오류",Interrupted:"중단"};
+  for(const r of reqs){
+    const c=el("div","req");const hd=el("div","hd");
+    hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),el("span","badge "+String(r.status).toLowerCase(),LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
+    c.append(hd,el("div","c",short(r.content,600)));
+    if(r.reply)c.append(el("div","r",short(r.reply,800)));
+    box.append(c);
+  }
+}
+async function pollTerm(){
+  const j=await api("GET",`/api/terminal?since=${termNext}`);
+  $("termCwd").textContent=j.cwd;const s=$("termState");s.textContent=j.running?"실행 중":"대기";s.className="badge "+(j.running?"running":"idle");
+  const box=$("term");
+  if(j.next_seq<termNext){box.replaceChildren();termNext=0;return;}
+  const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
+  for(const l of j.lines){box.append(el("div",l.kind,(l.kind==="command"?"> ":"")+l.text));}
+  while(box.childNodes.length>3000)box.firstChild.remove();
+  termNext=j.next_seq;
+  if(atBottom)box.scrollTop=box.scrollHeight;
+}
+async function poll(){
+  if(!token){askToken();return;}
+  if(busy)return;busy=true;
+  try{
+    st=await api("GET","/api/state");setConn(true);renderHeader();renderAgents();
+    if(tab==="log")await pollLog();else if(tab==="timeline")renderTimeline();else await pollTerm();
+  }catch(e){if(e.message!=="401")setConn(false);}
+  finally{busy=false;}
+}
+function setTab(t){tab=t;for(const b of document.querySelectorAll(".tab"))b.classList.toggle("on",b.dataset.tab===t);for(const v of ["log","timeline","term"])$("v-"+v).classList.toggle("on",v===t);}
+for(const b of document.querySelectorAll(".tab"))b.onclick=()=>{setTab(b.dataset.tab);poll();};
+async function send(){
+  const t=$("msg").value;if(!t.trim())return;
+  if(sel==null){toast("먼저 에이전트를 선택하세요");return;}
+  try{await api("POST",`/api/node/${sel}/message`,{content:t});$("msg").value="";poll();}catch(e){if(e.message!=="401")toast("전송 실패: "+e.message);}
+}
+$("send").onclick=send;
+$("msg").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}};
+$("stopAll").onclick=()=>{if(confirm("모든 에이전트와 터미널을 정지할까요?"))act("POST","/api/stop_all",{},"모두 정지했어요");};
+$("addAgent").onclick=async()=>{
+  const name=$("newName").value.trim();
+  try{const j=await api("POST","/api/agent",{runtime:$("newRt").value,name:name||undefined});$("newName").value="";sel=j.id;toast(`${j.name} 을(를) 추가했어요`);poll();}catch(e){if(e.message!=="401")toast("추가 실패: "+e.message);}
+};
+async function runCmd(){const c=$("cmd").value;if(!c.trim())return;try{await api("POST","/api/terminal/run",{command:c});$("cmd").value="";poll();}catch(e){if(e.message!=="401")toast("실행 실패: "+e.message);}}
+$("run").onclick=runCmd;
+$("cmd").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();runCmd();}};
+$("termStop").onclick=()=>act("POST","/api/terminal/stop",{},"터미널을 중지했어요");
+setInterval(poll,1000);
+poll();
+</script>
+</body>
+</html>
+"###;
