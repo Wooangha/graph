@@ -26,6 +26,7 @@ impl Runtime {
         }
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn color(self) -> u32 {
         match self {
             Runtime::ClaudeCli => 0xd9825b,
@@ -332,6 +333,7 @@ impl Graph {
     }
 
     /// Copies settings into a fresh ungrouped agent without a CLI session.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn duplicate_node(&mut self, id: u64) -> Option<u64> {
         let mut node = self.node(id)?.clone();
         node.id = self.next_id();
@@ -481,6 +483,7 @@ impl Graph {
     }
 
     /// Removes an agent, or a whole group with its members.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn remove_node(&mut self, id: u64) {
         self.next_id_hint = self.next_id();
         if let Some(g) = self.group(id).cloned() {
@@ -816,6 +819,7 @@ impl Graph {
     }
 
     /// Arranges all endpoints (ungrouped agents and groups) left-to-right by DAG depth.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn auto_layout(&mut self) {
         const COL_GAP: f32 = 120.0;
         const ROW_GAP: f32 = 44.0;

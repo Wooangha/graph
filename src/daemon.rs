@@ -23,6 +23,9 @@ use crate::runtime::{AgentRuntime, Status};
 use crate::store::{self, Store, StoreIndex};
 use crate::terminal::TerminalRunner;
 
+/// Version of the backend protocol used by local and remote clients.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// How the app finds the daemon: `<store root>/daemon.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,6 +36,8 @@ pub struct DaemonInfo {
     pub token: String,
     pub started_ms: i64,
     pub version: String,
+    #[serde(default)]
+    pub proto: u32,
 }
 
 /// Backend settings, `<store root>/settings.json`.
@@ -408,6 +413,7 @@ pub fn run(args: &[String]) {
         token: token.clone(),
         started_ms: hub.started_ms,
         version: crate::client::build_id(),
+        proto: PROTOCOL_VERSION,
     };
     std::fs::create_dir_all(&root).ok();
     if let Err(e) = std::fs::write(info_path(&root), serde_json::to_vec_pretty(&info).unwrap_or_default()) {
@@ -428,4 +434,30 @@ pub fn run(args: &[String]) {
         std::fs::remove_file(info_path(&root)).ok();
     }
     println!("AI Graph 백엔드를 종료했어요.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_info_reads_legacy_metadata_and_preserves_protocol() {
+        let legacy = json!({
+            "pid": 42,
+            "addr": "127.0.0.1:7878",
+            "port": 7878,
+            "token": "saved-token",
+            "started_ms": 123,
+            "version": "legacy-build",
+        });
+        let mut info: DaemonInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(info.proto, 0);
+        assert_eq!(info.pid, 42);
+        assert_eq!(info.version, "legacy-build");
+        info.proto = PROTOCOL_VERSION;
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert_eq!(encoded["proto"], PROTOCOL_VERSION);
+        let decoded: DaemonInfo = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.proto, PROTOCOL_VERSION);
+    }
 }

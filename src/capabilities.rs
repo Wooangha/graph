@@ -55,6 +55,7 @@ pub fn agy_split(model: &str) -> (&str, Option<&'static str>) {
 }
 
 /// One Antigravity model family and the efforts it comes in (in increasing order).
+#[cfg(any(feature = "gui", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgyFamily {
     pub base: String,
@@ -64,6 +65,7 @@ pub struct AgyFamily {
 
 /// Antigravity's model list folded by family: "Gemini 4 Neon (High)", "(Low)", … → "Gemini 4 Neon".
 /// Keeps the list's order; the empty "default" id is skipped.
+#[cfg(any(feature = "gui", test))]
 pub fn agy_families(options: &[(String, String)]) -> Vec<AgyFamily> {
     let mut out: Vec<AgyFamily> = Vec::new();
     for (id, label) in options {

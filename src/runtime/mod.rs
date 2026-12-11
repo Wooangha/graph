@@ -14,6 +14,7 @@ pub mod health;
 mod mirror;
 mod scheduler;
 mod state;
+#[cfg(any(feature = "gui", test))]
 mod timeline;
 mod tools;
 mod types;
@@ -22,6 +23,7 @@ mod types;
 mod tests;
 
 pub use state::State;
+#[cfg(any(feature = "gui", test))]
 pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
@@ -135,6 +137,7 @@ impl AgentRuntime {
     /// Pushes the editor's graph after first folding in anything the runtime changed on its own
     /// since `seen_rev`, so a user edit never wipes an agent-created node.
     /// Runs under a single lock so no runtime mutation can race between absorb and sync.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn sync_editor(&self, graph: &mut Graph, seen_rev: &mut u64) {
         if let Some(b) = &self.remote { self.push_graph(b, graph, seen_rev); return; }
         let mut s = self.lock();
@@ -172,6 +175,7 @@ impl AgentRuntime {
 
     /// Returns a cloned graph if the runtime mutated it (e.g. via `spawn_node` or `archive_node`)
     /// since `seen_rev`.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn take_graph_update(&self, seen_rev: &mut u64) -> Option<Graph> {
         let s = self.lock();
         if s.graph_rev != *seen_rev {

@@ -22,7 +22,7 @@ use super::{Drag, DuplicateSelected, FitView, GraphEditor};
 /// Target awaiting a two-step delete confirmation in the navigator or on the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingDelete {
-    Graph(String),
+    Graph(crate::machines::MachineId, String),
     Canvas(Vec<u64>),
 }
 

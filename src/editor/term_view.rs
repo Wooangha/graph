@@ -38,6 +38,8 @@ pub struct TerminalView {
     pty: Option<Arc<PtyTerminal>>,
     error: Option<String>,
     cwd: PathBuf,
+    /// Set for another machine's drawer: the shell is an interactive `ssh` session there.
+    ssh: Option<SshShell>,
     focus: FocusHandle,
     cell_w: Option<f32>,
     /// IME composition shown at the cursor until it is committed.
@@ -49,7 +51,28 @@ pub struct TerminalView {
     selecting: bool,
 }
 
+/// Where an SSH drawer connects.
+#[derive(Clone)]
+pub struct SshShell {
+    pub label: String,
+    pub target: String,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+}
+
 impl TerminalView {
+    /// A drawer whose shell is an interactive SSH session on another machine.
+    pub fn new_ssh(shell: SshShell, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(std::env::current_dir().unwrap_or_default(), cx);
+        view.ssh = Some(shell);
+        view
+    }
+
+    /// The machine label of an SSH drawer.
+    pub fn ssh_label(&self) -> Option<&str> {
+        self.ssh.as_ref().map(|s| s.label.as_str())
+    }
+
     pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
@@ -67,7 +90,7 @@ impl TerminalView {
             }
         })
         .detach();
-        Self { pty: None, error: None, cwd, focus: cx.focus_handle(), cell_w: None, marked: None, seen: 0, bounds: None, selecting: false }
+        Self { pty: None, error: None, cwd, ssh: None, focus: cx.focus_handle(), cell_w: None, marked: None, seen: 0, bounds: None, selecting: false }
     }
 
     pub fn cwd(&self) -> &Path {
@@ -200,7 +223,10 @@ impl TerminalView {
         let rows = ((f32::from(bounds.size.height) - PAD_Y * 2.) / LINE_H).floor().max(2.) as u16;
         match &self.pty {
             Some(p) => p.resize(cols, rows),
-            None if self.error.is_none() => match PtyTerminal::spawn(&self.cwd, cols, rows) {
+            None if self.error.is_none() => match match &self.ssh {
+                Some(s) => PtyTerminal::spawn_ssh(&s.target, s.port, s.identity_file.as_deref(), cols, rows),
+                None => PtyTerminal::spawn(&self.cwd, cols, rows),
+            } {
                 Ok(p) => self.pty = Some(Arc::new(p)),
                 Err(e) => self.error = Some(format!("터미널을 시작하지 못했어요: {e:#}")),
             },

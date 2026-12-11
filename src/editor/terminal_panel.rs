@@ -38,7 +38,7 @@ impl GraphEditor {
     pub(super) fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
-            window.focus(&self.terminal.focus_handle(cx));
+            window.focus(&self.terminal(cx).focus_handle(cx));
         } else {
             if matches!(self.drag, Drag::ResizeTerminal { .. }) {
                 self.drag = Drag::None;
@@ -57,11 +57,17 @@ impl GraphEditor {
     }
 
     pub(super) fn render_terminal_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let view = self.terminal.read(cx);
+        let view = self.terminal(cx).read(cx);
         let cwd = view.cwd().to_path_buf();
         // A program's own title wins, but not the shell announcing its exe path.
         let title = view.title().filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"));
-        let label = title.unwrap_or_else(|| short_path(&cwd.display().to_string()));
+        let label = match view.ssh_label() {
+            Some(machine) => match title {
+                Some(t) => format!("{machine} (ssh) · {t}"),
+                None => format!("{machine} (ssh)"),
+            },
+            None => title.unwrap_or_else(|| short_path(&cwd.display().to_string())),
+        };
         let copied = self.copied_key.as_deref() == Some("terminal-output");
 
         let resizing = matches!(self.drag, Drag::ResizeTerminal { .. });
@@ -125,19 +131,19 @@ impl GraphEditor {
                     .child(label),
             )
             .child(copy_button("term-copy", copied).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let text = this.terminal.read(cx).copy_text();
+                let text = this.terminal(cx).read(cx).copy_text();
                 this.copy_text("terminal-output".into(), text, cx);
             })))
             .child(icon_button("term-clear", "⌫", "지우기").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.terminal.update(cx, |t, cx| t.clear(cx));
+                this.terminal(cx).update(cx, |t, cx| t.clear(cx));
             })))
             .child(icon_button("term-restart", "↻", "새 셸").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                this.terminal.update(cx, |t, cx| t.restart(cx));
-                w.focus(&this.terminal.focus_handle(cx));
+                this.terminal(cx).update(cx, |t, cx| t.restart(cx));
+                w.focus(&this.terminal(cx).focus_handle(cx));
             })))
             .child(icon_button("term-external", "↗", "외부 창").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
-                    let cwd = this.terminal.read(cx).cwd().to_path_buf();
+                    let cwd = this.terminal(cx).read(cx).cwd().to_path_buf();
                     this.open_external_terminal_at(&cwd, cx);
                 },
             )))
@@ -155,7 +161,7 @@ impl GraphEditor {
             .text_color(rgb(MUTED))
             .child(handle)
             .child(header)
-            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
+            .child(div().flex_1().min_h_0().child(self.terminal(cx)))
     }
 }
 

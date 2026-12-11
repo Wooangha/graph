@@ -16,6 +16,7 @@ use crate::remote::{RemoteApiError, RemoteClient};
 use super::types::{LogEntry, NodeState, Request, Status};
 use super::{AgentRuntime, State};
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 const MAX_MIRROR_LOG: usize = 4000;
 
 pub(super) fn action_error(error: &anyhow::Error) -> String {
@@ -33,6 +34,7 @@ pub struct Binding {
     pub client: RemoteClient,
     pub graph_id: String,
     stop: AtomicBool,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     connected: AtomicBool,
     last_error: Mutex<Option<String>>,
 }
@@ -61,10 +63,12 @@ impl Binding {
         }
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
     }
@@ -73,6 +77,7 @@ impl Binding {
 impl AgentRuntime {
     /// A runtime mirroring graph `graph_id` of the backend `client` talks to. Blocks for the first
     /// snapshot so callers start with real data.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn attach(client: RemoteClient, graph_id: &str) -> anyhow::Result<Self> {
         let binding = Arc::new(Binding {
             client,
@@ -146,6 +151,7 @@ impl AgentRuntime {
     }
 
     /// The backend binding, when this runtime is a mirror.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn binding(&self) -> Option<&Arc<Binding>> {
         self.remote.as_ref()
     }
@@ -193,6 +199,7 @@ impl AgentRuntime {
     }
 
     /// Folds one mirror response into the local state. Returns the backend's version.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     fn apply_mirror(&self, v: &Value) -> u64 {
         let mut s = self.lock();
         let rev = v["graph_rev"].as_u64().unwrap_or(0);

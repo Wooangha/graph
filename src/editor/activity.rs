@@ -845,6 +845,7 @@ impl GraphEditor {
     /// with an empty composer and this one gets its draft back on return.
     pub(super) fn stash_chat_draft(&mut self, cx: &mut Context<Self>) {
         let Some(sel) = self.selected else { return };
+        let mid = self.active_machine.clone();
         let gid = self.active_graph_id.clone();
         let draft = ChatDraft {
             text: self.chat.read(cx).text().to_string(),
@@ -852,13 +853,14 @@ impl GraphEditor {
         };
         let graph = &self.graph;
         // Drafts of deleted nodes and groups go away with them.
-        self.chat_drafts
-            .retain(|(g, id), _| *g != gid || graph.node(*id).is_some() || graph.group(*id).is_some());
+        self.chat_drafts.retain(|(m, g, id), _| {
+            *m != mid || *g != gid || graph.node(*id).is_some() || graph.group(*id).is_some()
+        });
         let exists = graph.node(sel).is_some() || graph.group(sel).is_some();
         if exists && (!draft.text.trim().is_empty() || !draft.images.is_empty()) {
-            self.chat_drafts.insert((gid, sel), draft);
+            self.chat_drafts.insert((mid, gid, sel), draft);
         } else {
-            self.chat_drafts.remove(&(gid, sel));
+            self.chat_drafts.remove(&(mid, gid, sel));
         }
     }
 
@@ -866,7 +868,7 @@ impl GraphEditor {
     pub(super) fn restore_chat_draft(&mut self, cx: &mut Context<Self>) {
         let draft = self
             .selected
-            .and_then(|sel| self.chat_drafts.remove(&(self.active_graph_id.clone(), sel)))
+            .and_then(|sel| self.chat_drafts.remove(&(self.active_machine.clone(), self.active_graph_id.clone(), sel)))
             .unwrap_or_default();
         self.pending_images = draft.images;
         self.chat.update(cx, |c, cx| c.set_text(draft.text, cx));

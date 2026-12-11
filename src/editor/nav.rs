@@ -1,19 +1,21 @@
-//! Left collapsible workspace & multi-graph navigator (Claude Code style).
+//! Left navigator: this PC and saved SSH machines, each with its workspaces and graphs.
 
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, rgb,
+    AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb,
 };
 
+use crate::machines::{ConnState, MachineId};
 use crate::model::Graph;
 use crate::runtime::{AgentRuntime, LogKind, Party, ReqId, RequestStatus, State as RuntimeState, Status};
-use crate::store::Store;
+use crate::store::{Store, StoreIndex};
 
 use super::canvas::PendingDelete;
 use super::components::dot;
+use super::machines_ui::{MachineConn, state_badge, state_hint};
 use super::theme::{
-    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, NAV_W, PANEL, RAISED, RED, TEXT, alpha,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, NAV_W, PANEL, RAISED, RED, TEXT, alpha,
     folder_name,
 };
 use super::{CancelRename, GraphEditor};
@@ -149,12 +151,6 @@ impl UnreadTracker {
         self.seed_active(new_active_id, state);
     }
 
-    pub(crate) fn reset_for_backend(&mut self, active_id: &str, state: &RuntimeState) {
-        self.unread_nodes.clear();
-        self.unread_graphs.clear();
-        self.bg_snapshots.clear();
-        self.seed_active(active_id, state);
-    }
 
     pub(crate) fn remove_graph(&mut self, graph_id: &str) {
         self.unread_graphs.remove(graph_id);
@@ -257,6 +253,12 @@ fn summarize_runtime(rt: &AgentRuntime, node_count: usize) -> GraphStatusSummary
     GraphStatusSummary { running, waiting, error, node_count }
 }
 
+/// A background graph's summary from its `/api/graphs` entry.
+fn summary_from_status(st: Option<&serde_json::Value>, node_count: usize) -> GraphStatusSummary {
+    let n = |k: &str| st.and_then(|v| v[k].as_u64()).unwrap_or(0) as usize;
+    GraphStatusSummary { running: n("running"), waiting: n("waiting"), error: n("errors"), node_count }
+}
+
 /// Shortens a workspace path for the muted subtitle under a workspace folder name:
 /// replaces the user's home directory with `~` and strips redundant trailing separators.
 fn short_path_with_home(path: &str, home: Option<&str>) -> String {
@@ -312,14 +314,23 @@ impl GraphEditor {
         if id == self.active_graph_id {
             summarize_runtime(&self.runtime, self.graph.nodes.len())
         } else {
-            let st = self.graph_status.get(id);
-            let n = |k: &str| st.and_then(|v| v[k].as_u64()).unwrap_or(0) as usize;
-            GraphStatusSummary { running: n("running"), waiting: n("waiting"), error: n("errors"), node_count: fallback_nodes }
+            summary_from_status(self.graph_status.get(id), fallback_nodes)
         }
     }
 
-    pub(super) fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let grouped = Store::grouped(&self.store_index);
+    /// One machine's workspaces and graphs. `active_m`: this is the machine on screen.
+    #[allow(clippy::too_many_arguments)]
+    fn render_workspaces(
+        &self,
+        mi: usize,
+        machine: &MachineId,
+        index: &StoreIndex,
+        status: &HashMap<String, serde_json::Value>,
+        unread: &UnreadTracker,
+        active_m: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let grouped = Store::grouped(index);
         let mut sections: Vec<AnyElement> = Vec::with_capacity(grouped.len());
 
         for (ws_idx, (ws, graphs)) in grouped.into_iter().enumerate() {
@@ -337,6 +348,9 @@ impl GraphEditor {
             let ws_path_add = ws_path.clone();
             let ws_path_rm = ws_path.clone();
             let ws_path_term = ws_path.clone();
+            let m_toggle = machine.clone();
+            let m_add = machine.clone();
+            let m_rm = machine.clone();
 
             let header = div()
                 .flex()
@@ -348,7 +362,7 @@ impl GraphEditor {
                 .hover(|s| s.bg(alpha(RAISED, 0x80)))
                 .child(
                     div()
-                        .id(("nav-ws-hdr", ws_idx))
+                        .id(SharedString::from(format!("nav{mi}-ws-hdr-{ws_idx}")))
                         .flex_1()
                         .min_w_0()
                         .flex()
@@ -356,7 +370,7 @@ impl GraphEditor {
                         .gap_1p5()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.toggle_workspace_collapsed(ws_path_toggle.clone(), cx);
+                            this.toggle_workspace_collapsed(m_toggle.clone(), ws_path_toggle.clone(), cx);
                         }))
                         .child(
                             div()
@@ -395,10 +409,10 @@ impl GraphEditor {
                                 }),
                         ),
                 )
-                .when(!ws_path.is_empty(), |d| {
+                .when(!ws_path.is_empty() && *machine == MachineId::Local, |d| {
                     d.child(
                         div()
-                            .id(("nav-ws-term", ws_idx))
+                            .id(SharedString::from(format!("nav{mi}-ws-term-{ws_idx}")))
                             .flex_none()
                             .w(px(20.))
                             .h(px(20.))
@@ -420,7 +434,7 @@ impl GraphEditor {
                 })
                 .child(
                     div()
-                        .id(("nav-ws-add", ws_idx))
+                        .id(SharedString::from(format!("nav{mi}-ws-add-{ws_idx}")))
                         .flex_none()
                         .w(px(20.))
                         .h(px(20.))
@@ -434,13 +448,13 @@ impl GraphEditor {
                         .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                         .child("+")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.create_empty_graph_in_workspace(ws_path_add.clone(), cx);
+                            this.create_graph_on(m_add.clone(), ws_path_add.clone(), cx);
                         })),
                 )
                 .when(is_empty_ws, |d| {
                     d.child(
                         div()
-                            .id(("nav-ws-rm", ws_idx))
+                            .id(SharedString::from(format!("nav{mi}-ws-rm-{ws_idx}")))
                             .flex_none()
                             .w(px(20.))
                             .h(px(20.))
@@ -454,7 +468,7 @@ impl GraphEditor {
                             .hover(|s| s.bg(alpha(RED, 0x22)).text_color(rgb(RED)))
                             .child("×")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.remove_workspace(ws_path_rm.clone(), cx);
+                                this.remove_workspace(m_rm.clone(), ws_path_rm.clone(), cx);
                             })),
                     )
                 });
@@ -475,11 +489,11 @@ impl GraphEditor {
                     let mut rows = div().flex().flex_col().gap_0p5().pl_1p5();
                     for meta in graphs {
                         let gid = meta.id.clone();
-                        let is_active = gid == self.active_graph_id;
+                        let is_active = active_m && gid == self.active_graph_id;
                         let is_renaming = self
                             .renaming_graph
                             .as_ref()
-                            .is_some_and(|(rid, _, _)| rid == &gid);
+                            .is_some_and(|(rid, _, _)| rid == &gid) && self.renaming_machine == *machine;
 
                         if is_renaming {
                             let input = self.renaming_graph.as_ref().unwrap().1.clone();
@@ -518,7 +532,7 @@ impl GraphEditor {
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("nav-ren-ok-{gid}")))
+                                        .id(SharedString::from(format!("nav{mi}-ren-ok-{gid}")))
                                         .flex_none()
                                         .w(px(20.))
                                         .h(px(20.))
@@ -537,7 +551,7 @@ impl GraphEditor {
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("nav-ren-no-{gid}")))
+                                        .id(SharedString::from(format!("nav{mi}-ren-no-{gid}")))
                                         .flex_none()
                                         .w(px(20.))
                                         .h(px(20.))
@@ -558,10 +572,10 @@ impl GraphEditor {
                             continue;
                         }
 
-                        let summary = self.graph_live_status(&gid, meta.node_count);
+                        let summary = if active_m { self.graph_live_status(&gid, meta.node_count) } else { summary_from_status(status.get(&gid), meta.node_count) };
                         let is_confirming_delete = matches!(
                             &self.pending_delete,
-                            Some(PendingDelete::Graph(id)) if id == &gid
+                            Some(PendingDelete::Graph(m, id)) if m == machine && id == &gid
                         );
 
                         if is_confirming_delete {
@@ -586,6 +600,7 @@ impl GraphEditor {
                                 summary.running,
                             );
                             let gid_confirm = gid.clone();
+                            let m_confirm = machine.clone();
                             let confirm_row = div()
                                 .flex()
                                 .flex_col()
@@ -611,7 +626,7 @@ impl GraphEditor {
                                         .gap_1p5()
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!("nav-del-ok-{gid}")))
+                                                .id(SharedString::from(format!("nav{mi}-del-ok-{gid}")))
                                                 .px_2()
                                                 .py_0p5()
                                                 .rounded_sm()
@@ -627,7 +642,7 @@ impl GraphEditor {
                                                 .on_click(cx.listener(
                                                     move |this, _: &ClickEvent, _, cx| {
                                                         this.pending_delete = None;
-                                                        this.delete_graph_by_id(
+                                                        this.delete_graph_on(m_confirm.clone(),
                                                             gid_confirm.clone(),
                                                             cx,
                                                         );
@@ -636,7 +651,7 @@ impl GraphEditor {
                                         )
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!("nav-del-no-{gid}")))
+                                                .id(SharedString::from(format!("nav{mi}-del-no-{gid}")))
                                                 .px_2()
                                                 .py_0p5()
                                                 .rounded_sm()
@@ -690,9 +705,12 @@ impl GraphEditor {
                         };
 
                         let gid_switch = gid.clone();
+                        let m_switch = machine.clone();
+                        let m_rename = machine.clone();
+                        let m_delete = machine.clone();
                         let gid_rename = gid.clone();
                         let gid_delete = gid.clone();
-                        let has_unread = self.unread.is_graph_unread(&self.active_graph_id, &gid);
+                        let has_unread = unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
 
                         let row = div()
                             .flex()
@@ -710,7 +728,7 @@ impl GraphEditor {
                             })
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("nav-g-{gid}")))
+                                    .id(SharedString::from(format!("nav{mi}-g-{gid}")))
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
@@ -719,10 +737,10 @@ impl GraphEditor {
                                     .py_0p5()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if matches!(this.pending_delete, Some(PendingDelete::Graph(_))) {
+                                        if matches!(this.pending_delete, Some(PendingDelete::Graph(..))) {
                                             this.pending_delete = None;
                                         }
-                                        this.switch_graph(gid_switch.clone(), cx);
+                                        this.open_graph(m_switch.clone(), Some(gid_switch.clone()), cx);
                                     }))
                                     .child(dot(badges.dot_color, 6.5))
                                     .child(
@@ -745,14 +763,14 @@ impl GraphEditor {
                                             .child(meta.name.clone()),
                                     )
                                     .when(has_unread, |d| d.child(dot(ACCENT, 6.)))
-                                    .when(self.graph_save_error(&gid).is_some(), |d| {
+                                    .when(active_m && self.graph_save_error(&gid).is_some(), |d| {
                                         d.child(div().flex_none().text_size(px(10.)).text_color(rgb(RED)).child("⚠ 저장 실패"))
                                     })
                                     .child(badge_el),
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("nav-ren-{gid}")))
+                                    .id(SharedString::from(format!("nav{mi}-ren-{gid}")))
                                     .flex_none()
                                     .w(px(18.))
                                     .h(px(18.))
@@ -767,12 +785,12 @@ impl GraphEditor {
                                     .child("✎")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                         this.pending_delete = None;
-                                        this.start_rename(gid_rename.clone(), window, cx);
+                                        this.start_rename(m_rename.clone(), gid_rename.clone(), window, cx);
                                     })),
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("nav-del-{gid}")))
+                                    .id(SharedString::from(format!("nav{mi}-del-{gid}")))
                                     .flex_none()
                                     .w(px(18.))
                                     .h(px(18.))
@@ -787,7 +805,7 @@ impl GraphEditor {
                                     .child("×")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.pending_delete =
-                                            Some(PendingDelete::Graph(gid_delete.clone()));
+                                            Some(PendingDelete::Graph(m_delete.clone(), gid_delete.clone()));
                                         cx.notify();
                                     })),
                             );
@@ -800,6 +818,205 @@ impl GraphEditor {
 
             sections.push(group_el.into_any_element());
         }
+        sections
+    }
+
+    /// A machine's header row: fold arrow, state, name and its actions.
+    fn render_machine_row(&self, mi: usize, m: &MachineConn, cx: &mut Context<Self>) -> AnyElement {
+        let id = m.id.clone();
+        let (sym, color, word) = state_badge(&m.state);
+        let on_screen = m.id == self.active_machine;
+        let collapsed = m.collapsed();
+        let mismatch = matches!(m.state, ConnState::Connected { proto_mismatch: true, .. });
+        let connecting = m.state == ConnState::Connecting;
+        let installing = m.state == ConnState::Installing;
+        let confirming = self.machine_confirm_delete.as_ref() == Some(&m.id);
+        let (id_toggle, id_open, id_retry, id_off, id_edit, id_del, id_del_ok) =
+            (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_1()
+            .rounded_md()
+            .when(on_screen, |d| d.bg(alpha(RAISED, 0x80)))
+            .hover(|s| s.bg(alpha(RAISED, 0x80)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("nav-m-fold-{mi}")))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .cursor_pointer()
+                    .child(if collapsed { "▸" } else { "▾" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_machine_collapsed(id_toggle.clone(), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("nav-m-{mi}")))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(!installing, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_graph(id_open.clone(), None, cx);
+                        }))
+                    })
+                    .child(div().flex_none().text_size(px(10.)).text_color(rgb(color)).child(sym))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(m.label().to_string()),
+                    )
+                    .when(mismatch, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(alpha(AMBER, 0x22))
+                                .text_size(px(10.))
+                                .text_color(rgb(AMBER))
+                                .child("버전 다름"),
+                        )
+                    })
+                    .when(!m.is_local() && !m.connected(), |d| {
+                        d.child(div().flex_none().text_size(px(10.)).text_color(rgb(color)).child(word))
+                    }),
+            );
+        if !m.is_local() {
+            row = row
+                .when(!installing, |d| {
+                    d.child(
+                        self.machine_action(SharedString::from(format!("nav-m-retry-{mi}")), "↻", false)
+                            .when(connecting, |d| d.opacity(0.4))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.connect_machine(id_retry.clone(), cx);
+                            })),
+                    )
+                })
+                .when(m.connected() || connecting, |d| {
+                    d.child(
+                        self.machine_action(SharedString::from(format!("nav-m-off-{mi}")), "⏻", false).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.disconnect_machine(id_off.clone(), cx)),
+                        ),
+                    )
+                })
+                .child(
+                    self.machine_action(SharedString::from(format!("nav-m-edit-{mi}")), "✎", false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.open_machine_form(Some(id_edit.clone()), cx)),
+                    ),
+                )
+                .child(
+                    self.machine_action(SharedString::from(format!("nav-m-del-{mi}")), "×", true).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.machine_confirm_delete = Some(id_del.clone());
+                            cx.notify();
+                        }),
+                    ),
+                );
+        }
+        let mut el = div().flex().flex_col().gap_0p5().child(row);
+        if confirming {
+            el = el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_l_2()
+                    .border_color(rgb(RED))
+                    .bg(rgb(RAISED))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .child("이 머신을 목록에서 뺄까요? 원격 PC의 그래프는 그대로예요."),
+                    )
+                    .child(
+                        self.machine_action(SharedString::from(format!("nav-m-del-ok-{mi}")), "삭제", true)
+                            .text_color(rgb(RED))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_machine(id_del_ok.clone(), cx))),
+                    )
+                    .child(self.machine_action(SharedString::from(format!("nav-m-del-no-{mi}")), "취소", false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.machine_confirm_delete = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        if let Some(hint) = state_hint(&m.state) {
+            let id_install = id.clone();
+            el = el.child(
+                div()
+                    .pl_5()
+                    .pr_1()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .child(div().text_size(px(10.5)).line_height(relative(1.35)).text_color(rgb(RED)).child(hint))
+                    .when(!m.is_local() && matches!(m.state, ConnState::NotInstalled(_)), |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("nav-m-install-{mi}")))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(alpha(ACCENT, 0x70))
+                                .text_size(px(11.))
+                                .text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(alpha(ACCENT, 0x18)))
+                                .child("원격에 자동 설치")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.install_remote_machine(&id_install, cx);
+                                })),
+                        )
+                    }),
+            );
+        }
+        el.into_any_element()
+    }
+
+    pub(super) fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut sections: Vec<AnyElement> = Vec::new();
+        for (mi, m) in self.machines.iter().enumerate() {
+            let on_screen = m.id == self.active_machine;
+            let mut block = div().flex().flex_col().gap_1().child(self.render_machine_row(mi, m, cx));
+            if !m.collapsed() {
+                let (index, status, unread) = if on_screen {
+                    (&self.store_index, &self.graph_status, &self.unread)
+                } else {
+                    (&m.index, &m.status, &m.unread)
+                };
+                if on_screen || m.connected() {
+                    let ws = self.render_workspaces(mi, &m.id, index, status, unread, on_screen, cx);
+                    if ws.is_empty() {
+                        block = block.child(div().pl_5().py_1().text_size(px(11.)).text_color(rgb(FAINT)).child("그래프 없음"));
+                    }
+                    block = block.child(div().pl_2().flex().flex_col().gap_2().children(ws));
+                }
+            }
+            sections.push(block.into_any_element());
+        }
+        sections.extend(self.render_machine_form(cx));
 
         let nav_header = div()
             .flex_none()
@@ -815,9 +1032,30 @@ impl GraphEditor {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(MUTED))
-                    .child("워크스페이스"),
+                    .child("머신"),
             )
             .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .when(self.machine_form.is_none(), |d| {
+                        d.child(
+                            div()
+                                .id("nav-add-machine")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT)))
+                                .child("+ 머신")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_machine_form(None, cx))),
+                        )
+                    })
+                    .child(
                 div()
                     .id("nav-add-folder")
                     .px_2()
@@ -835,8 +1073,12 @@ impl GraphEditor {
                     })
                     .child("+ 폴더")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.add_workspace_folder(cx);
+                        // Folders are picked on this PC, so they belong to this PC's backend.
+                        if this.active_machine == MachineId::Local || this.open_graph(MachineId::Local, None, cx) {
+                            this.add_workspace_folder(cx);
+                        }
                     })),
+                    ),
             );
 
         div()

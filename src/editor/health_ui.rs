@@ -91,7 +91,7 @@ impl GraphEditor {
 
     /// Which backend a health answer belongs to: this PC's daemon, or a remote one by label and port.
     pub(super) fn backend_key(&self) -> String {
-        format!("{}:{}", self.backend.remote_label.as_deref().unwrap_or("local"), self.backend.info.port)
+        format!("{}:{}", self.backend().remote_label.as_deref().unwrap_or("local"), self.backend().info.port)
     }
 
     /// Whether the poll loop should ask for health now: nothing known yet or still "checking",
@@ -116,7 +116,7 @@ impl GraphEditor {
             return;
         }
         self.health_loading = true;
-        let backend = self.backend.clone();
+        let backend = self.backend().clone();
         let asked = self.backend_key();
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { backend.health() }).await;

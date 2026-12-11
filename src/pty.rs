@@ -78,9 +78,35 @@ fn which(exe: &str) -> Option<String> {
 
 impl PtyTerminal {
     pub fn spawn(cwd: &Path, cols: u16, rows: u16) -> anyhow::Result<Self> {
+        Self::spawn_command(shell(), cwd, cols, rows)
+    }
+
+    /// Opens an interactive SSH session in a pseudo terminal.
+    pub fn spawn_ssh(
+        target: &str,
+        ssh_port: Option<u16>,
+        identity_file: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<Self> {
+        let mut cmd = CommandBuilder::new("ssh");
+        cmd.arg("-t");
+        if let Some(port) = ssh_port {
+            cmd.arg("-p");
+            cmd.arg(port.to_string());
+        }
+        if let Some(identity) = identity_file {
+            cmd.arg("-i");
+            cmd.arg(identity);
+        }
+        cmd.arg("--");
+        cmd.arg(target);
+        Self::spawn_command(cmd, &std::env::current_dir()?, cols, rows)
+    }
+
+    fn spawn_command(mut cmd: CommandBuilder, cwd: &Path, cols: u16, rows: u16) -> anyhow::Result<Self> {
         let (cols, rows) = (cols.max(2), rows.max(1));
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
-        let mut cmd = shell();
         if cwd.is_dir() {
             cmd.cwd(cwd);
         }
@@ -325,12 +351,24 @@ mod tests {
         t.write(b"Write-Output \"[$x]\"\r");
         assert!(wait_for("[ptyok]"), "screen was:\n{}", t.text());
         // Select the output word by cells and read it back.
-        let screen = t.text();
-        let (row, line) = screen.lines().enumerate().find(|(_, l)| l.starts_with("[ptyok]")).expect("output line");
-        let col = line.find("[ptyok]").unwrap();
+        // Shell startup/profile diagnostics can leave text before the command output.
+        // Search cells directly: byte offsets and text rows differ from grid coordinates
+        // when diagnostics contain Unicode or have already scrolled into history.
         use alacritty_terminal::index::{Column, Line};
-        t.select_start(SelectionType::Simple, Point::new(Line(row as i32), Column(col)), Side::Left);
-        t.select_update(Point::new(Line(row as i32), Column(col + 6)), Side::Right);
+        let output_start = t.with_term(|term| {
+            let grid = term.grid();
+            for row in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+                for col in 0..grid.columns().saturating_sub(6) {
+                    if "[ptyok]".chars().enumerate().all(|(offset, ch)| grid[Line(row)][Column(col + offset)].c == ch) {
+                        return Some(Point::new(Line(row), Column(col)));
+                    }
+                }
+            }
+            None
+        }).unwrap_or_else(|| panic!("output line missing; screen was:\n{}", t.text()));
+        let output_end = Point::new(output_start.line, Column(output_start.column.0 + 6));
+        t.select_start(SelectionType::Simple, output_start, Side::Left);
+        t.select_update(output_end, Side::Right);
         assert_eq!(t.selection_text().as_deref(), Some("[ptyok]"));
         t.clear_selection();
         assert!(!t.has_selection());

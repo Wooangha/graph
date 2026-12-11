@@ -34,7 +34,6 @@ impl GraphEditor {
             let running = s.nodes.values().filter(|n| n.status == Status::Running).count();
             (s.total_turns, s.max_total_turns, running)
         };
-        let remote_connected = self.is_remote_active();
         let ws = if self.graph.workspace.trim().is_empty() {
             "폴더 선택".to_string()
         } else {
@@ -104,14 +103,6 @@ impl GraphEditor {
                     this.toolbar_menu = None;
                     this.open_overview_tab(OverviewTab::Timeline, cx)
                 })))
-                .child(
-                    entry("m-remote", "원격 접속", "")
-                        .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.toolbar_menu = None;
-                            this.open_overview_tab(OverviewTab::Remote, cx)
-                        })),
-                )
                 .child(entry("m-settings", "그래프 설정", "").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toolbar_menu = None;
                     this.open_overview_tab(OverviewTab::Settings, cx)
@@ -242,7 +233,6 @@ impl GraphEditor {
                         ghost("more-menu-btn")
                             .px_2()
                             .when(menu == Some(ToolbarMenu::More), |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                            .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
                             .child("⋯")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::More, cx))),
                     )
@@ -443,7 +433,7 @@ impl GraphEditor {
 
     fn render_root_panel(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let open_reqs = self.runtime.lock().requests.values().filter(|r| r.open).count();
-        let tabs: [(OverviewTab, &'static str, SharedString); 5] = [
+        let tabs: [(OverviewTab, &'static str, SharedString); 4] = [
             (OverviewTab::Overview, "root-overview", "개요".into()),
             (
                 OverviewTab::Timeline,
@@ -452,7 +442,6 @@ impl GraphEditor {
             ),
             (OverviewTab::Usage, "root-usage", "사용량".into()),
             (OverviewTab::Settings, "root-settings", "설정".into()),
-            (OverviewTab::Remote, "root-remote", "원격".into()),
         ];
         let mut header = div()
             .flex_none()
@@ -463,10 +452,8 @@ impl GraphEditor {
             .border_b_1()
             .border_color(rgb(BORDER));
         for (tab, id, label) in tabs {
-            let remote_dot = tab == OverviewTab::Remote && self.is_remote_active();
             header = header.child(
                 tab_button(id, label, self.overview_tab == tab)
-                    .when(remote_dot, |d| d.child(dot(GREEN, 6.)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.overview_tab = tab;
                         cx.notify();
@@ -475,7 +462,6 @@ impl GraphEditor {
         }
         let body = match self.overview_tab {
             OverviewTab::Timeline => self.render_timeline(cx).into_any_element(),
-            OverviewTab::Remote => self.render_remote_panel(cx).into_any_element(),
             tab => self.render_overview(tab, cx).into_any_element(),
         };
         vec![header.into_any_element(), body]
@@ -623,6 +609,7 @@ impl GraphEditor {
                         .child(card().gap_3().children(limit_rows).child(self.render_budget_rows())),
                 )
                 .child(self.render_backend_card(cx))
+                .child(self.render_local_remote_access_card(cx))
                 .child(health_card)
                 .child(templates_card)
                 .children(self.render_confirm(Confirm::ResetAllSessions, cx))
@@ -700,7 +687,7 @@ impl GraphEditor {
 
     /// The backend this window shows: where it runs, and what happens after a restart.
     fn render_backend_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let b = &self.backend;
+        let b = self.backend();
         let connected = self.runtime.binding().is_none_or(|x| x.is_connected());
         let where_ = match &b.remote_label {
             Some(l) => format!("원격 PC · {l}"),
@@ -757,7 +744,9 @@ impl GraphEditor {
                                         .border_1()
                                         .border_color(rgb(BORDER))
                                         .child("이 PC 백엔드로 돌아가기")
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_remote_in_window(cx))),
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.open_graph(crate::machines::MachineId::Local, None, cx);
+                                        })),
                                 )
                             })
                             .child(

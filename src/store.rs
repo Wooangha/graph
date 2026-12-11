@@ -471,6 +471,7 @@ impl Store {
     /// Workspaces in index order, each with its graphs, most recently updated first.
     /// Graphs whose workspace isn't registered are left out (the mutating API and `load_index`
     /// always register it).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn grouped<'a>(index: &'a StoreIndex) -> Vec<(&'a WorkspaceGroup, Vec<&'a GraphMeta>)> {
         index
             .workspaces

@@ -2,17 +2,24 @@ mod attachments;
 mod capabilities;
 mod client;
 mod daemon;
+#[cfg(feature = "gui")]
 mod editor;
+mod machines;
 mod mcp;
 mod model;
 mod quota;
+#[cfg(feature = "gui")]
 mod pty;
 mod remote;
 mod runtime;
 mod store;
+// The daemon keeps TerminalRunner; desktop-only launch helpers share this module.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod terminal;
+#[cfg(feature = "gui")]
 mod text_input;
 
+#[cfg(feature = "gui")]
 use gpui::{App, Application, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 
 fn main() {
@@ -33,23 +40,64 @@ fn main() {
         backend_command(&args[0]);
         return;
     }
-    // `ai-graph <folder>` (or starting inside a folder that has `.ai-graph/`) opens that workspace.
-    let open_workspace = args
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(|| std::env::current_dir().ok().filter(|d| d.join(store::WORKSPACE_DIR).is_dir()))
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string().trim_start_matches(r"\\?\").to_string());
+    if args.first().map(String::as_str) == Some("connect-info") {
+        connect_info_command(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("machine") {
+        if let Err(error) = machine_command(&args[1..]) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(feature = "gui")]
+    run_desktop(&args);
+    #[cfg(not(feature = "gui"))]
+    {
+        eprintln!("이 바이너리는 서버용 헤드리스 빌드예요. daemon, connect-info, status, stop, machine 명령을 사용하세요. 데스크톱 창은 GUI 빌드에서 열 수 있어요.");
+        std::process::exit(2);
+    }
+}
+
+#[cfg(feature = "gui")]
+fn run_desktop(args: &[String]) {
+    let (remote_selector, workspace_args) = match desktop_args(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+    };
+    let open_workspace = workspace_to_open(&workspace_args, remote_selector.is_some());
     // `agy models` hits the network; warm the list up off the UI thread.
     std::thread::spawn(|| model::Runtime::Agy.model_options());
+    // This PC's backend is always there; `--remote` adds the machine to show first.
     let backend = match client::connect_local() {
-        Ok(b) => b,
+        Ok(backend) => backend,
         Err(e) => {
             eprintln!("AI Graph 백엔드를 시작하지 못했어요: {e:#}");
             std::process::exit(1);
         }
     };
+    let remote = remote_selector.map(|selector| {
+        let root = store::Store::open_default().root().to_path_buf();
+        let saved = machines::load_machines(&root);
+        let cfg = find_machine(&saved, &selector).cloned().unwrap_or_else(|| {
+            let (target, ssh_port) = machines::parse_ssh_target(&selector);
+            machines::MachineCfg { label: selector, target, ssh_port, ..Default::default() }
+        });
+        match machines::bootstrap(&cfg) {
+            Ok((backend, tunnel, info)) => {
+                warn_protocol_mismatch(&info);
+                editor::RemoteStart { cfg, backend, tunnel, info }
+            }
+            Err(state) => {
+                eprintln!("{}에 연결하지 못했어요: {}", cfg.label, connection_state_text(&state));
+                std::process::exit(1);
+            }
+        }
+    });
     Application::new().run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         editor::bind_keys(cx);
@@ -61,7 +109,7 @@ fn main() {
                     titlebar: Some(gpui::TitlebarOptions { title: Some("AI Graph".into()), ..Default::default() }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|cx| editor::GraphEditor::new(backend, open_workspace, cx)),
+                |_, cx| cx.new(|cx| editor::GraphEditor::new(backend, remote, open_workspace, cx)),
             )
             .expect("failed to open window");
         let editor_entity = window
@@ -87,6 +135,207 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(feature = "gui")]
+fn desktop_args(args: &[String]) -> anyhow::Result<(Option<String>, Vec<String>)> {
+    let mut remote = None;
+    let mut workspace = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--remote" {
+            anyhow::ensure!(remote.is_none(), "--remote may only be specified once");
+            let value = args.next().filter(|value| !value.starts_with('-')).ok_or_else(|| anyhow::anyhow!("--remote requires a machine label or SSH target"))?;
+            remote = Some(value.clone());
+        } else {
+            workspace.push(arg.clone());
+        }
+    }
+    Ok((remote, workspace))
+}
+
+#[cfg(feature = "gui")]
+fn workspace_to_open(args: &[String], remote: bool) -> Option<String> {
+    let folder = args.iter().find(|arg| !arg.starts_with('-'));
+    if remote {
+        // Only the remote backend can resolve a remote workspace path.
+        return folder.cloned();
+    }
+    // `ai-graph <folder>` (or starting inside `.ai-graph/`'s parent) opens that workspace.
+    folder
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_dir())
+        .or_else(|| std::env::current_dir().ok().filter(|path| path.join(store::WORKSPACE_DIR).is_dir()))
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path).display().to_string().trim_start_matches(r"\\?\").to_string())
+}
+
+fn connect_info_command(args: &[String]) {
+    let result = (|| -> anyhow::Result<machines::ConnectInfo> {
+        anyhow::ensure!(args.iter().all(|arg| arg == "--json"), "usage: ai-graph connect-info [--json]");
+        let info = client::ensure_local_daemon()?;
+        Ok(machines::ConnectInfo {
+            ok: true,
+            port: info.port,
+            token: info.token,
+            pid: info.pid,
+            build_id: info.version,
+            proto: info.proto,
+            os: std::env::consts::OS.to_string(),
+            store_root: store::Store::open_default().root().display().to_string(),
+            error: None,
+        })
+    })();
+    match result {
+        Ok(info) => println!("{}", serde_json::to_string(&info).expect("serializing connection info")),
+        Err(error) => {
+            println!("{}", serde_json::json!({ "ok": false, "error": format!("{error:#}") }));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn find_machine<'a>(list: &'a [machines::MachineCfg], selector: &str) -> Option<&'a machines::MachineCfg> {
+    // Stable ids take precedence when another machine happens to use that id as its label.
+    list.iter().find(|cfg| cfg.id == selector)
+        .or_else(|| list.iter().find(|cfg| cfg.label == selector))
+        .or_else(|| list.iter().find(|cfg| cfg.target == selector))
+        .or_else(|| {
+            // `machine add host:2222` stores its port separately; accept the original spelling.
+            let (target, port) = machines::parse_ssh_target(selector);
+            port.and_then(|port| list.iter().find(|cfg| {
+                let (saved_target, saved_port) = machines::parse_ssh_target(&cfg.target);
+                saved_target == target && cfg.ssh_port.or(saved_port) == Some(port)
+            }))
+        })
+}
+
+fn parse_machine_add(args: &[String], existing: &[machines::MachineCfg]) -> anyhow::Result<machines::MachineCfg> {
+    use anyhow::{anyhow, bail, ensure};
+    let raw_target = args.first().filter(|target| !target.starts_with('-')).ok_or_else(|| anyhow!("usage: ai-graph machine add <target> [--label L] [--ssh-port P] [-i KEY] [--cmd PATH] [--port N --token T]"))?;
+    let (target, ssh_port) = machines::parse_ssh_target(raw_target);
+    ensure!(!target.trim().is_empty(), "SSH target must not be empty");
+    let mut cfg = machines::MachineCfg { target, ssh_port, label: raw_target.clone(), ..Default::default() };
+    let mut manual_port = None;
+    let mut manual_token = None;
+    let mut options = args[1..].iter();
+    while let Some(option) = options.next() {
+        ensure!(matches!(option.as_str(), "--label" | "--ssh-port" | "-i" | "--cmd" | "--port" | "--token"), "unknown machine add option {option}");
+        let value = options.next().ok_or_else(|| anyhow!("{option} requires a value"))?;
+        match option.as_str() {
+            "--label" => cfg.label = value.trim().to_string(),
+            "--ssh-port" => cfg.ssh_port = Some(nonzero_port(value)?),
+            "-i" => cfg.identity_file = Some(value.clone()),
+            "--cmd" => cfg.remote_cmd = Some(value.clone()),
+            "--port" => manual_port = Some(nonzero_port(value)?),
+            "--token" => manual_token = Some(value.clone()),
+            _ => unreachable!(),
+        }
+    }
+    ensure!(!cfg.label.is_empty(), "machine label must not be empty");
+    match (manual_port, manual_token) {
+        (Some(port), Some(token)) if !token.trim().is_empty() => cfg.manual = Some(machines::ManualEndpoint { port, token }),
+        (None, None) => {},
+        _ => bail!("manual endpoints require both --port and a nonempty --token"),
+    }
+    cfg.id = machines::slug_for(&cfg.label, existing);
+    Ok(cfg)
+}
+
+fn nonzero_port(value: &str) -> anyhow::Result<u16> {
+    let port = value.parse::<u16>().map_err(|_| anyhow::anyhow!("invalid port {value:?}: expected 1–65535"))?;
+    anyhow::ensure!(port > 0, "port must be between 1 and 65535");
+    Ok(port)
+}
+
+fn parse_machine_install(args: &[String]) -> anyhow::Result<(&str, Option<&str>)> {
+    match args {
+        [selector] if !selector.starts_with('-') => Ok((selector, None)),
+        [selector, option, source] if !selector.starts_with('-') && option == "--from" && !source.trim().is_empty() => Ok((selector, Some(source))),
+        _ => anyhow::bail!("usage: ai-graph machine install <id-or-label> [--from <path-or-url>]"),
+    }
+}
+
+fn machine_command(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::{anyhow, bail, ensure};
+    let root = store::Store::open_default().root().to_path_buf();
+    let mut list = machines::load_machines(&root);
+    match args.first().map(String::as_str) {
+        Some("add") => {
+            let cfg = parse_machine_add(&args[1..], &list)?;
+            list.push(cfg);
+            machines::save_machines(&root, &list)?;
+            let cfg = list.last().expect("just added a machine");
+            println!("Added {} [{}] — {}", cfg.label, cfg.id, cfg.target);
+        }
+        Some("ls") => {
+            ensure!(args[1..].iter().all(|arg| arg == "--check"), "usage: ai-graph machine ls [--check]");
+            let check = args.iter().any(|arg| arg == "--check");
+            for cfg in &list {
+                println!("{}\t{}\t{}", cfg.id, cfg.label, cfg.target);
+                if check {
+                    match machines::bootstrap(cfg) {
+                        Ok((_backend, _tunnel, info)) => print_machine_connection(&info),
+                        Err(state) => println!("  {}", connection_state_text(&state)),
+                    }
+                }
+            }
+        }
+        Some("install") => {
+            let (selector, source) = parse_machine_install(&args[1..])?;
+            let cfg = find_machine(&list, selector).ok_or_else(|| anyhow!("unknown machine {selector:?}"))?.clone();
+            println!("{}에 AI Graph를 설치하는 중이에요…", cfg.label);
+            let installed_path = machines::install_remote(&cfg, &root, source)?;
+            let saved = list.iter_mut().find(|saved| saved.id == cfg.id).expect("selected a saved machine");
+            saved.remote_cmd = Some(installed_path.clone());
+            let cfg = saved.clone();
+            machines::save_machines(&root, &list)?;
+            println!("설치 완료: {installed_path}");
+            match machines::bootstrap(&cfg) {
+                Ok((_backend, _tunnel, info)) => print_machine_connection(&info),
+                Err(state) => bail!("설치는 완료했지만 연결 테스트에 실패했어요: {}", connection_state_text(&state)),
+            }
+        }
+        Some(command @ ("rm" | "test")) => {
+            ensure!(args.len() == 2, "usage: ai-graph machine {command} <id-or-label>");
+            let cfg = find_machine(&list, &args[1]).ok_or_else(|| anyhow!("unknown machine {:?}", args[1]))?;
+            if command == "rm" {
+                let id = cfg.id.clone();
+                list.retain(|cfg| cfg.id != id);
+                machines::save_machines(&root, &list)?;
+                println!("Removed {id}");
+            } else {
+                println!("Connecting to {} ({})…", cfg.label, cfg.target);
+                let (_backend, _tunnel, info) = machines::bootstrap(cfg).map_err(|state| anyhow!("{}", connection_state_text(&state)))?;
+                print_machine_connection(&info);
+            }
+        }
+        _ => bail!("usage: ai-graph machine <add|ls|rm|test|install> …"),
+    }
+    Ok(())
+}
+
+fn connection_state_text(state: &machines::ConnState) -> String {
+    use machines::ConnState;
+    match state {
+        ConnState::Off => "Disconnected".into(),
+        ConnState::Connecting => "Connecting".into(),
+        ConnState::Installing => "Installing".into(),
+        ConnState::Connected { proto_mismatch, remote_os } => format!("Connected ({remote_os}){}", if *proto_mismatch { " — protocol mismatch" } else { "" }),
+        ConnState::AuthErr(error) => format!("SSH authentication failed: {error}"),
+        ConnState::NotInstalled(error) => format!("AI Graph is not installed: {error}"),
+        ConnState::Error(error) => format!("Connection failed: {error}"),
+    }
+}
+
+fn print_machine_connection(info: &machines::ConnectInfo) {
+    println!("  Connected: pid {}, port {}, OS {}, protocol {}, build {}", info.pid, info.port, info.os, info.proto, info.build_id);
+    warn_protocol_mismatch(info);
+}
+
+fn warn_protocol_mismatch(info: &machines::ConnectInfo) {
+    if info.proto_mismatch() {
+        eprintln!("Warning: remote protocol {} differs from local protocol {}", info.proto, daemon::PROTOCOL_VERSION);
+    }
 }
 
 /// `ai-graph --selftest [reverse|agy|agy-boss|spawn|group]`: runs a small exchange headlessly and prints the logs.
@@ -293,5 +542,81 @@ fn backend_command(cmd: &str) {
             }
         }
         Err(e) => eprintln!("그래프 목록을 읽지 못했어요: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn desktop_remote_target_is_not_used_as_a_workspace() {
+        let (remote, workspace) = desktop_args(&args(&["--remote", "user@box:2222", "project"])).unwrap();
+        assert_eq!(remote.as_deref(), Some("user@box:2222"));
+        assert_eq!(workspace, args(&["project"]));
+        assert_eq!(workspace_to_open(&args(&["/remote/project"]), true).as_deref(), Some("/remote/project"));
+        assert!(workspace_to_open(&[], true).is_none());
+        assert!(desktop_args(&args(&["--remote"])).is_err());
+        assert!(desktop_args(&args(&["--remote", "--other"])).is_err());
+        assert!(desktop_args(&args(&["--remote", "one", "--remote", "two"])).is_err());
+    }
+
+    #[test]
+    fn machine_add_combines_target_and_explicit_options() {
+        let cfg = parse_machine_add(&args(&[
+            "user@box:2222", "--label", "Work Box", "--ssh-port", "2200", "-i", "C:\\keys\\work key", "--cmd", "/opt/ai-graph", "--port", "7878", "--token", "secret",
+        ]), &[]).unwrap();
+        assert_eq!(cfg.target, "user@box");
+        assert_eq!(cfg.ssh_port, Some(2200));
+        assert_eq!(cfg.label, "Work Box");
+        assert_eq!(cfg.identity_file.as_deref(), Some("C:\\keys\\work key"));
+        assert_eq!(cfg.remote_cmd.as_deref(), Some("/opt/ai-graph"));
+        assert_eq!(cfg.manual, Some(machines::ManualEndpoint { port: 7878, token: "secret".into() }));
+        assert!(cfg.auto_connect);
+        let second = parse_machine_add(&args(&["other", "--label", "Work Box"]), &[cfg.clone()]).unwrap();
+        assert_ne!(second.id, cfg.id);
+    }
+
+    #[test]
+    fn machine_add_rejects_incomplete_manual_endpoints_and_bad_ports() {
+        for options in [
+            args(&[]), args(&["box", "--label"]), args(&["box", "--label", " "]),
+            args(&["box", "--port", "7878"]), args(&["box", "--token", "secret"]),
+            args(&["box", "--port", "7878", "--token", " "]), args(&["box", "--ssh-port", "0"]),
+            args(&["box", "--ssh-port", "65536"]), args(&["box", "--unknown", "value"]),
+        ] {
+            assert!(parse_machine_add(&options, &[]).is_err(), "accepted {options:?}");
+        }
+    }
+
+    #[test]
+    fn machine_selection_prefers_id_then_accepts_label_or_target() {
+        let first = machines::MachineCfg { id: "work".into(), label: "Work PC".into(), target: "me@box".into(), ssh_port: Some(2222), ..Default::default() };
+        let second = machines::MachineCfg { id: "other".into(), label: "work".into(), target: "me@other".into(), ..Default::default() };
+        let list = vec![second, first];
+        for selector in ["work", "Work PC", "me@box", "me@box:2222"] {
+            assert_eq!(find_machine(&list, selector).unwrap().id, "work");
+        }
+        assert!(find_machine(&list, "missing").is_none());
+        assert!(find_machine(&list, "me@box:2200").is_none());
+    }
+
+    #[test]
+    fn machine_install_accepts_default_source_file_or_url_and_rejects_bad_options() {
+        for (input, selector, source) in [
+            (args(&["work"]), "work", None),
+            (args(&["work", "--from", "C:\\remote bins\\ai-graph-linux-x86_64"]), "work", Some("C:\\remote bins\\ai-graph-linux-x86_64")),
+            (args(&["work", "--from", "https://example.com/ai-graph-linux-x86_64"]), "work", Some("https://example.com/ai-graph-linux-x86_64")),
+        ] {
+            assert_eq!(parse_machine_install(&input).unwrap(), (selector, source));
+        }
+        for input in [args(&[]), args(&["--from"]), args(&["work", "--from"]), args(&["work", "--from", " "]), args(&["work", "--other", "file"]), args(&["work", "extra"])] {
+            assert!(parse_machine_install(&input).is_err(), "accepted {input:?}");
+        }
     }
 }

@@ -181,7 +181,14 @@ fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String,
     // Backend-wide routes.
     match (method, segs) {
         (Get, ["api", "ping"]) => {
-            return Ok(json!({ "ok": true, "pid": std::process::id(), "started_ms": hub.started_ms }));
+            return Ok(json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "started_ms": hub.started_ms,
+                "proto": crate::daemon::PROTOCOL_VERSION,
+                "build_id": crate::client::build_id(),
+                "os": std::env::consts::OS,
+            }));
         }
         (Get, ["api", "health"]) => {
             return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
@@ -730,7 +737,6 @@ fn respond_html(req: tiny_http::Request) {
 pub struct SshTunnel {
     target: String,
     local_port: u16,
-    remote_port: u16,
     child: Mutex<Option<Child>>,
     stderr: Arc<Mutex<String>>,
 }
@@ -767,7 +773,7 @@ impl SshTunnel {
             let sink = stderr.clone();
             std::thread::spawn(move || drain_stderr(pipe, sink));
         }
-        let tunnel = Self { target: target.to_string(), local_port, remote_port, child: Mutex::new(Some(child)), stderr };
+        let tunnel = Self { target: target.to_string(), local_port, child: Mutex::new(Some(child)), stderr };
         // Catch immediate failures (unknown host, refused auth, port in use) before reporting success.
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(400) {
@@ -782,14 +788,6 @@ impl SshTunnel {
 
     pub fn local_port(&self) -> u16 {
         self.local_port
-    }
-
-    pub fn remote_port(&self) -> u16 {
-        self.remote_port
-    }
-
-    pub fn target(&self) -> &str {
-        &self.target
     }
 
     pub fn is_alive(&self) -> bool {
@@ -849,7 +847,7 @@ fn validate_ssh_target(target: &str) -> anyhow::Result<()> {
 }
 
 fn ssh_args(target: &str, remote_port: u16, local_port: u16, ssh_port: Option<u16>, identity: Option<&str>) -> Vec<String> {
-    let mut args: Vec<String> = ["-N", "-T"].map(String::from).to_vec();
+    let mut args: Vec<String> = ["-N", "-T", "-C"].map(String::from).to_vec();
     for opt in ["ExitOnForwardFailure=yes", "BatchMode=yes", "ServerAliveInterval=30", "ServerAliveCountMax=3"] {
         args.push("-o".into());
         args.push(opt.into());
@@ -939,19 +937,23 @@ impl RemoteClient {
         self.port
     }
 
+    #[allow(dead_code)] // Exercised by the API tests.
     pub fn fetch_state(&self) -> anyhow::Result<Value> {
         self.call("GET", "/api/state", None)
     }
 
+    #[allow(dead_code)] // Exercised by the API tests.
     pub fn fetch_node_log(&self, node_id: u64, since: u64) -> anyhow::Result<Value> {
         self.call("GET", &format!("/api/node/{node_id}/log?since={since}"), None)
     }
 
+    #[allow(dead_code)] // Exercised by the API tests.
     pub fn send_message(&self, node_id: u64, content: &str) -> anyhow::Result<crate::runtime::MessageReceipt> {
         let v = self.call("POST", &format!("/api/node/{node_id}/message"), Some(&json!({ "content": content })))?;
         Ok(serde_json::from_value(v)?)
     }
 
+    #[allow(dead_code)] // Exercised by the API tests.
     pub fn stop_node(&self, node_id: u64) -> anyhow::Result<()> {
         self.call("POST", &format!("/api/node/{node_id}/stop"), Some(&json!({}))).map(drop)
     }
@@ -966,6 +968,7 @@ impl RemoteClient {
         self.call("POST", &format!("/api/node/{node_id}/archive"), Some(&json!({ "archived": archived }))).map(drop)
     }
 
+    #[allow(dead_code)] // Exercised by the API tests.
     pub fn stop_all(&self) -> anyhow::Result<()> {
         self.call("POST", "/api/stop_all", Some(&json!({}))).map(drop)
     }
@@ -1001,6 +1004,7 @@ impl RemoteClient {
         self.call("GET", "/api/terminal", None)
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn web_url(&self) -> String {
         format!("http://{}:{}/?token={}", self.host, self.port, self.token)
     }
@@ -1542,6 +1546,23 @@ mod tests {
     }
 
     #[test]
+    fn ping_exposes_protocol_build_and_os_without_changing_legacy_fields() {
+        let f = fixture();
+        let ping = client(&f).call("GET", "/api/ping", None).unwrap();
+        assert_eq!(ping["ok"], true);
+        assert_eq!(ping["pid"], std::process::id());
+        assert_eq!(ping["started_ms"], f.hub.started_ms);
+        assert_eq!(ping["proto"], crate::daemon::PROTOCOL_VERSION);
+        assert_eq!(ping["build_id"], crate::client::build_id());
+        assert_eq!(ping["os"], std::env::consts::OS);
+
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "test remote".into()).unwrap();
+        assert_eq!(backend.info.proto, ping["proto"].as_u64().unwrap() as u32);
+        assert_eq!(backend.info.version, ping["build_id"].as_str().unwrap());
+        assert_eq!(backend.remote_label.as_deref(), Some("test remote"));
+    }
+
+    #[test]
     fn rejects_missing_or_wrong_token() {
         let f = fixture();
         let none = RemoteClient::new(f.server.port(), String::new());
@@ -1691,7 +1712,7 @@ mod tests {
     fn ssh_tunnel_args_and_validation() {
         let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"));
         let joined = args.join(" ");
-        assert!(joined.starts_with("-N -T -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3"));
+        assert!(joined.starts_with("-N -T -C -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3"));
         assert!(joined.contains("-p 2222") && joined.contains("-i C:\\keys\\id"));
         assert!(joined.ends_with("-L 127.0.0.1:5000:127.0.0.1:7878 -- me@box"));
         assert!(validate_ssh_target("me@box").is_ok());

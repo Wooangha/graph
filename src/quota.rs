@@ -6,6 +6,7 @@
 //!   stream-json` emits a `rate_limit_event` each turn; the runtime records the latest here.
 //! - Antigravity has `agy usage --json`, a quota lookup that spends no model tokens.
 
+#[cfg(any(feature = "gui", test))]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -29,6 +30,7 @@ pub struct AccountQuota {
     pub observed_at: Option<i64>,
 }
 
+#[cfg(any(feature = "gui", test))]
 #[derive(Clone, Debug)]
 pub enum QuotaInfo {
     Available(AccountQuota),
@@ -43,6 +45,7 @@ pub fn now_secs() -> i64 {
 }
 
 /// "5시간", "주간", or a plain duration for other window lengths.
+#[cfg(any(feature = "gui", test))]
 pub fn window_label(minutes: u64) -> String {
     match minutes {
         300 => "5시간".into(),
@@ -54,6 +57,7 @@ pub fn window_label(minutes: u64) -> String {
 }
 
 /// "2시간 14분 후 초기화" style countdown.
+#[cfg(any(feature = "gui", test))]
 pub fn reset_text(resets_at: i64, now: i64) -> String {
     let left = resets_at - now;
     if left <= 0 {
@@ -73,6 +77,7 @@ pub fn reset_text(resets_at: i64, now: i64) -> String {
 }
 
 /// "방금", "12분 전", "3시간 전", "2일 전".
+#[cfg(any(feature = "gui", test))]
 pub fn age_text(at: i64, now: i64) -> String {
     let ago = (now - at).max(0);
     match ago {
@@ -86,6 +91,7 @@ pub fn age_text(at: i64, now: i64) -> String {
 // ---- Codex ----
 
 /// Parses a Codex `rate_limits` object (`primary` / `secondary` windows).
+#[cfg(any(feature = "gui", test))]
 pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
     let windows: Vec<LimitWindow> = ["primary", "secondary"]
         .iter()
@@ -112,6 +118,7 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
 }
 
 /// The newest `rate_limits` in one rollout file, with the line's timestamp.
+#[cfg(any(feature = "gui", test))]
 fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
     let text = std::fs::read_to_string(path).ok()?;
     text.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(|line| {
@@ -126,6 +133,7 @@ fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
 }
 
 /// Newest-first `.jsonl` files under `dir`, descending the YYYY/MM/DD tree by name.
+#[cfg(any(feature = "gui", test))]
 fn newest_rollouts(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -142,6 +150,7 @@ fn newest_rollouts(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[cfg(any(feature = "gui", test))]
 pub fn read_codex_quota(codex_home: &Path) -> QuotaInfo {
     let mut files = Vec::new();
     newest_rollouts(&codex_home.join("sessions"), 5, &mut files);
@@ -211,6 +220,7 @@ pub fn record_claude_rate_limit(info: &Value) {
     }
 }
 
+#[cfg(any(feature = "gui", test))]
 pub fn claude_quota() -> QuotaInfo {
     match CLAUDE_LATEST.lock().ok().and_then(|q| q.clone()) {
         Some(q) => QuotaInfo::Available(q),
@@ -223,6 +233,7 @@ pub fn claude_quota() -> QuotaInfo {
 // ---- Antigravity ----
 
 /// "Five Hour Limit Remaining" / window "5h" → "5시간"; "weekly" → "주간".
+#[cfg(any(feature = "gui", test))]
 fn agy_window_label(name: &str) -> String {
     let n = name.to_ascii_lowercase();
     if n.contains("5h") || n.contains("five hour") {
@@ -234,6 +245,7 @@ fn agy_window_label(name: &str) -> String {
     }
 }
 
+#[cfg(any(feature = "gui", test))]
 fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<&str>) -> LimitWindow {
     LimitWindow {
         label: format!("{} · {}", group.trim(), agy_window_label(window)),
@@ -247,6 +259,7 @@ fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<
 
 /// Parses `agy usage --json`: `command.data.groups[].buckets[]` with `remaining_fraction`.
 /// Falls back to the tab-separated table in `response` when the structured data is missing.
+#[cfg(any(feature = "gui", test))]
 pub fn parse_agy_usage_json(v: &Value) -> Option<AccountQuota> {
     let windows: Vec<LimitWindow> = v["command"]["data"]["groups"]
         .as_array()
@@ -267,6 +280,7 @@ pub fn parse_agy_usage_json(v: &Value) -> Option<AccountQuota> {
 }
 
 /// Parses plain `agy usage`: "group<TAB>limit name<TAB>86%<TAB>reset time" per line.
+#[cfg(any(feature = "gui", test))]
 pub fn parse_agy_usage_text(text: &str) -> Option<AccountQuota> {
     let windows: Vec<LimitWindow> = text
         .lines()
@@ -281,6 +295,7 @@ pub fn parse_agy_usage_text(text: &str) -> Option<AccountQuota> {
 }
 
 /// Runs `agy usage --json` (a quota lookup, not a model call). Blocking: call off the UI thread.
+#[cfg(any(feature = "gui", test))]
 pub fn read_agy() -> QuotaInfo {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -326,6 +341,7 @@ pub fn read_agy() -> QuotaInfo {
 }
 
 /// `~/.codex` (or `$CODEX_HOME`).
+#[cfg(feature = "gui")]
 pub fn codex_home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("CODEX_HOME") {
         return Some(PathBuf::from(h));
@@ -336,6 +352,7 @@ pub fn codex_home() -> Option<PathBuf> {
 }
 
 /// Blocking read of the file-backed quotas; run it off the UI thread.
+#[cfg(feature = "gui")]
 pub fn read_codex() -> QuotaInfo {
     match codex_home() {
         Some(h) => read_codex_quota(&h),
@@ -344,6 +361,7 @@ pub fn read_codex() -> QuotaInfo {
 }
 
 /// The quotas that must be fetched (Codex files, `agy usage`); Claude's comes live from the runtime.
+#[cfg(feature = "gui")]
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub codex: QuotaInfo,
@@ -352,6 +370,7 @@ pub struct Snapshot {
 }
 
 /// Blocking: reads Codex and queries agy in parallel. Run it off the UI thread.
+#[cfg(feature = "gui")]
 pub fn read_snapshot() -> Snapshot {
     let agy = std::thread::spawn(read_agy);
     let codex = read_codex();
@@ -406,7 +425,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(q.windows[0].used_percent, 30.);
         assert_eq!(q.observed_at, Some(1796826048));
-        assert!(matches!(read_codex_quota(Path::new("Z:/no/such/dir")), QuotaInfo::Missing(_)));
+        assert!(matches!(read_codex_quota(Path::new("Z:/no/such/dir")), QuotaInfo::Missing(message) if !message.is_empty()));
     }
 
     #[test]

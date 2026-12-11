@@ -3,16 +3,20 @@ name = "ai-graph"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["gui"]
+gui = ["dep:gpui", "dep:unicode-segmentation", "dep:alacritty_terminal", "dep:portable-pty"]
+
 [dependencies]
-gpui = "0.2.2"
+gpui = { version = "0.2.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-unicode-segmentation = "1"
+unicode-segmentation = { version = "1", optional = true }
 tiny_http = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-alacritty_terminal = "0.26.0"
-portable-pty = "0.9.0"
+alacritty_terminal = { version = "0.26.0", optional = true }
+portable-pty = { version = "0.9.0", optional = true }
 
 [profile.dev]
 opt-level = 1

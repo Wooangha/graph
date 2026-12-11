@@ -330,9 +330,9 @@ impl GraphEditor {
                 let Some(ws) = self.store_index.graph(&id).map(|m| m.workspace.clone()) else { return };
                 self.nav_open = true;
                 if self.store_index.workspace(&ws).is_some_and(|w| w.collapsed) {
-                    self.toggle_workspace_collapsed(ws, cx);
+                    self.toggle_workspace_collapsed(self.active_machine.clone(), ws, cx);
                 }
-                self.start_rename(id, window, cx);
+                self.start_rename(self.active_machine.clone(), id, window, cx);
             }
         }
         cx.notify();

@@ -1,12 +1,18 @@
 //! Storage and message formatting for local chat image attachments.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(any(feature = "gui", test))]
+use std::fs::OpenOptions;
+#[cfg(any(feature = "gui", test))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "gui", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(feature = "gui", test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(feature = "gui", test))]
 use anyhow::{Context, bail};
 
 /// Whether the file name has one of the image extensions supported by chat.
@@ -21,6 +27,7 @@ pub fn is_image_path(path: &Path) -> bool {
 }
 
 /// Persistent clipboard storage, with a temporary-directory fallback.
+#[cfg(feature = "gui")]
 pub fn attachments_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
@@ -29,6 +36,7 @@ pub fn attachments_dir() -> PathBuf {
 }
 
 /// Save image bytes under a fresh name without replacing any existing file.
+#[cfg(any(feature = "gui", test))]
 pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -64,11 +72,13 @@ pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Path
 }
 
 /// Store an image copied or pasted into chat.
+#[cfg(feature = "gui")]
 pub fn save_clipboard_image(ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     save_bytes_in(&attachments_dir(), ext, bytes)
 }
 
 /// Append Markdown images using escaped labels and percent-encoded file URLs.
+#[cfg(any(feature = "gui", test))]
 pub fn compose_message_with_images(text: &str, images: &[PathBuf]) -> String {
     if images.is_empty() {
         return text.to_owned();

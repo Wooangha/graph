@@ -1,0 +1,163 @@
+name: Release daemon
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing v* tag to build and publish; leave empty for artifacts only'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  prepare:
+    name: Resolve source
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.ref.outputs.tag }}
+    steps:
+      - name: Select tag or workflow commit
+        id: ref
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          EVENT_REF: ${{ github.ref }}
+        run: |
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            if [[ "$REQUESTED_TAG" != v* ]]; then
+              echo '::error::The release tag must start with v.'
+              exit 1
+            fi
+            git check-ref-format "refs/tags/$REQUESTED_TAG"
+            printf 'checkout_ref=refs/tags/%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+            printf 'tag=%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+          else
+            printf 'checkout_ref=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            if [[ "$GITHUB_EVENT_NAME" == push && "$EVENT_REF" == refs/tags/v* ]]; then
+              printf 'tag=%s\n' "${EVENT_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Check out selected source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Freeze source commit for every platform
+        id: source
+        shell: bash
+        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: ai-graph
+            artifact: ai-graph-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: ai-graph
+            artifact: ai-graph-linux-aarch64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            binary: ai-graph
+            artifact: ai-graph-macos-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: ai-graph
+            artifact: ai-graph-macos-x86_64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: ai-graph.exe
+            artifact: ai-graph-windows-x86_64.exe
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY: ${{ matrix.binary }}
+      ARTIFACT: ${{ matrix.artifact }}
+    steps:
+      - name: Check out resolved commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install stable Rust and the explicit target
+        run: rustup toolchain install stable --profile minimal --target "$TARGET"
+
+      - name: Build headless binary
+        run: cargo build --release --no-default-features --locked --target "$TARGET" --bin ai-graph
+
+      - name: Stage named binary
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/$BINARY" "dist/$ARTIFACT"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: Publish tagged release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-daemon-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: ai-graph-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create release or replace its binary assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          assets=(
+            dist/ai-graph-linux-x86_64
+            dist/ai-graph-linux-aarch64
+            dist/ai-graph-macos-arm64
+            dist/ai-graph-macos-x86_64
+            dist/ai-graph-windows-x86_64.exe
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GH_REPO" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GH_REPO" --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi

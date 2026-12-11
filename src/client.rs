@@ -19,10 +19,12 @@ use crate::store::{GraphMeta, Store, StoreIndex};
 pub struct Backend {
     pub client: RemoteClient,
     /// `None` for this PC's own daemon; otherwise a label like `user@host` for a remote one.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub remote_label: Option<String>,
     pub info: DaemonInfo,
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))] // Desktop operations; CLI bootstrap uses the connection fields.
 impl Backend {
     pub fn store(&self) -> StoreClient {
         StoreClient { client: self.client.clone() }
@@ -65,14 +67,20 @@ pub fn ping(info: &DaemonInfo) -> Result<()> {
 }
 
 /// Connects to this store's daemon, starting one if none answers. The daemon outlives the app.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn connect_local() -> Result<Backend> {
+    Ok(local_backend(ensure_local_daemon()?))
+}
+
+/// Finds this store's daemon, starting it when necessary, without opening a desktop window.
+pub fn ensure_local_daemon() -> Result<DaemonInfo> {
     let root = Store::open_default().root().to_path_buf();
     if let Some(info) = read_info(&root)
         && ping(&info).is_ok()
     {
         // A backend from an older build is replaced, but only while it has nothing to do.
         if info.version == build_id() || !replace_idle_backend(&info) {
-            return Ok(local_backend(info));
+            return Ok(info);
         }
     }
     spawn_daemon(&root)?;
@@ -81,7 +89,7 @@ pub fn connect_local() -> Result<Backend> {
         if let Some(info) = read_info(&root)
             && ping(&info).is_ok()
         {
-            return Ok(local_backend(info));
+            return Ok(info);
         }
         if Instant::now() > deadline {
             let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
@@ -131,6 +139,7 @@ fn replace_idle_backend(info: &DaemonInfo) -> bool {
     false
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn local_backend(info: DaemonInfo) -> Backend {
     Backend { client: RemoteClient::new(info.port, info.token.clone()), remote_label: None, info }
 }
@@ -145,7 +154,8 @@ pub fn connect_remote(local_port: u16, token: String, label: String) -> Result<B
         port: local_port,
         token,
         started_ms: v["started_ms"].as_i64().unwrap_or(0),
-        version: String::new(),
+        version: v["build_id"].as_str().unwrap_or_default().to_string(),
+        proto: v["proto"].as_u64().and_then(|p| p.try_into().ok()).unwrap_or(0),
     };
     Ok(Backend { client, remote_label: Some(label), info })
 }
@@ -161,7 +171,12 @@ fn spawn_daemon(root: &Path) -> Result<()> {
         .current_dir(std::env::current_dir().unwrap_or_else(|_| root.to_path_buf()))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log);
+        .stderr(log.try_clone()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -169,8 +184,12 @@ fn spawn_daemon(root: &Path) -> Result<()> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        if cmd.spawn().is_ok() {
-            return Ok(());
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(&log, "warning: could not start daemon with job breakaway; retrying without CREATE_BREAKAWAY_FROM_JOB: {error}");
+            }
         }
         // Some job objects forbid breakaway.
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
@@ -210,10 +229,12 @@ fn daemon_exe(root: &Path) -> Result<PathBuf> {
 
 /// Store operations, performed by the backend (the only writer of the store).
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub struct StoreClient {
     client: RemoteClient,
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))] // HTTP store adapter for desktop clients.
 impl StoreClient {
     fn op(&self, index: &mut StoreIndex, op: &str, body: Value) -> Result<Value> {
         let v = self.client.call("POST", &format!("/api/store/{op}"), Some(&body))?;
