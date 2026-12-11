@@ -345,6 +345,7 @@ fn agent_schema() -> Value {
             "model": { "type": "string", "description": "Model id. Defaults to yours when the runtime is the same." },
             "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Reasoning effort (agy: up to xhigh). Higher = deeper but slower and costlier. Defaults to yours when the runtime is the same." },
             "allow_shell": { "type": "boolean", "description": "Let it edit files and run commands (never more than you)." },
+            "allow_web": { "type": "boolean", "description": "Let it search and fetch the web (never more than you)." },
             "allow_spawn": { "type": "boolean", "description": "Let it create child agents or groups within spawn limits and group leadership rules (never more than you)." }
         },
         "required": ["name", "description"],

@@ -146,13 +146,50 @@ pub(crate) fn set_turn_files_root(store_root: &Path) {
     *TURN_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(store_root.to_path_buf());
 }
 
-fn turns_dir() -> PathBuf {
-    let root = TURN_ROOT
+/// The store this process works for (the daemon's, else the default one).
+pub(super) fn store_root() -> PathBuf {
+    TURN_ROOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or_else(|| crate::store::Store::open_default().root().to_path_buf());
-    root.join("turns").join(std::process::id().to_string())
+        .unwrap_or_else(|| crate::store::Store::open_default().root().to_path_buf())
+}
+
+fn turns_dir() -> PathBuf {
+    store_root().join("turns").join(std::process::id().to_string())
+}
+
+/// What Claude must not use for `node`, as `--disallowedTools` rules (a deny wins over the user's
+/// own allow rules in ~/.claude). A read-only node can't edit or run anything, nor read the
+/// store, where the tokens are; a node without the web can't search or fetch.
+pub(super) fn claude_denied_tools(node: &crate::model::AgentNode, store_root: &Path) -> Vec<String> {
+    let mut denied = Vec::new();
+    if !node.allow_shell {
+        denied.extend(["Edit", "Write", "Bash", "NotebookEdit", "MultiEdit"].map(String::from));
+        for path in claude_path_patterns(store_root) {
+            for tool in ["Read", "Glob", "Grep"] {
+                denied.push(format!("{tool}({path})"));
+            }
+        }
+    }
+    if !node.allow_web {
+        denied.extend(["WebSearch", "WebFetch"].map(String::from));
+    }
+    denied
+}
+
+/// `dir` and everything in it as Claude path rules (`//` starts an absolute path). Windows gets
+/// both spellings Claude may use for a drive path.
+fn claude_path_patterns(dir: &Path) -> Vec<String> {
+    let p = dir.display().to_string().replace('\\', "/");
+    let p = p.trim_start_matches("//?/").trim_end_matches('/').to_string();
+    let mut out = vec![format!("/{}/**", if p.starts_with('/') { p.clone() } else { format!("/{p}") })];
+    if let Some((drive, rest)) = p.split_once(":/")
+        && drive.len() == 1
+    {
+        out.push(format!("//{}/{rest}/**", drive.to_ascii_lowercase()));
+    }
+    out
 }
 
 /// Writes `contents` to a file of this turn, readable only by this user.
@@ -203,7 +240,10 @@ fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &Path) -> (Co
     let n = &job.node;
     let mut cmd = Command::new(program);
     let mut tools: Vec<String> = OUR_TOOLS.iter().map(|t| format!("mcp__graph__{t}")).collect();
-    tools.extend(["Read", "Glob", "Grep", "WebSearch", "WebFetch"].map(String::from));
+    tools.extend(["Read", "Glob", "Grep"].map(String::from));
+    if n.allow_web {
+        tools.extend(["WebSearch", "WebFetch"].map(String::from));
+    }
     if n.allow_shell {
         tools.extend(["Edit", "Write", "Bash"].map(String::from));
     }
@@ -214,6 +254,10 @@ fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &Path) -> (Co
         .args(["--permission-mode", if n.allow_shell { "acceptEdits" } else { "default" }])
         .arg("--allowedTools")
         .arg(tools.join(","));
+    let denied = claude_denied_tools(n, &store_root());
+    if !denied.is_empty() {
+        cmd.arg("--disallowedTools").arg(denied.join(","));
+    }
     let user_prompt = job.prompt_with_image_guidance();
     let prompt = if !is_batch(program) {
         cmd.arg("--append-system-prompt").arg(&job.system);

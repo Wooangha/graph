@@ -1432,6 +1432,26 @@ impl GraphEditor {
             cx.notify();
         }));
 
+        let web_on = node.allow_web;
+        let web = toggle_row(
+            "perm-web",
+            "웹 검색 · 가져오기",
+            if web_on {
+                "웹을 검색하고 페이지를 가져올 수 있어요"
+            } else {
+                "웹에 접근하지 않아요"
+            }
+            .to_string(),
+            web_on,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if let Some(n) = this.graph.node_mut(id) {
+                n.allow_web = !n.allow_web;
+            }
+            this.sync();
+            cx.notify();
+        }));
+
         let l = self.graph.limits;
         let spawn = toggle_row(
             "perm-spawn",
@@ -1621,7 +1641,10 @@ impl GraphEditor {
             .child(setting("실행 환경", div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint)))
             .child(setting("모델 · 생각 강도", effort_box))
             .child(setting("작업 폴더", workspace))
-            .child(setting("권한", div().flex().flex_col().gap_2().child(permission).child(spawn).child(archive)))
+            .child(setting(
+                "권한",
+                div().flex().flex_col().gap_2().child(permission).child(web).child(spawn).child(archive),
+            ))
             .children(limits)
             .child(
                 div()

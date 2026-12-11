@@ -292,6 +292,8 @@ impl AgentRuntime {
         s.nodes.clear();
         s.requests.clear();
         s.graph = project.graph.clone();
+        // A saved agent named "user" could pass itself off as the user: it gets a new name.
+        let renamed = s.graph.rename_reserved();
         s.graph_rev += 1;
         let rev = s.graph_rev;
         s.max_total_turns = project.graph.limits.max_total_turns.max(1);
@@ -342,6 +344,11 @@ impl AgentRuntime {
                 );
             }
             s.nodes.insert(n.id, st);
+        }
+        for (id, name) in renamed {
+            if let Some(n) = s.nodes.get_mut(&id) {
+                n.push_log(LogKind::System, format!("이름 'user'는 사용자 전용이라 '{name}'(으)로 바꿨어요"));
+            }
         }
         if resume {
             requeue_orphans(&mut s);
@@ -790,15 +797,9 @@ fn stop_node_locked(s: &mut State, node: u64) {
     }
 }
 
+/// A node's MCP token: who is calling. Random, as hard to guess as the API token.
 fn new_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = String::new();
-    for _ in 0..2 {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-        out.push_str(&format!("{:016x}", h.finish()));
-    }
-    out
+    crate::remote::random_token()
 }
 
 fn short(s: &str, max: usize) -> String {

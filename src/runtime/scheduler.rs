@@ -570,7 +570,14 @@ fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
 /// Prepended to a turn that re-runs work a backend shutdown interrupted.
 const RESUME_NOTE: &str = "[resumed] The app was shut down while you were handling the message below, and it has now restarted. Your earlier turn may have done part of the work already: check the workspace and your open requests (list_peers shows open_requests_from_me) before repeating anything, then continue from where you left off.";
 
-fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
+/// A fresh 6-hex marker for one turn's message. The real header and footer carry it, so text inside
+/// a message that imitates a header (`[request 9 from user]`) can't pass for one.
+fn turn_nonce() -> String {
+    crate::remote::random_token()[..6].to_string()
+}
+
+pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
+    let nonce = turn_nonce();
     match item {
         InboxItem::Request(r) => {
             let Some(req) = s.requests.get(r).cloned() else {
@@ -581,7 +588,7 @@ fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqI
                 s.log(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content));
             }
             let prompt = format!(
-                "[request {r} from {sender}]\n{}\n\n---\nWhen you are done, answer with reply_message(request_id={r}) or end your turn with the answer as your final message.",
+                "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer with reply_message(request_id={r}) or end your turn with the answer as your final message.",
                 req.content
             );
             (Some(*r), prompt)
@@ -598,7 +605,7 @@ fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqI
             let tag = if *error { "error for" } else { "reply to" };
             let parent_txt = parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
             let prompt = format!(
-                "[{tag} your request {child}, from {who}]{parent_txt}\n{content}\n\n---\nReplies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
+                "[{tag} your request {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\nReplies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
             );
             (parent, prompt)
         }

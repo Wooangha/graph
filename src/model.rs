@@ -122,6 +122,8 @@ pub struct AgentNode {
     pub workdir: String,
     /// Let the agent edit files and run shell commands in its workspace (on by default).
     pub allow_shell: bool,
+    /// Let the agent search and fetch the web (on by default).
+    pub allow_web: bool,
     /// Let the agent create child agents with `spawn_node` (SPEC §5).
     pub allow_spawn: bool,
     /// Retired: kept with its log, receives nothing.
@@ -152,6 +154,7 @@ impl Default for AgentNode {
             effort: String::new(),
             workdir: String::new(),
             allow_shell: true,
+            allow_web: true,
             allow_spawn: false,
             archived: false,
             spawned_by: None,
@@ -278,6 +281,7 @@ pub struct NewAgent {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub allow_shell: Option<bool>,
+    pub allow_web: Option<bool>,
     pub allow_spawn: Option<bool>,
 }
 
@@ -306,12 +310,46 @@ impl Default for NewGroup {
     }
 }
 
+/// Names an agent or group can't have: "user" (any case) is how messages from the user are
+/// labelled, so an agent by that name could pass itself off as the user.
+pub fn is_reserved(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("user")
+}
+
 impl Graph {
+    /// Gives a new name to any agent or group saved with a reserved one (from before names were
+    /// checked): `user-2`, `user-3`, … Returns what was renamed.
+    pub fn rename_reserved(&mut self) -> Vec<(u64, String)> {
+        let mut renamed = Vec::new();
+        let reserved: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|n| is_reserved(&n.name))
+            .map(|n| n.id)
+            .chain(self.groups.iter().filter(|g| is_reserved(&g.name)).map(|g| g.id))
+            .collect();
+        for id in reserved {
+            let used: HashSet<String> =
+                self.nodes.iter().map(|n| n.name.clone()).chain(self.groups.iter().map(|g| g.name.clone())).collect();
+            let name = (2..).map(|i| format!("user-{i}")).find(|n| !used.contains(n)).unwrap();
+            if let Some(n) = self.node_mut(id) {
+                n.name = name.clone();
+            } else if let Some(g) = self.group_mut(id) {
+                g.name = name.clone();
+            }
+            renamed.push((id, name));
+        }
+        renamed
+    }
+
     /// Names share one namespace across agents and groups; `except` is the renamed id.
     pub fn validate_name(&self, name: &str, except: Option<u64>) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("이름을 입력해 주세요".into());
+        }
+        if is_reserved(name) {
+            return Err(format!("'{name}'은(는) 사용자를 가리키는 이름이라 쓸 수 없어요"));
         }
         if self.nodes.iter().any(|n| Some(n.id) != except && n.name.trim() == name)
             || self.groups.iter().any(|g| Some(g.id) != except && g.name.trim() == name)
@@ -423,18 +461,18 @@ impl Graph {
         let base = base.trim();
         let names: HashSet<&str> =
             self.nodes.iter().map(|n| n.name.trim()).chain(self.groups.iter().map(|g| g.name.trim())).collect();
-        if !base.is_empty() && !names.contains(base) {
+        if !base.is_empty() && !names.contains(base) && !is_reserved(base) {
             return base.to_string();
         }
         let base = if base.is_empty() { "agent" } else { base };
-        (1..).map(|i| format!("{base}-{i}")).find(|n| !names.contains(n.as_str())).unwrap()
+        (1..).map(|i| format!("{base}-{i}")).find(|n| !names.contains(n.as_str()) && !is_reserved(n)).unwrap()
     }
 
     /// `base-1`, `base-2`, … : the first number no agent or group uses yet.
     fn numbered_name(&self, base: &str) -> String {
         let used: HashSet<&str> =
             self.nodes.iter().map(|n| n.name.as_str()).chain(self.groups.iter().map(|g| g.name.as_str())).collect();
-        (1..).map(|i| format!("{base}-{i}")).find(|n| !used.contains(n.as_str())).unwrap()
+        (1..).map(|i| format!("{base}-{i}")).find(|n| !used.contains(n.as_str()) && !is_reserved(n)).unwrap()
     }
 
     pub fn add_agent(&mut self, runtime: Runtime, x: f32, y: f32) -> u64 {
@@ -644,6 +682,7 @@ impl Graph {
             effort,
             workdir: parent.workdir.clone(),
             allow_shell: parent.allow_shell && spec.allow_shell.unwrap_or(true),
+            allow_web: parent.allow_web && spec.allow_web.unwrap_or(true),
             allow_spawn: parent.allow_spawn && spec.allow_spawn.unwrap_or(false) && depth < self.limits.max_depth,
             spawned_by: Some(parent.id),
             spawn_depth: depth,

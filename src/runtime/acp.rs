@@ -96,6 +96,9 @@ pub(super) struct Acp {
     mcp_url: String,
     model: String,
     allow_shell: bool,
+    allow_web: bool,
+    /// Where the tokens are: no read or search may reach in.
+    store_root: std::path::PathBuf,
     system: String,
     has_system: bool,
     pub(super) prompt: String,
@@ -120,6 +123,8 @@ impl Acp {
             mcp_url: job.mcp_url.clone(),
             model: job.node.model.trim().to_string(),
             allow_shell: job.node.allow_shell,
+            allow_web: job.node.allow_web,
+            store_root: super::cli::store_root(),
             system: job.system.clone(),
             has_system,
             prompt,
@@ -188,10 +193,24 @@ impl Acp {
     /// Whether to approve a permission request. Our graph tools and read-only tools always pass;
     /// edits and commands pass only when the node may edit files.
     pub(super) fn approve(&self, tool: &Value) -> bool {
+        let kind = tool["kind"].as_str().unwrap_or("");
+        if kind == "fetch" && !self.allow_web {
+            return false;
+        }
+        if matches!(kind, "read" | "search") {
+            let paths = tool_paths(tool, &self.cwd);
+            // The store holds every token; no read reaches in, whatever the node may do.
+            if paths.iter().any(|p| is_under(p, &self.store_root)) {
+                return false;
+            }
+            // A read-only node's read must say where it reads.
+            if paths.is_empty() && !self.allow_shell {
+                return false;
+            }
+        }
         if self.allow_shell {
             return true;
         }
-        let kind = tool["kind"].as_str().unwrap_or("");
         if matches!(kind, "read" | "search" | "fetch" | "think") {
             return true;
         }
@@ -409,6 +428,50 @@ fn tool_result_text(value: &Value) -> String {
     }
 }
 
+/// Every path a tool call names (its `locations` and the usual path fields of its input),
+/// resolved against the agent's working folder.
+fn tool_paths(tool: &Value, cwd: &str) -> Vec<std::path::PathBuf> {
+    let mut raw: Vec<&str> =
+        tool["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).collect();
+    let input = &tool["rawInput"];
+    for key in ["path", "file_path", "filePath", "AbsolutePath", "TargetFile", "directory", "dir", "DirectoryPath"] {
+        if let Some(p) = input[key].as_str() {
+            raw.push(p);
+        }
+    }
+    raw.into_iter()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p = std::path::Path::new(p);
+            if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(cwd).join(p) }
+        })
+        .collect()
+}
+
+/// Whether `path` is `dir` or inside it, after resolving `..` and (on Windows) ignoring case
+/// and slash direction.
+fn is_under(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        let s = out.display().to_string().replace('\\', "/");
+        let s = s.trim_end_matches('/').to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    let (p, d) = (norm(path), norm(dir));
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}/")))
+}
+
 fn is_our_graph_tool(s: &str) -> bool {
     let s = s.trim();
     OUR_TOOLS.iter().any(|t| {
@@ -503,5 +566,64 @@ mod tests {
             })));
         }
         assert!(!acp.approve(&json!({ "kind": "execute", "name": "shell" })));
+    }
+
+    fn acp_for(allow_shell: bool, allow_web: bool, store_root: &std::path::Path) -> Acp {
+        let job = TurnJob {
+            node: AgentNode { runtime: Runtime::Agy, allow_shell, allow_web, ..AgentNode::default() },
+            workdir: ".".into(),
+            session: None,
+            first_turn: false,
+            mcp_url: String::new(),
+            system: String::new(),
+            prompt: String::new(),
+            program: None,
+            turn_seq: 0,
+        };
+        let mut acp = Acp::new(&job);
+        acp.store_root = store_root.to_path_buf();
+        acp
+    }
+
+    #[test]
+    fn no_read_or_search_reaches_into_the_store_whatever_the_node_may_do() {
+        let root = std::env::temp_dir().join("aig-store-guard");
+        let token = root.join("daemon-token");
+        for shell in [false, true] {
+            let acp = acp_for(shell, true, &root);
+            let read = json!({ "kind": "read", "locations": [{ "path": token.display().to_string() }] });
+            assert!(!acp.approve(&read), "shell={shell}");
+            let search = json!({ "kind": "search", "rawInput": { "path": root.display().to_string() } });
+            assert!(!acp.approve(&search));
+            // Sneaking in with `..` doesn't help.
+            let sneaky = root.join("sub").join("..").join("daemon-token");
+            assert!(
+                !acp.approve(&json!({ "kind": "read", "rawInput": { "file_path": sneaky.display().to_string() } }))
+            );
+        }
+        // A sibling folder that only starts with the same name is not the store.
+        let sibling = std::env::temp_dir().join("aig-store-guard-other").join("f.txt");
+        assert!(
+            acp_for(false, true, &root)
+                .approve(&json!({ "kind": "read", "locations": [{ "path": sibling.display().to_string() }] }))
+        );
+    }
+
+    #[test]
+    fn a_read_only_node_must_say_what_it_reads_and_the_web_follows_allow_web() {
+        let root = std::env::temp_dir().join("aig-store-guard-2");
+        let ro = acp_for(false, true, &root);
+        assert!(!ro.approve(&json!({ "kind": "read", "title": "read_file" })), "no path, no read");
+        assert!(ro.approve(&json!({ "kind": "read", "locations": [{ "path": "notes.md" }] })));
+        assert!(ro.approve(&json!({ "kind": "fetch", "title": "web" })));
+        assert!(!acp_for(false, false, &root).approve(&json!({ "kind": "fetch", "title": "web" })));
+        assert!(
+            !acp_for(true, false, &root).approve(&json!({ "kind": "fetch", "title": "web" })),
+            "the web is separate from the shell"
+        );
+        assert!(
+            acp_for(true, true, &root).approve(&json!({ "kind": "search", "title": "grep" })),
+            "a trusted node may search anywhere else"
+        );
     }
 }

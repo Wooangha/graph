@@ -25,9 +25,15 @@ impl AgentRuntime {
         out
     }
 
+    /// The node calling with `token`. Compared in constant time; an archived node gets nothing.
     pub fn node_for_token(&self, token: &str) -> Option<u64> {
         let s = self.lock();
-        s.nodes.iter().find(|(_, n)| n.token == token).map(|(id, _)| *id)
+        let id = s
+            .nodes
+            .iter()
+            .find(|(_, n)| crate::remote::ct_eq(n.token.as_bytes(), token.as_bytes()))
+            .map(|(id, _)| *id)?;
+        s.graph.node(id).is_some_and(|n| !n.archived).then_some(id)
     }
 
     pub fn tool_list_peers(&self, node: u64, include_archived: bool) -> Value {
@@ -141,6 +147,7 @@ impl AgentRuntime {
             "name": child.name,
             "runtime": child.runtime.label(),
             "allow_shell": child.allow_shell,
+            "allow_web": child.allow_web,
             "allow_spawn": child.allow_spawn,
             "spawn_depth": child.spawn_depth,
             "note": "Created and connected as your peer. You can now send requests to it with send_message."
@@ -165,6 +172,7 @@ impl AgentRuntime {
                 "name": child.name,
                 "runtime": child.runtime.label(),
                 "allow_shell": child.allow_shell,
+                "allow_web": child.allow_web,
                 "allow_spawn": child.allow_spawn,
                 "spawn_depth": child.spawn_depth,
             }));
@@ -434,6 +442,7 @@ fn new_agent_spec(args: &Value) -> Result<NewAgent, String> {
         model: text("model"),
         effort: text("effort"),
         allow_shell: args["allow_shell"].as_bool(),
+        allow_web: args["allow_web"].as_bool(),
         allow_spawn: args["allow_spawn"].as_bool(),
     })
 }

@@ -71,7 +71,21 @@ pub fn persistent_token(root: &std::path::Path) -> String {
     let t = crate::remote::random_token();
     std::fs::create_dir_all(root).ok();
     std::fs::write(&path, &t).ok();
+    make_private(&path);
     t
+}
+
+/// Only this user may read `path` (Unix: 0600 for a file, 0700 for a folder). Windows keeps a
+/// user's AppData private already.
+pub fn make_private(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).ok();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// A graph whose runtime the daemon has loaded.
@@ -396,6 +410,10 @@ pub fn run(args: &[String]) {
         println!("AI Graph 백엔드가 이미 실행 중이에요 ({}, pid {}).", info.addr, info.pid);
         return;
     }
+    // The store holds tokens: only this user may look inside (also fixes an existing store).
+    std::fs::create_dir_all(&root).ok();
+    make_private(&root);
+    make_private(&root.join("daemon-token"));
     // A crashed daemon may have left turn files behind.
     crate::runtime::clean_stale_turn_files(&root);
     let token = token.unwrap_or_else(|| persistent_token(&root));
@@ -433,6 +451,8 @@ pub fn run(args: &[String]) {
     std::fs::create_dir_all(&root).ok();
     if let Err(e) = std::fs::write(info_path(&root), serde_json::to_vec_pretty(&info).unwrap_or_default()) {
         eprintln!("daemon.json 을 쓰지 못했어요: {e}");
+    } else {
+        make_private(&info_path(&root));
     }
     println!("AI Graph 백엔드 실행 중 — {} (pid {})", server.addr(), info.pid);
     println!("  웹 콘솔  : http://{}/ (토큰은 앱 설정 또는 `ai-graph status`에서 확인)", server.addr());
