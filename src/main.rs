@@ -167,7 +167,7 @@ pub fn selftest(args: &[String]) {
         }
     };
     rt.sync_graph(&g);
-    rt.user_message(boss, prompt.into());
+    rt.user_message(boss, prompt.into()).expect("accept selftest message");
     let mut printed = std::collections::HashMap::<u64, usize>::new();
     let start = std::time::Instant::now();
     loop {
@@ -235,7 +235,7 @@ pub fn filetest(args: &[String]) {
     rt.sync_graph(&g);
     for (id, r) in &ids {
         let file = format!("{}.txt", r.label().to_lowercase());
-        rt.user_message(*id, format!("Create a file named {file} in the current workspace folder containing exactly the text: ok. Then reply done."));
+        rt.user_message(*id, format!("Create a file named {file} in the current workspace folder containing exactly the text: ok. Then reply done.")).expect("accept filetest message");
     }
     let start = std::time::Instant::now();
     loop {

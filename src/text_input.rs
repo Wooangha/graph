@@ -2,7 +2,11 @@
 //! and optional multi-line editing with word wrap.
 //! Based on the `input.rs` example that ships with gpui (Apache-2.0).
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
@@ -21,6 +25,7 @@ actions!(
         Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectAll, Home, End, SelectHome, SelectEnd, WordLeft, WordRight, SelectWordLeft,
         SelectWordRight, DeleteWordLeft, DeleteWordRight, Newline, ShiftNewline, Paste, Cut, Copy,
+        Undo, Redo,
     ]
 );
 
@@ -59,10 +64,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("ctrl-x", Cut, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        KeyBinding::new("ctrl-y", Redo, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
+        KeyBinding::new("cmd-z", Undo, ctx),
+        KeyBinding::new("cmd-shift-z", Redo, ctx),
+        KeyBinding::new("cmd-y", Redo, ctx),
     ]);
 }
 
@@ -88,6 +99,201 @@ pub struct TextStyleSpan {
     pub color: Option<Hsla>,
     pub bg: Option<Hsla>,
     pub underline: bool,
+}
+
+const MAX_UNDO_HISTORY: usize = 200;
+const COALESCE_WINDOW: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditSnapshot {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    DeleteBack,
+    DeleteForward,
+    Atomic,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EditGroup {
+    kind: EditKind,
+    cursor: usize,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo_stack: VecDeque<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+    last_group: Option<EditGroup>,
+    /// Snapshot captured when an IME composition begins, so intermediate jamo updates
+    /// collapse into a single undoable edit when committed.
+    pre_mark: Option<EditSnapshot>,
+}
+
+impl EditHistory {
+    fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_group = None;
+        self.pre_mark = None;
+    }
+
+    fn break_group(&mut self) {
+        self.last_group = None;
+    }
+
+    fn begin_mark(&mut self, before: EditSnapshot) {
+        if self.pre_mark.is_none() {
+            self.pre_mark = Some(before);
+        }
+    }
+
+    fn record_at(
+        &mut self,
+        before: EditSnapshot,
+        replaced_range: Range<usize>,
+        new_cursor: usize,
+        kind: EditKind,
+        at: Instant,
+    ) {
+        let coalesced = self.last_group.is_some_and(|g| {
+            g.kind == kind
+                && at.checked_duration_since(g.at).is_some_and(|d| d <= COALESCE_WINDOW)
+                && match kind {
+                    EditKind::Insert => replaced_range.is_empty() && replaced_range.start == g.cursor,
+                    EditKind::DeleteBack => !replaced_range.is_empty() && replaced_range.end == g.cursor,
+                    EditKind::DeleteForward => {
+                        !replaced_range.is_empty() && replaced_range.start == g.cursor
+                    }
+                    EditKind::Atomic => false,
+                }
+        });
+        if !coalesced {
+            if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+                self.undo_stack.pop_front();
+            }
+            self.undo_stack.push_back(before);
+        }
+        self.redo_stack.clear();
+        self.last_group = match kind {
+            EditKind::Atomic => None,
+            _ => Some(EditGroup { kind, cursor: new_cursor, at }),
+        };
+    }
+}
+
+/// Applies an edit to the text state and records it in `history`. Returns `true` if text changed.
+#[allow(clippy::too_many_arguments)]
+fn apply_history_edit(
+    content: &mut String,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    marked_range: &mut Option<Range<usize>>,
+    history: &mut EditHistory,
+    range: Range<usize>,
+    new_text: &str,
+    kind: EditKind,
+    before_selection: Range<usize>,
+    before_reversed: bool,
+    at: Instant,
+) -> bool {
+    let next_content = content[..range.start].to_owned() + new_text + &content[range.end..];
+    let pre_mark = history.pre_mark.take();
+    let (before, effective_range, effective_kind) = match pre_mark {
+        Some(before) => {
+            if next_content == before.content {
+                *content = next_content;
+                let cursor = range.start + new_text.len();
+                *selected_range = cursor..cursor;
+                *selection_reversed = false;
+                marked_range.take();
+                return true;
+            }
+            let eff_range = before.selected_range.clone();
+            let eff_kind = if kind == EditKind::Insert && eff_range.is_empty() {
+                EditKind::Insert
+            } else {
+                EditKind::Atomic
+            };
+            (before, eff_range, eff_kind)
+        }
+        None => {
+            if next_content == *content {
+                marked_range.take();
+                return false;
+            }
+            let before = EditSnapshot {
+                content: content.clone(),
+                selected_range: before_selection,
+                selection_reversed: before_reversed,
+            };
+            (before, range.clone(), kind)
+        }
+    };
+    let cursor = range.start + new_text.len();
+    history.record_at(before, effective_range, cursor, effective_kind, at);
+    *content = next_content;
+    *selected_range = cursor..cursor;
+    *selection_reversed = false;
+    marked_range.take();
+    true
+}
+
+fn undo_history(
+    content: &mut String,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    marked_range: &mut Option<Range<usize>>,
+    history: &mut EditHistory,
+) -> bool {
+    // If an IME composition is active, cancel it back to the pre-composition snapshot first.
+    if let Some(before) = history.pre_mark.take() {
+        marked_range.take();
+        if before.content != *content {
+            *content = before.content;
+            *selected_range = before.selected_range;
+            *selection_reversed = before.selection_reversed;
+            history.break_group();
+            return true;
+        }
+    }
+    let Some(prev) = history.undo_stack.pop_back() else { return false };
+    history.redo_stack.push(EditSnapshot {
+        content: std::mem::replace(content, prev.content),
+        selected_range: std::mem::replace(selected_range, prev.selected_range),
+        selection_reversed: std::mem::replace(selection_reversed, prev.selection_reversed),
+    });
+    marked_range.take();
+    history.break_group();
+    true
+}
+
+fn redo_history(
+    content: &mut String,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    marked_range: &mut Option<Range<usize>>,
+    history: &mut EditHistory,
+) -> bool {
+    let Some(next) = history.redo_stack.pop() else { return false };
+    if history.undo_stack.len() >= MAX_UNDO_HISTORY {
+        history.undo_stack.pop_front();
+    }
+    history.undo_stack.push_back(EditSnapshot {
+        content: std::mem::replace(content, next.content),
+        selected_range: std::mem::replace(selected_range, next.selected_range),
+        selection_reversed: std::mem::replace(selection_reversed, next.selection_reversed),
+    });
+    marked_range.take();
+    history.pre_mark = None;
+    history.break_group();
+    true
 }
 
 /// Laid-out paragraphs from the last paint, used for hit testing and the IME.
@@ -116,6 +322,7 @@ pub struct TextInput {
     is_selecting: bool,
     /// Horizontal scroll of a single-line field, kept so the cursor stays visible.
     scroll_x: Pixels,
+    history: EditHistory,
 }
 
 impl EventEmitter<Changed> for TextInput {}
@@ -140,6 +347,7 @@ impl TextInput {
             layout: None,
             is_selecting: false,
             scroll_x: px(0.),
+            history: EditHistory::default(),
         }
     }
 
@@ -222,6 +430,7 @@ impl TextInput {
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.history.clear();
         cx.notify();
     }
 
@@ -317,53 +526,140 @@ impl TextInput {
         self.select_to(self.next_word(), cx);
     }
 
-    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.prev_word(), cx)
+    fn apply_edit(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        kind: EditKind,
+        before_selection: Range<usize>,
+        before_reversed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx)
+        let new_text = if self.multiline { new_text.to_string() } else { new_text.replace('\n', " ") };
+        if apply_history_edit(
+            &mut self.content,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            &mut self.marked_range,
+            &mut self.history,
+            range,
+            &new_text,
+            kind,
+            before_selection,
+            before_reversed,
+            Instant::now(),
+        ) {
+            cx.emit(Changed);
+            cx.notify();
+        }
     }
 
-    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.next_word(), cx)
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx)
+        if undo_history(
+            &mut self.content,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            &mut self.marked_range,
+            &mut self.history,
+        ) {
+            cx.emit(Changed);
+            cx.notify();
+        }
     }
 
-    fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if redo_history(
+            &mut self.content,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            &mut self.marked_range,
+            &mut self.history,
+        ) {
+            cx.emit(Changed);
+            cx.notify();
+        }
+    }
+
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let before_sel = self.selected_range.clone();
+        let before_rev = self.selection_reversed;
+        let range = if before_sel.is_empty() {
+            self.prev_word()..self.cursor_offset()
+        } else {
+            before_sel.clone()
+        };
+        self.apply_edit(range, "", EditKind::Atomic, before_sel, before_rev, cx);
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let before_sel = self.selected_range.clone();
+        let before_rev = self.selection_reversed;
+        let range = if before_sel.is_empty() {
+            self.cursor_offset()..self.next_word()
+        } else {
+            before_sel.clone()
+        };
+        self.apply_edit(range, "", EditKind::Atomic, before_sel, before_rev, cx);
+    }
+
+    fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
         if self.submit_on_enter {
             if self.marked_range.is_none() {
                 cx.emit(Submit);
             }
         } else if self.multiline {
-            self.replace_text_in_range(None, "\n", window, cx);
+            let before_sel = self.selected_range.clone();
+            let before_rev = self.selection_reversed;
+            let range = self.marked_range.clone().unwrap_or_else(|| before_sel.clone());
+            self.apply_edit(range, "\n", EditKind::Atomic, before_sel, before_rev, cx);
         } else if self.marked_range.is_none() {
             cx.emit(Submit);
         }
     }
 
-    fn shift_newline(&mut self, _: &ShiftNewline, window: &mut Window, cx: &mut Context<Self>) {
+    fn shift_newline(&mut self, _: &ShiftNewline, _: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
-            self.replace_text_in_range(None, "\n", window, cx);
+            let before_sel = self.selected_range.clone();
+            let before_rev = self.selection_reversed;
+            let range = self.marked_range.clone().unwrap_or_else(|| before_sel.clone());
+            self.apply_edit(range, "\n", EditKind::Atomic, before_sel, before_rev, cx);
         }
     }
 
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.previous_boundary(self.cursor_offset()), cx)
-        }
-        self.replace_text_in_range(None, "", window, cx)
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        let before_sel = self.selected_range.clone();
+        let before_rev = self.selection_reversed;
+        let (range, kind) = if before_sel.is_empty() {
+            let start = self.previous_boundary(self.cursor_offset());
+            (start..self.cursor_offset(), EditKind::DeleteBack)
+        } else {
+            (before_sel.clone(), EditKind::Atomic)
+        };
+        self.apply_edit(range, "", kind, before_sel, before_rev, cx);
     }
 
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.next_boundary(self.cursor_offset()), cx)
-        }
-        self.replace_text_in_range(None, "", window, cx)
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        let before_sel = self.selected_range.clone();
+        let before_rev = self.selection_reversed;
+        let (range, kind) = if before_sel.is_empty() {
+            let end = self.next_boundary(self.cursor_offset());
+            (self.cursor_offset()..end, EditKind::DeleteForward)
+        } else {
+            (before_sel.clone(), EditKind::Atomic)
+        };
+        self.apply_edit(range, "", kind, before_sel, before_rev, cx);
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;
         }
@@ -377,7 +673,10 @@ impl TextInput {
             Some(ClipboardPaste::Text(text)) => {
                 let text = text.replace("\r\n", "\n");
                 let text = if self.multiline { text } else { text.replace('\n', " ") };
-                self.replace_text_in_range(None, &text, window, cx);
+                let before_sel = self.selected_range.clone();
+                let before_rev = self.selection_reversed;
+                let range = self.marked_range.clone().unwrap_or_else(|| before_sel.clone());
+                self.apply_edit(range, &text, EditKind::Atomic, before_sel, before_rev, cx);
             }
             None => {}
         }
@@ -391,12 +690,14 @@ impl TextInput {
         }
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
-            self.replace_text_in_range(None, "", window, cx)
+            let range = self.selected_range.clone();
+            let before_rev = self.selection_reversed;
+            self.apply_edit(range.clone(), "", EditKind::Atomic, range, before_rev, cx);
         }
     }
 
@@ -430,6 +731,7 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.history.break_group();
         cx.notify()
     }
 
@@ -451,6 +753,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.history.break_group();
         cx.notify()
     }
 
@@ -721,6 +1024,14 @@ impl EntityInputHandler for TextInput {
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         self.marked_range = None;
+        if let Some(before) = self.history.pre_mark.take()
+            && before.content != self.content
+        {
+            let eff_range = before.selected_range.clone();
+            let eff_kind = if eff_range.is_empty() { EditKind::Insert } else { EditKind::Atomic };
+            let cursor = self.cursor_offset();
+            self.history.record_at(before, eff_range, cursor, eff_kind, Instant::now());
+        }
     }
 
     fn replace_text_in_range(
@@ -738,13 +1049,14 @@ impl EntityInputHandler for TextInput {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        let new_text = if self.multiline { new_text.to_string() } else { new_text.replace('\n', " ") };
-        self.content = self.content[..range.start].to_owned() + &new_text + &self.content[range.end..];
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
-        self.selection_reversed = false;
-        self.marked_range.take();
-        cx.emit(Changed);
-        cx.notify();
+        let before_sel = self.selected_range.clone();
+        let before_rev = self.selection_reversed;
+        let kind = if !new_text.is_empty() && !new_text.contains('\n') && (range.is_empty() || self.marked_range.is_some()) {
+            EditKind::Insert
+        } else {
+            EditKind::Atomic
+        };
+        self.apply_edit(range, new_text, kind, before_sel, before_rev, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -757,6 +1069,13 @@ impl EntityInputHandler for TextInput {
     ) {
         if self.read_only {
             return;
+        }
+        if self.marked_range.is_none() {
+            self.history.begin_mark(EditSnapshot {
+                content: self.content.clone(),
+                selected_range: self.selected_range.clone(),
+                selection_reversed: self.selection_reversed,
+            });
         }
         let range = range_utf16
             .as_ref()
@@ -774,6 +1093,16 @@ impl EntityInputHandler for TextInput {
                 (range.start + s).min(self.content.len())..(range.start + e).min(self.content.len())
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        // If composition ended with empty marked text (e.g. cancelled after replacing a selection),
+        // flush the pre-composition snapshot so the change remains undoable.
+        if self.marked_range.is_none()
+            && let Some(before) = self.history.pre_mark.take()
+            && before.content != self.content
+        {
+            let eff_range = before.selected_range.clone();
+            let cursor = self.cursor_offset();
+            self.history.record_at(before, eff_range, cursor, EditKind::Atomic, Instant::now());
+        }
         cx.emit(Changed);
         cx.notify();
     }
@@ -1214,6 +1543,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1273,10 +1604,13 @@ fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        CharClass, ClipboardPaste, TextStyleSpan, char_class, clipboard_paste_content,
-        next_word_boundary, offset_from_utf16_str, prev_word_boundary, single_line_scroll,
-        styled_text_runs,
+        COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot,
+        MAX_UNDO_HISTORY, TextStyleSpan, apply_history_edit, char_class, clipboard_paste_content,
+        next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history,
+        single_line_scroll, styled_text_runs, undo_history,
     };
+    use std::ops::Range;
+    use std::time::{Duration, Instant};
     use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
 
     #[test]
@@ -1547,5 +1881,250 @@ mod tests {
         assert_eq!(offset_from_utf16_str(s, 5), 11);
         assert_eq!(offset_from_utf16_str(s, 6), 12);
         assert_eq!(offset_from_utf16_str(s, 99), s.len());
+    }
+
+    struct TestEditor {
+        content: String,
+        sel: Range<usize>,
+        rev: bool,
+        marked: Option<Range<usize>>,
+        history: EditHistory,
+        now: Instant,
+    }
+
+    impl TestEditor {
+        fn new(initial: &str) -> Self {
+            let len = initial.len();
+            Self {
+                content: initial.to_string(),
+                sel: len..len,
+                rev: false,
+                marked: None,
+                history: EditHistory::default(),
+                now: Instant::now(),
+            }
+        }
+
+        fn advance(&mut self, d: Duration) {
+            self.now += d;
+        }
+
+        fn edit(&mut self, range: Range<usize>, text: &str, kind: EditKind) -> bool {
+            let before_sel = self.sel.clone();
+            let before_rev = self.rev;
+            apply_history_edit(
+                &mut self.content,
+                &mut self.sel,
+                &mut self.rev,
+                &mut self.marked,
+                &mut self.history,
+                range,
+                text,
+                kind,
+                before_sel,
+                before_rev,
+                self.now,
+            )
+        }
+
+        fn type_str(&mut self, s: &str, step: Duration) {
+            for ch in s.chars() {
+                self.advance(step);
+                let mut buf = [0u8; 4];
+                let t = ch.encode_utf8(&mut buf);
+                let at = self.sel.clone();
+                self.edit(at, t, EditKind::Insert);
+            }
+        }
+
+        fn undo(&mut self) -> bool {
+            undo_history(
+                &mut self.content,
+                &mut self.sel,
+                &mut self.rev,
+                &mut self.marked,
+                &mut self.history,
+            )
+        }
+
+        fn redo(&mut self) -> bool {
+            redo_history(
+                &mut self.content,
+                &mut self.sel,
+                &mut self.rev,
+                &mut self.marked,
+                &mut self.history,
+            )
+        }
+    }
+
+    #[test]
+    fn undo_restores_select_all_delete_and_redo_reapplies() {
+        let mut ed = TestEditor::new("길고 중요한 시스템 프롬프트");
+        let full = 0..ed.content.len();
+        ed.sel = full.clone();
+        ed.history.break_group();
+        assert!(ed.edit(full.clone(), "", EditKind::Atomic));
+        assert_eq!(ed.content, "");
+        assert_eq!(ed.sel, 0..0);
+
+        assert!(ed.undo());
+        assert_eq!(ed.content, "길고 중요한 시스템 프롬프트");
+        assert_eq!(ed.sel, full);
+        assert!(!ed.undo());
+
+        assert!(ed.redo());
+        assert_eq!(ed.content, "");
+        assert!(!ed.redo());
+    }
+
+    #[test]
+    fn consecutive_typing_groups_within_window_and_splits_on_pause_or_move() {
+        let mut ed = TestEditor::new("");
+        ed.type_str("hello", Duration::from_millis(80));
+        assert_eq!(ed.content, "hello");
+        // Pause longer than COALESCE_WINDOW starts a second undo group.
+        ed.advance(COALESCE_WINDOW + Duration::from_millis(50));
+        ed.type_str(" world", Duration::from_millis(80));
+        assert_eq!(ed.content, "hello world");
+
+        // Cursor movement breaks grouping even without a pause.
+        ed.sel = 5..5;
+        ed.history.break_group();
+        ed.type_str(",", Duration::from_millis(50));
+        assert_eq!(ed.content, "hello, world");
+
+        assert!(ed.undo());
+        assert_eq!(ed.content, "hello world");
+        assert!(ed.undo());
+        assert_eq!(ed.content, "hello");
+        assert!(ed.undo());
+        assert_eq!(ed.content, "");
+
+        assert!(ed.redo());
+        assert_eq!(ed.content, "hello");
+        assert!(ed.redo());
+        assert_eq!(ed.content, "hello world");
+        assert!(ed.redo());
+        assert_eq!(ed.content, "hello, world");
+    }
+
+    #[test]
+    fn atomic_edits_and_new_edit_clears_redo() {
+        let mut ed = TestEditor::new("");
+        ed.type_str("ab", Duration::from_millis(50));
+        // Paste is Atomic and does not coalesce with preceding typing.
+        ed.advance(Duration::from_millis(50));
+        let cur = ed.sel.clone();
+        ed.edit(cur, "PASTE", EditKind::Atomic);
+        // Typing right after paste starts a fresh group.
+        ed.type_str("cd", Duration::from_millis(50));
+        assert_eq!(ed.content, "abPASTEcd");
+
+        assert!(ed.undo());
+        assert_eq!(ed.content, "abPASTE");
+        assert!(ed.undo());
+        assert_eq!(ed.content, "ab");
+
+        // A new edit after undo clears the redo stack.
+        ed.type_str("!", Duration::from_millis(50));
+        assert_eq!(ed.content, "ab!");
+        assert!(!ed.redo());
+    }
+
+    #[test]
+    fn consecutive_backspaces_and_forward_deletes_group_separately() {
+        let mut ed = TestEditor::new("abcdef");
+        // Three rapid backspaces from the end delete "def" as one group.
+        for _ in 0..3 {
+            ed.advance(Duration::from_millis(80));
+            let end = ed.sel.end;
+            ed.edit(end - 1..end, "", EditKind::DeleteBack);
+        }
+        assert_eq!(ed.content, "abc");
+
+        // Move to start and forward-delete "ab" as one group.
+        ed.sel = 0..0;
+        ed.history.break_group();
+        for _ in 0..2 {
+            ed.advance(Duration::from_millis(80));
+            ed.edit(0..1, "", EditKind::DeleteForward);
+        }
+        assert_eq!(ed.content, "c");
+
+        assert!(ed.undo());
+        assert_eq!(ed.content, "abc");
+        assert_eq!(ed.sel, 0..0);
+        assert!(ed.undo());
+        assert_eq!(ed.content, "abcdef");
+        assert_eq!(ed.sel, 6..6);
+    }
+
+    #[test]
+    fn ime_composition_commits_cleanly_and_coalesces_korean_syllables() {
+        let mut ed = TestEditor::new("");
+        // Start composing "ㅎ" -> "하" -> "한", then commit "한".
+        ed.history.begin_mark(EditSnapshot {
+            content: ed.content.clone(),
+            selected_range: ed.sel.clone(),
+            selection_reversed: ed.rev,
+        });
+        ed.content = "한".to_string();
+        ed.marked = Some(0..3);
+        ed.sel = 3..3;
+        ed.advance(Duration::from_millis(100));
+        assert!(ed.edit(0..3, "한", EditKind::Insert));
+        assert_eq!(ed.content, "한");
+        assert!(ed.marked.is_none());
+
+        // Immediately compose and commit "글" -> coalesces with "한".
+        ed.history.begin_mark(EditSnapshot {
+            content: ed.content.clone(),
+            selected_range: ed.sel.clone(),
+            selection_reversed: ed.rev,
+        });
+        ed.content = "한글".to_string();
+        ed.marked = Some(3..6);
+        ed.sel = 6..6;
+        ed.advance(Duration::from_millis(100));
+        assert!(ed.edit(3..6, "글", EditKind::Insert));
+        assert_eq!(ed.content, "한글");
+
+        assert!(ed.undo());
+        assert_eq!(ed.content, "");
+        assert!(ed.redo());
+        assert_eq!(ed.content, "한글");
+
+        // Undo during an uncommitted composition cancels it back to before the mark.
+        ed.history.begin_mark(EditSnapshot {
+            content: ed.content.clone(),
+            selected_range: ed.sel.clone(),
+            selection_reversed: ed.rev,
+        });
+        ed.content = "한글ㄱ".to_string();
+        ed.marked = Some(6..9);
+        assert!(ed.undo());
+        assert_eq!(ed.content, "한글");
+        assert!(ed.marked.is_none());
+    }
+
+    #[test]
+    fn noop_edits_do_not_clobber_redo_and_history_is_bounded() {
+        let mut ed = TestEditor::new("hi");
+        ed.type_str("!", Duration::from_millis(50));
+        assert!(ed.undo());
+        assert_eq!(ed.content, "hi");
+        // No-op edit (empty range with empty string) keeps redo intact.
+        let cur = ed.sel.clone();
+        assert!(!ed.edit(cur, "", EditKind::Atomic));
+        assert!(ed.redo());
+        assert_eq!(ed.content, "hi!");
+
+        // Pushing more than MAX_UNDO_HISTORY atomic edits keeps stack bounded.
+        for i in 0..(MAX_UNDO_HISTORY + 25) {
+            let cur = ed.sel.clone();
+            ed.edit(cur, &format!("{i}\n"), EditKind::Atomic);
+        }
+        assert_eq!(ed.history.undo_stack.len(), MAX_UNDO_HISTORY);
     }
 }

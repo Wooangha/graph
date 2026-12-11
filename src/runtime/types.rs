@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 
 pub type ReqId = u64;
 
+/// A message accepted by the backend before the scheduler starts its turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReceipt {
+    pub request_id: ReqId,
+    pub queued: bool,
+}
+
 const MAX_LOG_ENTRIES: usize = 2000;
 const LOG_TRIM_BATCH: usize = 200;
 
@@ -52,9 +59,11 @@ pub enum RequestStatus {
     Answered,
     Error,
     Interrupted,
+    Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -65,10 +74,10 @@ pub struct Usage {
 
 impl Usage {
     pub(super) fn add(&mut self, input: u64, output: u64, cost: Option<f64>) {
-        self.input_tokens += input;
-        self.output_tokens += output;
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
         self.has_usage = true;
-        if let Some(c) = cost {
+        if let Some(c) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
             self.cost_usd += c;
             self.has_cost = true;
         }
@@ -93,6 +102,9 @@ pub enum LogKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogEntry {
     pub time: String,
+    /// Epoch milliseconds for merging logs across nodes; 0 in legacy saved logs.
+    #[serde(default)]
+    pub ms: u64,
     pub kind: LogKind,
     pub text: String,
     /// Position in the node's log, unique per node; the UI keys its views on it.
@@ -138,12 +150,22 @@ pub struct SavedQueue {
 
 pub struct NodeState {
     pub status: Status,
-    pub(super) inbox: VecDeque<InboxItem>,
+    pub inbox: VecDeque<InboxItem>,
     pub log: Vec<LogEntry>,
+    /// Log cursor survives clearing; a clear reserves a sequence number as a reset marker.
+    pub(super) next_seq: u64,
+    /// Live assistant text; replaced by the final log entry when the segment completes.
+    pub draft: Option<LogEntry>,
+    pub dropped_entries: u64,
+    pub failure_kind: Option<super::health::FailureKind>,
     pub turns: u32,
     pub usage: Usage,
     pub active: Option<ReqId>,
     pub session_id: Option<String>,
+    /// Reset invalidates session events still arriving from an older turn.
+    pub(super) session_epoch: u64,
+    pub(super) turn_session_epoch: u64,
+    pub(super) turn_runtime: Option<crate::model::Runtime>,
     pub token: String,
     pub(super) process: Option<Arc<Mutex<Child>>>,
     pub(super) last_activity: Instant,
@@ -151,9 +173,9 @@ pub struct NodeState {
     pub(super) kill_reason: Option<&'static str>,
     pub(super) first_turn_done: bool,
     /// The inbox item the running turn is handling, so a restart can run it again.
-    pub(super) current: Option<InboxItem>,
+    pub current: Option<InboxItem>,
     /// The next turn re-runs an item that a shutdown cut off.
-    pub(super) resumed: bool,
+    pub resumed: bool,
     /// Inbox length reported by a backend this state mirrors (0 in a real runtime).
     pub mirror_queued: usize,
 }
@@ -164,10 +186,17 @@ impl NodeState {
             status: Status::Idle,
             inbox: VecDeque::new(),
             log: Vec::new(),
+            next_seq: 0,
+            draft: None,
+            dropped_entries: 0,
+            failure_kind: None,
             turns: 0,
             usage: Usage::default(),
             active: None,
             session_id: None,
+            session_epoch: 0,
+            turn_session_epoch: 0,
+            turn_runtime: None,
             token,
             process: None,
             last_activity: Instant::now(),
@@ -183,16 +212,32 @@ impl NodeState {
         self.inbox.len() + self.mirror_queued
     }
 
+    pub fn log_next_seq(&self) -> u64 {
+        self.next_seq.max(self.log.last().map_or(0, |entry| entry.seq.saturating_add(1)))
+    }
+
+    pub(super) fn clear_log(&mut self) {
+        self.next_seq = self.log_next_seq().saturating_add(1);
+        self.log.clear();
+        self.draft = None;
+        self.dropped_entries = 0;
+    }
+
     pub(super) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
-        let seq = self.log.last().map_or(0, |l| l.seq + 1);
+        let seq = self.log_next_seq();
+        self.next_seq = seq.saturating_add(1);
+        let now = chrono::Local::now();
         self.log.push(LogEntry {
-            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            time: now.format("%H:%M:%S").to_string(),
+            ms: now.timestamp_millis().max(0) as u64,
             kind,
             text: text.into(),
             seq,
         });
+        if let Some(draft) = &mut self.draft { draft.seq = self.next_seq; }
         if self.log.len() > MAX_LOG_ENTRIES {
             self.log.drain(..LOG_TRIM_BATCH);
+            self.dropped_entries += LOG_TRIM_BATCH as u64;
         }
     }
 }

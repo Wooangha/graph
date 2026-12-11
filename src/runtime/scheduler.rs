@@ -65,6 +65,7 @@ pub(super) enum Ev {
     Log(LogKind, String),
     /// Assistant text; the last one is the turn's answer.
     Text(String),
+    Draft(String),
     Final(String),
     Failed(String),
     /// Tokens (and cost, when the CLI reports it) used by the turn.
@@ -145,13 +146,28 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
     for event in events {
         match event {
             Ev::Session(sid) => {
-                node.session_id = Some(sid);
-                node.first_turn_done = true;
+                if node.kill_reason.is_none() && node.session_epoch == node.turn_session_epoch {
+                    node.session_id = Some(sid);
+                    node.first_turn_done = true;
+                }
             }
             Ev::Log(kind, text) => node.push_log(kind, text),
             Ev::Text(text) => {
+                node.draft = None;
                 node.push_log(LogKind::Assistant, text.clone());
                 out.final_text = text;
+            }
+            Ev::Draft(text) => {
+                let seq = node.log_next_seq();
+                let draft = node.draft.get_or_insert_with(|| {
+                    let now = chrono::Local::now();
+                    super::LogEntry {
+                        seq, kind: LogKind::Assistant, text: String::new(),
+                        time: now.format("%H:%M:%S").to_string(),
+                        ms: now.timestamp_millis().max(0) as u64,
+                    }
+                });
+                draft.text = text;
             }
             Ev::Final(text) => {
                 if !text.trim().is_empty() {
@@ -302,7 +318,19 @@ impl AgentRuntime {
             return self.touch_activity(id);
         }
         let mut s = self.lock();
+        if !s.nodes.contains_key(&id) { return false; }
+        for event in &events {
+            if let Ev::Usage { input, output, cost } = event {
+                s.total_usage.add(*input, *output, *cost);
+            }
+        }
+        let runtime = s.graph.node(id).map(|cfg| cfg.runtime);
         let Some(n) = s.nodes.get_mut(&id) else { return false };
+        let events = if n.turn_runtime.is_some() && n.turn_runtime != runtime {
+            events.into_iter().filter(|event| !matches!(event, Ev::Session(_))).collect()
+        } else {
+            events
+        };
         let now = Instant::now();
         n.last_activity = now;
         *last_touch = now;
@@ -320,6 +348,9 @@ impl AgentRuntime {
         let killed = n.kill_reason.take();
         n.status = Status::Idle;
         n.current = None;
+        if let Some(draft) = n.draft.take() {
+            n.push_log(LogKind::Assistant, draft.text);
+        }
         if killed == Some("suspended") {
             // The backend is shutting down: leave requests open so a restart re-runs this turn.
             return;
@@ -339,6 +370,9 @@ impl AgentRuntime {
                 }
             }
             (None, Some(err)) => {
+                let kind = super::health::classify_failure(&err);
+                let err = format!("{}\n{err}", kind.hint());
+                if let Some(n) = s.nodes.get_mut(&id) { n.failure_kind = Some(kind); }
                 s.log(id, LogKind::Error, err.clone());
                 if let Some(r) = active {
                     s.deliver_reply(r, format!("[system_error] {err}"), true);
@@ -384,6 +418,14 @@ fn enforce_timeout(s: &mut State, id: u64, timeout_min: u32) -> bool {
 
 /// Checks per-node, per-group, and global turn budgets; returns a human-readable error if exceeded.
 pub(super) fn check_turn_budget(s: &State, id: u64, node_cfg: &AgentNode) -> Option<String> {
+    let limits = s.graph.limits;
+    let tokens = s.total_usage.input_tokens.saturating_add(s.total_usage.output_tokens);
+    if limits.max_tokens > 0 && tokens >= limits.max_tokens {
+        return Some(format!("전체 토큰 예산({})을 소진했어요 · 새 턴을 시작하지 않아요", limits.max_tokens));
+    }
+    if limits.max_cost_usd > 0.0 && s.total_usage.cost_usd >= limits.max_cost_usd {
+        return Some(format!("전체 비용 예산(${:.2})을 소진했어요 · 새 턴을 시작하지 않아요", limits.max_cost_usd));
+    }
     if s.nodes[&id].turns >= node_cfg.max_turns {
         return Some(format!("{} 의 턴 상한({})에 도달했어요", node_cfg.name, node_cfg.max_turns));
     }
@@ -478,8 +520,12 @@ fn begin_turn(
     let n = s.nodes.get_mut(&id).unwrap();
     n.turns += 1;
     n.status = Status::Running;
+    n.failure_kind = None;
+    n.draft = None;
     n.active = active;
     n.kill_reason = None;
+    n.turn_runtime = Some(node_cfg.runtime);
+    n.turn_session_epoch = n.session_epoch;
     n.last_activity = Instant::now();
 
     TurnJob {
@@ -525,6 +571,7 @@ mod tests {
             requests: HashMap::new(),
             next_req: 0,
             total_turns: 0,
+            total_usage: super::super::Usage::default(),
             group_turns: HashMap::new(),
             graph_rev: 0,
             max_total_turns: 100,
@@ -550,6 +597,73 @@ mod tests {
         assert_eq!(n.turns, 0);
         assert_eq!(n.status, Status::Idle);
         assert_eq!(s.total_turns, 0);
+    }
+
+    fn prepare_test_turn(rt: &AgentRuntime, id: u64) -> super::TurnJob {
+        let mut s = rt.lock();
+        let config = s.graph.node(id).unwrap().clone();
+        super::begin_turn(&mut s, id, config, None, "test".into())
+    }
+
+    fn emit_session(rt: &AgentRuntime, id: u64, session: &str) {
+        let mut outcome = super::TurnOutcome { final_text: String::new(), error: None };
+        assert!(rt.apply_turn_events(id, vec![super::Ev::Session(session.into())], &mut outcome, &mut std::time::Instant::now()));
+    }
+
+    #[test]
+    fn late_session_from_a_different_runtime_is_ignored() {
+        let (rt, id) = runtime_with_node();
+        prepare_test_turn(&rt, id);
+        let mut graph = rt.lock().graph.clone();
+        graph.node_mut(id).unwrap().runtime = Runtime::CodexCli;
+        rt.sync_graph(&graph);
+        emit_session(&rt, id, "late-claude-session");
+        {
+            let s = rt.lock();
+            assert!(s.nodes[&id].session_id.is_none());
+            assert!(!s.nodes[&id].first_turn_done);
+        }
+        rt.stop_node(id);
+        rt.reset_session(id);
+        rt.finish_turn(id, super::TurnOutcome { final_text: String::new(), error: None });
+        let next = prepare_test_turn(&rt, id);
+        assert_eq!(next.node.runtime, Runtime::CodexCli);
+        assert!(next.session.is_none() && next.first_turn);
+        emit_session(&rt, id, "fresh-codex-session");
+        assert_eq!(rt.lock().nodes[&id].session_id.as_deref(), Some("fresh-codex-session"));
+    }
+
+    #[test]
+    fn reset_invalidates_session_events_until_the_next_turn() {
+        for reset_all in [false, true] {
+            let (rt, id) = runtime_with_node();
+            prepare_test_turn(&rt, id);
+            emit_session(&rt, id, "original");
+            assert_eq!(rt.lock().nodes[&id].session_id.as_deref(), Some("original"));
+            if reset_all { rt.reset_all_sessions(); } else { rt.reset_session(id); }
+            emit_session(&rt, id, "late-after-reset");
+            {
+                let s = rt.lock();
+                assert!(s.nodes[&id].session_id.is_none());
+                assert!(!s.nodes[&id].first_turn_done);
+            }
+            rt.finish_turn(id, super::TurnOutcome { final_text: String::new(), error: None });
+            let next = prepare_test_turn(&rt, id);
+            assert!(next.session.is_none() && next.first_turn);
+            emit_session(&rt, id, "fresh-after-reset");
+            assert_eq!(rt.lock().nodes[&id].session_id.as_deref(), Some("fresh-after-reset"));
+        }
+    }
+
+    #[test]
+    fn stopped_turns_cannot_restore_a_session() {
+        let (rt, id) = runtime_with_node();
+        prepare_test_turn(&rt, id);
+        rt.stop_node(id);
+        emit_session(&rt, id, "late-after-stop");
+        let s = rt.lock();
+        assert!(s.nodes[&id].session_id.is_none());
+        assert!(!s.nodes[&id].first_turn_done);
     }
 
     #[test]

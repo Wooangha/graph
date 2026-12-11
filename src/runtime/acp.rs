@@ -2,13 +2,13 @@
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::cli::OUR_TOOLS;
+use super::cli::{OUR_TOOLS, tool_brief};
 use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window};
-use super::{AgentRuntime, LogKind, short};
+use super::{AgentRuntime, LogKind, retained, short};
 
 pub(super) const ACP_INIT: u64 = 1;
 pub(super) const ACP_OPEN: u64 = 2;
@@ -100,6 +100,7 @@ pub(super) struct Acp {
     sid: String,
     text: String,
     thought: String,
+    last_draft: Option<Instant>,
 }
 
 impl Acp {
@@ -123,6 +124,7 @@ impl Acp {
             sid: String::new(),
             text: String::new(),
             thought: String::new(),
+            last_draft: None,
         }
     }
 
@@ -153,9 +155,10 @@ impl Acp {
     fn flush(&mut self, events: &mut Vec<Ev>) {
         let thought = std::mem::take(&mut self.thought);
         if !thought.trim().is_empty() {
-            events.push(Ev::Log(LogKind::Thinking, short(&thought, 600)));
+            events.push(Ev::Log(LogKind::Thinking, retained(&thought, 4096)));
         }
         let text = std::mem::take(&mut self.text);
+        self.last_draft = None;
         if !text.trim().is_empty() {
             events.push(Ev::Text(text.trim().to_string()));
         }
@@ -286,9 +289,16 @@ impl Acp {
             Some("agent_message_chunk") => {
                 if !self.thought.is_empty() {
                     let t = std::mem::take(&mut self.thought);
-                    ev.push(Ev::Log(LogKind::Thinking, short(&t, 600)));
+                    ev.push(Ev::Log(LogKind::Thinking, retained(&t, 4096)));
                 }
                 self.text.push_str(update["content"]["text"].as_str().unwrap_or(""));
+                if !self.text.trim().is_empty()
+                    && (self.last_draft.is_none_or(|last| last.elapsed() >= Duration::from_millis(300))
+                        || self.text.ends_with("\n\n"))
+                {
+                    ev.push(Ev::Draft(self.text.clone()));
+                    self.last_draft = Some(Instant::now());
+                }
             }
             Some("agent_thought_chunk") => {
                 self.thought.push_str(update["content"]["text"].as_str().unwrap_or(""));
@@ -297,16 +307,25 @@ impl Acp {
                 self.flush(ev);
                 let title = update["title"].as_str().unwrap_or("tool");
                 let input = &update["rawInput"];
+                let tool = match update["kind"].as_str() {
+                    Some("read") => "Read",
+                    Some("edit") => "Edit",
+                    Some("execute") => "Bash",
+                    _ => input["ToolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or(title),
+                };
                 let line = if input.is_null() {
                     title.to_string()
                 } else {
-                    format!("{title} {}", short(&input.to_string(), 160))
+                    tool_brief(tool, input)
                 };
                 ev.push(Ev::Log(LogKind::Tool, line));
             }
-            Some("tool_call_update") if update["status"] == "failed" => {
-                let detail = update["content"].to_string();
-                ev.push(Ev::Log(LogKind::ToolResult, format!("실패: {}", short(&detail, 300))));
+            Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
+                let detail = tool_result_text(&update["content"]);
+                if !detail.trim().is_empty() {
+                    let prefix = if update["status"] == "failed" { "실패: " } else { "" };
+                    ev.push(Ev::Log(LogKind::ToolResult, format!("{prefix}{}", retained(&detail, 6144))));
+                }
             }
             _ => {}
         }
@@ -411,6 +430,16 @@ impl Acp {
     }
 }
 
+fn tool_result_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().map(tool_result_text).collect::<Vec<_>>().join("\n"),
+        value => value["content"]["text"].as_str().or_else(|| value["text"].as_str())
+            .map(String::from).unwrap_or_else(|| value.to_string()),
+    }
+}
+
 fn is_our_graph_tool(s: &str) -> bool {
     let s = s.trim();
     OUR_TOOLS.iter().any(|t| {
@@ -441,6 +470,33 @@ mod tests {
     use crate::model::{AgentNode, Runtime};
 
     use super::{Acp, TurnJob};
+
+    #[test]
+    fn streams_a_throttled_draft_and_keeps_complete_tool_output() {
+        let job = TurnJob {
+            node: AgentNode::default(), workdir: ".".into(), session: None, first_turn: true,
+            mcp_url: String::new(), system: String::new(), prompt: String::new(),
+        };
+        let mut acp = Acp::new(&job);
+        let chunk = |text| json!({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": text}
+        }}});
+        let (first, _, _) = acp.on_message(&chunk("one"));
+        assert!(matches!(first.as_slice(), [super::Ev::Draft(t)] if t == "one"));
+        assert!(acp.on_message(&chunk(" two")).0.is_empty());
+        acp.last_draft = Some(std::time::Instant::now() - std::time::Duration::from_millis(301));
+        let (next, _, _) = acp.on_message(&chunk(" three"));
+        assert!(matches!(next.as_slice(), [super::Ev::Draft(t)] if t == "one two three"));
+        let (final_events, _, done) = acp.on_message(&json!({"id": super::ACP_PROMPT, "result": {"stopReason": "end_turn"}}));
+        assert!(done);
+        assert_eq!(final_events.iter().filter(|e| matches!(e, super::Ev::Text(_))).count(), 1);
+        let output = "result".repeat(400);
+        let (events, _, _) = acp.on_message(&json!({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call_update", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": output}}]
+        }}}));
+        assert!(events.iter().any(|e| matches!(e, super::Ev::Log(super::LogKind::ToolResult, t) if t == &output)));
+    }
 
     #[test]
     fn read_only_acp_approves_new_graph_tools_in_direct_and_lazy_forms() {

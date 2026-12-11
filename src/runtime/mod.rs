@@ -10,6 +10,7 @@
 
 mod acp;
 mod cli;
+pub mod health;
 mod mirror;
 mod scheduler;
 mod state;
@@ -24,7 +25,7 @@ pub use state::State;
 pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
-pub use types::{InboxItem, LogEntry, LogKind, NodeState, Party, ReqId, Request, RequestStatus, SavedQueue, Status};
+pub use types::{InboxItem, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus, SavedQueue, Status};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -68,6 +69,7 @@ impl AgentRuntime {
                 requests: HashMap::new(),
                 next_req: 0,
                 total_turns: 0,
+                total_usage: Usage::default(),
                 group_turns: HashMap::new(),
                 max_total_turns: 200,
                 paused: false,
@@ -141,6 +143,31 @@ impl AgentRuntime {
             *seen_rev = s.graph_rev;
         }
         sync_graph_locked(&mut s, graph);
+    }
+
+    /// Checks new names atomically; legacy duplicate/empty names may survive ordinary edits.
+    pub(crate) fn apply_editor_graph(&self, graph: &mut Graph, seen_rev: u64) -> anyhow::Result<u64> {
+        anyhow::ensure!(self.remote.is_none(), "editor graph updates must be handled by the backend");
+        let mut s = self.lock();
+        if s.graph_rev != seen_rev { graph.absorb(&s.graph); }
+        if graph.validate_names().is_err() {
+            let names = graph.nodes.iter().map(|n| (n.id, n.name.as_str()))
+                .chain(graph.groups.iter().map(|g| (g.id, g.name.as_str())));
+            for (id, name) in names {
+                let previous = s.graph.node(id).map(|n| n.name.as_str())
+                    .or_else(|| s.graph.group(id).map(|g| g.name.as_str()));
+                if previous.map(str::trim) != Some(name.trim()) {
+                    graph.validate_name(name, Some(id)).map_err(anyhow::Error::msg)?;
+                }
+            }
+        }
+        anyhow::ensure!(graph.limits.max_cost_usd.is_finite() && graph.limits.max_cost_usd >= 0.0, "비용 예산은 0 이상의 숫자여야 해요");
+        sync_graph_locked(&mut s, graph);
+        s.graph_rev += 1;
+        let rev = s.graph_rev;
+        drop(s);
+        self.bump();
+        Ok(rev)
     }
 
     /// Returns a cloned graph if the runtime mutated it (e.g. via `spawn_node` or `archive_node`)
@@ -242,6 +269,7 @@ impl AgentRuntime {
         let rev = s.graph_rev;
         s.max_total_turns = project.graph.limits.max_total_turns.max(1);
         s.total_turns = if resume { project.total_turns } else { 0 };
+        s.total_usage = project.total_usage;
         s.group_turns = if resume { project.group_turns.clone() } else { HashMap::new() };
 
         let now_ms = chrono::Local::now().timestamp_millis();
@@ -261,9 +289,12 @@ impl AgentRuntime {
             st.first_turn_done = n.session_id.is_some();
             st.status = if n.archived { Status::Archived } else { Status::Idle };
             st.log = project.logs.get(&n.id).cloned().unwrap_or_default();
+            st.usage = project.usage.get(&n.id).copied().unwrap_or_default();
+            st.dropped_entries = project.dropped_entries.get(&n.id).copied().unwrap_or(0);
             for (i, e) in st.log.iter_mut().enumerate() {
                 e.seq = i as u64;
             }
+            st.next_seq = st.log.len() as u64;
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
                     if let Some(item) = q.running.clone() {
@@ -327,10 +358,14 @@ impl AgentRuntime {
         let mut graph = graph.clone();
         let mut logs = HashMap::new();
         let mut queues = HashMap::new();
+        let mut usage = HashMap::new();
+        let mut dropped_entries = HashMap::new();
         for n in &mut graph.nodes {
             if let Some(st) = s.nodes.get(&n.id) {
                 n.session_id = st.session_id.clone();
                 logs.insert(n.id, st.log.clone());
+                usage.insert(n.id, st.usage);
+                dropped_entries.insert(n.id, st.dropped_entries);
                 let running = st.current.clone().filter(|_| st.status == Status::Running);
                 if running.is_some() || !st.inbox.is_empty() {
                     queues.insert(n.id, SavedQueue { running, inbox: st.inbox.iter().cloned().collect() });
@@ -346,23 +381,24 @@ impl AgentRuntime {
             queues,
             total_turns: s.total_turns,
             group_turns: s.group_turns.clone(),
+            total_usage: s.total_usage,
+            usage,
+            dropped_entries,
         }
     }
 
     /// A chat message from the user to any node (edges don't apply to the user).
-    pub fn user_message(&self, node: u64, text: String) {
-        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/message"), serde_json::json!({ "content": text })); return; }
-        let mut s = self.lock();
-        if s.graph.node(node).is_some_and(|n| n.archived) {
-            s.log(
-                node,
-                LogKind::Error,
-                "보관된(archived) 에이전트에는 메시지를 보낼 수 없어요. 먼저 복원해 주세요.",
-            );
-            drop(s);
-            self.bump();
-            return;
+    pub fn user_message(&self, node: u64, text: String) -> anyhow::Result<MessageReceipt> {
+        if let Some(b) = &self.remote {
+            let v = b.post_result(&format!("/node/{node}/message"), serde_json::json!({ "content": text }))?;
+            return Ok(serde_json::from_value(v)?);
         }
+        let mut s = self.lock();
+        let cfg = s.graph.node(node).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요 (#{node})"))?;
+        anyhow::ensure!(!cfg.archived, "보관한 에이전트예요. 먼저 복원해 주세요");
+        anyhow::ensure!(!text.trim().is_empty(), "메시지를 입력해 주세요");
+        let st = s.nodes.get(&node).ok_or_else(|| anyhow::anyhow!("대상 에이전트의 실행 상태가 없어요"))?;
+        let queued = s.paused || st.status == Status::Running || st.active.is_some() || !st.inbox.is_empty();
         // Reset turn budgets when starting a fresh task while the graph is idle.
         let any_active = s.nodes.values().any(|n| n.status == Status::Running || !n.inbox.is_empty())
             || s.requests.values().any(|r| r.open);
@@ -381,9 +417,58 @@ impl AgentRuntime {
             n.status = Status::Idle;
         }
         s.log(node, LogKind::UserIn, text.clone());
-        s.new_request(Party::User, node, text, None);
+        let request_id = s.new_request(Party::User, node, text, None);
         drop(s);
         self.bump();
+        Ok(MessageReceipt { request_id, queued })
+    }
+
+    /// Retries a failed or interrupted request as a new user request.
+    pub fn retry_request(&self, request_id: ReqId) -> anyhow::Result<MessageReceipt> {
+        if let Some(b) = &self.remote {
+            let v = b.post_result(&format!("/request/{request_id}/retry"), serde_json::json!({}))?;
+            return Ok(serde_json::from_value(v)?);
+        }
+        let (to, content) = {
+            let s = self.lock();
+            let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
+            anyhow::ensure!(!req.open && matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted), "실패하거나 중단된 요청만 다시 보낼 수 있어요");
+            (req.to, req.content.clone())
+        };
+        self.user_message(to, content)
+    }
+
+    /// Cancels an unstarted user request without disturbing reply ordering.
+    pub fn cancel_queued(&self, request_id: ReqId) -> anyhow::Result<()> {
+        if let Some(b) = &self.remote {
+            b.post_result(&format!("/request/{request_id}/cancel"), serde_json::json!({}))?;
+            return Ok(());
+        }
+        let mut s = self.lock();
+        let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
+        anyhow::ensure!(req.open && req.from == Party::User, "대기 중인 사용자 요청만 취소할 수 있어요");
+        anyhow::ensure!(req.pending == 0, "자식 요청의 답장을 기다리는 요청은 취소할 수 없어요");
+        let (to, parent) = (req.to, req.parent);
+        let st = s.nodes.get_mut(&to).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요"))?;
+        anyhow::ensure!(st.current != Some(InboxItem::Request(request_id)), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+        let pos = st.inbox.iter().position(|i| *i == InboxItem::Request(request_id))
+            .ok_or_else(|| anyhow::anyhow!("대기열에 없는 요청이에요"))?;
+        anyhow::ensure!(!(st.resumed && pos == 0), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+        st.inbox.remove(pos);
+        let req = s.requests.get_mut(&request_id).unwrap();
+        req.open = false;
+        req.pending = 0;
+        req.status = RequestStatus::Cancelled;
+        req.reply = Some("사용자가 대기 요청을 취소했어요".into());
+        req.finished_ms = Some(chrono::Local::now().timestamp_millis());
+        if let Some(parent) = parent.and_then(|id| s.requests.get_mut(&id)) {
+            parent.pending = parent.pending.saturating_sub(1);
+        }
+        s.log(to, LogKind::System, format!("요청 #{request_id} · 대기 취소"));
+        s.refresh_status(to);
+        drop(s);
+        self.bump();
+        Ok(())
     }
 
     /// Stops `node` and cascades to all dynamically spawned descendants (SPEC §5).
@@ -432,6 +517,7 @@ impl AgentRuntime {
         if let Some(b) = &self.remote { b.post(&format!("/node/{node}/reset"), serde_json::json!({})); return; }
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
+            n.session_epoch = n.session_epoch.wrapping_add(1);
             n.session_id = None;
             n.first_turn_done = false;
             n.push_log(LogKind::System, "세션을 초기화했어요. 다음 턴은 새 대화로 시작해요.");
@@ -444,6 +530,7 @@ impl AgentRuntime {
         if let Some(b) = &self.remote { b.post("/reset_all_sessions", serde_json::json!({})); return; }
         let mut s = self.lock();
         for n in s.nodes.values_mut() {
+            n.session_epoch = n.session_epoch.wrapping_add(1);
             n.session_id = None;
             n.first_turn_done = false;
             n.push_log(LogKind::System, "모든 세션을 초기화했어요.");
@@ -456,7 +543,7 @@ impl AgentRuntime {
         if let Some(b) = &self.remote { b.post(&format!("/node/{node}/clear_log"), serde_json::json!({})); return; }
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
-            n.log.clear();
+            n.clear_log();
         }
         drop(s);
         self.bump();
@@ -601,6 +688,14 @@ fn short(s: &str, max: usize) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Keeps a bounded UTF-8 payload without cutting a character in half.
+fn retained(s: &str, bytes: usize) -> String {
+    if s.len() <= bytes { return s.to_string(); }
+    let mut end = bytes;
+    while !s.is_char_boundary(end) { end -= 1; }
+    format!("{}…", &s[..end])
 }
 
 /// After a resume: an open request nobody is working on (not queued, not running, not waiting

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::model::Runtime as Rt;
 
 use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window};
-use super::{AgentRuntime, LogKind, OUR_TOOLS as BASE_TOOLS, short};
+use super::{AgentRuntime, LogKind, OUR_TOOLS as BASE_TOOLS, retained, short};
 
 /// Complete graph tool registry shared by CLI allowlists and ACP permissions.
 pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 3] = {
@@ -154,6 +154,30 @@ pub(super) fn build_codex_command(job: &TurnJob) -> (Command, String) {
 
 pub(super) fn tool_brief(name: &str, input: &Value) -> String {
     let name = name.strip_prefix("mcp__graph__").unwrap_or(name);
+    let pick = |keys: &[&str]| keys.iter().find_map(|key| input[*key].as_str());
+    let path = pick(&["file_path", "path", "file", "target_file", "TargetFile", "AbsolutePath"]);
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "run_command" | "command" | "exec_command" => {
+            if let Some(cmd) = pick(&["command", "cmd", "CommandLine"]) { return format!("$ {}", short(cmd, 160)); }
+        }
+        "read" | "read_file" | "view_file" => {
+            if let Some(path) = path { return format!("Read {}", short(path, 160)); }
+        }
+        "edit" | "write" | "write_file" | "edit_file" | "replace_file_content" | "multiedit" => {
+            if let Some(path) = path { return format!("Edit {}", short(path, 160)); }
+        }
+        "send_message" => {
+            if let Some(to) = pick(&["target", "to", "recipient"]) {
+                return format!("→ {to}: {}", short(input["content"].as_str().unwrap_or(""), 140));
+            }
+        }
+        "reply_message" => {
+            if let Some(id) = input["request_id"].as_u64() {
+                return format!("↩ req {id}: {}", short(input["content"].as_str().unwrap_or(""), 140));
+            }
+        }
+        _ => {}
+    }
     let args = match input {
         Value::Object(m) if m.len() == 1 => m
             .values()
@@ -195,7 +219,7 @@ fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
             Some("thinking") => {
                 let t = b["thinking"].as_str().unwrap_or_default();
                 if !t.trim().is_empty() {
-                    out.push(Ev::Log(LogKind::Thinking, short(t, 600)));
+                    out.push(Ev::Log(LogKind::Thinking, retained(t, 4096)));
                 }
             }
             Some("tool_use") => {
@@ -220,7 +244,7 @@ fn parse_claude_user(v: &Value, out: &mut Vec<Ev>) {
             other => other.to_string(),
         };
         let kind = if b["is_error"] == true { LogKind::Error } else { LogKind::ToolResult };
-        out.push(Ev::Log(kind, short(&text, 300)));
+        out.push(Ev::Log(kind, retained(&text, 6144)));
     }
 }
 
@@ -293,7 +317,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
         Some("reasoning") => {
             let t = it["text"].as_str().unwrap_or_default();
             if !t.trim().is_empty() {
-                out.push(Ev::Log(LogKind::Thinking, short(t, 600)));
+                out.push(Ev::Log(LogKind::Thinking, retained(t, 4096)));
             }
         }
         Some("command_execution") => {
@@ -301,14 +325,20 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
             out.push(Ev::Log(LogKind::Tool, format!("$ {}", short(cmd, 200))));
             let o = it["aggregated_output"].as_str().unwrap_or_default();
             if !o.trim().is_empty() {
-                out.push(Ev::Log(LogKind::ToolResult, short(o, 300)));
+                out.push(Ev::Log(LogKind::ToolResult, retained(o, 6144)));
             }
         }
         Some("mcp_tool_call") => {
             let tool = it["tool"].as_str().unwrap_or("tool");
             out.push(Ev::Log(LogKind::Tool, tool_brief(tool, &it["arguments"])));
             if it["status"] == "failed" {
-                out.push(Ev::Log(LogKind::Error, short(&it["error"].to_string(), 300)));
+                out.push(Ev::Log(LogKind::Error, retained(&it["error"].to_string(), 6144)));
+            } else if let Some(result) = it.get("result").filter(|r| !r.is_null()) {
+                let text = match result["content"].as_array() {
+                    Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    None => result.as_str().map(String::from).unwrap_or_else(|| result.to_string()),
+                };
+                if !text.trim().is_empty() { out.push(Ev::Log(LogKind::ToolResult, retained(&text, 6144))); }
             }
         }
         Some("file_change") => {

@@ -238,11 +238,14 @@ pub struct Limits {
     pub max_depth: u32,
     /// Turns across the graph per user task.
     pub max_total_turns: u32,
+    /// Cumulative graph token/cost limits, checked before a turn; 0 disables each limit.
+    pub max_tokens: u64,
+    pub max_cost_usd: f64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_nodes: 16, max_children: 4, max_depth: 2, max_total_turns: 200 }
+        Self { max_nodes: 16, max_children: 4, max_depth: 2, max_total_turns: 200, max_tokens: 0, max_cost_usd: 0.0 }
     }
 }
 
@@ -303,6 +306,49 @@ impl Default for NewGroup {
 }
 
 impl Graph {
+    /// Names share one namespace across agents and groups; `except` is the renamed id.
+    pub fn validate_name(&self, name: &str, except: Option<u64>) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("이름을 입력해 주세요".into());
+        }
+        if self.nodes.iter().any(|n| Some(n.id) != except && n.name.trim() == name)
+            || self.groups.iter().any(|g| Some(g.id) != except && g.name.trim() == name)
+        {
+            return Err(format!("이미 사용 중인 이름이에요: {name}"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_names(&self) -> Result<(), String> {
+        let mut names = HashSet::new();
+        for name in self.nodes.iter().map(|n| n.name.trim())
+            .chain(self.groups.iter().map(|g| g.name.trim()))
+        {
+            if name.is_empty() { return Err("이름을 입력해 주세요".into()); }
+            if !names.insert(name) { return Err(format!("이미 사용 중인 이름이에요: {name}")); }
+        }
+        Ok(())
+    }
+
+    /// Copies settings into a fresh ungrouped agent without a CLI session.
+    pub fn duplicate_node(&mut self, id: u64) -> Option<u64> {
+        let mut node = self.node(id)?.clone();
+        node.id = self.next_id();
+        self.next_id_hint = node.id + 1;
+        node.name = self.unique_name(&format!("{}-copy", node.name.trim()));
+        node.x += 32.0;
+        node.y += 32.0;
+        node.session_id = None;
+        node.group = None;
+        node.spawned_by = None;
+        node.spawn_depth = 0;
+        node.archived = false;
+        let id = node.id;
+        self.nodes.push(node);
+        Some(id)
+    }
+
     /// The folder a node works in: its own override, else the project workspace, else the app's folder.
     pub fn workdir_for(&self, node: &AgentNode) -> std::path::PathBuf {
         let pick = if !node.workdir.trim().is_empty() { node.workdir.trim() } else { self.workspace.trim() };
@@ -374,11 +420,12 @@ impl Graph {
     }
 
     fn unique_name(&self, base: &str) -> String {
+        let base = base.trim();
         let names: HashSet<&str> = self
             .nodes
             .iter()
-            .map(|n| n.name.as_str())
-            .chain(self.groups.iter().map(|g| g.name.as_str()))
+            .map(|n| n.name.trim())
+            .chain(self.groups.iter().map(|g| g.name.trim()))
             .collect();
         if !base.is_empty() && !names.contains(base) {
             return base.to_string();
@@ -895,11 +942,55 @@ pub struct Project {
     pub total_turns: u32,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub group_turns: HashMap<u64, u32>,
+    #[serde(default)]
+    pub total_usage: crate::runtime::Usage,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub usage: HashMap<u64, crate::runtime::Usage>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub dropped_entries: HashMap<u64, u64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_share_a_namespace_and_ignore_outer_whitespace() {
+        let mut graph = Graph::default();
+        let id = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        graph.node_mut(id).unwrap().name = "worker".into();
+        assert!(graph.validate_name(" worker ", None).is_err());
+        assert!(graph.validate_name("worker", Some(id)).is_ok());
+        assert!(graph.validate_name(" \n ", None).is_err());
+        let group = graph.add_group(GroupKind::Array, 1, Runtime::ClaudeCli, 0., 0.);
+        graph.group_mut(group).unwrap().name = "team".into();
+        assert!(graph.validate_name("team", Some(id)).is_err());
+        graph.node_mut(id).unwrap().name = "team".into();
+        assert!(graph.validate_names().is_err());
+    }
+
+    #[test]
+    fn duplicate_copies_settings_without_session_or_membership() {
+        let mut graph = Graph::default();
+        let group = graph.add_group(GroupKind::Array, 1, Runtime::CodexCli, 10., 20.);
+        let id = graph.group(group).unwrap().leader().unwrap();
+        let original = graph.node_mut(id).unwrap();
+        original.session_id = Some("session".into());
+        original.system_prompt = "prompt".into();
+        original.model = "model".into();
+        original.allow_shell = false;
+        let first = graph.duplicate_node(id).unwrap();
+        let second = graph.duplicate_node(id).unwrap();
+        let copy = graph.node(first).unwrap();
+        assert_eq!(copy.system_prompt, "prompt");
+        assert_eq!(copy.model, "model");
+        assert!(!copy.allow_shell);
+        assert_eq!((copy.x, copy.y), (42., 52.));
+        assert!(copy.session_id.is_none() && copy.group.is_none() && copy.spawned_by.is_none());
+        assert_ne!(copy.name, graph.node(second).unwrap().name);
+        assert_eq!(graph.group(group).unwrap().members, vec![id]);
+        assert!(graph.duplicate_node(u64::MAX).is_none());
+    }
 
     #[test]
     fn rejects_cycles_and_duplicates() {
@@ -947,7 +1038,7 @@ mod tests {
     fn spawning_respects_limits_and_inheritance() {
         let mut g = Graph::default();
         let p = g.add_agent(Runtime::ClaudeCli, 0., 0.);
-        g.limits = Limits { max_nodes: 4, max_children: 2, max_depth: 1, max_total_turns: 10 };
+        g.limits = Limits { max_nodes: 4, max_children: 2, max_depth: 1, max_total_turns: 10, ..Default::default() };
         assert!(g.spawn_child(p, NewAgent::default()).is_err(), "allow_spawn is off");
         let n = g.node_mut(p).unwrap();
         n.allow_spawn = true;

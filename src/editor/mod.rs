@@ -3,14 +3,20 @@
 
 mod activity;
 mod canvas;
+mod budget_ui;
 mod components;
+mod health_ui;
 mod markdown;
 mod nav;
+mod palette;
 mod remote_panel;
 mod sidebar;
 mod terminal_panel;
 mod theme;
+mod templates;
 mod timeline;
+mod toast;
+mod undo;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +49,7 @@ actions!(
     graph_editor,
     [
         DeleteSelected,
+        DuplicateSelected,
         ClearSelection,
         FitView,
         SaveProject,
@@ -53,6 +60,14 @@ actions!(
         ToggleNav,
         CancelRename,
         ToggleTerminal,
+        FindInLog,
+        UndoDelete,
+        OpenPalette,
+        ShowShortcuts,
+        ClosePalette,
+        PaletteUp,
+        PaletteDown,
+        RenameSelected,
         TermHistoryPrev,
         TermHistoryNext,
     ]
@@ -62,6 +77,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("delete", DeleteSelected, Some("GraphCanvas")),
         KeyBinding::new("backspace", DeleteSelected, Some("GraphCanvas")),
+        KeyBinding::new("ctrl-d", DuplicateSelected, Some("GraphCanvas")),
+        KeyBinding::new("cmd-d", DuplicateSelected, Some("GraphCanvas")),
         KeyBinding::new("escape", ClearSelection, Some("GraphCanvas")),
         KeyBinding::new("escape", CancelRename, Some("GraphRename")),
         KeyBinding::new("ctrl-0", FitView, None),
@@ -72,9 +89,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewProject, None),
         KeyBinding::new("ctrl-.", StopAll, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("ctrl-f", FindInLog, None),
+        KeyBinding::new("ctrl-z", UndoDelete, Some("GraphCanvas")),
+        KeyBinding::new("ctrl-k", OpenPalette, None),
+        KeyBinding::new("f2", RenameSelected, None),
+        KeyBinding::new("shift-/", ShowShortcuts, Some("GraphCanvas")),
+        KeyBinding::new("f1", ShowShortcuts, None),
+        KeyBinding::new("escape", ClosePalette, Some("Palette")),
         // Registered after `text_input::bind_keys`, so these win over plain cursor movement.
         KeyBinding::new("up", TermHistoryPrev, Some("TerminalInput > TextInput")),
         KeyBinding::new("down", TermHistoryNext, Some("TerminalInput > TextInput")),
+        KeyBinding::new("up", PaletteUp, Some("Palette > TextInput")),
+        KeyBinding::new("down", PaletteDown, Some("Palette > TextInput")),
     ]);
 }
 
@@ -100,6 +126,8 @@ pub(super) enum Drag {
 pub(super) enum Tab {
     Activity,
     Settings,
+    /// A group's merged team feed.
+    Team,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,7 +137,7 @@ pub(super) enum OverviewTab {
     Remote,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
     Name,
     Description,
@@ -126,6 +154,10 @@ pub(super) struct FieldEditor {
     pub(super) label: &'static str,
     pub(super) hint: &'static str,
     pub(super) input: Entity<TextInput>,
+    /// Why the last edit was not applied (shown under the field).
+    pub(super) error: Option<String>,
+    /// Part of the agent's system text (name, role, instructions): Codex and Agy read it on a new session.
+    pub(super) in_prompt: bool,
 }
 
 pub struct GraphEditor {
@@ -146,8 +178,13 @@ pub struct GraphEditor {
     status_loading: bool,
     /// Pan position per graph, so switching back keeps the view.
     pans: HashMap<String, Point<Pixels>>,
+    /// Fit the view on the next poll (first time a graph is shown).
+    fit_pending: bool,
     pub(super) nav_open: bool,
     pub(super) renaming_graph: Option<(String, Entity<TextInput>, Subscription)>,
+    pub(super) pending_delete: Option<canvas::PendingDelete>,
+    pub(super) edge_ui: canvas::EdgeUi,
+    pub(super) unread: nav::UnreadTracker,
     pub(super) shutting_down: bool,
     pub(super) selected: Option<u64>,
     /// Endpoints (ungrouped agents, groups) picked with a rubber band; moved and deleted together.
@@ -176,9 +213,33 @@ pub struct GraphEditor {
     _chat_sub: Subscription,
     _chat_image_sub: Subscription,
     pub(super) pending_images: Vec<PathBuf>,
+    /// Unsent text + images of the nodes/groups that aren't open right now, per (graph id, id).
+    pub(super) chat_drafts: HashMap<(String, u64), activity::ChatDraft>,
     pub(super) log_scroll: ScrollHandle,
     pub(super) last_log_len: usize,
-    pub(super) notice: Option<String>,
+    /// Follow-the-bottom / unseen-entry state of the activity log.
+    pub(super) log_follow: activity::LogFollow,
+    /// Log search, filters, team feed and timeline search/focus state.
+    pub(super) act: activity::ActivityUi,
+    pub(super) toasts: toast::ToastStack,
+    /// Token/cost budget inputs of the overview.
+    pub(super) budget: budget_ui::BudgetUi,
+    /// Installed-CLI check from the backend (fetched in the background).
+    pub(super) health: Option<crate::runtime::health::HealthReport>,
+    pub(super) health_loading: bool,
+    /// Why the last check failed (shown in the health card), and when auto-retry may resume.
+    pub(super) health_error: Option<String>,
+    pub(super) health_retry_at: Option<std::time::Instant>,
+    /// Saved agent presets (`%APPDATA%i-graphpresets.json`).
+    pub(super) presets: Vec<templates::Preset>,
+    /// False when the preset file is unreadable and could not be backed up (saving is blocked).
+    pub(super) presets_writable: bool,
+    /// Shortcut sheet and command palette.
+    pub(super) overlay: palette::Overlay,
+    /// Deletes of nodes/groups that can still be undone (newest last).
+    pub(super) undo_deletes: Vec<undo::DeleteUndo>,
+    /// A destructive sidebar action waiting for its second click.
+    pub(super) confirm: Option<sidebar::Confirm>,
     pub(super) path: Option<PathBuf>,
     /// Last fetched Codex / Antigravity account limits.
     pub(super) account_quota: Option<crate::quota::Snapshot>,
@@ -277,9 +338,11 @@ impl GraphEditor {
         if store_index.active_graph.as_deref() != Some(active_graph_id.as_str()) {
             store.set_active(&mut store_index, Some(active_graph_id.clone())).ok();
         }
-        let (graph, graph_rev) = {
+        let (graph, graph_rev, unread) = {
             let s = runtime.lock();
-            (s.graph.clone(), s.graph_rev)
+            let mut u = nav::UnreadTracker::default();
+            u.seed_active(&active_graph_id, &s);
+            (s.graph.clone(), s.graph_rev, u)
         };
         let active_seen_version = runtime.version();
         let backend_settings = backend.settings().unwrap_or_default();
@@ -290,6 +353,9 @@ impl GraphEditor {
             cx.subscribe(&terminal_input, |this: &mut Self, _, _: &Submit, cx| this.run_terminal_command(cx));
         let terminal_output = cx.new(|cx| TextInput::read_only_styled(cx, "", Vec::new()));
         let remote = remote_panel::RemotePanelState::new(cx);
+        let budget = budget_ui::BudgetUi::new(graph.limits, cx);
+        let loaded_presets = templates::load_presets();
+        notices.extend(loaded_presets.warning.clone());
 
         Self {
             graph,
@@ -304,8 +370,12 @@ impl GraphEditor {
             graph_status: HashMap::new(),
             status_loading: false,
             pans: HashMap::new(),
+            fit_pending: true,
             nav_open: true,
             renaming_graph: None,
+            pending_delete: None,
+            edge_ui: canvas::EdgeUi::default(),
+            unread,
             shutting_down: false,
             selected: None,
             multi: HashSet::new(),
@@ -332,9 +402,28 @@ impl GraphEditor {
             _chat_sub: chat_sub,
             _chat_image_sub: chat_image_sub,
             pending_images: Vec::new(),
+            chat_drafts: HashMap::new(),
             log_scroll: ScrollHandle::new(),
             last_log_len: 0,
-            notice: (!notices.is_empty()).then(|| notices.join("\n")),
+            log_follow: activity::LogFollow::default(),
+            act: activity::ActivityUi::new(cx),
+            confirm: None,
+            budget,
+            health: None,
+            health_loading: false,
+            health_error: None,
+            health_retry_at: None,
+            presets: loaded_presets.presets,
+            presets_writable: loaded_presets.writable,
+            overlay: palette::Overlay::new(cx),
+            undo_deletes: Vec::new(),
+            toasts: {
+                let mut t = toast::ToastStack::default();
+                for n in &notices {
+                    t.push(n.clone(), toast::looks_like_error(n), std::time::Instant::now());
+                }
+                t
+            },
             path: None,
             account_quota: None,
             quota_loading: false,
@@ -356,12 +445,22 @@ impl GraphEditor {
     }
 
     fn poll_runtimes(&mut self, ticks: u32, cx: &mut Context<Self>) {
-        let mut changed = false;
+        // A graph shown for the first time is fitted once the canvas has been laid out.
+        if self.fit_pending && ticks > 2 {
+            self.fit_pending = false;
+            self.fit_view(cx);
+        }
+        let mut changed = self.toasts.expire(std::time::Instant::now());
 
         let active_v = self.runtime.version();
         if active_v != self.active_seen_version {
             self.active_seen_version = active_v;
             self.pull_runtime_graph(cx);
+            {
+                let s = self.runtime.lock();
+                self.unread
+                    .observe_active(&self.active_graph_id, self.selected, &self.graph, &s);
+            }
             changed = true;
         }
 
@@ -381,6 +480,10 @@ impl GraphEditor {
             if timeline_tick || running_tick {
                 changed = true;
             }
+        }
+
+        if ticks == 1 || (ticks % 25 == 0 && self.health_due(std::time::Instant::now())) {
+            self.refresh_health(cx);
         }
 
         if ticks % 25 == 0 {
@@ -406,7 +509,16 @@ impl GraphEditor {
                 this.status_loading = false;
                 if let Ok(v) = got {
                     if let Some(map) = v["status"].as_object() {
+                        // A graph that just started failing to save is worth a toast, once.
+                        for (id, err) in health_ui::save_errors(map) {
+                            if this.graph_save_error(&id).is_none() {
+                                let name =
+                                    this.store_index.graph(&id).map_or_else(|| id.clone(), |m| m.name.clone());
+                                this.notice_error(format!("'{name}' 저장 실패: {err}"));
+                            }
+                        }
                         this.graph_status = map.clone().into_iter().collect();
+                        this.unread.observe_background(&this.active_graph_id, &this.graph_status);
                     }
                     if let Ok(index) = serde_json::from_value::<StoreIndex>(v["index"].clone())
                         && index != this.store_index
@@ -450,7 +562,11 @@ impl GraphEditor {
     }
 
     fn reset_view_state(&mut self) {
+        self.undo_deletes.clear();
+        self.confirm = None;
         self.drag = Drag::None;
+        self.pending_delete = None;
+        self.edge_ui = canvas::EdgeUi::default();
         self.multi.clear();
         self.selected = None;
         self.fields.clear();
@@ -489,15 +605,18 @@ impl GraphEditor {
                 return false;
             }
         };
+        self.stash_chat_draft(cx);
         let prev = std::mem::replace(&mut self.runtime, runtime);
         prev.shutdown();
         let prev_id = std::mem::replace(&mut self.active_graph_id, target_id.clone());
         self.pans.insert(prev_id, self.pan);
+        self.fit_pending = !self.pans.contains_key(&target_id);
         self.pan = self.pans.get(&target_id).copied().unwrap_or(point(px(60.), px(60.)));
         {
             let s = self.runtime.lock();
             self.graph = s.graph.clone();
             self.graph_rev = s.graph_rev;
+            self.unread.on_switch_graph(&self.active_graph_id, &s);
         }
         self.active_seen_version = self.runtime.version();
         self.path = None;
@@ -506,6 +625,8 @@ impl GraphEditor {
         }
         self.terminal.set_cwd(workspace_dir(&self.graph));
         self.reset_view_state();
+        self.reload_budget_inputs(cx);
+        self.restore_chat_draft(cx);
         cx.notify();
         true
     }
@@ -548,6 +669,7 @@ impl GraphEditor {
             }
         };
         store.set_active(&mut index, Some(id.clone())).ok();
+        self.stash_chat_draft(cx);
         let prev = std::mem::replace(&mut self.runtime, runtime);
         prev.shutdown();
         self.backend_settings = next.settings().unwrap_or_default();
@@ -560,15 +682,20 @@ impl GraphEditor {
         self.store_index = index;
         self.active_graph_id = id;
         self.graph_status.clear();
+        self.reset_health(cx);
         self.pans.clear();
+        self.fit_pending = true;
         self.pan = point(px(60.), px(60.));
         {
             let s = self.runtime.lock();
             self.graph = s.graph.clone();
             self.graph_rev = s.graph_rev;
+            self.unread.reset_for_backend(&self.active_graph_id, &s);
         }
         self.active_seen_version = self.runtime.version();
         self.reset_view_state();
+        self.reload_budget_inputs(cx);
+        self.restore_chat_draft(cx);
         cx.notify();
     }
 
@@ -612,22 +739,35 @@ impl GraphEditor {
     }
 
     pub(super) fn create_empty_graph_in_workspace(&mut self, workspace: String, cx: &mut Context<Self>) -> bool {
+        self.create_graph_in_workspace(workspace, None, cx)
+    }
+
+    /// Makes a new graph in `workspace`, filled from `template` (an index into `TEMPLATES`) if given.
+    pub(super) fn create_graph_in_workspace(&mut self, workspace: String, template: Option<usize>, cx: &mut Context<Self>) -> bool {
         let ws = self.store.ensure_workspace(&mut self.store_index, &workspace);
         if self.store_index.workspace(&ws).is_some_and(|w| w.collapsed) {
             let _ = self.store.toggle_workspace_collapsed(&mut self.store_index, &ws);
         }
-        let graph = Graph {
+        let mut graph = Graph {
             workspace: ws.clone(),
             default_models: load_app_defaults(),
             ..Default::default()
         };
+        let tpl = template.and_then(|i| templates::TEMPLATES.get(i));
+        if let Some(t) = tpl {
+            templates::apply(t, &mut graph);
+        }
         let project = Project { graph, ..Default::default() };
-        match self.store.create_graph(&mut self.store_index, &ws, "", &project) {
+        match self.store.create_graph(&mut self.store_index, &ws, tpl.map_or("", |t| t.name), &project) {
             Ok(meta) => {
                 let id = meta.id.clone();
                 let name = meta.name.clone();
                 if self.switch_graph(id.clone(), cx) {
-                    self.notice(format!("새 그래프 '{name}'을(를) 만들었어요. 위에서 에이전트를 추가하세요."));
+                    self.notice(if tpl.is_some() {
+                        format!("템플릿으로 새 그래프 '{name}'을(를) 만들었어요.")
+                    } else {
+                        format!("새 그래프 '{name}'을(를) 만들었어요. 위에서 에이전트를 추가하세요.")
+                    });
                     cx.notify();
                     true
                 } else {
@@ -690,7 +830,7 @@ impl GraphEditor {
     pub(super) fn remove_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
         match self.store.remove_workspace(&mut self.store_index, &workspace) {
             Ok(()) => self.notice("빈 워크스페이스를 제거했어요."),
-            Err(e) => self.notice(format!("{e:#}")),
+            Err(e) => self.notice_error(format!("{e:#}")),
         }
         cx.notify();
     }
@@ -757,6 +897,7 @@ impl GraphEditor {
             return;
         }
         self.graph_status.remove(&id);
+        self.unread.remove_graph(&id);
         if id != self.active_graph_id {
             self.notice("그래프를 삭제했어요.");
             cx.notify();
@@ -805,8 +946,29 @@ impl GraphEditor {
         .detach();
     }
 
+    /// Shows a message: failures stay until dismissed, anything else closes after a few seconds.
     pub(super) fn notice(&mut self, msg: impl Into<String>) {
-        self.notice = Some(msg.into());
+        let msg = msg.into();
+        let error = toast::looks_like_error(&msg);
+        self.toasts.push(msg, error, std::time::Instant::now());
+    }
+
+    /// A message that stays until dismissed.
+    pub(super) fn notice_error(&mut self, msg: impl Into<String>) {
+        self.toasts.push(msg, true, std::time::Instant::now());
+    }
+
+    /// Like `notice`, with a button (for example "되돌리기").
+    pub(super) fn notice_action(&mut self, msg: impl Into<String>, label: &str, action: toast::ToastAction) {
+        self.toasts.push_with(msg, false, Some((label.to_string(), action)), std::time::Instant::now());
+    }
+    /// A toast button was clicked.
+    pub(super) fn run_toast_action(&mut self, id: u64, action: &toast::ToastAction, cx: &mut Context<Self>) {
+        self.toasts.dismiss(id);
+        match action {
+            toast::ToastAction::UndoDelete => self.undo_last_delete(cx),
+        }
+        cx.notify();
     }
 
     pub(super) fn copy_text(&mut self, key: String, text: String, cx: &mut Context<Self>) {
@@ -842,14 +1004,25 @@ impl GraphEditor {
     }
 
     pub(super) fn select(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
-        if id.is_some() {
+        if let Some(sel) = id {
             self.multi.clear();
+            self.edge_ui.selected = None;
+            self.unread.clear_opened(&self.active_graph_id, sel, &self.graph);
         }
         if self.selected == id {
             return;
         }
+        if matches!(self.pending_delete, Some(canvas::PendingDelete::Canvas(_))) {
+            self.pending_delete = None;
+        }
+        self.stash_chat_draft(cx);
         self.selected = id;
-        self.last_log_len = 0;
+        self.confirm = None;
+        // The team tab belongs to groups only.
+        if self.tab == Tab::Team && id.is_some_and(|i| self.graph.group(i).is_none()) {
+            self.tab = Tab::Activity;
+        }
+        self.restore_chat_draft(cx);
         self.expanded_log_items.clear();
         self.expanded_tool_groups.clear();
         self.copied_key = None;
@@ -876,37 +1049,7 @@ impl GraphEditor {
                     "6",
                 ));
             }
-            for (field, label, hint, value, multiline, placeholder) in specs {
-                let input = cx.new(|cx| {
-                    let t = TextInput::new(cx, value, placeholder);
-                    if multiline { t.multiline() } else { t }
-                });
-                let gid = g.id;
-                let s = cx.subscribe(&input, move |this: &mut Self, input, _: &Changed, cx| {
-                    let v = input.read(cx).text().to_string();
-                    if let Some(g) = this.graph.group_mut(gid) {
-                        match field {
-                            Field::GroupName => g.name = v,
-                            Field::GroupDescription => g.description = v,
-                            Field::GroupMaxTurns => {
-                                if let Ok(x) = v.trim().parse() {
-                                    g.max_turns = x;
-                                }
-                            }
-                            Field::GroupMaxMembers => {
-                                if let Ok(x) = v.trim().parse() {
-                                    g.max_members = x;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    this.sync();
-                    cx.notify();
-                });
-                self.fields.push(FieldEditor { label, hint, input });
-                self._field_subs.push(s);
-            }
+            self.add_field_editors(g.id, specs, cx);
             return;
         }
         let Some(node) = self.selected.and_then(|id| self.graph.node(id)).cloned() else { return };
@@ -917,38 +1060,118 @@ impl GraphEditor {
             (Field::MaxTurns, "턴 상한", "사용자 메시지 하나당 최대 턴", node.max_turns.to_string(), false, "30"),
             (Field::Timeout, "무응답 시간 초과 (분)", "출력이 없으면 중지해요", node.timeout_min.to_string(), false, "30"),
         ];
+        self.add_field_editors(node.id, specs, cx);
+    }
+
+    /// One text input per settings field of `owner` (a node or a group); every edit goes through
+    /// `apply_field`, which validates before anything reaches the graph.
+    fn add_field_editors(
+        &mut self,
+        owner: u64,
+        specs: Vec<(Field, &'static str, &'static str, String, bool, &'static str)>,
+        cx: &mut Context<Self>,
+    ) {
         for (field, label, hint, value, multiline, placeholder) in specs {
             let input = cx.new(|cx| {
                 let t = TextInput::new(cx, value, placeholder);
                 if multiline { t.multiline() } else { t }
             });
-            let node_id = node.id;
+            let idx = self.fields.len();
             let s = cx.subscribe(&input, move |this: &mut Self, input, _: &Changed, cx| {
                 let v = input.read(cx).text().to_string();
-                if let Some(n) = this.graph.node_mut(node_id) {
-                    match field {
-                        Field::Name => n.name = v,
-                        Field::Description => n.description = v,
-                        Field::System => n.system_prompt = v,
+                this.apply_field(owner, field, idx, v);
+                cx.notify();
+            });
+            let in_prompt = matches!(field, Field::Name | Field::Description | Field::System);
+            self.fields.push(FieldEditor { label, hint, input, error: None, in_prompt });
+            self._field_subs.push(s);
+        }
+    }
+
+    /// Applies an edited settings field if it is valid; otherwise keeps the old value and records
+    /// an inline error (with the value that is actually in effect) on field `idx`.
+    fn apply_field(&mut self, owner: u64, field: Field, idx: usize, v: String) {
+        let mut error: Option<String> = None;
+        match field {
+            Field::Name | Field::GroupName => {
+                let current = if field == Field::Name {
+                    self.graph.node(owner).map(|n| n.name.clone())
+                } else {
+                    self.graph.group(owner).map(|g| g.name.clone())
+                }
+                .unwrap_or_default();
+                match self.graph.validate_name(&v, Some(owner)) {
+                    Ok(()) => {
+                        let name = v.trim().to_string();
+                        if let Some(n) = self.graph.node_mut(owner).filter(|_| field == Field::Name) {
+                            n.name = name;
+                        } else if let Some(g) = self.graph.group_mut(owner).filter(|_| field == Field::GroupName) {
+                            g.name = name;
+                        }
+                    }
+                    Err(e) => error = Some(format!("{e} · 지금 적용된 이름: {current}")),
+                }
+            }
+            Field::Description | Field::GroupDescription => {
+                if let Some(n) = self.graph.node_mut(owner) {
+                    n.description = v;
+                } else if let Some(g) = self.graph.group_mut(owner) {
+                    g.description = v;
+                }
+            }
+            Field::System => {
+                if let Some(n) = self.graph.node_mut(owner) {
+                    n.system_prompt = v;
+                }
+            }
+            Field::MaxTurns | Field::Timeout | Field::GroupMaxTurns | Field::GroupMaxMembers => {
+                let (min, max) = match field {
+                    Field::Timeout => (1, 1440),
+                    Field::GroupMaxMembers => (self.graph.group(owner).map_or(1, |g| g.members.len() as u32).max(1), 64),
+                    _ => (1, 1000),
+                };
+                match parse_limit(&v, min, max) {
+                    Ok(x) => match field {
                         Field::MaxTurns => {
-                            if let Ok(x) = v.trim().parse() {
+                            if let Some(n) = self.graph.node_mut(owner) {
                                 n.max_turns = x;
                             }
                         }
                         Field::Timeout => {
-                            if let Ok(x) = v.trim().parse() {
+                            if let Some(n) = self.graph.node_mut(owner) {
                                 n.timeout_min = x;
                             }
                         }
-                        _ => {}
+                        Field::GroupMaxTurns => {
+                            if let Some(g) = self.graph.group_mut(owner) {
+                                g.max_turns = x;
+                            }
+                        }
+                        _ => {
+                            if let Some(g) = self.graph.group_mut(owner) {
+                                g.max_members = x;
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        let applied = match field {
+                            Field::MaxTurns => self.graph.node(owner).map(|n| n.max_turns),
+                            Field::Timeout => self.graph.node(owner).map(|n| n.timeout_min),
+                            Field::GroupMaxTurns => self.graph.group(owner).map(|g| g.max_turns),
+                            _ => self.graph.group(owner).map(|g| g.max_members),
+                        };
+                        error = Some(match applied {
+                            Some(a) => format!("{e} · 지금 적용된 값: {a}"),
+                            None => e,
+                        });
                     }
                 }
-                this.sync();
-                cx.notify();
-            });
-            self.fields.push(FieldEditor { label, hint, input });
-            self._field_subs.push(s);
+            }
         }
+        if let Some(f) = self.fields.get_mut(idx) {
+            f.error = error;
+        }
+        self.sync();
     }
 
     pub(super) fn add_agent(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
@@ -999,9 +1222,14 @@ impl GraphEditor {
     }
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_delete.take().is_some() {
+            cx.notify();
+            return;
+        }
         if !matches!(self.drag, Drag::None) {
             self.drag = Drag::None;
         }
+        self.edge_ui.selected = None;
         self.multi.clear();
         self.select(None, cx);
         cx.notify();
@@ -1026,33 +1254,40 @@ impl GraphEditor {
     }
 
     pub(super) fn delete_selected(&mut self, _: &DeleteSelected, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi.is_empty() {
-            self.select(None, cx);
-            for id in std::mem::take(&mut self.multi) {
-                self.graph.remove_node(id);
-            }
-            self.sync();
-            cx.notify();
-            return;
-        }
-        if let Some(id) = self.selected {
-            self.select(None, cx);
-            self.graph.remove_node(id);
-            self.sync();
-            cx.notify();
-        }
+        self.request_delete_selected(cx);
     }
 
     pub(super) fn send_chat(&mut self, cx: &mut Context<Self>) {
         let Some(sel) = self.selected else { return };
         let id = self.graph.recipient(sel).unwrap_or(sel);
-        let text = self.chat.read(cx).text().trim().to_string();
+        let raw = self.chat.read(cx).text().to_string();
+        let text = raw.trim().to_string();
         if text.is_empty() && self.pending_images.is_empty() {
             return;
         }
+        let key = (self.active_graph_id.clone(), sel);
         let message = crate::attachments::compose_message_with_images(&text, &self.pending_images);
+        // The text and attachments stay put unless the backend accepted the message.
+        let receipt = match self.runtime.user_message(id, message) {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                self.act.send_feedback = Some(activity::SendFeedback {
+                    key,
+                    error: true,
+                    message: format!("보내지 못했어요: {e}"),
+                    text: raw,
+                });
+                cx.notify();
+                return;
+            }
+        };
         self.chat.update(cx, |c, cx| c.set_text("", cx));
-        self.runtime.user_message(id, message);
+        self.act.send_feedback = receipt.queued.then(|| activity::SendFeedback {
+            key,
+            error: false,
+            message: format!("대기열 · 요청 #{} — 앞선 작업이 끝나면 처리돼요", receipt.request_id),
+            text: String::new(),
+        });
         self.pending_images.clear();
         self.tab = Tab::Activity;
         cx.notify();
@@ -1354,6 +1589,19 @@ impl GraphEditor {
     }
 }
 
+/// A whole number within `min..=max`, or the reason it is not.
+fn parse_limit(text: &str, min: u32, max: u32) -> Result<u32, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("값을 입력해 주세요".into());
+    }
+    match t.parse::<u32>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        Ok(_) => Err(format!("{min}~{max} 사이의 값이어야 해요")),
+        Err(_) => Err("숫자(정수)로 입력해 주세요".into()),
+    }
+}
+
 const MIN_CANVAS_W: f32 = 260.0;
 
 /// The graph's workspace folder, or the app's working directory when none is set.
@@ -1384,6 +1632,7 @@ impl Focusable for GraphEditor {
 
 impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_overlay_requests(window, cx);
         let viewport_w = f32::from(window.viewport_size().width);
         if viewport_w >= SIDEBAR_MIN_W {
             self.sidebar_width = clamp_sidebar_width(self.sidebar_width, viewport_w, self.nav_open);
@@ -1393,6 +1642,7 @@ impl Render for GraphEditor {
             self.terminal_height = clamp_terminal_height(self.terminal_height, viewport_h);
         }
         let toolbar = self.render_toolbar(cx);
+        let overlay = self.render_overlay(cx);
         let nav = self.nav_open.then(|| self.render_nav(cx));
         let canvas = self.render_canvas(cx);
         let terminal = self.terminal_open.then(|| self.render_terminal_panel(cx));
@@ -1422,14 +1672,33 @@ impl Render for GraphEditor {
             .on_action(cx.listener(Self::fit_view_action))
             .on_action(cx.listener(Self::toggle_nav))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::find_in_log))
+            .on_action(cx.listener(Self::undo_delete_action))
+            .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(Self::close_palette))
+            .on_action(cx.listener(Self::palette_up))
+            .on_action(cx.listener(Self::palette_down))
+            .on_action(cx.listener(Self::rename_selected))
             .child(toolbar)
             .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
+            .children(overlay)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_limit_checks_digits_and_range() {
+        assert_eq!(parse_limit(" 30 ", 1, 100), Ok(30));
+        assert!(parse_limit("abc", 1, 100).unwrap_err().contains("숫자"));
+        assert!(parse_limit("0", 1, 100).unwrap_err().contains("1~100"));
+        assert!(parse_limit("101", 1, 100).is_err());
+        assert!(parse_limit("-3", 1, 100).is_err());
+        assert!(parse_limit("", 1, 100).is_err());
+    }
 
     #[test]
     fn clamps_sidebar_width_while_preserving_min_canvas_space() {

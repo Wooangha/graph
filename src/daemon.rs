@@ -91,6 +91,7 @@ impl Hub {
     /// Opens the store and loads every graph that still has unfinished work (paused unless
     /// `auto_resume` is on), plus the active graph.
     pub fn open(store: Store) -> Result<Arc<Self>> {
+        crate::runtime::health::cached();
         let mut index = store.load_index().context("reading the store index")?;
         let settings: Settings = std::fs::read(store.root().join("settings.json"))
             .ok()
@@ -127,6 +128,21 @@ impl Hub {
             hub.sync_terminal_cwd(&g);
         }
         Ok(hub)
+    }
+
+    pub fn health(&self) -> crate::runtime::health::HealthReport {
+        let mut report = crate::runtime::health::cached().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let graphs: Vec<_> = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for loaded in graphs {
+            let s = loaded.rt.lock();
+            for node in &s.graph.nodes {
+                let path = s.graph.workdir_for(node);
+                report.workdirs.push(crate::runtime::health::WorkdirHealth {
+                    graph_id: loaded.id.clone(), node_id: node.id, path: path.display().to_string(), exists: path.is_dir(),
+                });
+            }
+        }
+        report
     }
 
     pub fn index(&self) -> StoreIndex {

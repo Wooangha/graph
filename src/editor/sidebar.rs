@@ -19,7 +19,7 @@ use super::theme::{
 };
 use super::{
     DeleteSelected, Drag, GraphEditor, NewProject, OpenProject, OverviewTab, SaveProject, StopAll,
-    Tab, ToggleNav, ToggleTerminal,
+    OpenPalette, ShowShortcuts, Tab, ToggleNav, ToggleTerminal,
 };
 
 impl GraphEditor {
@@ -57,6 +57,7 @@ impl GraphEditor {
                     .whitespace_nowrap()
                     .child(dot(rt.color(), 7.5))
                     .child(format!("+ {short}"))
+                    .when(self.unavailable_runtime(rt).is_some(), |d| d.child(div().text_xs().text_color(rgb(RED)).child("미설치")))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_agent(rt, cx))),
             );
         }
@@ -217,6 +218,21 @@ impl GraphEditor {
                     .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
                     .child("원격")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_remote(cx))),
+            )
+            .child(
+                ghost("palette-btn")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child("찾기 Ctrl+K")
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_palette(&OpenPalette, w, cx))),
+            )
+            .child(
+                ghost("shortcuts-btn")
+                    .flex_none()
+                    .px_2()
+                    .whitespace_nowrap()
+                    .child("?")
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.show_shortcuts(&ShowShortcuts, w, cx))),
             )
             .child(
                 div()
@@ -526,6 +542,8 @@ impl GraphEditor {
 
     fn render_overview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let quota_card = self.render_account_quota(cx);
+        let templates_card = self.render_templates_card(cx);
+        let health_card = self.render_health_card(cx);
         let rows: Vec<_> = {
             let s = self.runtime.lock();
             self.graph
@@ -694,6 +712,8 @@ impl GraphEditor {
             .gap_4()
             .child(self.render_usage_card())
             .child(quota_card)
+            .child(health_card)
+            .child(templates_card)
             .child(
                 card()
                     .gap_1p5()
@@ -806,7 +826,8 @@ impl GraphEditor {
                             .child(default_rows),
                     ),
             )
-            .child(div().flex().flex_col().gap_2().child(section_label("한도")).child(card().gap_3().children(limit_rows)))
+            .child(div().flex().flex_col().gap_2().child(section_label("한도")).child(card().gap_3().children(limit_rows).child(self.render_budget_rows())))
+            .children(self.render_confirm(Confirm::ResetAllSessions, cx))
             .child(
                 div()
                     .flex()
@@ -817,8 +838,7 @@ impl GraphEditor {
                             .border_color(rgb(BORDER))
                             .child("모든 세션 초기화")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.runtime.reset_all_sessions();
-                                this.notice("모든 에이전트가 다음 메시지부터 새 세션으로 시작해요.");
+                                this.confirm = Some(Confirm::ResetAllSessions);
                                 cx.notify();
                             })),
                     )
@@ -1201,10 +1221,7 @@ impl GraphEditor {
                     )))
                     .child(icon_button("clear-log", "⌫", "지우기").on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.runtime.clear_log(id);
-                            this.last_log_len = 0;
-                            this.expanded_log_items.clear();
-                            this.expanded_tool_groups.clear();
+                            this.confirm = Some(Confirm::ClearLog(id));
                             cx.notify();
                         },
                     )))
@@ -1240,12 +1257,22 @@ impl GraphEditor {
         let body = match self.tab {
             Tab::Activity => self.render_activity(id, cx),
             Tab::Settings => self.render_settings(&node, cx),
+            // The team tab only exists for groups; a node falls back to its activity.
+            Tab::Team => self.render_activity(id, cx),
         };
-        vec![header.into_any_element(), body]
+        let mut out = vec![header.into_any_element()];
+        out.extend(self.render_confirm(Confirm::ClearLog(id), cx));
+        out.push(body);
+        out
     }
 
     fn render_settings(&self, node: &crate::model::AgentNode, cx: &mut Context<Self>) -> AnyElement {
         let id = node.id;
+        let (running, has_session) = {
+            let s = self.runtime.lock();
+            s.nodes.get(&id).map_or((false, false), |st| (st.status == Status::Running, st.session_id.is_some()))
+        };
+        let new_session_runtime = matches!(node.runtime, Runtime::CodexCli | Runtime::Agy);
 
         // Runtime: segmented control.
         let mut seg = div()
@@ -1273,7 +1300,8 @@ impl GraphEditor {
                     .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
                     .child(dot(rt.color(), 7.5))
                     .child(rt.label())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_runtime(id, rt, cx))),
+                    .when(self.unavailable_runtime(rt).is_some(), |d| d.child(div().text_xs().text_color(rgb(RED)).child("⚠")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.request_runtime_change(id, rt, cx))),
             );
         }
 
@@ -1503,6 +1531,45 @@ impl GraphEditor {
                         .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
                 )
                 .child(f.input.clone())
+                .when(f.in_prompt && new_session_runtime && has_session, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(AMBER))
+                            .child("다음 새 세션부터 적용돼요 · 이 에이전트는 이미 세션이 있어요")
+                            .child(
+                                chip(SharedString::from(format!("fresh-session-{}", f.label)), "지금 새 세션", false).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.runtime.reset_session(id);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                })
+                .when(f.in_prompt && !new_session_runtime && running, |d| {
+                    d.child(div().text_xs().text_color(rgb(AMBER)).child("다음 턴부터 적용돼요"))
+                })
+                .children(f.error.clone().map(|e| div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))))
+        })
+        .collect::<Vec<_>>();
+
+        let runtime_hint = self.unavailable_runtime(node.runtime).and_then(super::health_ui::unavailable_hint).map(|t| {
+            div().text_xs().line_height(relative(1.45)).text_color(rgb(RED)).child(format!("⚠ {} 사용 불가: {t}", node.runtime.label()))
+        });
+        let runtime_confirm = match self.confirm {
+            Some(c @ Confirm::ChangeRuntime(target, _)) if target == id => self.render_confirm(c, cx),
+            _ => None,
+        };
+        let running_note = running.then(|| {
+            div()
+                .text_xs()
+                .line_height(relative(1.45))
+                .text_color(rgb(AMBER))
+                .child("실행 중이에요 · 모델·생각 강도·권한을 바꾸면 진행 중인 턴은 그대로 두고 다음 턴부터 적용돼요")
         });
 
         div()
@@ -1516,23 +1583,39 @@ impl GraphEditor {
             .gap_5()
             .children(membership)
             .children(origin)
-            .child(setting("실행 환경", seg))
+            .children(running_note)
+            .children(runtime_confirm)
+            .child(setting(
+                "실행 환경",
+                div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint),
+            ))
             .child(setting("모델", chips))
             .child(setting("생각 강도 (effort)", effort_box))
             .child(setting("작업 폴더", workspace))
             .child(setting("권한", div().flex().flex_col().gap_2().child(permission).child(spawn).child(archive)))
             .children(fields)
             .child(
-                div().pt_2().child(
-                    ghost("del-node")
-                        .border_1()
-                        .border_color(alpha(RED, 0x66))
-                        .text_color(rgb(RED))
-                        .child("이 에이전트 삭제")
-                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                            this.delete_selected(&DeleteSelected, w, cx)
-                        })),
-                ),
+                div()
+                    .pt_2()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        ghost("save-preset")
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child("프리셋으로 저장")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_node_as_preset(id, cx))),
+                    )
+                    .child(
+                        ghost("del-node")
+                            .border_1()
+                            .border_color(alpha(RED, 0x66))
+                            .text_color(rgb(RED))
+                            .child("이 에이전트 삭제")
+                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                this.delete_selected(&DeleteSelected, w, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1609,6 +1692,14 @@ impl GraphEditor {
                         )),
                     )
                     .child(
+                        tab_button("tab-team", "팀", self.tab == Tab::Team).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.tab = Tab::Team;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
                         tab_button("tab-settings", "그룹 설정", self.tab == Tab::Settings).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.tab = Tab::Settings;
@@ -1619,6 +1710,7 @@ impl GraphEditor {
             );
         let body = match (self.tab, leader) {
             (Tab::Activity, Some(l)) => self.render_activity(l, cx),
+            (Tab::Team, _) => self.render_team_feed(gid, cx),
             _ => self.render_group_settings(&g, cx),
         };
         vec![header.into_any_element(), body]
@@ -1692,6 +1784,7 @@ impl GraphEditor {
                         .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
                 )
                 .child(f.input.clone())
+                .children(f.error.clone().map(|e| div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))))
         });
         div()
             .id("group-settings")
@@ -1726,5 +1819,139 @@ impl GraphEditor {
                 ),
             )
             .into_any_element()
+    }
+}
+
+/// A destructive sidebar action waiting for its second click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    ResetAllSessions,
+    ClearLog(u64),
+    /// Switching runtime drops the agent's session.
+    ChangeRuntime(u64, Runtime),
+}
+
+impl GraphEditor {
+    /// The "정말 …?" bar for `which`, only while it is the pending confirmation. The text says
+    /// what is lost, including how many agents are running.
+    fn render_confirm(&self, which: Confirm, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.confirm != Some(which) {
+            return None;
+        }
+        let (text, ok_label) = {
+            let s = self.runtime.lock();
+            let running = s.nodes.values().filter(|n| n.status == Status::Running).count();
+            match which {
+                Confirm::ResetAllSessions => {
+                    let mut t = "모든 에이전트의 세션을 초기화할까요? 이전 대화 맥락이 사라지고 다음 메시지부터 새로 시작해요.".to_string();
+                    if running > 0 {
+                        t.push_str(&format!(" 지금 실행 중인 에이전트 {running}개도 포함돼요."));
+                    }
+                    (t, "초기화")
+                }
+                Confirm::ChangeRuntime(id, rt) => {
+                    let name = self.graph.node(id).map_or_else(|| format!("#{id}"), |n| n.name.clone());
+                    let mut t = format!("'{name}'의 실행 환경을 {}(으)로 바꾸면 지금 세션(이전 대화 맥락)이 사라지고 모델도 기본값으로 돌아가요.", rt.label());
+                    if s.nodes.get(&id).is_some_and(|n| n.status == Status::Running) {
+                        t.push_str(" 실행 중인 작업은 중단돼요.");
+                    }
+                    (t, "바꾸기")
+                }
+                Confirm::ClearLog(id) => {
+                    let name = self.graph.node(id).map_or_else(|| format!("#{id}"), |n| n.name.clone());
+                    let entries = s.nodes.get(&id).map_or(0, |n| n.log.len());
+                    let mut t = format!("'{name}'의 로그 {entries}개를 지울까요? 되돌릴 수 없어요.");
+                    if s.nodes.get(&id).is_some_and(|n| n.status == Status::Running) {
+                        t.push_str(" 실행 중이에요.");
+                    }
+                    (t, "지우기")
+                }
+            }
+        };
+        Some(
+            div()
+                .flex_none()
+                .mx_4()
+                .my_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(alpha(RED, 0x12))
+                .border_1()
+                .border_color(alpha(RED, 0x66))
+                .text_xs()
+                .line_height(relative(1.45))
+                .text_color(rgb(TEXT))
+                .child(div().flex_1().min_w_0().child(text))
+                .child(
+                    ghost("confirm-ok")
+                        .flex_none()
+                        .bg(alpha(RED, 0x2a))
+                        .border_1()
+                        .border_color(alpha(RED, 0x88))
+                        .text_color(rgb(RED))
+                        .child(ok_label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.run_confirm(which, cx))),
+                )
+                .child(
+                    ghost("confirm-cancel")
+                        .flex_none()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child("취소")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.confirm = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn run_confirm(&mut self, which: Confirm, cx: &mut Context<Self>) {
+        self.confirm = None;
+        match which {
+            Confirm::ResetAllSessions => {
+                self.runtime.reset_all_sessions();
+                self.notice("모든 에이전트가 다음 메시지부터 새 세션으로 시작해요.");
+            }
+            Confirm::ChangeRuntime(id, rt) => {
+                // Stop the old process first, then drop the session as part of switching.
+                if self.runtime.lock().nodes.get(&id).is_some_and(|st| st.status == Status::Running) {
+                    self.runtime.stop_node(id);
+                }
+                self.set_runtime(id, rt, cx);
+            }
+            Confirm::ClearLog(id) => {
+                self.runtime.clear_log(id);
+                self.last_log_len = 0;
+                self.expanded_log_items.clear();
+                self.expanded_tool_groups.clear();
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl GraphEditor {
+    /// A runtime switch drops the agent's session, so an agent that has one asks first.
+    pub(super) fn request_runtime_change(&mut self, id: u64, rt: Runtime, cx: &mut Context<Self>) {
+        if self.graph.node(id).is_none_or(|n| n.runtime == rt) {
+            return;
+        }
+        // A running turn would otherwise keep going (and report a session) under the old runtime.
+        let (has_session, running) = {
+            let s = self.runtime.lock();
+            s.nodes.get(&id).map_or((false, false), |st| (st.session_id.is_some(), st.status == Status::Running))
+        };
+        if has_session || running {
+            self.confirm = Some(Confirm::ChangeRuntime(id, rt));
+            cx.notify();
+        } else {
+            self.set_runtime(id, rt, cx);
+        }
     }
 }

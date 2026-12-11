@@ -1,12 +1,16 @@
 //! Left collapsible workspace & multi-graph navigator (Claude Code style).
 
+use std::collections::{HashMap, HashSet};
+
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, rgb,
 };
 
-use crate::runtime::{AgentRuntime, Status};
+use crate::model::Graph;
+use crate::runtime::{AgentRuntime, LogKind, Party, ReqId, RequestStatus, State as RuntimeState, Status};
 use crate::store::Store;
 
+use super::canvas::PendingDelete;
 use super::components::dot;
 use super::theme::{
     ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, NAV_W, PANEL, RAISED, RED, TEXT, alpha,
@@ -23,39 +27,218 @@ pub(super) struct GraphStatusSummary {
     pub node_count: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GraphBadge {
-    dot_color: u32,
-    label: String,
-    pill_color: Option<u32>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BgStatusSnapshot {
+    errors: usize,
+    open_requests: usize,
 }
 
-fn badge_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadge {
-    if summary.running > 0 {
-        GraphBadge {
-            dot_color: ACCENT,
-            label: format!("{} 실행", summary.running),
-            pill_color: Some(ACCENT),
+/// Tracks unread user replies and errors on unselected nodes and background graphs.
+#[derive(Default)]
+pub(crate) struct UnreadTracker {
+    unread_nodes: HashSet<(String, u64)>,
+    unread_graphs: HashSet<String>,
+    /// Watermarks for the currently active graph so pre-existing items aren't flagged unread.
+    seen_graph_id: String,
+    seen_user_replies: HashSet<ReqId>,
+    seen_error_seq: HashMap<u64, u64>,
+    /// Last seen status counts for background graphs from `/api/graphs`.
+    bg_snapshots: HashMap<String, BgStatusSnapshot>,
+}
+
+impl UnreadTracker {
+    pub(crate) fn seed_active(&mut self, graph_id: &str, state: &RuntimeState) {
+        let completed = completed_user_requests(state);
+        let errors = latest_error_seqs(state);
+        self.seed_active_parts(graph_id, completed.into_iter().map(|(rid, _)| rid), errors);
+    }
+
+    fn seed_active_parts(
+        &mut self,
+        graph_id: &str,
+        completed_ids: impl IntoIterator<Item = ReqId>,
+        error_seqs: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        self.seen_graph_id = graph_id.to_string();
+        self.seen_user_replies = completed_ids.into_iter().collect();
+        self.seen_error_seq = error_seqs.into_iter().collect();
+    }
+
+    pub(crate) fn observe_active(
+        &mut self,
+        graph_id: &str,
+        selected: Option<u64>,
+        graph: &Graph,
+        state: &RuntimeState,
+    ) {
+        let completed = completed_user_requests(state);
+        let errors = latest_error_seqs(state);
+        self.observe_active_parts(graph_id, selected, graph, &completed, &errors);
+    }
+
+    fn observe_active_parts(
+        &mut self,
+        graph_id: &str,
+        selected: Option<u64>,
+        graph: &Graph,
+        completed_user_reqs: &[(ReqId, u64)],
+        error_seqs: &[(u64, u64)],
+    ) {
+        if self.seen_graph_id != graph_id {
+            self.seed_active_parts(
+                graph_id,
+                completed_user_reqs.iter().map(|(rid, _)| *rid),
+                error_seqs.iter().copied(),
+            );
+            return;
         }
-    } else if summary.waiting > 0 {
-        GraphBadge {
-            dot_color: BLUE,
-            label: "대기".to_string(),
-            pill_color: Some(BLUE),
+        let is_open = |node_id: u64| -> bool {
+            selected == Some(node_id)
+                || selected
+                    .and_then(|sel| graph.group(sel))
+                    .is_some_and(|g| g.leader() == Some(node_id))
+        };
+        for &(rid, node_id) in completed_user_reqs {
+            if self.seen_user_replies.insert(rid) && !is_open(node_id) {
+                self.unread_nodes.insert((graph_id.to_string(), node_id));
+            }
         }
-    } else if summary.error > 0 {
-        GraphBadge {
-            dot_color: RED,
-            label: "오류".to_string(),
-            pill_color: Some(RED),
+        for &(node_id, seq) in error_seqs {
+            let prev = self.seen_error_seq.get(&node_id).copied();
+            if prev.is_none_or(|p| seq > p) {
+                self.seen_error_seq.insert(node_id, seq);
+                if !is_open(node_id) {
+                    self.unread_nodes.insert((graph_id.to_string(), node_id));
+                }
+            }
         }
-    } else {
-        GraphBadge {
-            dot_color: if is_active { MUTED } else { BORDER_STRONG },
-            label: format!("{}명", summary.node_count),
-            pill_color: None,
+        self.unread_nodes.retain(|(g, nid)| g != graph_id || graph.node(*nid).is_some());
+    }
+
+    pub(crate) fn observe_background(
+        &mut self,
+        active_graph_id: &str,
+        statuses: &HashMap<String, serde_json::Value>,
+    ) {
+        for (gid, val) in statuses {
+            let cur = BgStatusSnapshot {
+                errors: val["errors"].as_u64().unwrap_or(0) as usize,
+                open_requests: val["open_requests"].as_u64().unwrap_or(0) as usize,
+            };
+            let prev = self.bg_snapshots.insert(gid.clone(), cur);
+            if gid == active_graph_id {
+                continue;
+            }
+            if let Some(prev) = prev
+                && (cur.errors > prev.errors || cur.open_requests < prev.open_requests)
+            {
+                self.unread_graphs.insert(gid.clone());
+            }
         }
     }
+
+    pub(crate) fn clear_opened(&mut self, graph_id: &str, selected_id: u64, graph: &Graph) {
+        self.unread_nodes.remove(&(graph_id.to_string(), selected_id));
+        if let Some(leader) = graph.group(selected_id).and_then(|g| g.leader()) {
+            self.unread_nodes.remove(&(graph_id.to_string(), leader));
+        }
+    }
+
+    pub(crate) fn on_switch_graph(&mut self, new_active_id: &str, state: &RuntimeState) {
+        self.unread_graphs.remove(new_active_id);
+        self.seed_active(new_active_id, state);
+    }
+
+    pub(crate) fn reset_for_backend(&mut self, active_id: &str, state: &RuntimeState) {
+        self.unread_nodes.clear();
+        self.unread_graphs.clear();
+        self.bg_snapshots.clear();
+        self.seed_active(active_id, state);
+    }
+
+    pub(crate) fn remove_graph(&mut self, graph_id: &str) {
+        self.unread_graphs.remove(graph_id);
+        self.bg_snapshots.remove(graph_id);
+        self.unread_nodes.retain(|(g, _)| g != graph_id);
+    }
+
+    pub(crate) fn is_node_unread(&self, graph_id: &str, node_id: u64) -> bool {
+        self.unread_nodes.contains(&(graph_id.to_string(), node_id))
+    }
+
+    pub(crate) fn is_graph_unread(&self, active_graph_id: &str, graph_id: &str) -> bool {
+        if graph_id == active_graph_id {
+            return false;
+        }
+        self.unread_graphs.contains(graph_id)
+            || self.unread_nodes.iter().any(|(g, _)| g == graph_id)
+    }
+}
+
+fn completed_user_requests(state: &RuntimeState) -> Vec<(ReqId, u64)> {
+    state
+        .requests
+        .values()
+        .filter(|r| {
+            r.from == Party::User
+                && !r.open
+                && matches!(r.status, RequestStatus::Answered | RequestStatus::Error)
+        })
+        .map(|r| (r.id, r.to))
+        .collect()
+}
+
+fn latest_error_seqs(state: &RuntimeState) -> Vec<(u64, u64)> {
+    state
+        .nodes
+        .iter()
+        .filter_map(|(&id, st)| {
+            st.log
+                .iter()
+                .rev()
+                .find(|e| e.kind == LogKind::Error)
+                .map(|e| (id, e.seq))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusPill {
+    label: String,
+    color: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GraphBadges {
+    dot_color: u32,
+    pills: Vec<StatusPill>,
+    idle_label: Option<String>,
+}
+
+fn badges_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadges {
+    let dot_color = if summary.running > 0 {
+        ACCENT
+    } else if summary.waiting > 0 {
+        BLUE
+    } else if summary.error > 0 {
+        RED
+    } else if is_active {
+        MUTED
+    } else {
+        BORDER_STRONG
+    };
+    let mut pills = Vec::new();
+    if summary.running > 0 {
+        pills.push(StatusPill { label: format!("{} 실행", summary.running), color: ACCENT });
+    }
+    if summary.waiting > 0 {
+        pills.push(StatusPill { label: format!("{} 대기", summary.waiting), color: BLUE });
+    }
+    if summary.error > 0 {
+        pills.push(StatusPill { label: format!("{} 오류", summary.error), color: RED });
+    }
+    let idle_label = pills.is_empty().then(|| format!("{}명", summary.node_count));
+    GraphBadges { dot_color, pills, idle_label }
 }
 
 fn summarize_runtime(rt: &AgentRuntime, node_count: usize) -> GraphStatusSummary {
@@ -101,6 +284,22 @@ fn short_path_with_home(path: &str, home: Option<&str>) -> String {
         }
     }
     p.to_string()
+}
+
+/// Confirmation text for deleting a graph from the navigator, listing running agents if any.
+fn graph_delete_confirm_text(name: &str, running_names: &[String], running_count: usize) -> String {
+    if !running_names.is_empty() {
+        format!(
+            "'{name}' 그래프를 정말 삭제할까요? 실행 중({})인 에이전트가 중지되고 세션·로그가 모두 삭제돼요.",
+            running_names.join(", ")
+        )
+    } else if running_count > 0 {
+        format!(
+            "'{name}' 그래프를 정말 삭제할까요? 실행 중인 에이전트 {running_count}명이 중지되고 세션·로그가 모두 삭제돼요."
+        )
+    } else {
+        format!("'{name}' 그래프를 정말 삭제할까요? 에이전트·세션·로그가 모두 삭제돼요.")
+    }
 }
 
 pub(super) fn short_path(path: &str) -> String {
@@ -360,31 +559,140 @@ impl GraphEditor {
                         }
 
                         let summary = self.graph_live_status(&gid, meta.node_count);
-                        let badge = badge_for(summary, is_active);
+                        let is_confirming_delete = matches!(
+                            &self.pending_delete,
+                            Some(PendingDelete::Graph(id)) if id == &gid
+                        );
 
-                        let badge_el: AnyElement = match badge.pill_color {
-                            Some(c) => div()
+                        if is_confirming_delete {
+                            let running_names: Vec<String> = if is_active {
+                                let s = self.runtime.lock();
+                                self.graph
+                                    .nodes
+                                    .iter()
+                                    .filter(|n| {
+                                        s.nodes
+                                            .get(&n.id)
+                                            .is_some_and(|st| st.status == Status::Running)
+                                    })
+                                    .map(|n| n.name.clone())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let msg = graph_delete_confirm_text(
+                                &meta.name,
+                                &running_names,
+                                summary.running,
+                            );
+                            let gid_confirm = gid.clone();
+                            let confirm_row = div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_l_2()
+                                .border_color(rgb(RED))
+                                .bg(rgb(RAISED))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(TEXT))
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("nav-del-ok-{gid}")))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(alpha(RED, 0x2a))
+                                                .border_1()
+                                                .border_color(alpha(RED, 0x88))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(RED))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(alpha(RED, 0x44)))
+                                                .child("삭제")
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _, cx| {
+                                                        this.pending_delete = None;
+                                                        this.delete_graph_by_id(
+                                                            gid_confirm.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("nav-del-no-{gid}")))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(rgb(BORDER))
+                                                .text_size(px(11.))
+                                                .text_color(rgb(MUTED))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(BG)).text_color(rgb(TEXT)))
+                                                .child("취소")
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.pending_delete = None;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                );
+                            rows = rows.child(confirm_row);
+                            continue;
+                        }
+
+                        let badges = badges_for(summary, is_active);
+
+                        let badge_el: AnyElement = if !badges.pills.is_empty() {
+                            div()
                                 .flex_none()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(alpha(c, 0x22))
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(c))
-                                .child(badge.label)
-                                .into_any_element(),
-                            None => div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(badges.pills.into_iter().map(|pill| {
+                                    div()
+                                        .flex_none()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(alpha(pill.color, 0x22))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(pill.color))
+                                        .child(pill.label)
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
                                 .flex_none()
                                 .text_size(px(10.5))
                                 .text_color(rgb(FAINT))
-                                .child(badge.label)
-                                .into_any_element(),
+                                .child(badges.idle_label.unwrap_or_default())
+                                .into_any_element()
                         };
 
                         let gid_switch = gid.clone();
                         let gid_rename = gid.clone();
                         let gid_delete = gid.clone();
+                        let has_unread = self.unread.is_graph_unread(&self.active_graph_id, &gid);
 
                         let row = div()
                             .flex()
@@ -411,9 +719,12 @@ impl GraphEditor {
                                     .py_0p5()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if matches!(this.pending_delete, Some(PendingDelete::Graph(_))) {
+                                            this.pending_delete = None;
+                                        }
                                         this.switch_graph(gid_switch.clone(), cx);
                                     }))
-                                    .child(dot(badge.dot_color, 6.5))
+                                    .child(dot(badges.dot_color, 6.5))
                                     .child(
                                         div()
                                             .flex_1()
@@ -421,18 +732,22 @@ impl GraphEditor {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_xs()
-                                            .font_weight(if is_active {
+                                            .font_weight(if is_active || has_unread {
                                                 FontWeight::SEMIBOLD
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(if is_active {
+                                            .text_color(if is_active || has_unread {
                                                 rgb(TEXT)
                                             } else {
                                                 rgb(MUTED)
                                             })
                                             .child(meta.name.clone()),
                                     )
+                                    .when(has_unread, |d| d.child(dot(ACCENT, 6.)))
+                                    .when(self.graph_save_error(&gid).is_some(), |d| {
+                                        d.child(div().flex_none().text_size(px(10.)).text_color(rgb(RED)).child("⚠ 저장 실패"))
+                                    })
                                     .child(badge_el),
                             )
                             .child(
@@ -451,6 +766,7 @@ impl GraphEditor {
                                     .hover(|s| s.bg(rgb(BG)).text_color(rgb(TEXT)))
                                     .child("✎")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.pending_delete = None;
                                         this.start_rename(gid_rename.clone(), window, cx);
                                     })),
                             )
@@ -470,7 +786,9 @@ impl GraphEditor {
                                     .hover(|s| s.bg(alpha(RED, 0x22)).text_color(rgb(RED)))
                                     .child("×")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.delete_graph_by_id(gid_delete.clone(), cx);
+                                        this.pending_delete =
+                                            Some(PendingDelete::Graph(gid_delete.clone()));
+                                        cx.notify();
                                     })),
                             );
 
@@ -567,43 +885,140 @@ mod tests {
     }
 
     #[test]
-    fn badge_priority_running_over_waiting_over_error_over_idle() {
-        let b = badge_for(
+    fn badges_show_running_waiting_and_error_counts_together() {
+        let b = badges_for(
             GraphStatusSummary { running: 2, waiting: 1, error: 1, node_count: 4 },
             false,
         );
         assert_eq!(b.dot_color, ACCENT);
-        assert_eq!(b.label, "2 실행");
-        assert_eq!(b.pill_color, Some(ACCENT));
+        assert_eq!(
+            b.pills,
+            vec![
+                StatusPill { label: "2 실행".into(), color: ACCENT },
+                StatusPill { label: "1 대기".into(), color: BLUE },
+                StatusPill { label: "1 오류".into(), color: RED },
+            ]
+        );
+        assert_eq!(b.idle_label, None);
 
-        let b = badge_for(
+        // Background graph with one running and one failed agent shows both states.
+        let b = badges_for(
+            GraphStatusSummary { running: 1, waiting: 0, error: 1, node_count: 2 },
+            false,
+        );
+        assert_eq!(b.dot_color, ACCENT);
+        assert_eq!(
+            b.pills,
+            vec![
+                StatusPill { label: "1 실행".into(), color: ACCENT },
+                StatusPill { label: "1 오류".into(), color: RED },
+            ]
+        );
+
+        let b = badges_for(
             GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3 },
             false,
         );
         assert_eq!(b.dot_color, BLUE);
-        assert_eq!(b.label, "대기");
-        assert_eq!(b.pill_color, Some(BLUE));
+        assert_eq!(
+            b.pills,
+            vec![
+                StatusPill { label: "1 대기".into(), color: BLUE },
+                StatusPill { label: "2 오류".into(), color: RED },
+            ]
+        );
 
-        let b = badge_for(
+        let b = badges_for(
             GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3 },
             false,
         );
         assert_eq!(b.dot_color, RED);
-        assert_eq!(b.label, "오류");
-        assert_eq!(b.pill_color, Some(RED));
+        assert_eq!(b.pills, vec![StatusPill { label: "1 오류".into(), color: RED }]);
 
-        let b = badge_for(
+        let b = badges_for(
             GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5 },
             false,
         );
         assert_eq!(b.dot_color, BORDER_STRONG);
-        assert_eq!(b.label, "5명");
-        assert_eq!(b.pill_color, None);
+        assert!(b.pills.is_empty());
+        assert_eq!(b.idle_label.as_deref(), Some("5명"));
 
-        let b_active = badge_for(
+        let b_active = badges_for(
             GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5 },
             true,
         );
         assert_eq!(b_active.dot_color, MUTED);
+    }
+
+    #[test]
+    fn graph_delete_confirm_lists_running_agents_or_count() {
+        let msg = graph_delete_confirm_text("리뷰", &[], 0);
+        assert!(msg.contains("'리뷰' 그래프를 정말 삭제할까요?"));
+        assert!(msg.contains("세션·로그"));
+
+        let msg_active =
+            graph_delete_confirm_text("리뷰", &["codex".into(), "claude".into()], 2);
+        assert!(msg_active.contains("실행 중(codex, claude)"));
+
+        let msg_bg = graph_delete_confirm_text("백그라운드", &[], 2);
+        assert!(msg_bg.contains("실행 중인 에이전트 2명"));
+    }
+
+    #[test]
+    fn unread_tracker_marks_unselected_replies_and_errors_and_clears_on_open() {
+        let mut g = Graph::default();
+        let a = g.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        let b = g.add_agent(crate::model::Runtime::CodexCli, 100., 0.);
+
+        let mut tracker = UnreadTracker::default();
+        // Seed with an already-answered request (req 1) and error (seq 2): neither should be unread.
+        tracker.seed_active_parts("g1", [1], [(a, 2)]);
+        assert!(!tracker.is_node_unread("g1", a));
+        assert!(!tracker.is_node_unread("g1", b));
+
+        // Reply (req 2) arrives on selected node a -> stays read.
+        // Reply (req 3) arrives on unselected node b -> becomes unread.
+        tracker.observe_active_parts("g1", Some(a), &g, &[(1, a), (2, a), (3, b)], &[(a, 2)]);
+        assert!(!tracker.is_node_unread("g1", a));
+        assert!(tracker.is_node_unread("g1", b));
+
+        // Opening node b clears its unread dot.
+        tracker.clear_opened("g1", b, &g);
+        assert!(!tracker.is_node_unread("g1", b));
+
+        // New error (seq 5) arrives on unselected node a -> becomes unread.
+        tracker.observe_active_parts("g1", Some(b), &g, &[(1, a), (2, a), (3, b)], &[(a, 5)]);
+        assert!(tracker.is_node_unread("g1", a));
+
+        // Switching to another graph makes g1 show as unread in nav due to its unread node.
+        assert!(!tracker.is_graph_unread("g1", "g1"));
+        assert!(tracker.is_graph_unread("g2", "g1"));
+    }
+
+    #[test]
+    fn unread_tracker_detects_background_graph_completions_and_errors() {
+        let mut tracker = UnreadTracker::default();
+        let mut s1 = HashMap::new();
+        s1.insert("g1".into(), serde_json::json!({ "errors": 0, "open_requests": 1 }));
+        s1.insert("g2".into(), serde_json::json!({ "errors": 0, "open_requests": 2 }));
+        s1.insert("g3".into(), serde_json::json!({ "errors": 0, "open_requests": 0 }));
+        // Initial observation seeds baselines only.
+        tracker.observe_background("g1", &s1);
+        assert!(!tracker.is_graph_unread("g1", "g2"));
+        assert!(!tracker.is_graph_unread("g1", "g3"));
+
+        // g2 finishes an open request, g3 gains an error.
+        let mut s2 = HashMap::new();
+        s2.insert("g1".into(), serde_json::json!({ "errors": 1, "open_requests": 0 }));
+        s2.insert("g2".into(), serde_json::json!({ "errors": 0, "open_requests": 1 }));
+        s2.insert("g3".into(), serde_json::json!({ "errors": 1, "open_requests": 0 }));
+        tracker.observe_background("g1", &s2);
+        assert!(!tracker.is_graph_unread("g1", "g1"));
+        assert!(tracker.is_graph_unread("g1", "g2"));
+        assert!(tracker.is_graph_unread("g1", "g3"));
+
+        // Removing g3 clears its state.
+        tracker.remove_graph("g3");
+        assert!(!tracker.is_graph_unread("g1", "g3"));
     }
 }

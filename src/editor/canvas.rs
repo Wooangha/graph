@@ -9,15 +9,31 @@ use gpui::{
     div, point, prelude::*, px, rgb,
 };
 
-use crate::model::{GroupKind, NODE_H, NODE_W};
+use crate::model::{Edge, Graph, GroupKind, NODE_H, NODE_W};
 use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
 use super::components::{dot, ghost, port_dot, status_pill};
 use super::theme::{
-    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE, RAISED,
-    RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE,
+    RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
 };
-use super::{Drag, FitView, GraphEditor};
+use super::{Drag, DuplicateSelected, FitView, GraphEditor};
+
+/// Target awaiting a two-step delete confirmation in the navigator or on the canvas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDelete {
+    Graph(String),
+    Canvas(Vec<u64>),
+}
+
+/// Hover and selection state for canvas edges, so `×` delete buttons only appear when targeted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EdgeUi {
+    pub hovered: Option<Edge>,
+    pub selected: Option<Edge>,
+}
+
+const EDGE_HIT_RADIUS: f32 = 12.0;
 
 impl GraphEditor {
     // ---- geometry & layout ----
@@ -180,38 +196,132 @@ impl GraphEditor {
             .filter(|n| n.archived)
             .map(|n| n.id)
             .collect();
-        let count = archived_ids.len();
-        if count == 0 {
+        if archived_ids.is_empty() {
             return;
         }
-        if self.selected.is_some_and(|id| archived_ids.contains(&id)) {
+        // Deleting happens only after the canvas confirm bar is accepted.
+        self.pending_delete = Some(PendingDelete::Canvas(archived_ids));
+        cx.notify();
+    }
+
+    /// Starts two-step delete confirmation for the current canvas selection (node, group, or multi),
+    /// or deletes a selected edge directly.
+    pub(super) fn request_delete_selected(&mut self, cx: &mut Context<Self>) {
+        let mut ids: Vec<u64> = if !self.multi.is_empty() {
+            self.multi.iter().copied().collect()
+        } else if let Some(id) = self.selected {
+            vec![id]
+        } else if let Some(edge) = self.edge_ui.selected.take() {
+            if self.edge_ui.hovered == Some(edge) {
+                self.edge_ui.hovered = None;
+            }
+            self.graph.edges.retain(|x| *x != edge);
+            self.sync();
+            cx.notify();
+            return;
+        } else {
+            return;
+        };
+        ids.sort_unstable();
+        ids.retain(|id| self.graph.node(*id).is_some() || self.graph.group(*id).is_some());
+        if ids.is_empty() {
+            return;
+        }
+        self.pending_delete = Some(PendingDelete::Canvas(ids));
+        cx.notify();
+    }
+
+    /// Duplicates the currently selected agent node (Ctrl+D) using `Graph::duplicate_node`
+    /// and syncs through the standard graph-edit path.
+    pub(super) fn duplicate_selected(
+        &mut self,
+        _: &DuplicateSelected,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.selected else { return };
+        if self.graph.node(id).is_none() {
+            return;
+        }
+        self.pull_runtime_graph(cx);
+        let Some(new_id) = self.graph.duplicate_node(id) else { return };
+        let new_name = self.graph.node(new_id).map(|n| n.name.clone()).unwrap_or_default();
+        self.sync();
+        self.select(Some(new_id), cx);
+        self.notice(format!("'{new_name}' 에이전트를 복제했어요."));
+        cx.notify();
+    }
+
+    fn is_point_on_node(&self, local: Point<Pixels>) -> bool {
+        let (x, y) = (f32::from(local.x - self.pan.x), f32::from(local.y - self.pan.y));
+        self.graph.nodes.iter().any(|n| {
+            !(self.hide_archived && n.archived)
+                && x >= n.x
+                && x <= n.x + NODE_W
+                && y >= n.y
+                && y <= n.y + NODE_H
+        })
+    }
+
+    /// Closest visible edge within `EDGE_HIT_RADIUS` of `local` (canvas-local coords).
+    fn edge_at(&self, local: Point<Pixels>) -> Option<Edge> {
+        if self.is_point_on_node(local) {
+            return None;
+        }
+        let mut best: Option<(f32, Edge)> = None;
+        for &e in &self.graph.edges {
+            let (Some(a), Some(b)) = (self.out_port(e.from), self.in_port(e.to)) else { continue };
+            let dist = distance_to_bezier(local, a, b);
+            if dist <= EDGE_HIT_RADIUS && best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, e));
+            }
+        }
+        best.map(|(_, e)| e)
+    }
+
+    pub(super) fn confirm_canvas_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(PendingDelete::Canvas(ids)) = self.pending_delete.take() else { return };
+        let before = self.graph.clone();
+        if self.selected.is_some_and(|s| ids.contains(&s)) {
             self.select(None, cx);
         }
-        for id in &archived_ids {
+        for id in &ids {
             self.multi.remove(id);
         }
-        for id in archived_ids {
+        for id in ids {
             self.graph.remove_node(id);
         }
         if self
             .selected
-            .is_some_and(|id| self.graph.node(id).is_none() && self.graph.group(id).is_none())
+            .is_some_and(|s| self.graph.node(s).is_none() && self.graph.group(s).is_none())
         {
             self.select(None, cx);
         }
         self.sync();
-        self.notice(format!("보관된 에이전트 {count}개를 삭제했어요"));
+        self.record_delete(&before);
         cx.notify();
     }
 
     // ---- canvas input ----
 
-    /// Left drag on empty canvas: rubber-band selection.
+    /// Left click/drag on empty canvas: select an edge if clicked on one, else rubber-band selection.
     fn canvas_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        if matches!(self.pending_delete, Some(PendingDelete::Canvas(_))) {
+            self.pending_delete = None;
+        }
         self.select(None, cx);
         self.multi.clear();
         self.mouse = e.position;
+        let local = sub(e.position, self.canvas_origin.get());
+        if let Some(edge) = self.edge_at(local) {
+            self.edge_ui.selected = Some(edge);
+            self.edge_ui.hovered = Some(edge);
+            self.drag = Drag::None;
+            cx.notify();
+            return;
+        }
+        self.edge_ui.selected = None;
         self.drag = Drag::Marquee { start: e.position };
         cx.notify();
     }
@@ -242,9 +352,22 @@ impl GraphEditor {
     fn canvas_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.mouse = e.position;
         match self.drag {
-            Drag::None | Drag::ResizeSidebar { .. } | Drag::ResizeTerminal { .. } => return,
-            Drag::Pan { start, pan0 } => self.pan = add(pan0, sub(e.position, start)),
+            Drag::None => {
+                let local = sub(e.position, self.canvas_origin.get());
+                let hit = self.edge_at(local);
+                if hit != self.edge_ui.hovered {
+                    self.edge_ui.hovered = hit;
+                    cx.notify();
+                }
+                return;
+            }
+            Drag::ResizeSidebar { .. } | Drag::ResizeTerminal { .. } => return,
+            Drag::Pan { start, pan0 } => {
+                self.edge_ui.hovered = None;
+                self.pan = add(pan0, sub(e.position, start));
+            }
             Drag::Node { id, grab } => {
+                self.edge_ui.hovered = None;
                 let p = sub(self.graph_point(e.position), grab);
                 if let Some(n) = self.graph.node_mut(id) {
                     n.x = f32::from(p.x).round();
@@ -252,6 +375,7 @@ impl GraphEditor {
                 }
             }
             Drag::Group { id, last } => {
+                self.edge_ui.hovered = None;
                 let p = self.graph_point(e.position);
                 let (dx, dy) = (f32::from(p.x - last.x), f32::from(p.y - last.y));
                 let members = self.graph.group(id).map(|g| g.members.clone()).unwrap_or_default();
@@ -264,6 +388,7 @@ impl GraphEditor {
                 self.drag = Drag::Group { id, last: p };
             }
             Drag::Multi { last } => {
+                self.edge_ui.hovered = None;
                 let p = self.graph_point(e.position);
                 let (dx, dy) = (f32::from(p.x - last.x), f32::from(p.y - last.y));
                 let mut ids: Vec<u64> = Vec::new();
@@ -281,7 +406,9 @@ impl GraphEditor {
                 }
                 self.drag = Drag::Multi { last: p };
             }
-            Drag::Marquee { .. } | Drag::Connect { .. } => {}
+            Drag::Marquee { .. } | Drag::Connect { .. } => {
+                self.edge_ui.hovered = None;
+            }
         }
         cx.notify();
     }
@@ -467,43 +594,55 @@ impl GraphEditor {
         let mut edge_buttons = Vec::new();
         for (i, e) in self.graph.edges.iter().enumerate() {
             let (Some(a), Some(b)) = (self.out_port(e.from), self.in_port(e.to)) else { continue };
-            let color = if active_edges.contains(&(e.from, e.to)) {
+            let is_selected = self.edge_ui.selected == Some(*e);
+            let is_hovered = self.edge_ui.hovered == Some(*e);
+            let color = if is_selected || active_edges.contains(&(e.from, e.to)) {
                 rgb(ACCENT)
+            } else if is_hovered {
+                rgb(MUTED)
             } else {
                 rgb(0x6d6860)
             };
             edges.push((a, b, color.into()));
-            let mid = bezier_mid(a, b);
-            let edge = *e;
-            edge_buttons.push(
-                div()
-                    .id(("edge-del", i))
-                    .absolute()
-                    .left(mid.x - px(9.))
-                    .top(mid.y - px(9.))
-                    .size(px(18.))
-                    .rounded_full()
-                    .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(BORDER_STRONG))
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RED)).border_color(rgb(RED)).text_color(rgb(0xffffff)))
-                    .child("×")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.graph.edges.retain(|x| *x != edge);
-                            this.sync();
-                            cx.notify();
-                        }),
-                    ),
-            );
+            if is_hovered || is_selected {
+                let mid = bezier_mid(a, b);
+                let edge = *e;
+                edge_buttons.push(
+                    div()
+                        .id(("edge-del", i))
+                        .absolute()
+                        .left(mid.x - px(9.))
+                        .top(mid.y - px(9.))
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(if is_selected { rgb(ACCENT) } else { rgb(BORDER_STRONG) })
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(RED)).border_color(rgb(RED)).text_color(rgb(0xffffff)))
+                        .child("×")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this.edge_ui.selected == Some(edge) {
+                                    this.edge_ui.selected = None;
+                                }
+                                if this.edge_ui.hovered == Some(edge) {
+                                    this.edge_ui.hovered = None;
+                                }
+                                this.graph.edges.retain(|x| *x != edge);
+                                this.sync();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
         }
         let pending = match self.drag {
             Drag::Connect { from } => {
@@ -567,42 +706,8 @@ impl GraphEditor {
         let gids: Vec<u64> = self.graph.groups.iter().map(|g| g.id).collect();
         let groups: Vec<AnyElement> = gids.into_iter().filter_map(|g| self.render_group(g, cx)).collect();
 
-        // The outer row is bounded on both sides so long messages wrap inside the card instead
-        // of pushing the close button off the canvas.
-        let notice = self.notice.clone().map(|n| {
-            div().absolute().top_3().left_3().right_3().flex().child(
-                div()
-                    .max_w(px(560.))
-                    .min_w_0()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .px_3p5()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER_STRONG))
-                    .shadow_md()
-                    .text_sm()
-                    .text_color(rgb(TEXT))
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(n))
-                    .child(
-                        div()
-                            .id("notice-x")
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.text_color(rgb(TEXT)))
-                            .child("×")
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-        });
+        // Toast stack (info closes on its own, errors stay).
+        let notice = self.render_toasts(cx);
 
         // Backend state the user must see: restored work waiting for a decision, or a lost link.
         let (paused, queued_after_restart) = {
@@ -616,7 +721,7 @@ impl GraphEditor {
             Some(
                 div()
                     .absolute()
-                    .bottom_3()
+                    .bottom(px(52.))
                     .left_3()
                     .right_3()
                     .flex()
@@ -640,7 +745,7 @@ impl GraphEditor {
             Some(
                 div()
                     .absolute()
-                    .bottom_3()
+                    .bottom(px(52.))
                     .left_3()
                     .right_3()
                     .flex()
@@ -685,6 +790,73 @@ impl GraphEditor {
         } else {
             None
         };
+        let banner_shown = banner.is_some();
+
+        let delete_confirm = match &self.pending_delete {
+            Some(PendingDelete::Canvas(ids)) => {
+                let running_ids: HashSet<u64> = {
+                    let s = self.runtime.lock();
+                    s.nodes
+                        .iter()
+                        .filter_map(|(&id, st)| (st.status == Status::Running).then_some(id))
+                        .collect()
+                };
+                let msg = canvas_delete_confirm_text(&self.graph, &running_ids, ids);
+                Some(
+                    div()
+                        .absolute()
+                        // Above the restore/connection banner when one is shown.
+                        .bottom(px(if banner_shown { 112. } else { 52. }))
+                        .left_3()
+                        .right_3()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("canvas-delete-confirm")
+                                .max_w(px(680.))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3p5()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(rgb(SURFACE))
+                                .border_1()
+                                .border_color(alpha(RED, 0xaa))
+                                .shadow_md()
+                                .text_sm()
+                                .text_color(rgb(TEXT))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(div().flex_1().min_w_0().child(msg))
+                                .child(
+                                    ghost("canvas-delete-ok")
+                                        .flex_none()
+                                        .bg(alpha(RED, 0x2a))
+                                        .border_1()
+                                        .border_color(alpha(RED, 0x88))
+                                        .text_color(rgb(RED))
+                                        .child("삭제")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.confirm_canvas_delete(cx);
+                                        })),
+                                )
+                                .child(
+                                    ghost("canvas-delete-cancel")
+                                        .flex_none()
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child("취소")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.pending_delete = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            }
+            _ => None,
+        };
 
         let marquee = match self.drag {
             Drag::Marquee { start } => {
@@ -728,6 +900,7 @@ impl GraphEditor {
             .track_focus(&self.focus)
             .key_context("GraphCanvas")
             .on_action(cx.listener(Self::delete_selected))
+            .on_action(cx.listener(Self::duplicate_selected))
             .on_action(cx.listener(Self::clear_selection))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
             .on_mouse_move(cx.listener(Self::canvas_mouse_move))
@@ -751,6 +924,7 @@ impl GraphEditor {
             .children(marquee)
             .children(notice)
             .children(banner)
+            .children(delete_confirm)
             .child(
                 // One bottom row: the hint gives up width (clipped) before it can collide with
                 // the floating layout bar.
@@ -780,7 +954,7 @@ impl GraphEditor {
                                     .bg(alpha(BG, 0xcc))
                                     .text_xs()
                                     .text_color(rgb(FAINT))
-                                    .child("빈 곳 드래그: 범위 선택 · 우클릭/휠: 이동 · 오른쪽 점 → 왼쪽 점: 연결 · Delete: 삭제"),
+                                    .child("빈 곳 드래그: 범위 선택 · 우클릭/휠: 이동 · 오른쪽 점 → 왼쪽 점: 연결 · Ctrl+D: 복제 · Delete: 삭제"),
                             ),
                     )
                     .child(self.render_canvas_controls(cx)),
@@ -860,11 +1034,11 @@ impl GraphEditor {
     fn render_node(&self, id: u64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let n = self.graph.node(id).expect("node exists").clone();
         let now_ms = chrono::Local::now().timestamp_millis();
-        let (status, queued, turns, live_line) = {
+        let (status, queued, turns, live_line, idle_warn) = {
             let s = self.runtime.lock();
             match s.nodes.get(&id) {
                 Some(st) => {
-                    let live_line = match st.status {
+                    let (live_line, idle_warn) = match st.status {
                         Status::Running => {
                             let active_created_ms = st
                                 .active
@@ -876,7 +1050,14 @@ impl GraphEditor {
                                         .map(|r| r.created_ms)
                                         .max()
                                 });
-                            Some((running_telemetry_text(&st.log, active_created_ms, now_ms), ACCENT))
+                            let (left, right, color, warn) = running_card_telemetry(
+                                &st.log,
+                                active_created_ms,
+                                now_ms,
+                                st.idle_ms(),
+                                n.timeout_min,
+                            );
+                            (Some((left, right, color)), warn)
                         }
                         Status::Waiting => {
                             let pending: usize = s
@@ -885,18 +1066,21 @@ impl GraphEditor {
                                 .filter(|r| r.to == id && r.open && r.pending > 0)
                                 .map(|r| r.pending)
                                 .sum();
-                            Some((waiting_telemetry_text(pending), BLUE))
+                            (Some((waiting_telemetry_text(pending), None, BLUE)), false)
                         }
-                        _ => None,
+                        Status::Error => (Some((error_telemetry_text(&st.log), None, RED)), false),
+                        _ => (None, false),
                     };
-                    (st.status, st.queued(), st.turns, live_line)
+                    (st.status, st.queued(), st.turns, live_line, idle_warn)
                 }
-                None => (Status::Idle, 0, 0, None),
+                None => (Status::Idle, 0, 0, None, false),
             }
         };
         let selected = self.selected == Some(id) || self.multi.contains(&id);
         let border = if selected {
             rgb(ACCENT)
+        } else if idle_warn {
+            alpha(AMBER, 0xcc)
         } else if status == Status::Idle {
             rgb(BORDER_STRONG)
         } else {
@@ -910,15 +1094,16 @@ impl GraphEditor {
         };
         let ports = n.group.is_none();
         let leader = self.graph.is_leader(id);
+        let is_unread = self.unread.is_node_unread(&self.active_graph_id, id);
         let spawned_by = n.spawned_by.and_then(|p| self.graph.node(p)).map(|p| p.name.clone());
-        let (desc_text, desc_color) = match live_line {
-            Some((text, color)) => (text, color),
+        let (desc_text, desc_right, desc_color) = match live_line {
+            Some((text, right, color)) => (text, right, color),
             None => {
                 let has_desc = !n.description.trim().is_empty();
                 if has_desc {
-                    (preview(&n.description, 32), MUTED)
+                    (preview(&n.description, 32), None, MUTED)
                 } else {
-                    ("역할 설명 없음".to_string(), FAINT)
+                    ("역할 설명 없음".to_string(), None, FAINT)
                 }
             }
         };
@@ -970,6 +1155,19 @@ impl GraphEditor {
                     .rounded_b_full()
                     .bg(alpha(n.runtime.color(), if selected { 0xff } else { 0xcc })),
             )
+            .when(is_unread, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-4.))
+                        .right(px(-4.))
+                        .size(px(10.))
+                        .rounded_full()
+                        .bg(rgb(if status == Status::Error { RED } else { ACCENT }))
+                        .border_2()
+                        .border_color(rgb(BG)),
+                )
+            })
             // Header row: runtime dot + name + leader + status pill
             .child(
                 div()
@@ -1006,12 +1204,24 @@ impl GraphEditor {
             // Role description / live telemetry row
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(17.))
                     .text_xs()
                     .text_color(rgb(desc_color))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .h(px(17.))
-                    .child(desc_text),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(desc_text),
+                    )
+                    .when_some(desc_right, |d, right| {
+                        d.child(div().flex_none().whitespace_nowrap().child(right))
+                    }),
             )
             // Metadata footer row: model pill, parent badge, queue/turn counts
             .child(
@@ -1091,6 +1301,52 @@ fn bezier_mid(a: Point<Pixels>, b: Point<Pixels>) -> Point<Pixels> {
     )
 }
 
+fn bezier_point(a: Point<Pixels>, b: Point<Pixels>, t: f32) -> (f32, f32) {
+    let (c1, c2) = controls(a, b);
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    let x = uuu * f32::from(a.x)
+        + 3.0 * uu * t * f32::from(c1.x)
+        + 3.0 * u * tt * f32::from(c2.x)
+        + ttt * f32::from(b.x);
+    let y = uuu * f32::from(a.y)
+        + 3.0 * uu * t * f32::from(c1.y)
+        + 3.0 * u * tt * f32::from(c2.y)
+        + ttt * f32::from(b.y);
+    (x, y)
+}
+
+fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= f32::EPSILON {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    (px - cx).powi(2) + (py - cy).powi(2)
+}
+
+/// Minimum distance (pixels) from `p` to the cubic bezier edge `a -> b`.
+fn distance_to_bezier(p: Point<Pixels>, a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    const STEPS: usize = 16;
+    let (px, py) = (f32::from(p.x), f32::from(p.y));
+    let mut prev = bezier_point(a, b, 0.0);
+    let mut best_sq = f32::MAX;
+    for i in 1..=STEPS {
+        let cur = bezier_point(a, b, i as f32 / STEPS as f32);
+        best_sq = best_sq.min(dist_sq_to_segment(px, py, prev.0, prev.1, cur.0, cur.1));
+        prev = cur;
+    }
+    best_sq.sqrt()
+}
+
 fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, color: Hsla) {
     let (c1, c2) = controls(a, b);
     let mut builder = PathBuilder::stroke(px(1.75));
@@ -1116,39 +1372,134 @@ fn paint_arrow(window: &mut Window, tip: Point<Pixels>, color: Hsla) {
 
 // ---- live node telemetry ----
 
-/// Summarizes the current turn's latest `Tool` / `Thinking` / `SendOut` activity and elapsed
-/// request time for a running node card.
-fn running_telemetry_text(log: &[LogEntry], active_created_ms: Option<i64>, now_ms: i64) -> String {
-    let mut last_activity = None;
+/// Returns true when a running node has been silent for at least 75% of its timeout.
+fn is_idle_warning(idle_ms: u64, timeout_min: u32) -> bool {
+    let limit_ms = u64::from(timeout_min.max(1)) * 60_000;
+    idle_ms.saturating_mul(4) >= limit_ms.saturating_mul(3)
+}
+
+/// Compact silent duration for the card countdown ("45초", "12분").
+fn format_idle_short(idle_ms: u64) -> String {
+    let secs = idle_ms / 1000;
+    if secs < 60 {
+        format!("{secs}초")
+    } else {
+        format!("{}분", secs / 60)
+    }
+}
+
+fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
     for e in log.iter().rev() {
         match e.kind {
             LogKind::Tool | LogKind::SendOut => {
                 let s = preview(&e.text, 24);
                 if !s.is_empty() {
-                    last_activity = Some(s);
-                    break;
+                    return Some(s);
                 }
             }
             LogKind::Thinking => {
                 let s = preview(&e.text, 24);
                 if !s.is_empty() {
-                    last_activity = Some(format!("생각: {s}"));
-                    break;
+                    return Some(format!("생각: {s}"));
                 }
             }
             LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn => break,
             _ => {}
         }
     }
-    let summary = last_activity.unwrap_or_else(|| "작업 중".to_string());
-    match active_created_ms.filter(|&ms| ms > 0) {
-        Some(ms) => format!("⚙ {summary} · {}", format_duration_ms((now_ms - ms).max(0))),
-        None => format!("⚙ {summary}"),
+    None
+}
+
+/// Summarizes a running node card's middle row: `(left_text, elapsed_text, color, is_idle_warning)`.
+/// Turns amber and highlights silent time once `idle_ms` reaches 75% of `timeout_min`.
+fn running_card_telemetry(
+    log: &[LogEntry],
+    active_created_ms: Option<i64>,
+    now_ms: i64,
+    idle_ms: u64,
+    timeout_min: u32,
+) -> (String, Option<String>, u32, bool) {
+    let limit_min = timeout_min.max(1);
+    let warn = is_idle_warning(idle_ms, limit_min);
+    let elapsed = active_created_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| format_duration_ms((now_ms - ms).max(0)));
+    if warn {
+        let label = format!("⚠ 출력 없음 {} / {}분", format_idle_short(idle_ms), limit_min);
+        return (label, elapsed, AMBER, true);
     }
+    if idle_ms >= 60_000 {
+        let label = format!("⚙ 출력 없음 {} / {}분", format_idle_short(idle_ms), limit_min);
+        return (label, elapsed, ACCENT, false);
+    }
+    let summary = latest_turn_activity(log).unwrap_or_else(|| "작업 중".to_string());
+    (format!("⚙ {summary}"), elapsed, ACCENT, false)
+}
+
+/// One-line summary of the last `LogKind::Error` entry for a node in `Status::Error`.
+fn error_telemetry_text(log: &[LogEntry]) -> String {
+    for e in log.iter().rev() {
+        if e.kind == LogKind::Error {
+            let s = preview(&e.text, 30);
+            if !s.is_empty() {
+                return format!("⚠ {s}");
+            }
+        }
+    }
+    "⚠ 오류가 발생했어요".to_string()
 }
 
 fn waiting_telemetry_text(pending_children: usize) -> String {
     format!("⏳ 자식 응답 {pending_children}건 대기")
+}
+
+/// Builds the confirmation message for deleting selected nodes/groups on the canvas,
+/// listing any running agents that will be stopped.
+fn canvas_delete_confirm_text(graph: &Graph, running_ids: &HashSet<u64>, ids: &[u64]) -> String {
+    let mut affected_nodes = Vec::new();
+    let mut seen = HashSet::new();
+    for &id in ids {
+        if let Some(g) = graph.group(id) {
+            for &m in &g.members {
+                if graph.node(m).is_some() && seen.insert(m) {
+                    affected_nodes.push(m);
+                }
+            }
+        } else if graph.node(id).is_some() && seen.insert(id) {
+            affected_nodes.push(id);
+        }
+    }
+    let running_names: Vec<String> = affected_nodes
+        .iter()
+        .filter(|id| running_ids.contains(id))
+        .filter_map(|id| graph.node(*id).map(|n| n.name.clone()))
+        .collect();
+
+    let target = if ids.len() == 1 {
+        if let Some(g) = graph.group(ids[0]) {
+            format!("'{}' 그룹(멤버 {}명)을 정말 삭제할까요?", g.name, g.members.len())
+        } else if let Some(n) = graph.node(ids[0]) {
+            format!("'{}' 에이전트를 정말 삭제할까요?", n.name)
+        } else {
+            "선택한 항목을 정말 삭제할까요?".to_string()
+        }
+    } else {
+        let group_count = ids.iter().filter(|id| graph.group(**id).is_some()).count();
+        if group_count > 0 {
+            format!("선택한 항목 {}개(에이전트 {}명)를 정말 삭제할까요?", ids.len(), affected_nodes.len())
+        } else {
+            format!("에이전트 {}명을 정말 삭제할까요?", affected_nodes.len())
+        }
+    };
+
+    if !running_names.is_empty() {
+        format!(
+            "{target} 실행 중인 에이전트({})가 중지되고 세션·로그가 삭제돼요.",
+            running_names.join(", ")
+        )
+    } else {
+        format!("{target} 세션과 로그가 함께 삭제돼요.")
+    }
 }
 
 #[cfg(test)]
@@ -1156,7 +1507,7 @@ mod tests {
     use super::*;
 
     fn entry(kind: LogKind, text: &str) -> LogEntry {
-        LogEntry { time: "12:00:00".into(), kind, text: text.into(), seq: 0 }
+        LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq: 0 }
     }
 
     #[test]
@@ -1167,8 +1518,8 @@ mod tests {
         ];
         // Does not leak stale tool from the previous turn.
         assert_eq!(
-            running_telemetry_text(&log, Some(10_000), 22_000),
-            format!("⚙ 작업 중 · {}", format_duration_ms(12_000))
+            running_card_telemetry(&log, Some(10_000), 22_000, 5_000, 30),
+            ("⚙ 작업 중".into(), Some(format_duration_ms(12_000)), ACCENT, false)
         );
 
         let log2 = vec![
@@ -1177,8 +1528,8 @@ mod tests {
             entry(LogKind::Tool, "read_file(canvas.rs)"),
         ];
         assert_eq!(
-            running_telemetry_text(&log2, Some(10_000), 34_000),
-            format!("⚙ read_file(canvas.rs) · {}", format_duration_ms(24_000))
+            running_card_telemetry(&log2, Some(10_000), 34_000, 10_000, 30),
+            ("⚙ read_file(canvas.rs)".into(), Some(format_duration_ms(24_000)), ACCENT, false)
         );
 
         let log3 = vec![
@@ -1186,13 +1537,104 @@ mod tests {
             entry(LogKind::Thinking, "계획 세우는 중"),
         ];
         assert_eq!(
-            running_telemetry_text(&log3, Some(1_000), 66_000),
-            format!("⚙ 생각: 계획 세우는 중 · {}", format_duration_ms(65_000))
+            running_card_telemetry(&log3, Some(1_000), 66_000, 15_000, 30),
+            ("⚙ 생각: 계획 세우는 중".into(), Some(format_duration_ms(65_000)), ACCENT, false)
         );
+    }
+
+    #[test]
+    fn running_telemetry_shows_silent_countdown_and_turns_amber_at_75_percent() {
+        // 12 min / 30 min (40%) -> silent countdown, still accent.
+        let (left, right, color, warn) =
+            running_card_telemetry(&[], Some(0), 720_000, 12 * 60_000, 30);
+        assert_eq!(left, "⚙ 출력 없음 12분 / 30분");
+        assert_eq!(right, None);
+        assert_eq!(color, ACCENT);
+        assert!(!warn);
+
+        // 22.5 min / 30 min (exact 75%) -> amber warning.
+        assert!(!is_idle_warning(22 * 60_000 + 29_999, 30));
+        assert!(is_idle_warning(22 * 60_000 + 30_000, 30));
+
+        let (left, right, color, warn) =
+            running_card_telemetry(&[], Some(1_000), 1_000 + 23 * 60_000, 23 * 60_000, 30);
+        assert_eq!(left, "⚠ 출력 없음 23분 / 30분");
+        assert_eq!(right, Some(format_duration_ms(23 * 60_000)));
+        assert_eq!(color, AMBER);
+        assert!(warn);
+
+        // 1-minute timeout (and timeout_min=0 clamped to 1) warns at 45 seconds.
+        assert!(!is_idle_warning(44_999, 1));
+        assert!(is_idle_warning(45_000, 1));
+        assert!(is_idle_warning(45_000, 0));
+        let (left, _, color, warn) = running_card_telemetry(&[], Some(1_000), 46_000, 45_000, 1);
+        assert_eq!(left, "⚠ 출력 없음 45초 / 1분");
+        assert_eq!(color, AMBER);
+        assert!(warn);
+    }
+
+    #[test]
+    fn error_telemetry_shows_last_error_line_or_fallback() {
+        let log = vec![
+            entry(LogKind::Error, "이전 오류"),
+            entry(LogKind::System, "참고 메시지"),
+            entry(LogKind::Error, "  실행 실패:\n  codex not found  "),
+        ];
+        assert_eq!(error_telemetry_text(&log), "⚠ 실행 실패: codex not found");
+        assert_eq!(error_telemetry_text(&[]), "⚠ 오류가 발생했어요");
     }
 
     #[test]
     fn waiting_telemetry_formats_pending_count() {
         assert_eq!(waiting_telemetry_text(3), "⏳ 자식 응답 3건 대기");
+    }
+
+    #[test]
+    fn canvas_delete_confirm_lists_running_agents_for_nodes_groups_and_multi() {
+        let mut g = Graph::default();
+        let a = g.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        g.node_mut(a).unwrap().name = "researcher".into();
+        let gid = g.add_group(GroupKind::Array, 2, crate::model::Runtime::CodexCli, 0., 100.);
+        g.group_mut(gid).unwrap().name = "review-team".into();
+        let members = g.group(gid).unwrap().members.clone();
+        g.node_mut(members[0]).unwrap().name = "leader".into();
+        g.node_mut(members[1]).unwrap().name = "worker".into();
+
+        // Idle single node: mentions session and log loss, no running list.
+        let empty = HashSet::new();
+        let msg = canvas_delete_confirm_text(&g, &empty, &[a]);
+        assert!(msg.contains("'researcher' 에이전트를 정말 삭제할까요?"));
+        assert!(msg.contains("세션과 로그"));
+
+        // Running single node: names the running agent.
+        let running = HashSet::from([a]);
+        let msg = canvas_delete_confirm_text(&g, &running, &[a]);
+        assert!(msg.contains("실행 중인 에이전트(researcher)"));
+
+        // Group with one running member: names that member.
+        let running_grp = HashSet::from([members[1]]);
+        let msg = canvas_delete_confirm_text(&g, &running_grp, &[gid]);
+        assert!(msg.contains("'review-team' 그룹(멤버 2명)"));
+        assert!(msg.contains("실행 중인 에이전트(worker)"));
+
+        // Multi-selection spanning node + group: lists every running agent across both.
+        let running_both = HashSet::from([a, members[0]]);
+        let msg = canvas_delete_confirm_text(&g, &running_both, &[a, gid]);
+        assert!(msg.contains("선택한 항목 2개(에이전트 3명)"));
+        assert!(msg.contains("researcher, leader"));
+    }
+
+    #[test]
+    fn bezier_hit_testing_matches_curve_and_rejects_far_points() {
+        let a = point(px(100.), px(100.));
+        let b = point(px(340.), px(220.));
+        let mid = bezier_mid(a, b);
+        assert!(distance_to_bezier(mid, a, b) < 1.0);
+        assert!(distance_to_bezier(a, a, b) < 0.01);
+        assert!(distance_to_bezier(b, a, b) < 0.01);
+        // Point slightly offset from midpoint still hits within EDGE_HIT_RADIUS.
+        assert!(distance_to_bezier(point(mid.x, mid.y + px(8.)), a, b) <= EDGE_HIT_RADIUS);
+        // Point far off the curve does not hit.
+        assert!(distance_to_bezier(point(px(100.), px(300.)), a, b) > EDGE_HIT_RADIUS);
     }
 }

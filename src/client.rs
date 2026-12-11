@@ -41,6 +41,11 @@ impl Backend {
         self.client.call("GET", "/api/graphs", None)
     }
 
+    #[allow(dead_code)] // Used by the phase-S runtime picker.
+    pub fn health(&self) -> Result<crate::runtime::health::HealthReport> {
+        Ok(serde_json::from_value(self.client.call("GET", "/api/health", None)?)?)
+    }
+
     pub fn settings(&self) -> Result<crate::daemon::Settings> {
         Ok(serde_json::from_value(self.client.call("GET", "/api/settings", None)?)?)
     }

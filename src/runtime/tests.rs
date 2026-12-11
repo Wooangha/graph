@@ -36,6 +36,7 @@ fn state() -> State {
         requests: HashMap::new(),
         next_req: 0,
         total_turns: 0,
+        total_usage: super::Usage::default(),
         group_turns: HashMap::new(),
         graph_rev: 0,
         max_total_turns: 100,
@@ -58,6 +59,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             requests: HashMap::new(),
             next_req: 0,
             total_turns: 0,
+            total_usage: super::Usage::default(),
             group_turns: HashMap::new(),
             max_total_turns: 100,
             paused: false,
@@ -71,6 +73,189 @@ fn offline(graph: Graph) -> AgentRuntime {
     };
     rt.sync_graph(&graph);
     rt
+}
+
+#[test]
+fn log_epoch_millis_are_generated_and_legacy_entries_default_to_zero() {
+    let mut s = state();
+    let before = chrono::Utc::now().timestamp_millis() as u64;
+    s.log(1, LogKind::System, "timestamped");
+    let after = chrono::Utc::now().timestamp_millis() as u64;
+    let entry = s.nodes[&1].log.last().unwrap();
+    assert!((before..=after).contains(&entry.ms));
+    let encoded = serde_json::to_value(entry).unwrap();
+    assert_eq!(encoded["ms"].as_u64(), Some(entry.ms));
+    let restored: super::LogEntry = serde_json::from_value(encoded).unwrap();
+    assert_eq!(restored.ms, entry.ms);
+    let legacy: super::LogEntry = serde_json::from_value(json!({
+        "time": "12:00:00", "kind": "System", "text": "legacy"
+    })).unwrap();
+    assert_eq!(legacy.ms, 0);
+}
+
+#[test]
+fn user_message_receipt_and_rejection_are_atomic() {
+    let rt = offline(state().graph);
+    let first = rt.user_message(1, "first".into()).unwrap();
+    assert!(!first.queued);
+    let second = rt.user_message(1, "second".into()).unwrap();
+    assert!(second.queued);
+    assert_ne!(first.request_id, second.request_id);
+    rt.set_archived(2, true);
+    let before = rt.lock().requests.len();
+    assert!(rt.user_message(2, "archived".into()).unwrap_err().to_string().contains("복원"));
+    assert!(rt.user_message(999, "missing".into()).is_err());
+    assert!(rt.user_message(1, "   ".into()).is_err());
+    assert_eq!(rt.lock().requests.len(), before);
+}
+
+#[test]
+fn editor_names_are_checked_after_absorbing_runtime_created_nodes() {
+    let rt = offline(state().graph);
+    let mut edited = rt.lock().graph.clone();
+    edited.node_mut(1).unwrap().name = "runtime-created".into();
+    {
+        let mut s = rt.lock();
+        let id = s.graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        s.graph.node_mut(id).unwrap().name = "runtime-created".into();
+        s.graph_rev += 1;
+    }
+    assert!(rt.apply_editor_graph(&mut edited, 0).is_err());
+    assert_ne!(rt.lock().graph.node(1).unwrap().name, "runtime-created");
+}
+
+#[test]
+fn legacy_duplicate_names_do_not_block_moving_nodes_or_fixing_names() {
+    let mut graph = state().graph;
+    graph.node_mut(1).unwrap().name = "legacy".into();
+    graph.node_mut(2).unwrap().name = "legacy".into();
+    let rt = offline(graph.clone());
+    graph.node_mut(1).unwrap().x = 123.;
+    let rev = rt.apply_editor_graph(&mut graph, 0).unwrap();
+    assert_eq!(rt.lock().graph.node(1).unwrap().x, 123.);
+    graph.node_mut(3).unwrap().name = "legacy".into();
+    assert!(rt.apply_editor_graph(&mut graph, rev).is_err());
+    graph.node_mut(3).unwrap().name = "unique".into();
+    graph.node_mut(2).unwrap().name = "fixed".into();
+    assert!(rt.apply_editor_graph(&mut graph, rev).is_ok());
+}
+
+#[test]
+fn mirror_network_errors_have_a_short_user_facing_prefix() {
+    let error = anyhow::Error::new(io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused"))
+        .context("POST /api/g/1/node/3/message");
+    assert_eq!(super::mirror::action_error(&error), "백엔드에 연결할 수 없어요: connection refused");
+}
+
+#[test]
+fn retry_creates_fresh_request_and_rechecks_target() {
+    let rt = offline(state().graph);
+    let id = rt.user_message(1, "keep content".into()).unwrap().request_id;
+    assert!(rt.retry_request(id).is_err());
+    rt.lock().deliver_reply(id, "timeout".into(), true);
+    let retry = rt.retry_request(id).unwrap();
+    assert_ne!(retry.request_id, id);
+    let s = rt.lock();
+    assert_eq!(s.requests[&retry.request_id].content, "keep content");
+    assert_eq!(s.requests[&retry.request_id].to, 1);
+    assert_eq!(s.requests[&id].status, RequestStatus::Error);
+    drop(s);
+    rt.set_archived(1, true);
+    assert!(rt.retry_request(id).is_err());
+    assert!(rt.retry_request(999).is_err());
+}
+
+#[test]
+fn cancel_only_removes_unstarted_user_requests_preserving_reply_order() {
+    let rt = offline(state().graph);
+    let first = rt.user_message(1, "first".into()).unwrap().request_id;
+    let second = rt.user_message(1, "second".into()).unwrap().request_id;
+    let reply = InboxItem::Reply { child: 777, from: 2, content: "reply".into(), error: false };
+    {
+        let mut s = rt.lock();
+        s.requests.get_mut(&first).unwrap().pending = 1;
+        s.requests.get_mut(&second).unwrap().parent = Some(first);
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.current = n.inbox.pop_front();
+        n.status = Status::Running;
+        n.inbox.push_front(reply.clone());
+    }
+    assert!(rt.cancel_queued(first).is_err());
+    rt.cancel_queued(second).unwrap();
+    assert!(rt.cancel_queued(second).is_err());
+    let mut s = rt.lock();
+    assert_eq!(s.nodes[&1].inbox.iter().cloned().collect::<Vec<_>>(), vec![reply]);
+    let r = &s.requests[&second];
+    assert!(!r.open && r.finished_ms.is_some());
+    assert_eq!(r.status, RequestStatus::Cancelled);
+    assert_eq!(s.requests[&first].pending, 0);
+    let peer = s.new_request(Party::Node(2), 1, "peer".into(), None);
+    drop(s);
+    assert!(rt.cancel_queued(peer).is_err());
+}
+
+#[test]
+fn restored_running_requests_and_requests_with_children_cannot_be_cancelled() {
+    let rt = offline(state().graph);
+    let started = rt.user_message(1, "started".into()).unwrap().request_id;
+    let queued = rt.user_message(1, "queued".into()).unwrap().request_id;
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.current = n.inbox.pop_front();
+        n.status = Status::Running;
+    }
+    let graph = rt.lock().graph.clone();
+    let project = rt.snapshot(&graph);
+    let restored = offline(Graph::default());
+    restored.resume_project(&project, false);
+    assert!(restored.is_paused());
+    assert_eq!(restored.cancel_queued(started).unwrap_err().to_string(), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+    restored.cancel_queued(queued).unwrap();
+    {
+        let s = restored.lock();
+        assert!(s.nodes[&1].resumed);
+        assert_eq!(s.nodes[&1].inbox.iter().cloned().collect::<Vec<_>>(), vec![InboxItem::Request(started)]);
+        assert!(s.requests[&started].open);
+    }
+
+    let parent = rt.user_message(3, "waiting on child".into()).unwrap().request_id;
+    let child = rt.lock().new_request(Party::Node(3), 2, "child".into(), Some(parent));
+    assert!(rt.cancel_queued(parent).unwrap_err().to_string().contains("자식 요청"));
+    let s = rt.lock();
+    assert_eq!(s.requests[&parent].pending, 1);
+    assert!(s.requests[&parent].open && s.requests[&child].open);
+    assert!(s.nodes[&3].inbox.contains(&InboxItem::Request(parent)));
+}
+
+#[test]
+fn log_cursor_and_draft_sequences_keep_increasing_after_clear() {
+    let mut node = NodeState::new("test".into());
+    node.push_log(LogKind::System, "before");
+    let old_cursor = node.log_next_seq();
+    node.clear_log();
+    assert!(node.log_next_seq() > old_cursor);
+    let cleared_cursor = node.log_next_seq();
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    apply_events_to_node(&mut node, vec![Ev::Draft("draft".into())], &mut out);
+    assert_eq!(node.draft.as_ref().unwrap().seq, cleared_cursor);
+    apply_events_to_node(&mut node, vec![Ev::Text("after".into())], &mut out);
+    assert_eq!(node.log[0].seq, cleared_cursor);
+    assert_eq!(node.log_next_seq(), cleared_cursor + 1);
+}
+
+#[test]
+fn dropped_log_count_and_full_kept_log() {
+    let rt = offline(state().graph);
+    {
+        let mut s = rt.lock();
+        for i in 0..2201 { s.log(1, LogKind::System, i.to_string()); }
+        assert_eq!(s.nodes[&1].dropped_entries, 400);
+        assert_eq!(s.nodes[&1].log.len(), 1801);
+        assert_eq!(s.nodes[&1].log.first().unwrap().text, "400");
+    }
+    rt.clear_log(1);
+    assert_eq!(rt.lock().nodes[&1].dropped_entries, 0);
 }
 
 struct RuntimeAttachmentFiles {
@@ -959,6 +1144,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         total_turns: 0,
         group_turns: HashMap::new(),
         max_total_turns: 10,
+        total_usage: super::Usage::default(),
         paused: false,
         port: 0,
     };
@@ -983,6 +1169,71 @@ fn turn_budget_enforces_node_group_and_global_limits() {
 fn tool_brief_strips_graph_prefix_and_formats_single_arg() {
     assert_eq!(tool_brief("mcp__graph__send_message", &json!({"content": "hello"})), "send_message(hello)");
     assert_eq!(tool_brief("list_peers", &json!(null)), "list_peers()");
+    assert_eq!(tool_brief("Bash", &json!({"command": "cargo build", "timeout": 100})), "$ cargo build");
+    assert_eq!(tool_brief("Read", &json!({"file_path": "src/main.rs", "offset": 3})), "Read src/main.rs");
+    assert_eq!(tool_brief("Edit", &json!({"file_path": "x.rs", "old_string": "x"})), "Edit x.rs");
+    assert_eq!(tool_brief("mcp__graph__send_message", &json!({"target": "peer", "content": "hello"})), "→ peer: hello");
+}
+
+#[test]
+fn cli_keeps_long_tool_results_and_thinking_without_splitting_utf8() {
+    let text = "도구 출력".repeat(150);
+    let result = parse_claude(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}));
+    assert!(result.iter().any(|ev| matches!(ev, Ev::Log(LogKind::ToolResult, t) if t == &text)));
+    let thought = "thinking".repeat(250);
+    let result = parse_codex(&json!({"type": "item.completed", "item": {"type": "reasoning", "text": thought}}));
+    assert!(result.iter().any(|ev| matches!(ev, Ev::Log(LogKind::Thinking, t) if t == &thought)));
+    let trimmed = super::retained(&"한글".repeat(3000), 6144);
+    assert!(trimmed.len() <= 6147 && trimmed.ends_with('…'));
+}
+
+#[test]
+fn budgets_and_usage_survive_project_roundtrip() {
+    let rt = offline(state().graph);
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    rt.apply_turn_events(1, vec![Ev::Usage { input: 40_000, output: 5_000, cost: Some(0.8) }], &mut out, &mut Instant::now());
+    {
+        let mut s = rt.lock();
+        s.graph.limits.max_tokens = 50_000;
+        s.graph.limits.max_cost_usd = 1.0;
+        assert_eq!(s.budget_fraction(), Some(0.9));
+        assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).is_none());
+        s.nodes.get_mut(&1).unwrap().dropped_entries = 200;
+    }
+    let graph = rt.lock().graph.clone();
+    let project = rt.snapshot(&graph);
+    let encoded = serde_json::to_vec(&project).unwrap();
+    let restored = offline(Graph::default());
+    restored.load_project(&serde_json::from_slice(&encoded).unwrap());
+    assert_eq!(restored.lock().total_usage.input_tokens, 40_000);
+    assert_eq!(restored.lock().nodes[&1].usage.cost_usd, 0.8);
+    assert_eq!(restored.lock().nodes[&1].dropped_entries, 200);
+    restored.apply_turn_events(1, vec![Ev::Usage { input: 5_000, output: 0, cost: Some(0.2) }], &mut out, &mut Instant::now());
+    let mut s = restored.lock();
+    assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).unwrap().contains("토큰 예산"));
+    s.graph.limits.max_tokens = 0;
+    assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).unwrap().contains("비용 예산"));
+    s.graph.limits.max_cost_usd = 0.0;
+    assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).is_none());
+}
+
+#[test]
+fn drafts_update_one_bubble_and_commit_once() {
+    let mut node = NodeState::new("token".into());
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    apply_events_to_node(&mut node, vec![Ev::Draft("hello".into()), Ev::Draft("hello world".into())], &mut out);
+    assert!(node.log.is_empty());
+    assert_eq!(node.draft.as_ref().unwrap().text, "hello world");
+    assert!(node.draft.as_ref().unwrap().ms > 0);
+    apply_events_to_node(&mut node, vec![Ev::Text("hello world".into())], &mut out);
+    assert!(node.draft.is_none());
+    assert_eq!(node.log.len(), 1);
+    assert_eq!(node.log[0].text, "hello world");
+    apply_events_to_node(&mut node, vec![Ev::Draft("next".into()), Ev::Log(LogKind::Thinking, "thought".into())], &mut out);
+    assert_eq!(node.draft.as_ref().unwrap().seq, node.log.last().unwrap().seq + 1);
+    apply_events_to_node(&mut node, vec![Ev::Text("next".into())], &mut out);
+    assert_eq!(node.log.len(), 3);
+    assert_eq!(node.log.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
 }
 
 #[test]
@@ -1011,7 +1262,8 @@ fn acp_handles_updates_and_prompt_completion() {
         "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "answer" } } }
     }));
     assert!(!done);
-    assert!(matches!(ev.as_slice(), [Ev::Log(LogKind::Thinking, t)] if t == "thinking"));
+    assert!(ev.iter().any(|e| matches!(e, Ev::Log(LogKind::Thinking, t) if t == "thinking")));
+    assert!(ev.iter().any(|e| matches!(e, Ev::Draft(t) if t == "answer")));
 
     let (ev, _, done) = acp.on_message(&json!({
         "jsonrpc": "2.0",

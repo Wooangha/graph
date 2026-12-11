@@ -1,7 +1,7 @@
 //! Request/reply timeline view: hierarchical tree cards with live duration counters,
 //! status filters, Markdown-rendered expanded content, and quick node navigation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
 
@@ -13,7 +13,7 @@ use super::theme::{
     ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PURPLE, RED, SURFACE, TEXT,
     alpha, preview,
 };
-use super::{GraphEditor, Tab};
+use super::GraphEditor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TimelineFilter {
@@ -39,18 +39,6 @@ impl GraphEditor {
         let error_count = all_reqs.iter().filter(|r| r.status == RequestStatus::Error).count();
         let finished_count = total_count.saturating_sub(open_count);
 
-        let filtered: Vec<Request> = all_reqs
-            .into_iter()
-            .filter(|r| match self.timeline_filter {
-                TimelineFilter::All => true,
-                TimelineFilter::Open => r.open,
-                TimelineFilter::Errors => r.status == RequestStatus::Error,
-            })
-            .collect();
-        let by_id: HashMap<u64, Request> = filtered.iter().cloned().map(|r| (r.id, r)).collect();
-        let ordered = build_request_tree(&filtered);
-        let now_ms = chrono::Local::now().timestamp_millis();
-
         let name_of = |id: u64| {
             self.graph
                 .node(id)
@@ -58,8 +46,41 @@ impl GraphEditor {
                 .or_else(|| names.get(&id).cloned())
                 .unwrap_or_else(|| format!("#{id}"))
         };
+        let party_name = |p: Party| match p {
+            Party::User => "사용자".to_string(),
+            Party::Node(id) => name_of(id),
+        };
 
-        let items: Vec<AnyElement> = ordered
+        // Agent chips: everyone who sent or received a request.
+        let mut involved: Vec<(u64, String)> = all_reqs
+            .iter()
+            .flat_map(|r| [Some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }])
+            .flatten()
+            .collect::<std::collections::BTreeSet<u64>>()
+            .into_iter()
+            .map(|id| (id, name_of(id)))
+            .collect();
+        involved.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let query = self.act.tl_search.query.to_lowercase();
+        self.log_views.set_highlight(&query);
+        let agents = &self.act.tl_agents;
+        let filtered: Vec<Request> = all_reqs
+            .into_iter()
+            .filter(|r| match self.timeline_filter {
+                TimelineFilter::All => true,
+                TimelineFilter::Open => r.open,
+                TimelineFilter::Errors => r.status == RequestStatus::Error,
+            })
+            .filter(|r| request_has_agent(r, agents))
+            .filter(|r| request_matches(r, &query, &party_name(r.from), &name_of(r.to)))
+            .collect();
+        let by_id: HashMap<u64, Request> = filtered.iter().cloned().map(|r| (r.id, r)).collect();
+        let ordered = build_request_tree(&filtered);
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let focus = self.act.tl_focus;
+
+        let rows: Vec<(u64, AnyElement)> = ordered
             .into_iter()
             .filter_map(|(rid, depth)| {
                 let req = by_id.get(&rid)?;
@@ -75,6 +96,7 @@ impl GraphEditor {
                     RequestStatus::Answered => ("완료".to_string(), GREEN),
                     RequestStatus::Error => ("오류".to_string(), RED),
                     RequestStatus::Interrupted => ("중단".to_string(), MUTED),
+                    RequestStatus::Cancelled => ("취소".to_string(), MUTED),
                 };
                 let dur = if req.created_ms > 0 {
                     let end = req.finished_ms.unwrap_or(now_ms);
@@ -188,8 +210,7 @@ impl GraphEditor {
                                         chip(("tl-from", rid), format!("← {from_label} 활동 보기"), false).on_click(
                                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                this.select(Some(fid), cx);
-                                                this.tab = Tab::Activity;
+                                                this.jump_to_log_request(fid, rid, cx);
                                             }),
                                         ),
                                     )
@@ -199,8 +220,7 @@ impl GraphEditor {
                                         chip(("tl-to", rid), format!("→ {to_label} 활동 보기"), false).on_click(
                                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                this.select(Some(tid), cx);
-                                                this.tab = Tab::Activity;
+                                                this.jump_to_log_request(tid, rid, cx);
                                             }),
                                         ),
                                     )
@@ -220,7 +240,13 @@ impl GraphEditor {
                     .rounded_xl()
                     .bg(rgb(SURFACE))
                     .border_1()
-                    .border_color(if req.open { alpha(st_color, 0x88) } else { rgb(BORDER) })
+                    .border_color(if focus == Some(rid) {
+                        rgb(ACCENT)
+                    } else if req.open {
+                        alpha(st_color, 0x88)
+                    } else {
+                        rgb(BORDER)
+                    })
                     .cursor_pointer()
                     .hover(|s| s.border_color(rgb(BORDER_STRONG)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -291,6 +317,20 @@ impl GraphEditor {
                                 d.child(div().text_color(rgb(PURPLE)).child(format!("· 늦은 답장 {late}")))
                             })
                             .child(div().flex_1())
+                            .when(matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted), |d| {
+                                d.child(
+                                    ghost(("tl-retry", rid))
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT))
+                                        .child("↻ 다시 보내기")
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.retry_request(rid, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(11.))
@@ -326,7 +366,8 @@ impl GraphEditor {
                     // Expanded full markdown view
                     .children(expanded_content);
 
-                Some(
+                Some((
+                    rid,
                     div()
                         .pl(px(indent))
                         .flex()
@@ -341,10 +382,19 @@ impl GraphEditor {
                         })
                         .child(card_body)
                         .into_any_element(),
-                )
+                ))
             })
             .collect();
 
+        let focus_idx = focus.and_then(|f| rows.iter().position(|(rid, _)| *rid == f));
+        if self.act.tl_jump.replace(false)
+            && let Some(i) = focus_idx
+        {
+            self.act.tl_scroll.scroll_to_top_of_item(i);
+        }
+        let rows_len = rows.len();
+        let items: Vec<AnyElement> = rows.into_iter().map(|(_, el)| el).collect();
+        let shown_count = rows_len;
         let empty = items.is_empty();
         self.log_views.finish_frame();
         div()
@@ -408,9 +458,59 @@ impl GraphEditor {
                         )
                     }),
             )
+            // Search row and agent chips.
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(BG))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_STRONG))
+                                    .child(self.act.tl_search.input.clone()),
+                            )
+                            .when(!self.act.tl_search.query.is_empty(), |d| {
+                                d.child(
+                                    div().flex_none().text_xs().text_color(rgb(FAINT)).child(format!("{}건", shown_count)),
+                                )
+                            }),
+                    )
+                    .when(involved.len() > 1, |d| {
+                        d.child(div().flex().flex_wrap().gap_1p5().children(involved.iter().map(|(id, name)| {
+                            let id = *id;
+                            let on = self.act.tl_agents.contains(&id);
+                            chip(("tl-agent", id), name.clone(), on).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    if !this.act.tl_agents.remove(&id) {
+                                        this.act.tl_agents.insert(id);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        })))
+                    }),
+            )
             .child(
                 div()
                     .id("timeline-list")
+                    .track_scroll(&self.act.tl_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -443,5 +543,55 @@ impl GraphEditor {
                     })
                     .children(items),
             )
+    }
+}
+
+/// True when no agent chip is on, or the request was sent by / to one of the chosen agents.
+fn request_has_agent(r: &Request, agents: &HashSet<u64>) -> bool {
+    agents.is_empty() || agents.contains(&r.to) || matches!(r.from, Party::Node(n) if agents.contains(&n))
+}
+
+/// Timeline search: `query_lower` (already lowercase) against the request text, reply, the
+/// sender and receiver names, and `#id`.
+fn request_matches(r: &Request, query_lower: &str, from_name: &str, to_name: &str) -> bool {
+    query_lower.is_empty()
+        || r.content.to_lowercase().contains(query_lower)
+        || r.reply.as_deref().is_some_and(|x| x.to_lowercase().contains(query_lower))
+        || from_name.to_lowercase().contains(query_lower)
+        || to_name.to_lowercase().contains(query_lower)
+        || format!("#{}", r.id).contains(query_lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: u64, from: Party, to: u64, content: &str, reply: Option<&str>) -> Request {
+        Request { id, from, to, content: content.into(), reply: reply.map(String::from), ..Default::default() }
+    }
+
+    #[test]
+    fn search_matches_text_reply_names_and_ids() {
+        let r = req(42, Party::Node(1), 2, "Fix the Panic in parser", Some("고쳤어요"));
+        assert!(request_matches(&r, "", "a", "b"));
+        assert!(request_matches(&r, "panic", "a", "b"));
+        assert!(request_matches(&r, "고쳤", "a", "b"));
+        assert!(request_matches(&r, "reviewer", "Lead", "Reviewer"));
+        assert!(request_matches(&r, "#42", "a", "b"));
+        assert!(!request_matches(&r, "missing", "a", "b"));
+    }
+
+    #[test]
+    fn agent_chips_match_either_end_of_a_request() {
+        let r = req(1, Party::Node(1), 2, "x", None);
+        let user = req(2, Party::User, 3, "x", None);
+        let none = HashSet::new();
+        let only_two: HashSet<u64> = [2].into();
+        let only_one: HashSet<u64> = [1].into();
+        assert!(request_has_agent(&r, &none));
+        assert!(request_has_agent(&r, &only_two));
+        assert!(request_has_agent(&r, &only_one));
+        assert!(!request_has_agent(&user, &only_one));
+        assert!(request_has_agent(&user, &[3].into()));
     }
 }

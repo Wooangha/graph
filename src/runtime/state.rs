@@ -13,6 +13,7 @@ pub struct State {
     pub requests: HashMap<ReqId, Request>,
     pub(super) next_req: ReqId,
     pub total_turns: u32,
+    pub total_usage: super::Usage,
     /// Turns taken by each group's members in the current user task.
     pub group_turns: HashMap<u64, u32>,
     pub max_total_turns: u32,
@@ -22,6 +23,20 @@ pub struct State {
 }
 
 impl State {
+    /// Highest reported budget fraction; absent usage/cost remains unknown.
+    pub fn budget_fraction(&self) -> Option<f64> {
+        let limits = self.graph.limits;
+        let mut fraction: Option<f64> = None;
+        if limits.max_tokens > 0 && self.total_usage.has_usage {
+            fraction = Some((self.total_usage.input_tokens.saturating_add(self.total_usage.output_tokens)) as f64 / limits.max_tokens as f64);
+        }
+        if limits.max_cost_usd > 0.0 && self.total_usage.has_cost {
+            let cost = self.total_usage.cost_usd / limits.max_cost_usd;
+            fraction = Some(fraction.map_or(cost, |tokens| tokens.max(cost)));
+        }
+        fraction
+    }
+
     pub(super) fn name(&self, id: u64) -> String {
         self.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}"))
     }

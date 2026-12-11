@@ -754,7 +754,7 @@ impl GraphEditor {
                     return;
                 }
                 match res {
-                    Ok(()) => {
+                    Ok(_) => {
                         this.remote.remote_chat_input.update(cx, |i, cx| i.set_text("", cx));
                         this.refresh_remote_client(true, cx);
                     }

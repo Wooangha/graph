@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, img, prelude::*,
@@ -68,22 +69,103 @@ struct MarkdownTextCacheState {
     scope: String,
     views: HashMap<String, Entity<TextInput>>,
     visible: HashSet<String>,
+    blocks: BlockCache,
+    /// Lowercased search text whose occurrences get a highlight this frame (empty = none).
+    highlight: String,
+}
+
+/// Byte ranges of the case-insensitive occurrences of `query` in `text`.
+pub fn find_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let lower = text.to_lowercase();
+    // Lowercasing can change byte lengths (rare); then only exact-case matches are safe.
+    let (hay, needle) = if lower.len() == text.len() { (lower.as_str(), q.as_str()) } else { (text, query) };
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        if text.is_char_boundary(start) && text.is_char_boundary(end) {
+            out.push(start..end);
+        }
+        from = end;
+    }
+    out
+}
+
+/// Parsed Markdown per card key (`msg-12`, `tl-rep-3`…), reused while the text is unchanged so a
+/// new log entry doesn't re-parse every card on screen.
+#[derive(Default)]
+struct BlockCache {
+    map: HashMap<String, (u64, Rc<Vec<MdBlock>>)>,
+    seen: HashSet<String>,
+}
+
+impl BlockCache {
+    fn begin_frame(&mut self, clear: bool) {
+        if clear {
+            self.map.clear();
+        }
+        self.seen.clear();
+    }
+
+    fn finish_frame(&mut self) {
+        let seen = &self.seen;
+        self.map.retain(|key, _| seen.contains(key));
+    }
+
+    fn get(&mut self, key: &str, text: &str, parse: impl FnOnce(&str) -> Vec<MdBlock>) -> Rc<Vec<MdBlock>> {
+        let hash = content_hash(text);
+        self.seen.insert(key.to_string());
+        if let Some((h, blocks)) = self.map.get(key)
+            && *h == hash
+        {
+            return blocks.clone();
+        }
+        let blocks = Rc::new(parse(text));
+        self.map.insert(key.to_string(), (hash, blocks.clone()));
+        blocks
+    }
+}
+
+fn content_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 impl MarkdownTextCache {
     pub fn begin_frame(&self, scope: String) {
         let mut state = self.state.borrow_mut();
-        if state.scope != scope {
+        let new_scope = state.scope != scope;
+        if new_scope {
             state.views.clear();
             state.scope = scope;
         }
         state.visible.clear();
+        state.highlight.clear();
+        state.blocks.begin_frame(new_scope);
+    }
+
+    /// Highlights `query` in everything rendered until the next `begin_frame`.
+    pub fn set_highlight(&self, query: &str) {
+        self.state.borrow_mut().highlight = query.trim().to_lowercase();
     }
 
     pub fn finish_frame(&self) {
         let mut state = self.state.borrow_mut();
-        let MarkdownTextCacheState { views, visible, .. } = &mut *state;
+        let MarkdownTextCacheState { views, visible, blocks, .. } = &mut *state;
         views.retain(|key, _| visible.contains(key));
+        blocks.finish_frame();
+    }
+
+    /// The parsed blocks of `text`, cached under `key` until the text changes.
+    fn blocks(&self, key: &str, text: &str) -> Rc<Vec<MdBlock>> {
+        self.state.borrow_mut().blocks.get(key, text, parse_markdown)
     }
 
     pub fn plain(&self, key: &str, text: &str, cx: &mut Context<GraphEditor>) -> Entity<TextInput> {
@@ -99,6 +181,17 @@ impl MarkdownTextCache {
     ) -> Entity<TextInput> {
         let mut state = self.state.borrow_mut();
         state.visible.insert(key.to_string());
+        let mut spans = spans;
+        if !state.highlight.is_empty() {
+            for range in find_ranges(text, &state.highlight) {
+                spans.push(TextStyleSpan {
+                    range,
+                    color: Some(rgb(TEXT).into()),
+                    bg: Some(alpha(AMBER, 0x66).into()),
+                    ..Default::default()
+                });
+            }
+        }
         if let Some(view) = state.views.get(key) {
             view.update(cx, |input, cx| input.set_read_only_styled(text, spans, cx));
             return view.clone();
@@ -804,19 +897,19 @@ pub fn render_markdown(
     cache: &MarkdownTextCache,
     cx: &mut Context<GraphEditor>,
 ) -> AnyElement {
-    let blocks = parse_markdown(text);
+    let blocks = cache.blocks(id_prefix, text);
     if blocks.is_empty() {
         return div().text_sm().text_color(rgb(MUTED)).child(cache.plain(id_prefix, text, cx)).into_any_element();
     }
 
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
 
-    for (idx, block) in blocks.into_iter().enumerate() {
+    for (idx, block) in blocks.iter().enumerate() {
         let key = format!("{id_prefix}-block-{idx}");
         let el: AnyElement = match block {
             MdBlock::Heading { level, text } => {
                 let mut h = div().w_full().min_w_0().line_height(relative(1.35));
-                h = match level {
+                h = match *level {
                     1 => h
                         .pt_1p5()
                         .pb_1()
@@ -856,7 +949,7 @@ pub fn render_markdown(
                 let is_copied = copied_key == Some(copy_id.as_str());
                 let code_for_copy = code.clone();
                 let key_for_copy = copy_id.clone();
-                let header_label = if lang.is_empty() { "code".to_string() } else { lang };
+                let header_label = if lang.is_empty() { "code".to_string() } else { lang.clone() };
                 div()
                     .w_full()
                     .min_w_0()
@@ -912,7 +1005,7 @@ pub fn render_markdown(
                 let filename = decode_path(&target)
                     .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| target.clone());
-                let caption = if alt.trim().is_empty() || alt == filename {
+                let caption = if alt.trim().is_empty() || *alt == filename {
                     filename
                 } else {
                     format!("{alt} · {filename}")
@@ -949,8 +1042,8 @@ pub fn render_markdown(
                 }
             }
             MdBlock::BulletItem { indent, marker, text } => {
-                let pad = (indent as f32) * 14.0;
-                let marker_color = match marker {
+                let pad = (*indent as f32) * 14.0;
+                let marker_color = match *marker {
                     "☑" => rgb(super::theme::GREEN),
                     "•" => rgb(ACCENT),
                     _ => rgb(MUTED),
@@ -969,7 +1062,7 @@ pub fn render_markdown(
                             .text_sm()
                             .line_height(relative(1.55))
                             .text_color(marker_color)
-                            .child(marker),
+                            .child(*marker),
                     )
                     .child(
                         div()
@@ -983,7 +1076,7 @@ pub fn render_markdown(
                     .into_any_element()
             }
             MdBlock::NumberedItem { indent, number, text } => {
-                let pad = (indent as f32) * 14.0;
+                let pad = (*indent as f32) * 14.0;
                 div()
                     .w_full()
                     .min_w_0()
@@ -999,7 +1092,7 @@ pub fn render_markdown(
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_height(relative(1.7))
                             .text_color(rgb(MUTED))
-                            .child(number),
+                            .child(number.clone()),
                     )
                     .child(
                         div()
@@ -1029,14 +1122,13 @@ pub fn render_markdown(
                 .into_any_element(),
             MdBlock::Rule => div().my_1().h(px(1.)).w_full().bg(rgb(BORDER)).into_any_element(),
             MdBlock::Table { headers, rows } => {
-                let col_count = headers.len();
                 let header_row = div()
                     .w_full()
                     .flex()
                     .bg(rgb(CODE_HEADER_BG))
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .children(headers.into_iter().enumerate().map(|(col, h)| {
+                    .children(headers.iter().enumerate().map(|(col, h)| {
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1045,20 +1137,17 @@ pub fn render_markdown(
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
-                            .child(rich_text_element(&format!("{key}-header-{col}"), &h, cache, cx))
+                            .child(rich_text_element(&format!("{key}-header-{col}"), h, cache, cx))
                     }));
-                let body_rows = rows.into_iter().enumerate().map(|(r_idx, mut row)| {
-                    row.truncate(col_count);
-                    while row.len() < col_count {
-                        row.push(RichText { plain: String::new(), spans: Vec::new() });
-                    }
+                // `parse_markdown` already pads/truncates every row to the header's width.
+                let body_rows = rows.iter().enumerate().map(|(r_idx, row)| {
                     div()
                         .w_full()
                         .flex()
                         .when(r_idx % 2 == 1, |d| d.bg(alpha(RAISED, 0x33)))
                         .border_t_1()
                         .border_color(alpha(BORDER, 0x88))
-                        .children(row.into_iter().enumerate().map(|(col, cell)| {
+                        .children(row.iter().enumerate().map(|(col, cell)| {
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -1067,7 +1156,7 @@ pub fn render_markdown(
                                 .text_xs()
                                 .line_height(relative(1.45))
                                 .text_color(rgb(MUTED))
-                                .child(rich_text_element(&format!("{key}-row-{r_idx}-cell-{col}"), &cell, cache, cx))
+                                .child(rich_text_element(&format!("{key}-row-{r_idx}-cell-{col}"), cell, cache, cx))
                         }))
                 });
                 div()
@@ -1322,6 +1411,56 @@ const x = 1;
                 assert_eq!(rows[1][2].plain, "3");
             }
             other => panic!("expected table, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn block_cache_reparses_only_changed_text_and_prunes_unseen_keys() {
+        let mut cache = BlockCache::default();
+        let parses = std::cell::Cell::new(0);
+        let get = |cache: &mut BlockCache, key: &str, text: &str| {
+            cache.get(key, text, |t| {
+                parses.set(parses.get() + 1);
+                parse_markdown(t)
+            })
+        };
+
+        cache.begin_frame(false);
+        get(&mut cache, "msg-1", "# 제목");
+        get(&mut cache, "msg-2", "본문");
+        cache.finish_frame();
+        assert_eq!(parses.get(), 2);
+
+        // A new entry arrives: the old cards are served from the cache.
+        cache.begin_frame(false);
+        get(&mut cache, "msg-1", "# 제목");
+        get(&mut cache, "msg-2", "본문");
+        get(&mut cache, "msg-3", "새 항목");
+        cache.finish_frame();
+        assert_eq!(parses.get(), 3);
+
+        // Changed text under the same key is parsed again; a card that is gone is dropped.
+        cache.begin_frame(false);
+        let blocks = get(&mut cache, "msg-1", "## 바뀜");
+        cache.finish_frame();
+        assert_eq!(parses.get(), 4);
+        assert!(matches!(blocks[0], MdBlock::Heading { level: 2, .. }));
+        assert_eq!(cache.map.len(), 1);
+
+        // A new scope starts over.
+        cache.begin_frame(true);
+        get(&mut cache, "msg-1", "## 바뀜");
+        assert_eq!(parses.get(), 5);
+    }
+
+    #[test]
+    fn find_ranges_is_case_insensitive_and_char_safe() {
+        assert_eq!(find_ranges("Panic: panic!", "PANIC"), vec![0..5, 7..12]);
+        assert_eq!(find_ranges("에러 발생: 에러", "에러"), vec![0..6, 15..21]);
+        assert!(find_ranges("abc", "").is_empty());
+        assert!(find_ranges("abc", "xyz").is_empty());
+        for r in find_ranges("İstanbul İ", "i") {
+            assert!("İstanbul İ".is_char_boundary(r.start) && "İstanbul İ".is_char_boundary(r.end));
         }
     }
 }

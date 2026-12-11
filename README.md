@@ -88,7 +88,14 @@ In the desktop app's **원격** tab:
 | Ctrl+S / Ctrl+Shift+S | Save / save as (JSON: graph, sessions, logs) |
 | Ctrl+O | Open |
 | Ctrl+N | New project |
-| Delete | Delete the selected node |
+| Delete | Delete the selected node or group (asks first) |
+| Ctrl+Z (canvas) | Undo the last node or group delete |
+| Ctrl+D | Duplicate the selected node |
+| Ctrl+K | Command palette: find agents, groups, graphs and commands |
+| Ctrl+F | Search the activity log or timeline |
+| F2 | Rename the selection (or the graph) |
+| ? or F1 | Shortcut sheet |
+| Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y (text) | Undo / redo in text fields |
 | Escape | Clear selection / cancel drag |
 | Ctrl+0 | Fit graph in view |
 | Ctrl+B | Toggle workspace sidebar |

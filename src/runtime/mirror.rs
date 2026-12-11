@@ -11,12 +11,22 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::model::Graph;
-use crate::remote::RemoteClient;
+use crate::remote::{RemoteApiError, RemoteClient};
 
 use super::types::{LogEntry, NodeState, Request, Status};
 use super::{AgentRuntime, State};
 
 const MAX_MIRROR_LOG: usize = 4000;
+
+pub(super) fn action_error(error: &anyhow::Error) -> String {
+    if let Some(api) = error.downcast_ref::<RemoteApiError>() {
+        return api.message.clone();
+    }
+    if let Some(io) = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+        return format!("백엔드에 연결할 수 없어요: {io}");
+    }
+    format!("백엔드 응답을 읽을 수 없어요: {}", error.root_cause())
+}
 
 /// Where a mirror forwards its actions.
 pub struct Binding {
@@ -34,14 +44,19 @@ impl Binding {
 
     /// POSTs an action; failures are remembered for the UI instead of panicking the caller.
     pub(super) fn post(&self, rest: &str, body: Value) -> Option<Value> {
+        self.post_result(rest, body).ok()
+    }
+
+    pub(super) fn post_result(&self, rest: &str, body: Value) -> anyhow::Result<Value> {
         match self.client.call("POST", &self.path(rest), Some(&body)) {
             Ok(v) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                Some(v)
+                Ok(v)
             }
             Err(e) => {
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
-                None
+                let message = action_error(&e);
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
+                Err(anyhow::anyhow!(message))
             }
         }
     }
@@ -74,6 +89,7 @@ impl AgentRuntime {
                 requests: HashMap::new(),
                 next_req: 0,
                 total_turns: 0,
+                total_usage: super::Usage::default(),
                 group_turns: HashMap::new(),
                 max_total_turns: 200,
                 paused: false,
@@ -101,7 +117,7 @@ impl AgentRuntime {
                     .lock()
                     .nodes
                     .iter()
-                    .map(|(id, n)| (id.to_string(), json!(n.log.last().map_or(0, |l| l.seq + 1))))
+                    .map(|(id, n)| (id.to_string(), json!(n.log_next_seq())))
                     .collect();
                 let body = json!({ "version": backend_version, "wait_ms": 20_000, "logs": logs });
                 match long.call("POST", &b.path("/mirror"), Some(&body)) {
@@ -188,6 +204,7 @@ impl AgentRuntime {
         }
         s.paused = v["paused"].as_bool().unwrap_or(false);
         s.total_turns = v["total_turns"].as_u64().unwrap_or(0) as u32;
+        s.total_usage = serde_json::from_value(v["total_usage"].clone()).unwrap_or_default();
         s.max_total_turns = v["max_total_turns"].as_u64().unwrap_or(200) as u32;
         s.group_turns = serde_json::from_value(v["group_turns"].clone()).unwrap_or_default();
         if let Ok(reqs) = serde_json::from_value::<Vec<Request>>(v["requests"].clone()) {
@@ -210,6 +227,16 @@ impl AgentRuntime {
             st.active = n["active"].as_u64();
             st.session_id = n["session_id"].as_str().map(String::from);
             st.mirror_queued = n["queued"].as_u64().unwrap_or(0) as usize;
+            st.inbox = serde_json::from_value(n["inbox"].clone()).unwrap_or_default();
+            if n["inbox"].is_array() { st.mirror_queued = 0; }
+            st.current = serde_json::from_value(n["current"].clone()).unwrap_or_default();
+            st.dropped_entries = n["dropped_entries"].as_u64().unwrap_or(0);
+            st.resumed = n["resumed"].as_bool().unwrap_or(false);
+            st.failure_kind = serde_json::from_value(n["failure_kind"].clone()).unwrap_or_default();
+            st.draft = serde_json::from_value(n["draft"].clone()).unwrap_or_default();
+            if let Some(first) = n["first_seq"].as_u64() {
+                st.log.retain(|e| e.seq >= first);
+            }
             let idle = Duration::from_millis(n["idle_ms"].as_u64().unwrap_or(0));
             st.last_activity = Instant::now().checked_sub(idle).unwrap_or_else(Instant::now);
             let entries: Vec<LogEntry> = serde_json::from_value(n["log"].clone()).unwrap_or_default();
@@ -223,6 +250,7 @@ impl AgentRuntime {
                 let drop_n = st.log.len() - MAX_MIRROR_LOG;
                 st.log.drain(..drop_n);
             }
+            st.next_seq = n["next_seq"].as_u64().unwrap_or_else(|| st.log.last().map_or(0, |e| e.seq + 1));
         }
         s.nodes.retain(|id, _| seen.contains(id));
         drop(s);

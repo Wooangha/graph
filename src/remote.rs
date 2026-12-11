@@ -183,6 +183,9 @@ fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String,
         (Get, ["api", "ping"]) => {
             return Ok(json!({ "ok": true, "pid": std::process::id(), "started_ms": hub.started_ms }));
         }
+        (Get, ["api", "health"]) => {
+            return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
+        }
         (Get, ["api", "graphs"]) => {
             return Ok(json!({ "index": hub.index(), "status": hub.graphs_status() }));
         }
@@ -232,6 +235,14 @@ fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String,
             node_log(rt, parse_id(id)?, since)
         }
         (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
+        (Post, ["api", "request", id, "retry"]) => {
+            let receipt = rt.retry_request(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+        }
+        (Post, ["api", "request", id, "cancel"]) => {
+            rt.cancel_queued(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
         (Post, ["api", "stop_all"]) => {
             rt.stop_all();
             Ok(json!({ "ok": true }))
@@ -276,8 +287,8 @@ fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
         .nodes
         .iter()
         .map(|(id, st)| {
-            let next = st.log.last().map_or(0, |l| l.seq + 1);
-            let first = st.log.first().map_or(0, |l| l.seq);
+            let next = st.log_next_seq();
+            let first = st.log.first().map_or(next, |l| l.seq);
             let have = body["logs"][id.to_string()].as_u64();
             let (reset, entries): (bool, Vec<&crate::runtime::LogEntry>) = match have {
                 Some(h) if h >= first && h <= next => (false, st.log.iter().filter(|e| e.seq >= h).collect()),
@@ -297,9 +308,17 @@ fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "active": st.active,
                 "session_id": st.session_id,
                 "queued": st.queued(),
+                "inbox": st.inbox,
+                "current": st.current,
+                "dropped_entries": st.dropped_entries,
+                "resumed": st.resumed,
+                "failure_kind": st.failure_kind,
+                "first_seq": first,
+                "next_seq": next,
                 "idle_ms": st.idle_ms(),
                 "reset": reset,
                 "log": entries,
+                "draft": st.draft,
             })
         })
         .collect();
@@ -311,6 +330,9 @@ fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
         "graph": s.graph,
         "paused": s.paused,
         "total_turns": s.total_turns,
+        "total_usage": s.total_usage,
+        "budget_fraction": s.budget_fraction(),
+        "budget_warning": s.budget_fraction().is_some_and(|fraction| fraction >= 0.8),
         "max_total_turns": s.max_total_turns,
         "group_turns": s.group_turns,
         "nodes": nodes,
@@ -323,14 +345,8 @@ fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
 fn put_graph(rt: &AgentRuntime, body: &Value) -> ApiResult {
     let mut graph: crate::model::Graph =
         serde_json::from_value(body["graph"].clone()).map_err(|e| api_err(400, format!("invalid graph: {e}")))?;
-    let mut seen = body["seen_rev"].as_u64().unwrap_or(0);
-    rt.sync_editor(&mut graph, &mut seen);
-    let rev = {
-        let mut s = rt.lock();
-        s.graph_rev += 1;
-        s.graph_rev
-    };
-    nudge(rt);
+    let seen = body["seen_rev"].as_u64().unwrap_or(0);
+    let rev = rt.apply_editor_graph(&mut graph, seen).map_err(|e| api_err(400, e.to_string()))?;
     Ok(json!({ "graph": graph, "graph_rev": rev }))
 }
 
@@ -362,6 +378,10 @@ fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> V
                 Some(st) => {
                     v["status"] = json!(st.status.label());
                     v["queued"] = json!(st.queued());
+                    v["inbox"] = json!(st.inbox);
+                    v["current"] = json!(st.current);
+                    v["dropped_entries"] = json!(st.dropped_entries);
+                    v["failure_kind"] = json!(st.failure_kind);
                     v["turns"] = json!(st.turns);
                     v["usage"] = json!({
                         "input_tokens": st.usage.input_tokens,
@@ -372,7 +392,7 @@ fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> V
                     });
                     v["session_id"] = json!(st.session_id);
                     v["log_len"] = json!(st.log.len());
-                    v["log_next_seq"] = json!(st.log.last().map_or(0, |l| l.seq + 1));
+                    v["log_next_seq"] = json!(st.log_next_seq());
                 }
                 None => {
                     v["status"] = json!(if n.archived { "archived" } else { "idle" });
@@ -410,6 +430,9 @@ fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> V
         "limits": s.graph.limits,
         "requests": requests,
         "total_turns": s.total_turns,
+        "total_usage": s.total_usage,
+        "budget_fraction": s.budget_fraction(),
+        "budget_warning": s.budget_fraction().is_some_and(|fraction| fraction >= 0.8),
         "max_total_turns": s.max_total_turns,
         "graph_rev": s.graph_rev,
         "version": version,
@@ -433,27 +456,26 @@ fn node_log(rt: &AgentRuntime, id: u64, since: u64) -> ApiResult {
     Ok(json!({
         "node": id,
         "entries": entries,
-        "first_seq": st.log.first().map_or(0, |l| l.seq),
-        "next_seq": st.log.last().map_or(0, |l| l.seq + 1),
+        "first_seq": st.log.first().map_or(st.log_next_seq(), |l| l.seq),
+        "next_seq": st.log_next_seq(),
+        "reset": since < st.log.first().map_or(st.log_next_seq(), |l| l.seq) || since > st.log_next_seq(),
         "log_len": st.log.len(),
+        "dropped_entries": st.dropped_entries,
     }))
 }
 
 fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value) -> ApiResult {
     if rt.lock().graph.node(id).is_none() {
-        return Err(api_err(404, format!("unknown node {id}")));
+        return Err(api_err(404, format!("대상 에이전트가 없어요 (#{id})")));
     }
     match action {
         "message" => {
             let content = body["content"].as_str().unwrap_or_default();
             if content.trim().is_empty() {
-                return Err(api_err(400, "`content` is required"));
+                return Err(api_err(400, "메시지를 입력해 주세요"));
             }
-            rt.user_message(id, content.to_string());
-            let s = rt.lock();
-            let request_id =
-                s.requests.values().filter(|r| r.from == Party::User && r.to == id).map(|r| r.id).max();
-            Ok(json!({ "ok": true, "request_id": request_id }))
+            let receipt = rt.user_message(id, content.to_string()).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
         }
         "stop" => {
             rt.stop_node(id);
@@ -484,10 +506,8 @@ fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
     let effort = text("effort");
 
     let mut s = rt.lock();
-    if let Some(name) = &name
-        && (s.graph.nodes.iter().any(|n| &n.name == name) || s.graph.groups.iter().any(|g| &g.name == name))
-    {
-        return Err(api_err(409, format!("name {name:?} is already used")));
+    if let Some(raw) = body["name"].as_str() {
+        s.graph.validate_name(raw, None).map_err(|e| api_err(409, e))?;
     }
     let x = s.graph.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
     let y = s.graph.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
@@ -876,6 +896,23 @@ fn drain_stderr(mut pipe: impl std::io::Read, sink: Arc<Mutex<String>>) {
 
 // ───────────────────────────── client ─────────────────────────────
 
+/// Structured backend rejection, separate from transport/protocol failures.
+#[derive(Debug)]
+pub struct RemoteApiError {
+    pub status: u16,
+    pub message: String,
+    method: String,
+    path: String,
+}
+
+impl std::fmt::Display for RemoteApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: HTTP {}: {}", self.method, self.path, self.status, self.message)
+    }
+}
+
+impl std::error::Error for RemoteApiError {}
+
 /// A dependency-free HTTP/1.1 JSON client for a [`RemoteServer`] on `127.0.0.1:<port>`
 /// (usually the local end of an [`SshTunnel`]).
 #[derive(Clone, Debug)]
@@ -910,8 +947,9 @@ impl RemoteClient {
         self.call("GET", &format!("/api/node/{node_id}/log?since={since}"), None)
     }
 
-    pub fn send_message(&self, node_id: u64, content: &str) -> anyhow::Result<()> {
-        self.call("POST", &format!("/api/node/{node_id}/message"), Some(&json!({ "content": content }))).map(drop)
+    pub fn send_message(&self, node_id: u64, content: &str) -> anyhow::Result<crate::runtime::MessageReceipt> {
+        let v = self.call("POST", &format!("/api/node/{node_id}/message"), Some(&json!({ "content": content })))?;
+        Ok(serde_json::from_value(v)?)
     }
 
     pub fn stop_node(&self, node_id: u64) -> anyhow::Result<()> {
@@ -977,7 +1015,7 @@ impl RemoteClient {
         };
         if !(200..300).contains(&code) {
             let msg = value["error"].as_str().unwrap_or("request failed");
-            bail!("{method} {path}: HTTP {code}: {msg}");
+            return Err(RemoteApiError { status: code, message: msg.into(), method: method.into(), path: path.into() }.into());
         }
         Ok(value)
     }
@@ -1256,7 +1294,7 @@ async function pollLog(){
   if(n.log_next_seq===logNext&&box.childNodes.length)return;
   const j=await api("GET",`/api/node/${sel}/log?since=${logNext}`);
   if(logNode!==sel)return;
-  if(j.next_seq<logNext){box.replaceChildren();logNext=0;return;}
+  if(j.reset||j.next_seq<logNext){box.replaceChildren();}
   const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
   const empty=box.querySelector(".empty");if(empty&&j.entries.length)empty.remove();
   for(const e of j.entries){const d=el("div","e "+e.kind);d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}`),document.createTextNode(e.text));box.append(d);}
@@ -1370,6 +1408,111 @@ mod tests {
 
     fn client(f: &Fixture) -> RemoteClient {
         RemoteClient::new(f.server.port(), f.server.token().to_string())
+    }
+
+    #[test]
+    fn receipts_retry_cancel_and_live_fields_roundtrip_through_mirror() {
+        use crate::runtime::{InboxItem, LogEntry, RequestStatus};
+        let f = fixture();
+        f.rt.lock().paused = true;
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let first = mirror.user_message(f.node, "first".into()).unwrap();
+        assert!(first.queued);
+        let second = mirror.user_message(f.node, "second".into()).unwrap();
+        mirror.cancel_queued(second.request_id).unwrap();
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            s.requests.get(&second.request_id).is_some_and(|r| r.status == RequestStatus::Cancelled)
+                && s.nodes[&f.node].inbox.len() == 1 && s.nodes[&f.node].queued() == 1
+        }));
+        f.rt.stop_node(f.node);
+        let retried = mirror.retry_request(first.request_id).unwrap();
+        assert_ne!(retried.request_id, first.request_id);
+        let entry = LogEntry { seq: 500, time: "12:00:00".into(), ms: 1_712_345_678_901, kind: LogKind::Assistant, text: "kept".into() };
+        {
+            let mut s = f.rt.lock();
+            let n = s.nodes.get_mut(&f.node).unwrap();
+            n.dropped_entries = 500;
+            n.log = vec![entry.clone()];
+            n.draft = Some(LogEntry { seq: 501, text: "streamed draft".into(), ..entry });
+            n.current = Some(InboxItem::Request(first.request_id));
+        }
+        nudge(&f.rt);
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            let n = &s.nodes[&f.node];
+            n.dropped_entries == 500 && n.current == Some(InboxItem::Request(first.request_id))
+                && n.draft.as_ref().is_some_and(|d| d.text == "streamed draft")
+                && n.log.len() == 1 && n.log[0].seq == 500 && n.log[0].ms == 1_712_345_678_901
+                && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
+        }));
+        f.rt.set_archived(f.node, true);
+        let error = client(&f).send_message(f.node, "rejected" ).unwrap_err();
+        let api = error.downcast_ref::<RemoteApiError>().unwrap();
+        assert_eq!(api.status, 409);
+        assert_eq!(api.message, "보관한 에이전트예요. 먼저 복원해 주세요");
+        assert_eq!(mirror.user_message(f.node, "rejected".into()).unwrap_err().to_string(), "보관한 에이전트예요. 먼저 복원해 주세요");
+        assert_eq!(mirror.user_message(999, "missing".into()).unwrap_err().to_string(), "대상 에이전트가 없어요 (#999)");
+        assert_eq!(mirror.binding().unwrap().last_error().unwrap(), "대상 에이전트가 없어요 (#999)");
+        mirror.shutdown();
+        let health: crate::runtime::health::HealthReport = serde_json::from_value(client(&f).call("GET", "/api/health", None).unwrap()).unwrap();
+        assert_eq!(health.runtimes.len(), 3);
+        assert!(health.workdirs.iter().any(|w| w.node_id == f.node));
+    }
+
+    #[test]
+    fn mirror_resets_after_clear_even_with_an_empty_or_repopulated_log() {
+        let f = fixture();
+        f.rt.lock().paused = true;
+        f.rt.user_message(f.node, "old".into()).unwrap();
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let old_cursor = mirror.lock().nodes[&f.node].log_next_seq();
+        let mut cursors = serde_json::Map::new();
+        cursors.insert(f.node.to_string(), json!(old_cursor));
+        let body = json!({"logs": cursors});
+        mirror.clear_log(f.node);
+        let cleared_cursor = f.rt.lock().nodes[&f.node].log_next_seq();
+        assert!(cleared_cursor > old_cursor);
+        let response = mirror_json(&f.rt, &body);
+        let node = response["nodes"].as_array().unwrap().iter().find(|n| n["id"] == f.node).unwrap();
+        assert_eq!(node["reset"], true);
+        assert_eq!(node["next_seq"], cleared_cursor);
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            s.nodes[&f.node].log.is_empty() && s.nodes[&f.node].log_next_seq() == cleared_cursor
+        }));
+        f.rt.user_message(f.node, "replacement".into()).unwrap();
+        let response = mirror_json(&f.rt, &body);
+        let node = response["nodes"].as_array().unwrap().iter().find(|n| n["id"] == f.node).unwrap();
+        assert_eq!(node["reset"], true);
+        assert_eq!(node["log"][0]["seq"], cleared_cursor);
+        assert!(wait_for(|| {
+            let s = mirror.lock();
+            let n = &s.nodes[&f.node];
+            n.log.len() == 1 && n.log[0].text == "replacement" && n.log[0].seq == cleared_cursor
+        }));
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn mirror_can_move_nodes_in_a_legacy_graph_with_duplicate_names() {
+        let f = fixture();
+        f.rt.lock().paused = true;
+        let mut graph = f.rt.lock().graph.clone();
+        let duplicate = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        graph.node_mut(duplicate).unwrap().name = "boss".into();
+        f.rt.sync_graph(&graph);
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let mut edited = mirror.lock().graph.clone();
+        let mut rev = mirror.lock().graph_rev;
+        edited.node_mut(f.node).unwrap().x = 234.;
+        mirror.sync_editor(&mut edited, &mut rev);
+        assert!(mirror.binding().unwrap().last_error().is_none());
+        assert_eq!(f.rt.lock().graph.node(f.node).unwrap().x, 234.);
+        mirror.shutdown();
     }
 
     fn wait_for(cond: impl Fn() -> bool) -> bool {
@@ -1590,7 +1733,7 @@ mod backend_tests {
         assert_eq!(mirror.lock().graph.nodes.len(), 1);
 
         // A chat message goes to the backend and its log comes back through the long poll.
-        mirror.user_message(node, "hi from the app".into());
+        mirror.user_message(node, "hi from the app".into()).unwrap();
         assert!(backend_rt.lock().nodes[&node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hi from the app"));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !mirror.lock().nodes.get(&node).is_some_and(|n| n.log.iter().any(|e| e.text == "hi from the app")) {
