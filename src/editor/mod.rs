@@ -307,6 +307,8 @@ pub struct GraphEditor {
     pub(super) toasts: toast::ToastStack,
     /// Token/cost budget inputs of the overview.
     pub(super) budget: budget_ui::BudgetUi,
+    /// The budget level last announced, so each crossing is said once.
+    budget_seen: budget_ui::BudgetLevel,
     /// Installed-CLI check from the backend (fetched in the background).
     pub(super) health: Option<crate::runtime::health::HealthReport>,
     pub(super) health_loading: bool,
@@ -522,6 +524,7 @@ impl GraphEditor {
             act: activity::ActivityUi::new(cx),
             confirm: None,
             budget,
+            budget_seen: budget_ui::BudgetLevel::Fine,
             health: None,
             health_loading: false,
             health_error: None,
@@ -565,6 +568,7 @@ impl GraphEditor {
         if active_v != self.active_seen_version {
             self.active_seen_version = active_v;
             self.pull_runtime_graph(cx);
+            self.watch_budget();
             {
                 let s = self.runtime.lock();
                 self.unread

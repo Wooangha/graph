@@ -640,6 +640,8 @@ mod tests {
             max_total_turns: 100,
             paused: false,
             port: 0,
+            backend_budget: None,
+            backend_budget_warning: false,
         };
         s.nodes.insert(id, NodeState::new("t".into()));
         let rt = AgentRuntime {

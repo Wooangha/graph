@@ -1086,6 +1086,8 @@ impl GraphEditor {
             self.unread.on_switch_graph(&self.active_graph_id, &s);
         }
         self.active_seen_version = self.runtime.version();
+        // Another graph's budget is taken in as it is; only later crossings are announced.
+        self.budget_seen = self.budget_level();
         self.path = None;
         self.follow_workspace_in_terminal(cx);
         self.reset_view_state();

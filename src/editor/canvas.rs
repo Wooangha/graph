@@ -877,6 +877,34 @@ impl GraphEditor {
             _ => None,
         };
 
+        // The budget, once it matters: a quiet reminder at 80 %, a red flag when it is spent.
+        let budget_badge = {
+            let level = self.budget_level();
+            let fraction = self.runtime.lock().budget_fraction();
+            let pct = fraction.map_or(String::new(), |f| format!(" {:.0}%", f * 100.0));
+            let shown = match level {
+                super::budget_ui::BudgetLevel::Spent => Some((RED, format!("예산 소진{pct} · 새 턴이 시작되지 않아요"))),
+                super::budget_ui::BudgetLevel::Warning => Some((AMBER, format!("예산{pct} 사용"))),
+                super::budget_ui::BudgetLevel::Fine => None,
+            };
+            shown.map(|(color, text)| {
+                div()
+                    .absolute()
+                    .top_3()
+                    .right_3()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .bg(alpha(color, 0x22))
+                    .border_1()
+                    .border_color(alpha(color, 0x99))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(color))
+                    .child(text)
+            })
+        };
+
         let empty_hint = self.graph.nodes.is_empty().then(|| {
             div()
                 .absolute()
@@ -924,6 +952,7 @@ impl GraphEditor {
             .children(marquee)
             .children(notice)
             .children(banner)
+            .children(budget_badge)
             .children(delete_confirm)
             .child(
                 // One bottom row: the hint gives up width (clipped) before it can collide with

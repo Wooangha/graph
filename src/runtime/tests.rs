@@ -42,6 +42,8 @@ fn state() -> State {
         max_total_turns: 100,
         paused: false,
         port: 0,
+        backend_budget: None,
+        backend_budget_warning: false,
     };
     for id in [a, b, c] {
         s.nodes.insert(id, NodeState::new(format!("t{id}")));
@@ -64,6 +66,8 @@ fn offline(graph: Graph) -> AgentRuntime {
             max_total_turns: 100,
             paused: false,
             port: 0,
+            backend_budget: None,
+            backend_budget_warning: false,
         })),
         version: Arc::new(AtomicU64::new(0)),
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -1150,6 +1154,8 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         total_usage: super::Usage::default(),
         paused: false,
         port: 0,
+        backend_budget: None,
+        backend_budget_warning: false,
     };
     s.nodes.insert(member, NodeState::new("t".into()));
     let cfg = s.graph.node(member).unwrap().clone();
@@ -1849,4 +1855,16 @@ fn a_killed_turn_that_never_exits_is_finished_after_the_grace_period() {
     assert_ne!(n.status, Status::Running);
     assert_eq!(n.finished_seq, Some(1));
     assert!(n.log.iter().any(|e| e.kind == LogKind::Error && e.text.contains("중지")));
+}
+
+/// A new task resets the turn budget, and the log says so.
+#[test]
+fn a_new_task_logs_that_the_turn_budget_starts_over() {
+    let rt = offline(state().graph);
+    let a = rt.lock().graph.nodes[0].id;
+    rt.lock().total_turns = 7;
+    rt.user_message(a, "next task".into()).unwrap();
+    let s = rt.lock();
+    assert_eq!(s.total_turns, 0);
+    assert!(s.nodes[&a].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("7턴")));
 }

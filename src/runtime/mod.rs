@@ -77,6 +77,8 @@ impl AgentRuntime {
                 max_total_turns: 200,
                 paused: false,
                 port,
+                backend_budget: None,
+                backend_budget_warning: false,
             })),
             version: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -407,6 +409,11 @@ impl AgentRuntime {
         let any_active = s.nodes.values().any(|n| n.status == Status::Running || !n.inbox.is_empty())
             || s.requests.values().any(|r| r.open);
         if !any_active {
+            // Say so: otherwise the turn budget looks like it refilled by itself.
+            if s.total_turns > 0 {
+                let used = s.total_turns;
+                s.log(node, LogKind::System, format!("↺ 새 작업이라 턴 예산을 다시 0부터 세요 (지난 작업 {used}턴)"));
+            }
             s.total_turns = 0;
             s.group_turns.clear();
             for n in s.nodes.values_mut() {

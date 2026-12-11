@@ -221,6 +221,8 @@ impl AgentRuntime {
                 max_total_turns: 200,
                 paused: false,
                 port: 0,
+                backend_budget: None,
+                backend_budget_warning: false,
             })),
             version: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(true)),
@@ -256,6 +258,8 @@ impl AgentRuntime {
                 total_usage: super::Usage::default(),
                 group_turns: HashMap::new(),
                 max_total_turns: 200,
+                backend_budget: None,
+                backend_budget_warning: false,
                 paused: false,
                 port: 0,
             })),
@@ -428,6 +432,8 @@ impl AgentRuntime {
         s.paused = v["paused"].as_bool().unwrap_or(false);
         s.total_turns = v["total_turns"].as_u64().unwrap_or(0) as u32;
         s.total_usage = serde_json::from_value(v["total_usage"].clone()).unwrap_or_default();
+        s.backend_budget = v["budget_fraction"].as_f64();
+        s.backend_budget_warning = v["budget_warning"].as_bool().unwrap_or(false);
         s.max_total_turns = v["max_total_turns"].as_u64().unwrap_or(200) as u32;
         s.group_turns = serde_json::from_value(v["group_turns"].clone()).unwrap_or_default();
         if let Ok(reqs) = serde_json::from_value::<Vec<Request>>(v["requests"].clone()) {

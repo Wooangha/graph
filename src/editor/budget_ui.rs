@@ -157,9 +157,84 @@ impl GraphEditor {
     }
 }
 
+/// How close the graph is to its token / cost budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BudgetLevel {
+    #[default]
+    Fine,
+    /// 80 % used (or the backend says so).
+    Warning,
+    /// Used up: no new turn starts.
+    Spent,
+}
+
+impl BudgetLevel {
+    pub(super) fn of(fraction: Option<f64>, backend_warning: bool) -> Self {
+        match fraction {
+            Some(f) if f >= 1.0 => Self::Spent,
+            Some(f) if f >= 0.8 => Self::Warning,
+            _ if backend_warning => Self::Warning,
+            _ => Self::Fine,
+        }
+    }
+}
+
+/// The level just reached, if `now` is above what was last seen. Coming back down (a raised
+/// limit, a new task) only re-arms the warning; it says nothing.
+pub(super) fn budget_crossed(seen: BudgetLevel, now: BudgetLevel) -> Option<BudgetLevel> {
+    (now > seen).then_some(now)
+}
+
+impl GraphEditor {
+    /// The graph's budget level now.
+    pub(super) fn budget_level(&self) -> BudgetLevel {
+        let s = self.runtime.lock();
+        BudgetLevel::of(s.budget_fraction(), s.backend_budget_warning)
+    }
+
+    /// Says once when the budget passes 80 % and once when it runs out (called when the runtime
+    /// changes). Showing another graph only takes in its level, without a toast.
+    pub(super) fn watch_budget(&mut self) {
+        let now = self.budget_level();
+        match budget_crossed(self.budget_seen, now) {
+            Some(BudgetLevel::Spent) => self.notice_error("예산을 다 썼어요 · 새 턴이 시작되지 않아요. 개요의 예산을 올리거나 새 작업으로 시작하세요."),
+            Some(BudgetLevel::Warning) => self.notice("예산의 80%를 넘었어요. 이대로 가면 곧 새 턴이 멈춰요."),
+            _ => {}
+        }
+        self.budget_seen = now;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_threshold_is_announced_once_per_crossing() {
+        use BudgetLevel::*;
+        let levels = [0.5, 0.79, 0.81, 0.85, 0.99, 1.0, 1.2, 0.3, 0.9];
+        let mut seen = Fine;
+        let mut said = Vec::new();
+        for f in levels {
+            let now = BudgetLevel::of(Some(f), false);
+            if let Some(l) = budget_crossed(seen, now) {
+                said.push((f, l));
+            }
+            seen = now;
+        }
+        // 0.81 → warning, 1.0 → spent, and after coming back down 0.9 warns again.
+        assert_eq!(said, vec![(0.81, Warning), (1.0, Spent), (0.9, Warning)]);
+        // Jumping straight past both says only the higher one.
+        assert_eq!(budget_crossed(Fine, BudgetLevel::of(Some(1.5), false)), Some(Spent));
+    }
+
+    #[test]
+    fn the_backend_warning_counts_and_no_budget_is_fine() {
+        assert_eq!(BudgetLevel::of(None, false), BudgetLevel::Fine);
+        assert_eq!(BudgetLevel::of(None, true), BudgetLevel::Warning);
+        assert_eq!(BudgetLevel::of(Some(0.1), true), BudgetLevel::Warning);
+        assert_eq!(BudgetLevel::of(Some(1.0), true), BudgetLevel::Spent);
+    }
 
     #[test]
     fn parses_token_limits() {
