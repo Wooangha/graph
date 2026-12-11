@@ -7,6 +7,8 @@ use gpui::{
 };
 
 use crate::model::{GroupKind, Runtime};
+use std::rc::Rc;
+
 use crate::quota::{self, QuotaInfo};
 use crate::runtime::{Status, Usage};
 
@@ -15,8 +17,8 @@ use super::components::{
     status_pill, tab_button, toggle_row,
 };
 use super::theme::{
-    ACCENT, AMBER, BG, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
-    SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name,
+    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
+    SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name, status_color,
 };
 use super::{
     DeleteSelected, Drag, GraphEditor, NewProject, OpenProject, OverviewTab, SaveProject, StopAll,
@@ -276,6 +278,13 @@ impl GraphEditor {
     }
 
     pub(super) fn toggle_toolbar_menu(&mut self, which: ToolbarMenu, cx: &mut Context<Self>) {
+        let key = match which {
+            ToolbarMenu::Add => "add-menu",
+            ToolbarMenu::More => "more-menu",
+        };
+        if self.just_dismissed(key) {
+            return;
+        }
         self.toolbar_menu = if self.toolbar_menu == Some(which) { None } else { Some(which) };
         cx.notify();
     }
@@ -478,33 +487,6 @@ impl GraphEditor {
         let quota_card = self.render_account_quota(cx);
         let templates_card = self.render_templates_card(cx);
         let health_card = self.render_health_card(cx);
-        let rows: Vec<_> = {
-            let s = self.runtime.lock();
-            self.graph
-                .nodes
-                .iter()
-                .map(|n| {
-                    let st = s.nodes.get(&n.id).map(|x| x.status).unwrap_or(Status::Idle);
-                    let id = n.id;
-                    div()
-                        .id(("agent-row", id))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_2()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(RAISED)))
-                        .child(dot(n.runtime.color(), 7.5))
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(n.name.clone()))
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(n.runtime.label()))
-                        .child(div().flex_1())
-                        .child(status_pill(st))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(id), cx)))
-                })
-                .collect()
-        };
         let group_rows: Vec<_> = self
             .graph
             .groups
@@ -584,59 +566,44 @@ impl GraphEditor {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, step, cx))),
                 )
         }).collect();
-        let mut default_rows = div().flex().flex_col().gap_3();
+        let mut default_rows = div().flex().flex_col().gap_2();
         for rt in Runtime::ALL {
             let current = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
-            let mut options = rt.model_options();
-            if !options.iter().any(|(v, _)| *v == current) {
-                options.push((current.clone(), current.clone()));
-            }
-            let mut chips = div().flex().flex_wrap().gap_1p5();
-            let key = format!("default-{}", rt.label());
-            let expanded = self.expanded_models.contains(&key);
-            let foldable = expanded && options.len() > MODELS_SHOWN + 1;
-            let (shown, hidden) = compact_models(options, &current, expanded);
-            for (i, (value, label)) in shown.into_iter().enumerate() {
-                let on = value == current;
-                let label = if value.is_empty() { "CLI 기본값".to_string() } else { label };
-                chips = chips.child(
-                    chip(SharedString::from(format!("dm-{}-{i}", rt.label())), label, on).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.set_default_model(rt, value.clone(), cx)
-                        }),
-                    ),
-                );
-            }
-            chips = chips.children(more_models_chip(SharedString::from(format!("dm-more-{}", rt.label())), key, hidden, foldable, cx));
+            let options: Vec<(String, String)> = rt
+                .model_options()
+                .into_iter()
+                .map(|(v, l)| {
+                    let l = if v.is_empty() { "CLI 기본값".to_string() } else { l };
+                    (v, l)
+                })
+                .collect();
+            let model = self.dropdown(
+                format!("dm-{}", rt.label()),
+                options,
+                &current,
+                Rc::new(move |this, v, cx| this.set_default_model(rt, v, cx)),
+                cx,
+            );
+            let current_effort = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
+            let efforts: Vec<(String, String)> = std::iter::once(("".to_string(), "기본 강도".to_string()))
+                .chain(crate::capabilities::effort_options(rt).iter().map(|e| (e.to_string(), e.to_string())))
+                .collect();
+            let effort = self.dropdown(
+                format!("de-{}", rt.label()),
+                efforts,
+                &current_effort,
+                Rc::new(move |this, v, cx| this.set_default_effort(rt, v, cx)),
+                cx,
+            );
             default_rows = default_rows.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(dot(rt.color(), 7.5))
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(rt.label())),
-                    )
-                    .child(chips)
-                    .child({
-                        let current = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
-                        let mut row = div().flex().flex_wrap().gap_1p5();
-                        let efforts = std::iter::once("").chain(crate::capabilities::effort_options(rt).iter().copied());
-                        for (i, value) in efforts.enumerate() {
-                            let label = if value.is_empty() { "effort 기본값".to_string() } else { value.to_string() };
-                            row = row.child(
-                                chip(SharedString::from(format!("de-{}-{i}", rt.label())), label, current == value)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.set_default_effort(rt, value.to_string(), cx)
-                                    })),
-                            );
-                        }
-                        row
-                    }),
+                    .items_center()
+                    .gap_2()
+                    .child(dot(rt.color(), 7.5))
+                    .child(div().w(px(84.)).flex_none().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(rt.label()))
+                    .child(div().flex_1().min_w_0().child(model))
+                    .child(div().w(px(118.)).flex_none().child(effort)),
             );
         }
         let line = |s: &'static str| div().text_sm().line_height(relative(1.5)).text_color(rgb(MUTED)).child(s);
@@ -710,15 +677,15 @@ impl GraphEditor {
             _ => {
                 let empty = self.graph.nodes.is_empty();
                 let help_open = self.help_open || empty;
+                let glance = self.render_glance(cx);
+                let groups = (!group_rows.is_empty()).then(|| {
+                    div().flex().flex_col().gap_1().child(section_label("그룹")).children(group_rows)
+                });
                 scroll
                     // An empty graph: start from a template, or add agents from the toolbar.
                     .when(empty, |d| d.child(templates_card))
-                    .when(!group_rows.is_empty(), |d| {
-                        d.child(div().flex().flex_col().gap_1().child(section_label("그룹")).children(group_rows))
-                    })
-                    .when(!empty, |d| {
-                        d.child(div().flex().flex_col().gap_1().child(section_label("에이전트")).children(rows))
-                    })
+                    .when(!empty, |d| d.child(glance))
+                    .children(groups)
                     .child(
                         card()
                             .gap_1p5()
@@ -866,6 +833,7 @@ impl GraphEditor {
             t
         };
         let mut per_runtime = div().flex().flex_col().gap_1p5();
+        let mut any_rt = false;
         for rt in Runtime::ALL {
             let mine: Vec<&Row> = rows.iter().filter(|r| r.runtime == rt).collect();
             if mine.is_empty() {
@@ -880,6 +848,10 @@ impl GraphEditor {
                 t
             });
             let turns: u32 = mine.iter().map(|r| r.turns).sum();
+            if turns == 0 && !total.has_usage {
+                continue;
+            }
+            any_rt = true;
             per_runtime = per_runtime.child(
                 div()
                     .flex()
@@ -940,7 +912,7 @@ impl GraphEditor {
                             .text_color(rgb(MUTED))
                             .child(format!("요청 {total_reqs}건 · 진행 중 {open_reqs}건")),
                     )
-                    .when(!rows.is_empty(), |d| {
+                    .when(any_rt, |d| {
                         d.child(div().h(px(1.)).bg(rgb(BORDER)))
                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("런타임별 누적"))
                             .child(per_runtime)
@@ -1272,72 +1244,59 @@ impl GraphEditor {
             );
         }
 
-        // Model: chips.
+        // Model and effort: two dropdowns on one row, then what this combination is good at.
         let mut options = node.runtime.model_options();
         if let Some(d) = self.default_label(node.runtime)
             && let Some(first) = options.iter_mut().find(|(v, _)| v.is_empty())
         {
             first.1 = format!("기본값 · {d}");
         }
-        if !options.iter().any(|(v, _)| *v == node.model) {
-            options.push((node.model.clone(), node.model.clone()));
-        }
-        let mut chips = div().flex().flex_wrap().gap_1p5();
-        let key = format!("node-{}-{}", id, node.runtime.label());
-        let expanded = self.expanded_models.contains(&key);
-        let foldable = expanded && options.len() > MODELS_SHOWN + 1;
-        let (options, hidden) = compact_models(options, &node.model, expanded);
-        let more = more_models_chip(SharedString::from(format!("model-more-{id}")), key, hidden, foldable, cx);
-        for (i, (value, label)) in options.into_iter().enumerate() {
-            chips = chips.child(chip(("model", i), label, node.model == value).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    if let Some(n) = this.graph.node_mut(id) {
-                        n.model = value.clone();
-                    }
-                    this.sync();
-                    cx.notify();
-                },
-            )));
-        }
-        let chips = chips.children(more);
-
-        // Effort: chips, then what this runtime/model/effort is good at.
+        let model_select = self.dropdown(
+            format!("model-{id}"),
+            options,
+            &node.model,
+            Rc::new(move |this, v, cx| {
+                if let Some(n) = this.graph.node_mut(id) {
+                    n.model = v;
+                }
+                this.sync();
+                cx.notify();
+            }),
+            cx,
+        );
         let default_effort = self.graph.default_efforts.get(&node.runtime).cloned().unwrap_or_default();
-        let mut effort_chips = div().flex().flex_wrap().gap_1p5();
-        let efforts = std::iter::once("").chain(crate::capabilities::effort_options(node.runtime).iter().copied());
-        for (i, value) in efforts.enumerate() {
-            let label = match value {
-                "" if default_effort.is_empty() => "기본값".to_string(),
-                "" => format!("기본값 · {default_effort}"),
-                v => v.to_string(),
-            };
-            effort_chips = effort_chips.child(chip(("effort", i), label, node.effort == value).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    if let Some(n) = this.graph.node_mut(id) {
-                        n.effort = value.to_string();
-                    }
-                    this.sync();
-                    cx.notify();
-                },
-            )));
-        }
+        let efforts: Vec<(String, String)> = std::iter::once((
+            String::new(),
+            if default_effort.is_empty() { "기본 강도".to_string() } else { format!("기본 · {default_effort}") },
+        ))
+        .chain(crate::capabilities::effort_options(node.runtime).iter().map(|e| (e.to_string(), e.to_string())))
+        .collect();
+        let effort_select = self.dropdown(
+            format!("effort-{id}"),
+            efforts,
+            &node.effort,
+            Rc::new(move |this, v, cx| {
+                if let Some(n) = this.graph.node_mut(id) {
+                    n.effort = v;
+                }
+                this.sync();
+                cx.notify();
+            }),
+            cx,
+        );
         let profile = crate::capabilities::node_profile(&self.graph, node);
         let effort_box = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(effort_chips)
             .child(
                 div()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(BG))
-                    .text_sm()
-                    .line_height(relative(1.5))
-                    .text_color(rgb(MUTED))
-                    .child(profile.one_line()),
-            );
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(model_select))
+                    .child(div().w(px(130.)).flex_none().child(effort_select)),
+            )
+            .child(div().text_xs().line_height(relative(1.5)).text_color(rgb(FAINT)).child(profile.one_line()));
 
         // Workspace.
         let own = !node.workdir.trim().is_empty();
@@ -1567,8 +1526,7 @@ impl GraphEditor {
                 "실행 환경",
                 div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint),
             ))
-            .child(setting("모델", chips))
-            .child(setting("생각 강도 (effort)", effort_box))
+            .child(setting("모델 · 생각 강도", effort_box))
             .child(setting("작업 폴더", workspace))
             .child(setting("권한", div().flex().flex_col().gap_2().child(permission).child(spawn).child(archive)))
             .children(limits)
@@ -1951,8 +1909,9 @@ fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::
         .shadow_lg()
         .text_sm()
         .text_color(rgb(TEXT))
-        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+        .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
             this.toolbar_menu = None;
+            this.popup_dismissed = Some((id.to_string(), std::time::Instant::now()));
             cx.notify();
         }))
 }
@@ -1974,52 +1933,274 @@ fn menu_sep() -> gpui::Div {
     div().my_1().h(px(1.)).bg(rgb(BORDER))
 }
 
-/// Long model lists show the first few plus the selected one; the rest unfold on demand.
-const MODELS_SHOWN: usize = 6;
+impl GraphEditor {
+    /// 개요 top: counts by status, then one line per agent saying what it is doing now.
+    fn render_glance(&self, cx: &mut Context<Self>) -> AnyElement {
+        struct Row {
+            id: u64,
+            name: String,
+            runtime: Runtime,
+            status: Status,
+            line: String,
+            line_color: u32,
+        }
+        let (rows, cost, has_cost, turns, max_turns) = {
+            let s = self.runtime.lock();
+            let mut cost = 0.0;
+            let mut has_cost = false;
+            let rows: Vec<Row> = self
+                .graph
+                .nodes
+                .iter()
+                .filter(|n| !n.archived)
+                .map(|n| {
+                    let st = s.nodes.get(&n.id);
+                    let status = st.map(|x| x.status).unwrap_or(Status::Idle);
+                    if let Some(st) = st {
+                        cost += st.usage.cost_usd;
+                        has_cost |= st.usage.has_cost;
+                    }
+                    let (line, line_color) = match (status, st) {
+                        (Status::Running, Some(st)) => (
+                            super::canvas::latest_turn_activity(&st.log).unwrap_or_else(|| "작업 중".into()),
+                            ACCENT,
+                        ),
+                        (Status::Waiting, _) => {
+                            let pending: usize = s
+                                .requests
+                                .values()
+                                .filter(|r| r.to == n.id && r.open && r.pending > 0)
+                                .map(|r| r.pending)
+                                .sum();
+                            (super::canvas::waiting_telemetry_text(pending), BLUE)
+                        }
+                        (Status::Error, Some(st)) => (super::canvas::error_telemetry_text(&st.log), RED),
+                        (_, Some(st)) if st.queued() > 0 => (format!("대기열 {}건", st.queued()), MUTED),
+                        _ if !n.description.trim().is_empty() => (n.description.clone(), FAINT),
+                        _ => (n.runtime.label().to_string(), FAINT),
+                    };
+                    Row { id: n.id, name: n.name.clone(), runtime: n.runtime, status, line, line_color }
+                })
+                .collect();
+            (rows, cost, has_cost, s.total_turns, s.max_total_turns)
+        };
+        let count = |st: Status| rows.iter().filter(|r| r.status == st).count();
+        let (running, waiting, errors) = (count(Status::Running), count(Status::Waiting), count(Status::Error));
+        let idle = rows.len() - running - waiting - errors;
 
-fn compact_models(options: Vec<(String, String)>, current: &str, expanded: bool) -> (Vec<(String, String)>, usize) {
-    if expanded || options.len() <= MODELS_SHOWN + 1 {
-        return (options, 0);
-    }
-    let total = options.len();
-    let shown: Vec<_> = options
-        .into_iter()
-        .enumerate()
-        .filter(|(i, (v, _))| *i < MODELS_SHOWN || v == current)
-        .map(|(_, o)| o)
-        .collect();
-    let hidden = total - shown.len();
-    (shown, hidden)
-}
-
-/// "+N개 더" / "접기" toggle for a compacted model list (`hidden == 0` and folded: nothing).
-fn more_models_chip(
-    id: SharedString,
-    key: String,
-    hidden: usize,
-    foldable: bool,
-    cx: &mut Context<GraphEditor>,
-) -> Option<gpui::Stateful<gpui::Div>> {
-    if hidden == 0 && !foldable {
-        return None;
-    }
-    let label = if hidden > 0 { format!("+{hidden}개 더") } else { "접기".to_string() };
-    Some(
-        div()
-            .id(id)
-            .px_2p5()
-            .py_1()
-            .rounded_full()
+        let tile = |label: &'static str, value: String, color: u32, dim: bool| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .bg(if dim { rgb(PANEL) } else { alpha(color, 0x18) })
+                .border_1()
+                .border_color(if dim { rgb(BORDER) } else { alpha(color, 0x44) })
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if dim { rgb(FAINT) } else { rgb(color) })
+                        .child(value),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+        };
+        let tiles = div()
+            .flex()
+            .gap_2()
+            .child(tile("실행 중", running.to_string(), ACCENT, running == 0))
+            .child(tile("응답 대기", waiting.to_string(), BLUE, waiting == 0))
+            .child(tile("오류", errors.to_string(), RED, errors == 0))
+            .child(tile("쉬는 중", idle.to_string(), MUTED, true));
+        let footer = div()
+            .flex()
+            .gap_3()
+            .px_1()
             .text_xs()
             .text_color(rgb(FAINT))
-            .cursor_pointer()
-            .hover(|s| s.text_color(rgb(TEXT)))
-            .child(label)
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if !this.expanded_models.remove(&key) {
-                    this.expanded_models.insert(key.clone());
-                }
-                cx.notify();
-            })),
-    )
+            .child(format!("이번 메시지 턴 {turns}/{max_turns}"))
+            .when(has_cost, |d| d.child(format!("누적 비용 ${cost:.2}")));
+
+        let mut sorted = rows;
+        let rank = |s: Status| match s {
+            Status::Error => 0,
+            Status::Running => 1,
+            Status::Waiting => 2,
+            _ => 3,
+        };
+        sorted.sort_by_key(|r| rank(r.status));
+        let list = sorted.into_iter().map(|r| {
+            let id = r.id;
+            let sc = status_color(r.status);
+            div()
+                .id(("glance-row", id))
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .px_2p5()
+                .py_2()
+                .rounded_lg()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(RAISED)))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(26.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(alpha(r.runtime.color(), 0x22))
+                        .border_1()
+                        .border_color(alpha(sc, if r.status == Status::Idle { 0x00 } else { 0xcc }))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(r.runtime.color()))
+                        .child(r.runtime.label().chars().next().unwrap_or('?').to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(r.name))
+                        .child(
+                            div()
+                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(rgb(r.line_color))
+                                .child(r.line),
+                        ),
+                )
+                .when(r.status != Status::Idle, |d| d.child(status_pill(r.status)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(id), cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(tiles)
+            .child(footer)
+            .child(div().flex().flex_col().children(list))
+            .into_any_element()
+    }
+}
+
+/// Called with the value picked from a dropdown.
+type Pick = Rc<dyn Fn(&mut GraphEditor, String, &mut Context<GraphEditor>)>;
+
+impl GraphEditor {
+    fn just_dismissed(&mut self, key: &str) -> bool {
+        match self.popup_dismissed.take() {
+            Some((k, at)) if k == key && at.elapsed() < std::time::Duration::from_millis(400) => true,
+            _ => false,
+        }
+    }
+
+    /// A compact select box: shows the current choice; the list opens below it.
+    fn dropdown(
+        &self,
+        key: String,
+        mut options: Vec<(String, String)>,
+        current: &str,
+        pick: Pick,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !options.iter().any(|(v, _)| v == current) {
+            options.push((current.to_string(), current.to_string()));
+        }
+        let label = options.iter().find(|(v, _)| v == current).map(|(_, l)| l.clone()).unwrap_or_default();
+        let open = self.open_select.as_deref() == Some(key.as_str());
+        let list = open.then(|| {
+            let mut panel = div()
+                .id(SharedString::from(format!("{key}-list")))
+                .occlude()
+                .min_w(px(200.))
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded_lg()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .shadow_lg()
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .on_mouse_down_out(cx.listener({
+                    let key = key.clone();
+                    move |this, _: &MouseDownEvent, _, cx| {
+                        this.open_select = None;
+                        this.popup_dismissed = Some((key.clone(), std::time::Instant::now()));
+                        cx.notify();
+                    }
+                }));
+            for (i, (value, label)) in options.into_iter().enumerate() {
+                let on = value == current;
+                let pick = pick.clone();
+                panel = panel.child(
+                    menu_item(SharedString::from(format!("{key}-opt-{i}")))
+                        .when(on, |d| d.bg(alpha(ACCENT, 0x22)))
+                        .child(div().w(px(12.)).text_xs().text_color(rgb(ACCENT)).child(if on { "✓" } else { "" }))
+                        .child(div().flex_1().whitespace_nowrap().child(label))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_select = None;
+                            pick(this, value.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            deferred(anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(panel))
+        });
+        div()
+            .relative()
+            .w_full()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{key}-btn")))
+                    .w_full()
+                    .h(px(30.))
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(if open { alpha(ACCENT, 0x99) } else { rgb(BORDER) })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(alpha(ACCENT, 0x66)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .child(label),
+                    )
+                    .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child("▾"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.just_dismissed(&key) {
+                            return;
+                        }
+                        this.open_select = if this.open_select.as_deref() == Some(key.as_str()) { None } else { Some(key.clone()) };
+                        cx.notify();
+                    })),
+            )
+            .children(list)
+            .into_any_element()
+    }
 }

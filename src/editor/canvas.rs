@@ -1388,7 +1388,7 @@ fn format_idle_short(idle_ms: u64) -> String {
     }
 }
 
-fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
+pub(super) fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
     for e in log.iter().rev() {
         match e.kind {
             LogKind::Tool | LogKind::SendOut => {
@@ -1437,7 +1437,7 @@ fn running_card_telemetry(
 }
 
 /// One-line summary of the last `LogKind::Error` entry for a node in `Status::Error`.
-fn error_telemetry_text(log: &[LogEntry]) -> String {
+pub(super) fn error_telemetry_text(log: &[LogEntry]) -> String {
     for e in log.iter().rev() {
         if e.kind == LogKind::Error {
             let s = preview(&e.text, 30);
@@ -1449,7 +1449,7 @@ fn error_telemetry_text(log: &[LogEntry]) -> String {
     "⚠ 오류가 발생했어요".to_string()
 }
 
-fn waiting_telemetry_text(pending_children: usize) -> String {
+pub(super) fn waiting_telemetry_text(pending_children: usize) -> String {
     format!("⏳ 자식 응답 {pending_children}건 대기")
 }
 

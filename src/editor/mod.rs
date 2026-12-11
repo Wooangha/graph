@@ -213,8 +213,10 @@ pub struct GraphEditor {
     pub(super) toolbar_menu: Option<ToolbarMenu>,
     /// Overview help card unfolded.
     pub(super) help_open: bool,
-    /// Model lists unfolded (key: "default-<runtime>" or "node-<id>").
-    pub(super) expanded_models: HashSet<String>,
+    /// The dropdown list that is open, by key.
+    pub(super) open_select: Option<String>,
+    /// The popup a mouse-down outside just closed, so the same press on its button does not reopen it.
+    pub(super) popup_dismissed: Option<(String, std::time::Instant)>,
     pub(super) timeline_filter: TimelineFilter,
     pub(super) expanded_requests: HashSet<u64>,
     pub(super) activity_filter: ActivityFilter,
@@ -406,7 +408,8 @@ impl GraphEditor {
             overview_tab: OverviewTab::Overview,
             toolbar_menu: None,
             help_open: false,
-            expanded_models: HashSet::new(),
+            open_select: None,
+            popup_dismissed: None,
             timeline_filter: TimelineFilter::All,
             expanded_requests: HashSet::new(),
             activity_filter: ActivityFilter::All,
@@ -1241,6 +1244,10 @@ impl GraphEditor {
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
         if self.toolbar_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.open_select.take().is_some() {
             cx.notify();
             return;
         }
