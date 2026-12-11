@@ -20,13 +20,16 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 - Envelope: `{ request_id, correlation_id(parent request), from, to, type(request|reply|late_reply|system_error), content, created_at }`
 - **Sender authentication**: each node gets its own MCP endpoint (`/mcp/<node token>`). `from` is not a tool argument; the server fills it in from the token, and checks edges and request ownership on the server side.
 - MCP tools
-  - `list_peers()` — the nodes this node can send to (id, name, description, status)
+  - `list_peers(include_archived?)` — the nodes this node can send to (id, name, description, status). Archived peers are hidden unless `include_archived` is true. Each peer also reports live activity: `active_request`, `inbox_len`, `turns`/`max_turns`, `idle_for_s`, `last_tool`, and `open_requests_from_me`.
   - `send_message(target, content)` — async send; returns a `request_id` immediately
   - `reply_message(request_id, content)` — answers a request this node received
   - `post_group(content, mentions?)` — group members only
   - `add_member(name, description, system_prompt?, runtime?, model?, allow_shell?)` — vector-group members only, up to `max_members`
   - `spawn_node(name, description, system_prompt?, runtime?, model?, allow_shell?, allow_spawn?)` — agents with `allow_spawn` (in a group: the leader only)
   - `archive_node(target)` — only agents the caller spawned
+  - `spawn_group(kind, description, name?, members?, max_members?, max_turns?)` — creates a vector/array group wired to the caller; same spawn permission as `spawn_node` (in a group: the leader only)
+  - `archive_group(target)` — stops and archives every member of a group the caller created
+  - `peek_log(target, limit?)` — recent log entries (each summarized to 300 chars) of an agent the caller spawned; `limit` defaults to 10, max 50
 - `tools/list` shows each node only the tools it may use; calls to hidden tools are rejected server-side too.
 
 ## 3. Execution (async inbox + wake-up)

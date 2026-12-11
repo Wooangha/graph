@@ -407,11 +407,9 @@ fn stop_node_locked(s: &mut State, node: u64) {
     targets.extend(s.graph.spawned_descendants(node));
     let cascade_count = targets.len().saturating_sub(1);
     for &target in &targets {
-        let mut was_running = false;
         if let Some(n) = s.nodes.get_mut(&target) {
             n.inbox.clear();
             if n.status == Status::Running || n.process.is_some() {
-                was_running = true;
                 n.kill_reason = Some("stopped");
                 if let Some(p) = &n.process {
                     p.lock().unwrap().kill().ok();
@@ -420,13 +418,11 @@ fn stop_node_locked(s: &mut State, node: u64) {
                 n.push_log(LogKind::System, "■ 중지됨");
             }
         }
-        // If the node was waiting (not running), fail its open requests immediately so callers wake up.
-        if !was_running {
-            let open_reqs: Vec<ReqId> =
-                s.requests.values().filter(|r| r.open && r.to == target).map(|r| r.id).collect();
-            for rid in open_reqs {
-                s.deliver_reply(rid, "[system_error] 사용자가 중지했어요".into(), true);
-            }
+        // Fail all open requests immediately so callers wake up and stopped parents stay closed.
+        let open_reqs: Vec<ReqId> =
+            s.requests.values().filter(|r| r.open && r.to == target).map(|r| r.id).collect();
+        for rid in open_reqs {
+            s.deliver_reply(rid, "[system_error] 사용자가 중지했어요".into(), true);
         }
     }
     if cascade_count > 0 {

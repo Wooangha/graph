@@ -202,6 +202,15 @@ impl AgentRuntime {
             let item = s.nodes.get_mut(&id).unwrap().inbox.pop_front().unwrap();
             changed = true;
 
+            // A queued request may have been closed (interrupted/answered) or cleared since it arrived.
+            if let InboxItem::Request(r) = &item
+                && !s.requests.get(r).is_some_and(|req| req.open)
+            {
+                s.log(id, LogKind::System, format!("req {r}은(는) 이미 닫혔거나 없어서 건너뛰었어요"));
+                s.refresh_status(id);
+                continue;
+            }
+
             if node_cfg.archived {
                 if let InboxItem::Request(r) = item {
                     s.deliver_reply(r, "[system_error] 대상 에이전트가 보관(archived)됐어요".into(), true);
@@ -396,7 +405,9 @@ fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
 fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
     match item {
         InboxItem::Request(r) => {
-            let req = s.requests[r].clone();
+            let Some(req) = s.requests.get(r).cloned() else {
+                return (None, format!("[request {r}] (no longer exists)"));
+            };
             let sender = s.party_name(req.from);
             if req.from != Party::User {
                 s.log(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content));
@@ -471,4 +482,91 @@ fn has_unread_reply_for(s: &State, node_id: u64, req_id: ReqId) -> bool {
             InboxItem::Request(_) => false,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+
+    use crate::model::{Graph, Runtime};
+
+    use super::super::{
+        AgentRuntime, InboxItem, NodeState, Party, Request, RequestStatus, State, Status,
+    };
+
+    fn runtime_with_node() -> (AgentRuntime, u64) {
+        let mut g = Graph::default();
+        let id = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let mut s = State {
+            graph: g,
+            nodes: HashMap::new(),
+            requests: HashMap::new(),
+            next_req: 0,
+            total_turns: 0,
+            group_turns: HashMap::new(),
+            graph_rev: 0,
+            max_total_turns: 100,
+            port: 0,
+        };
+        s.nodes.insert(id, NodeState::new("t".into()));
+        let rt = AgentRuntime {
+            state: Arc::new(Mutex::new(s)),
+            version: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            server: None,
+            threads: Arc::new(Mutex::new(Vec::new())),
+        };
+        (rt, id)
+    }
+
+    fn assert_idle_and_untouched(rt: &AgentRuntime, id: u64) {
+        let s = rt.lock();
+        let n = &s.nodes[&id];
+        assert!(n.inbox.is_empty());
+        assert_eq!(n.turns, 0);
+        assert_eq!(n.status, Status::Idle);
+        assert_eq!(s.total_turns, 0);
+    }
+
+    #[test]
+    fn tick_skips_queued_request_that_no_longer_exists() {
+        let (rt, id) = runtime_with_node();
+        rt.lock().nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(42));
+        assert!(rt.tick());
+        assert_idle_and_untouched(&rt, id);
+    }
+
+    #[test]
+    fn tick_skips_queued_request_that_is_already_closed() {
+        let (rt, id) = runtime_with_node();
+        {
+            let mut s = rt.lock();
+            s.requests.insert(
+                7,
+                Request {
+                    id: 7,
+                    from: Party::User,
+                    to: id,
+                    content: "stale".into(),
+                    parent: None,
+                    pending: 0,
+                    open: false,
+                    status: RequestStatus::Interrupted,
+                    reply: None,
+                    created_at: String::new(),
+                    created_ms: 0,
+                    finished_ms: Some(0),
+                    late_replies: 0,
+                },
+            );
+            s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));
+        }
+        assert!(rt.tick());
+        assert_idle_and_untouched(&rt, id);
+        let s = rt.lock();
+        assert_eq!(s.requests[&7].status, RequestStatus::Interrupted);
+        assert!(s.requests[&7].reply.is_none());
+    }
 }

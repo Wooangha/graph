@@ -1130,6 +1130,122 @@ fn spawn_blocking_child() -> (Child, std::process::ChildStdin) {
 }
 
 #[test]
+fn stop_running_node_closes_active_and_queued_requests_without_duplicate_replies() {
+    let mut graph = Graph::default();
+    let a = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let b = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.add_edge(a, b).unwrap();
+    let rt = offline(graph);
+    let (root, req1, req2) = {
+        let mut s = rt.lock();
+        let root = s.new_request(Party::User, a, "root task".into(), None);
+        let parent = s.nodes.get_mut(&a).unwrap();
+        parent.inbox.clear();
+        parent.active = Some(root);
+        parent.status = Status::Running;
+        let req1 = s.new_request(Party::Node(a), b, "active work".into(), Some(root));
+        let child = s.nodes.get_mut(&b).unwrap();
+        child.inbox.clear();
+        child.active = Some(req1);
+        child.status = Status::Running;
+        let req2 = s.new_request(Party::Node(a), b, "queued work".into(), Some(root));
+        assert_eq!(s.requests[&root].pending, 2);
+        (root, req1, req2)
+    };
+
+    rt.stop_node(b);
+    {
+        let s = rt.lock();
+        assert!(s.requests[&root].open);
+        assert_eq!(s.requests[&root].pending, 0);
+        assert!(s.nodes[&b].inbox.is_empty());
+        for id in [req1, req2] {
+            assert!(!s.requests[&id].open);
+            assert_eq!(s.requests[&id].status, RequestStatus::Error);
+            assert_eq!(s.requests[&id].reply.as_deref(), Some("[system_error] 사용자가 중지했어요"));
+        }
+        let mut reply_ids = s.nodes[&a].inbox.iter().map(|item| {
+            let InboxItem::Reply { child, from, content, error } = item else {
+                panic!("the sender should receive only stop error replies");
+            };
+            assert_eq!(*from, b);
+            assert_eq!(content, "[system_error] 사용자가 중지했어요");
+            assert!(*error);
+            *child
+        }).collect::<Vec<_>>();
+        reply_ids.sort_unstable();
+        assert_eq!(reply_ids, vec![req1, req2]);
+    }
+
+    rt.finish_turn(b, TurnOutcome { final_text: "x".into(), error: None });
+    let s = rt.lock();
+    assert_eq!(s.nodes[&a].inbox.len(), 2, "finish_turn must not deliver duplicate replies");
+    assert_eq!(s.nodes[&b].status, Status::Idle);
+    assert_eq!(s.nodes[&b].active, None);
+    assert!(s.nodes[&b].inbox.is_empty());
+    assert_eq!(s.requests[&root].pending, 0);
+    for id in [req1, req2] {
+        assert!(!s.requests[&id].open);
+        assert_eq!(s.requests[&id].status, RequestStatus::Error);
+        assert_eq!(s.requests[&id].reply.as_deref(), Some("[system_error] 사용자가 중지했어요"));
+    }
+}
+
+#[test]
+fn stop_cascades_to_running_descendants_without_requeueing_replies() {
+    let mut graph = Graph::default();
+    let a = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let b = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.add_edge(a, b).unwrap();
+    graph.node_mut(b).unwrap().spawned_by = Some(a);
+    let rt = offline(graph);
+    let (root, child) = {
+        let mut s = rt.lock();
+        let root = s.new_request(Party::User, a, "root task".into(), None);
+        let parent = s.nodes.get_mut(&a).unwrap();
+        parent.inbox.clear();
+        parent.active = Some(root);
+        parent.status = Status::Running;
+        let child = s.new_request(Party::Node(a), b, "child task".into(), Some(root));
+        let descendant = s.nodes.get_mut(&b).unwrap();
+        descendant.inbox.clear();
+        descendant.active = Some(child);
+        descendant.status = Status::Running;
+        (root, child)
+    };
+
+    rt.stop_node(a);
+    {
+        let s = rt.lock();
+        for id in [root, child] {
+            assert!(!s.requests[&id].open);
+            assert_eq!(s.requests[&id].status, RequestStatus::Error);
+            assert_eq!(s.requests[&id].reply.as_deref(), Some("[system_error] 사용자가 중지했어요"));
+        }
+        assert_eq!(s.requests[&root].late_replies, 1);
+        for node in [a, b] {
+            assert_eq!(s.nodes[&node].kill_reason, Some("stopped"));
+            assert!(s.nodes[&node].inbox.is_empty());
+        }
+    }
+
+    for node in [b, a] {
+        rt.finish_turn(node, TurnOutcome { final_text: "x".into(), error: None });
+    }
+    let s = rt.lock();
+    for node in [a, b] {
+        assert_eq!(s.nodes[&node].status, Status::Idle);
+        assert_eq!(s.nodes[&node].active, None);
+        assert!(s.nodes[&node].inbox.is_empty());
+    }
+    assert_eq!(s.requests[&root].late_replies, 1, "finish_turn must not deliver duplicate replies");
+    for id in [root, child] {
+        assert!(!s.requests[&id].open);
+        assert_eq!(s.requests[&id].status, RequestStatus::Error);
+    }
+}
+
+#[test]
 fn stop_while_running_without_process_kills_on_register() {
     let mut g = Graph::default();
     let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
@@ -1150,7 +1266,8 @@ fn stop_while_running_without_process_kills_on_register() {
     {
         let s = rt.lock();
         assert_eq!(s.nodes[&a].kill_reason, Some("stopped"));
-        assert!(s.requests[&req].open, "running turn will close the request in finish_turn");
+        assert!(!s.requests[&req].open, "stop must close the running request immediately");
+        assert_eq!(s.requests[&req].status, RequestStatus::Error);
     }
 
     let (child, _keep_stdin_open) = spawn_blocking_child();
