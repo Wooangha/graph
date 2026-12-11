@@ -196,8 +196,12 @@ pub struct Store {
 }
 
 impl Store {
-    /// `%APPDATA%\ai-graph`, else `$HOME/.ai-graph`, else `.ai-graph` in the current folder.
+    /// `$AI_GRAPH_STORE` if set, else `%APPDATA%\ai-graph`, else `$HOME/.ai-graph`, else `.ai-graph`
+    /// in the current folder.
     pub fn open_default() -> Self {
+        if let Some(dir) = std::env::var_os("AI_GRAPH_STORE").filter(|v| !v.is_empty()) {
+            return Self::in_dir(PathBuf::from(dir));
+        }
         let root = match std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             Some(appdata) => PathBuf::from(appdata).join("ai-graph"),
             None => std::env::var_os("HOME")
