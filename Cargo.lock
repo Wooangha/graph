@@ -52,11 +52,13 @@ dependencies = [
  "anyhow",
  "chrono",
  "gpui",
+ "libc",
  "portable-pty",
  "serde",
  "serde_json",
  "tiny_http",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -305,7 +305,7 @@ fn image_test_job(prompt: String) -> TurnJob {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "SYSTEM_RULES".into(),
         prompt,
-        program: None,
+        program: None, turn_seq: 0,
     }
 }
 
@@ -742,7 +742,7 @@ fn archive_group_tool_closes_running_and_queued_requests_without_duplicate_repli
         [state.requests[&active].reply.clone(), state.requests[&queued].reply.clone()]
     };
 
-    rt.finish_turn(member, TurnOutcome { final_text: "late result".into(), error: None });
+    rt.finish_turn(member, rt.turn_seq_of(member), TurnOutcome { final_text: "late result".into(), error: None });
     let state = rt.lock();
     assert_eq!(state.nodes[&member].status, Status::Archived);
     assert_eq!(state.nodes[&member].active, None);
@@ -969,7 +969,7 @@ fn early_child_reply_keeps_parent_open() {
         s.deliver_reply(child, "391".into(), false);
         (task, child)
     };
-    rt.finish_turn(boss, TurnOutcome { final_text: "waiting for calc".into(), error: None });
+    rt.finish_turn(boss, rt.turn_seq_of(boss), TurnOutcome { final_text: "waiting for calc".into(), error: None });
     let s = rt.lock();
     assert!(s.requests[&task].open, "the interim text must not close the user's request");
     assert!(!s.requests[&child].open);
@@ -988,7 +988,7 @@ fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "sys".into(),
         prompt: "hi".into(),
-        program: None,
+        program: None, turn_seq: 0,
     };
     let acp = Acp::new(&job);
 
@@ -1031,7 +1031,7 @@ fn acp_resume_fallback_preserves_system_prompt() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "SYSTEM_RULES".into(),
         prompt: "USER_PROMPT".into(),
-        program: None,
+        program: None, turn_seq: 0,
     };
     let mut acp = Acp::new(&job);
     assert!(!acp.prompt.contains("SYSTEM_RULES"));
@@ -1194,7 +1194,7 @@ fn cli_keeps_long_tool_results_and_thinking_without_splitting_utf8() {
 fn budgets_and_usage_survive_project_roundtrip() {
     let rt = offline(state().graph);
     let mut out = TurnOutcome { final_text: String::new(), error: None };
-    rt.apply_turn_events(1, vec![Ev::Usage { input: 40_000, output: 5_000, cost: Some(0.8) }], &mut out, &mut Instant::now());
+    rt.apply_turn_events(1, rt.turn_seq_of(1), vec![Ev::Usage { input: 40_000, output: 5_000, cost: Some(0.8) }], &mut out, &mut Instant::now());
     {
         let mut s = rt.lock();
         s.graph.limits.max_tokens = 50_000;
@@ -1211,7 +1211,7 @@ fn budgets_and_usage_survive_project_roundtrip() {
     assert_eq!(restored.lock().total_usage.input_tokens, 40_000);
     assert_eq!(restored.lock().nodes[&1].usage.cost_usd, 0.8);
     assert_eq!(restored.lock().nodes[&1].dropped_entries, 200);
-    restored.apply_turn_events(1, vec![Ev::Usage { input: 5_000, output: 0, cost: Some(0.2) }], &mut out, &mut Instant::now());
+    restored.apply_turn_events(1, restored.turn_seq_of(1), vec![Ev::Usage { input: 5_000, output: 0, cost: Some(0.2) }], &mut out, &mut Instant::now());
     let mut s = restored.lock();
     assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).unwrap().contains("토큰 예산"));
     s.graph.limits.max_tokens = 0;
@@ -1249,7 +1249,7 @@ fn acp_handles_updates_and_prompt_completion() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "sys".into(),
         prompt: "hi".into(),
-        program: None,
+        program: None, turn_seq: 0,
     };
     let mut acp = Acp::new(&job);
 
@@ -1291,7 +1291,7 @@ fn apply_turn_events_refreshes_activity_on_empty_batches_without_bumping() {
 
     let mut out = TurnOutcome { final_text: String::new(), error: None };
     let mut last_touch = Instant::now() - Duration::from_secs(2);
-    assert!(rt.apply_turn_events(a, vec![], &mut out, &mut last_touch));
+    assert!(rt.apply_turn_events(a, rt.turn_seq_of(a), vec![], &mut out, &mut last_touch));
     assert_eq!(rt.version(), ver_before, "empty event batch must not bump UI version");
     assert!(
         rt.lock().nodes[&a].last_activity > stale,
@@ -1300,19 +1300,19 @@ fn apply_turn_events_refreshes_activity_on_empty_batches_without_bumping() {
 
     // Within the throttle window, empty batches skip locking and still don't bump.
     let after_touch = rt.lock().nodes[&a].last_activity;
-    assert!(rt.apply_turn_events(a, vec![], &mut out, &mut last_touch));
+    assert!(rt.apply_turn_events(a, rt.turn_seq_of(a), vec![], &mut out, &mut last_touch));
     assert_eq!(rt.lock().nodes[&a].last_activity, after_touch);
     assert_eq!(rt.version(), ver_before);
 
     // Non-empty batches refresh last_activity and bump UI version.
-    assert!(rt.apply_turn_events(a, vec![Ev::Text("hi".into())], &mut out, &mut last_touch));
+    assert!(rt.apply_turn_events(a, rt.turn_seq_of(a), vec![Ev::Text("hi".into())], &mut out, &mut last_touch));
     assert_eq!(rt.version(), ver_before + 1);
     assert_eq!(out.final_text, "hi");
 
     // Deleted node returns false so the reader loop stops cleanly.
     rt.lock().nodes.remove(&a);
     last_touch = Instant::now() - Duration::from_secs(2);
-    assert!(!rt.apply_turn_events(a, vec![], &mut out, &mut last_touch));
+    assert!(!rt.apply_turn_events(a, rt.turn_seq_of(a), vec![], &mut out, &mut last_touch));
 }
 
 #[test]
@@ -1437,7 +1437,7 @@ fn stop_running_node_closes_active_and_queued_requests_without_duplicate_replies
         assert_eq!(reply_ids, vec![req1, req2]);
     }
 
-    rt.finish_turn(b, TurnOutcome { final_text: "x".into(), error: None });
+    rt.finish_turn(b, rt.turn_seq_of(b), TurnOutcome { final_text: "x".into(), error: None });
     let s = rt.lock();
     assert_eq!(s.nodes[&a].inbox.len(), 2, "finish_turn must not deliver duplicate replies");
     assert_eq!(s.nodes[&b].status, Status::Idle);
@@ -1490,7 +1490,7 @@ fn stop_cascades_to_running_descendants_without_requeueing_replies() {
     }
 
     for node in [b, a] {
-        rt.finish_turn(node, TurnOutcome { final_text: "x".into(), error: None });
+        rt.finish_turn(node, rt.turn_seq_of(node), TurnOutcome { final_text: "x".into(), error: None });
     }
     let s = rt.lock();
     for node in [a, b] {
@@ -1531,7 +1531,7 @@ fn stop_while_running_without_process_kills_on_register() {
     }
 
     let (child, _keep_stdin_open) = spawn_blocking_child();
-    let registered = rt.register_process(a, child);
+    let registered = rt.register_process(a, rt.turn_seq_of(a), child);
     let status = registered.lock().unwrap().wait().expect("reap killed child");
     assert!(!status.success(), "register_process must kill child when stop raced ahead");
 }
@@ -1558,7 +1558,7 @@ fn register_process_kills_orphan_for_deleted_node() {
     assert!(!rt.lock().nodes.contains_key(&a));
 
     let (child, _keep_stdin_open) = spawn_blocking_child();
-    let registered = rt.register_process(a, child);
+    let registered = rt.register_process(a, rt.turn_seq_of(a), child);
     let status = registered.lock().unwrap().wait().expect("reap orphan child");
     assert!(!status.success(), "register_process must kill orphan child for deleted node");
 }
@@ -1671,7 +1671,7 @@ fn suspended_turn_keeps_its_request_open() {
         n.kill_reason = Some("suspended");
         task
     };
-    rt.finish_turn(a, TurnOutcome { final_text: String::new(), error: Some("killed".into()) });
+    rt.finish_turn(a, rt.turn_seq_of(a), TurnOutcome { final_text: String::new(), error: Some("killed".into()) });
     let s = rt.lock();
     assert!(s.requests[&task].open);
     assert_eq!(s.requests[&task].status, RequestStatus::Open);
@@ -1707,4 +1707,146 @@ fn restored_work_waits_for_the_user_unless_started() {
     let idle = offline(Graph::default());
     idle.resume_project(&offline(Graph::default()).snapshot(&Graph::default()), false);
     assert!(!idle.is_paused());
+}
+
+/// Stopping a turn ends the CLI and everything it started, so the turn finishes at once even
+/// when a grandchild would hold its output open; the node's next turn then runs normally.
+#[test]
+fn stopping_a_turn_kills_the_whole_process_tree_and_the_next_turn_is_clean() {
+    let dir = std::env::temp_dir().join(format!("aig-tree-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    // The first run starts a long-running grandchild in the foreground (it inherits stdout);
+    // later runs answer at once.
+    #[cfg(windows)]
+    let fake = {
+        let p = dir.join("claude.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\nmore > nul\r\nif exist \"%~dp0first.done\" goto answer\r\ntype nul > \"%~dp0first.done\"\r\nping -n 60 127.0.0.1 > nul\r\n:answer\r\necho {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\r\n",
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let fake = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("claude");
+        std::fs::write(
+            &p,
+            "#!/bin/sh\ncat > /dev/null\nd=$(dirname \"$0\")\nif [ ! -f \"$d/first.done\" ]; then touch \"$d/first.done\"; sleep 60; fi\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let name = format!("tree-test-{}", std::process::id());
+    super::scheduler::TEST_LAUNCHERS.lock().unwrap().push((name.clone(), fake));
+
+    let mut g = Graph::default();
+    let node = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    {
+        let n = g.node_mut(node).unwrap();
+        n.name = name;
+        n.workdir = dir.display().to_string();
+    }
+    let rt = AgentRuntime::start().expect("start runtime");
+    rt.sync_graph(&g);
+    let wait = |what: &str, limit: Duration, done: &dyn Fn(&State) -> bool| {
+        let deadline = Instant::now() + limit;
+        while !done(&rt.lock()) {
+            if Instant::now() >= deadline {
+                let s = rt.lock();
+                let n = &s.nodes[&node];
+                panic!("timed out waiting: {what}; status {:?}, log {:?}", n.status, n.log.iter().map(|e| (e.kind, e.text.clone())).collect::<Vec<_>>());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    rt.user_message(node, "first".into()).unwrap();
+    wait("the first turn's process", Duration::from_secs(10), &|s| s.nodes[&node].process.is_some());
+    // Stop once the stand-in has started its grandchild.
+    let marker = dir.join("first.done");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the stand-in CLI never started its grandchild");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let stopped = Instant::now();
+    rt.stop_node(node);
+    wait("the stopped turn to end", Duration::from_secs(10), &|s| s.nodes[&node].status != Status::Running);
+    // Killing only the top process would leave the grandchild holding the output for a minute;
+    // the turn ends well before the forced-finish grace period would kick in.
+    assert!(stopped.elapsed() < super::scheduler::KILL_GRACE, "the tree was killed, not waited out: {:?}", stopped.elapsed());
+
+    let second = rt.user_message(node, "second".into()).unwrap().request_id;
+    wait("the second turn's answer", Duration::from_secs(10), &|s| s.requests.get(&second).is_some_and(|r| !r.open));
+    let s = rt.lock();
+    assert_eq!(s.requests[&second].reply.as_deref(), Some("ok"));
+    let n = &s.nodes[&node];
+    assert_eq!(n.status, Status::Idle);
+    assert_eq!((n.turn_seq, n.finished_seq), (2, Some(2)));
+    assert!(n.kill_reason.is_none() && n.killed_at.is_none() && n.process.is_none());
+    drop(s);
+    rt.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A turn ends once: a late finish (the CLI exiting after the turn was already finished for it)
+/// and events from an older turn change nothing.
+#[test]
+fn a_turn_finishes_once_and_an_older_turn_cannot_touch_the_next() {
+    let rt = offline(state().graph);
+    let a = rt.lock().graph.nodes[0].id;
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.turn_seq = 1;
+        n.status = Status::Running;
+    }
+    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("forced".into()) });
+    assert_eq!(rt.lock().nodes[&a].status, Status::Error);
+    // The real exit of that turn comes later; it must not log or change anything again.
+    let logs = rt.lock().nodes[&a].log.len();
+    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("late".into()) });
+    assert_eq!(rt.lock().nodes[&a].log.len(), logs);
+
+    // Turn 2 runs; turn 1's leftovers can't stream into it or end it.
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.turn_seq = 2;
+        n.status = Status::Running;
+    }
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    assert!(!rt.apply_turn_events(a, 1, vec![Ev::Text("stale".into())], &mut out, &mut Instant::now()));
+    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("stale".into()) });
+    assert_eq!(rt.lock().nodes[&a].status, Status::Running);
+    assert!(rt.apply_turn_events(a, 2, vec![Ev::Text("live".into())], &mut out, &mut Instant::now()));
+}
+
+/// A killed turn whose CLI never reaches EOF is finished by the scheduler after the grace period.
+#[test]
+fn a_killed_turn_that_never_exits_is_finished_after_the_grace_period() {
+    let rt = offline(state().graph);
+    let a = rt.lock().graph.nodes[0].id;
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.turn_seq = 1;
+        n.status = Status::Running;
+        n.kill_reason = Some("stopped");
+        n.killed_at = Some(Instant::now());
+    }
+    rt.tick();
+    assert_eq!(rt.lock().nodes[&a].status, Status::Running, "it gets its grace period first");
+    rt.lock().nodes.get_mut(&a).unwrap().killed_at = Some(Instant::now() - super::scheduler::KILL_GRACE - Duration::from_millis(1));
+    rt.tick();
+    let s = rt.lock();
+    let n = &s.nodes[&a];
+    assert_ne!(n.status, Status::Running);
+    assert_eq!(n.finished_seq, Some(1));
+    assert!(n.log.iter().any(|e| e.kind == LogKind::Error && e.text.contains("중지")));
 }

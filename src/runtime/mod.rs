@@ -12,6 +12,7 @@ mod acp;
 mod cli;
 pub mod health;
 mod mirror;
+mod proc;
 mod scheduler;
 mod state;
 #[cfg(any(feature = "gui", test))]
@@ -344,9 +345,8 @@ impl AgentRuntime {
     pub fn suspend(&self) {
         let mut s = self.lock();
         for n in s.nodes.values_mut() {
-            if let Some(p) = &n.process {
-                n.kill_reason = Some("suspended");
-                p.lock().unwrap().kill().ok();
+            if let Some(p) = n.process.clone() {
+                scheduler::kill_turn(n, &p, "suspended");
             }
         }
         drop(s);
@@ -492,10 +492,7 @@ impl AgentRuntime {
         for n in s.nodes.values_mut() {
             n.inbox.clear();
             if n.status == Status::Running || n.process.is_some() {
-                n.kill_reason = Some("stopped");
-                if let Some(p) = &n.process {
-                    p.lock().unwrap().kill().ok();
-                }
+                stop_turn(n);
             }
             n.push_log(LogKind::System, "■ 전체 정지");
         }
@@ -637,6 +634,18 @@ fn remove_deleted_node(s: &mut State, id: u64) {
     }
 }
 
+/// The user stopped a running turn: kill its process tree (if it has started) and let the turn
+/// end, forced after a grace period if the CLI doesn't exit.
+fn stop_turn(n: &mut NodeState) {
+    match n.process.clone() {
+        Some(p) => scheduler::kill_turn(n, &p, "stopped"),
+        None => {
+            n.kill_reason = Some("stopped");
+            n.killed_at = Some(std::time::Instant::now());
+        }
+    }
+}
+
 fn stop_node_locked(s: &mut State, node: u64) {
     let mut targets = vec![node];
     targets.extend(s.graph.spawned_descendants(node));
@@ -645,10 +654,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
         if let Some(n) = s.nodes.get_mut(&target) {
             n.inbox.clear();
             if n.status == Status::Running || n.process.is_some() {
-                n.kill_reason = Some("stopped");
-                if let Some(p) = &n.process {
-                    p.lock().unwrap().kill().ok();
-                }
+                stop_turn(n);
             } else {
                 n.push_log(LogKind::System, "■ 중지됨");
             }

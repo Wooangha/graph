@@ -1,7 +1,6 @@
 //! Public data types and per-node runtime state.
 
 use std::collections::VecDeque;
-use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -167,7 +166,14 @@ pub struct NodeState {
     pub(super) turn_session_epoch: u64,
     pub(super) turn_runtime: Option<crate::model::Runtime>,
     pub token: String,
-    pub(super) process: Option<Arc<Mutex<Child>>>,
+    pub(super) process: Option<Arc<Mutex<super::proc::ProcessTree>>>,
+    /// Numbers this node's turns: answers from an older turn (a CLI still exiting after a stop)
+    /// are ignored.
+    pub(super) turn_seq: u64,
+    /// The last turn that was finished; a turn is finished once.
+    pub(super) finished_seq: Option<u64>,
+    /// When the running turn's process was killed (it is finished anyway if it doesn't exit).
+    pub(super) killed_at: Option<Instant>,
     pub(super) last_activity: Instant,
     /// Why the running process was killed, if we killed it.
     pub(super) kill_reason: Option<&'static str>,
@@ -199,6 +205,9 @@ impl NodeState {
             turn_runtime: None,
             token,
             process: None,
+            turn_seq: 0,
+            finished_seq: None,
+            killed_at: None,
             last_activity: Instant::now(),
             kill_reason: None,
             first_turn_done: false,

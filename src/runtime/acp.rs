@@ -36,6 +36,7 @@ impl AgentRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_no_window(&mut cmd);
+        super::proc::tree_command(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -49,7 +50,7 @@ impl AgentRuntime {
             return out;
         };
         let err_tail = StderrTail::spawn(child.stderr.take());
-        let child = self.register_process(id, child);
+        let child = self.register_process(id, job.turn_seq, child);
 
         let mut acp = Acp::new(job);
         let mut send = |v: Value| -> bool { writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_ok() };
@@ -63,7 +64,7 @@ impl AgentRuntime {
             for r in replies {
                 send(r);
             }
-            if !self.apply_turn_events(id, events, &mut out, &mut last_touch) {
+            if !self.apply_turn_events(id, job.turn_seq, events, &mut out, &mut last_touch) {
                 break;
             }
             if done {
@@ -475,7 +476,7 @@ mod tests {
     fn streams_a_throttled_draft_and_keeps_complete_tool_output() {
         let job = TurnJob {
             node: AgentNode::default(), workdir: ".".into(), session: None, first_turn: true,
-            mcp_url: String::new(), system: String::new(), prompt: String::new(), program: None,
+            mcp_url: String::new(), system: String::new(), prompt: String::new(), program: None, turn_seq: 0,
         };
         let mut acp = Acp::new(&job);
         let chunk = |text| json!({"method": "session/update", "params": {"update": {
@@ -508,7 +509,7 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: String::new(),
             prompt: String::new(),
-            program: None,
+            program: None, turn_seq: 0,
         };
         let acp = Acp::new(&job);
         for tool in ["spawn_group", "archive_group", "peek_log"] {

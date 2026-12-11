@@ -1,0 +1,125 @@
+//! An agent's CLI process together with everything it starts (MCP servers, shells, builds), so
+//! stopping the agent ends all of them, not just the top process.
+//!
+//! Windows: the process is put in a Job Object that kills its members when closed or
+//! terminated. Unix: the process leads its own process group, which is killed as a whole.
+
+use std::process::{Child, Command, ExitStatus};
+
+/// Prepares `cmd` so its process can be tracked as a tree (Unix: its own process group).
+pub(super) fn tree_command(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// A started CLI and its descendants.
+pub(crate) struct ProcessTree {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+impl ProcessTree {
+    /// Takes over a child started with [`tree_command`].
+    pub(super) fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        {
+            // Without a job (very old Windows, or a parent job that forbids it) only the top
+            // process can be killed; everything else still works.
+            let job = job::Job::for_child(&child).ok();
+            Self { child, job }
+        }
+        #[cfg(not(windows))]
+        Self { child }
+    }
+
+    /// Kills the process and everything it started.
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        #[cfg(unix)]
+        {
+            // The group id is the leader's pid (process_group(0)).
+            let pgid = self.child.id() as libc::pid_t;
+            // SAFETY: killpg only sends a signal; a stale group id fails with ESRCH.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+        self.child.kill()
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait()
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    };
+
+    /// A Job Object holding one CLI and its descendants; closing it kills them all.
+    pub(super) struct Job(HANDLE);
+
+    // SAFETY: a job handle may be used and closed from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub(super) fn for_child(child: &Child) -> std::io::Result<Self> {
+            // SAFETY: plain Win32 calls on handles we own; failures are checked.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let job = Job(handle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            // SAFETY: the handle is valid until drop.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closing our own handle once; KILL_ON_JOB_CLOSE ends any leftovers.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}

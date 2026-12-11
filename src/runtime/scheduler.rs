@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 use crate::model::{AgentNode, Runtime as Rt};
 
 use super::cli::spawn_cli;
+use super::proc::ProcessTree;
 use super::{AgentRuntime, InboxItem, LogKind, NodeState, Party, ReqId, State, Status};
 
 const SCHEDULER_POLL_MS: u64 = 100;
 const STDERR_TAIL_LIMIT: usize = 30;
 const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(200);
 const ACTIVITY_TOUCH_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a killed CLI gets to exit on its own before its turn is finished without it.
+pub(super) const KILL_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) struct TurnJob {
     pub(super) node: AgentNode,
@@ -27,6 +30,8 @@ pub(super) struct TurnJob {
     pub(super) prompt: String,
     /// The CLI to start instead of the one found on PATH (tests use a stand-in).
     pub(super) program: Option<PathBuf>,
+    /// Which of the node's turns this is (see `NodeState::turn_seq`).
+    pub(super) turn_seq: u64,
 }
 
 impl TurnJob {
@@ -200,6 +205,8 @@ impl AgentRuntime {
         let mut changed = false;
         let mut s = self.lock();
         let ids: Vec<u64> = s.nodes.keys().copied().collect();
+        // Killed turns whose CLI never reached EOF (a stuck pipe, an orphan holding it open).
+        let mut overdue = Vec::new();
         for id in ids {
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
             let (running, has_mail) = {
@@ -210,6 +217,10 @@ impl AgentRuntime {
             if running {
                 if enforce_timeout(&mut s, id, node_cfg.timeout_min) {
                     changed = true;
+                }
+                let n = &s.nodes[&id];
+                if n.finished_seq != Some(n.turn_seq) && n.killed_at.is_some_and(|t| t.elapsed() > KILL_GRACE) {
+                    overdue.push((id, n.turn_seq));
                 }
                 continue;
             }
@@ -256,29 +267,38 @@ impl AgentRuntime {
             let rt = self.clone();
             std::thread::spawn(move || rt.run_turn(job));
         }
+        drop(s);
+        for (id, seq) in overdue {
+            self.finish_turn(id, seq, TurnOutcome { final_text: String::new(), error: None });
+            changed = true;
+        }
         changed
     }
 
     fn run_turn(&self, job: TurnJob) {
-        let id = job.node.id;
+        let (id, seq) = (job.node.id, job.turn_seq);
         let outcome = if job.node.runtime == Rt::Agy {
             self.drive_acp(&job)
         } else {
             match spawn_cli(&job) {
                 // The turn's files (its MCP config) stay until the CLI has exited.
-                Ok((child, _files)) => self.drive_cli(id, job.node.runtime, child),
+                Ok((child, _files)) => self.drive_cli(id, seq, job.node.runtime, child),
                 Err(e) => TurnOutcome { final_text: String::new(), error: Some(format!("실행 실패: {e:#}")) },
             }
         };
-        self.finish_turn(id, outcome);
+        self.finish_turn(id, seq, outcome);
     }
 
     /// Attaches a spawned child process to `id`, killing it immediately if a stop/timeout already
     /// raced or if the node was deleted before the process finished starting.
-    pub(super) fn register_process(&self, id: u64, child: Child) -> Arc<Mutex<Child>> {
-        let child = Arc::new(Mutex::new(child));
+    pub(super) fn register_process(&self, id: u64, seq: u64, child: Child) -> Arc<Mutex<ProcessTree>> {
+        let child = Arc::new(Mutex::new(ProcessTree::new(child)));
         let mut s = self.lock();
         match s.nodes.get_mut(&id) {
+            // A turn that was already finished (forced after a stop) owns no process any more.
+            Some(n) if n.turn_seq != seq || n.finished_seq == Some(seq) => {
+                child.lock().unwrap().kill().ok();
+            }
             Some(n) => {
                 n.process = Some(child.clone());
                 if n.kill_reason.is_some() {
@@ -290,6 +310,12 @@ impl AgentRuntime {
             }
         }
         child
+    }
+
+    /// The node's current turn number (tests drive turns by hand).
+    #[cfg(test)]
+    pub(super) fn turn_seq_of(&self, id: u64) -> u64 {
+        self.lock().nodes.get(&id).map_or(0, |n| n.turn_seq)
     }
 
     /// Refreshes `last_activity` for `id` without bumping UI version.
@@ -309,6 +335,7 @@ impl AgentRuntime {
     pub(super) fn apply_turn_events(
         &self,
         id: u64,
+        seq: u64,
         events: Vec<Ev>,
         out: &mut TurnOutcome,
         last_touch: &mut Instant,
@@ -321,7 +348,10 @@ impl AgentRuntime {
             return self.touch_activity(id);
         }
         let mut s = self.lock();
-        if !s.nodes.contains_key(&id) { return false; }
+        // Gone, or an older turn still talking after it was finished: stop reading it.
+        if !s.nodes.get(&id).is_some_and(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) {
+            return false;
+        }
         for event in &events {
             if let Ev::Usage { input, output, cost } = event {
                 s.total_usage.add(*input, *output, *cost);
@@ -343,9 +373,13 @@ impl AgentRuntime {
         true
     }
 
-    pub(super) fn finish_turn(&self, id: u64, out: TurnOutcome) {
+    /// Ends turn `seq` of `id`. A turn ends once: a later call (the CLI exiting after the turn was
+    /// already finished for it) and a call for an older turn change nothing.
+    pub(super) fn finish_turn(&self, id: u64, seq: u64, out: TurnOutcome) {
         let mut s = self.lock();
-        let Some(n) = s.nodes.get_mut(&id) else { return };
+        let Some(n) = s.nodes.get_mut(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) else { return };
+        n.finished_seq = Some(seq);
+        n.killed_at = None;
         n.process = None;
         let active = n.active.take();
         let killed = n.kill_reason.take();
@@ -405,6 +439,23 @@ impl AgentRuntime {
     }
 }
 
+/// Stand-in CLIs for tests, by node name, so a test can run real turns through the scheduler.
+#[cfg(test)]
+pub(super) static TEST_LAUNCHERS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_launcher(node_name: &str) -> Option<PathBuf> {
+    TEST_LAUNCHERS.lock().unwrap().iter().find(|(n, _)| n == node_name).map(|(_, p)| p.clone())
+}
+
+/// Kills a running turn's whole process tree for `reason`. If its CLI doesn't exit within
+/// [`KILL_GRACE`], the scheduler finishes the turn without it.
+pub(super) fn kill_turn(n: &mut NodeState, p: &Arc<Mutex<ProcessTree>>, reason: &'static str) {
+    n.kill_reason = Some(reason);
+    n.killed_at = Some(Instant::now());
+    p.lock().unwrap().kill().ok();
+}
+
 fn enforce_timeout(s: &mut State, id: u64, timeout_min: u32) -> bool {
     let Some(n) = s.nodes.get_mut(&id) else { return false };
     let limit = Duration::from_secs(u64::from(timeout_min.max(1)) * 60);
@@ -412,8 +463,8 @@ fn enforce_timeout(s: &mut State, id: u64, timeout_min: u32) -> bool {
         && n.kill_reason.is_none()
         && let Some(p) = &n.process
     {
-        n.kill_reason = Some("timeout");
-        p.lock().unwrap().kill().ok();
+        let p = p.clone();
+        kill_turn(n, &p, "timeout");
         return true;
     }
     false
@@ -523,6 +574,8 @@ fn begin_turn(
     let n = s.nodes.get_mut(&id).unwrap();
     n.turns += 1;
     n.status = Status::Running;
+    n.turn_seq += 1;
+    n.killed_at = None;
     n.failure_kind = None;
     n.draft = None;
     n.active = active;
@@ -531,6 +584,8 @@ fn begin_turn(
     n.turn_session_epoch = n.session_epoch;
     n.last_activity = Instant::now();
 
+    #[cfg(test)]
+    let launcher = test_launcher(&node_cfg.name);
     TurnJob {
         node: node_cfg,
         workdir,
@@ -539,7 +594,11 @@ fn begin_turn(
         mcp_url: format!("http://127.0.0.1:{port}/mcp/{}", n.token),
         system,
         prompt,
+        #[cfg(not(test))]
         program: None,
+        #[cfg(test)]
+        program: launcher,
+        turn_seq: n.turn_seq,
     }
 }
 
@@ -611,7 +670,7 @@ mod tests {
 
     fn emit_session(rt: &AgentRuntime, id: u64, session: &str) {
         let mut outcome = super::TurnOutcome { final_text: String::new(), error: None };
-        assert!(rt.apply_turn_events(id, vec![super::Ev::Session(session.into())], &mut outcome, &mut std::time::Instant::now()));
+        assert!(rt.apply_turn_events(id, rt.turn_seq_of(id), vec![super::Ev::Session(session.into())], &mut outcome, &mut std::time::Instant::now()));
     }
 
     #[test]
@@ -629,7 +688,7 @@ mod tests {
         }
         rt.stop_node(id);
         rt.reset_session(id);
-        rt.finish_turn(id, super::TurnOutcome { final_text: String::new(), error: None });
+        rt.finish_turn(id, rt.turn_seq_of(id), super::TurnOutcome { final_text: String::new(), error: None });
         let next = prepare_test_turn(&rt, id);
         assert_eq!(next.node.runtime, Runtime::CodexCli);
         assert!(next.session.is_none() && next.first_turn);
@@ -651,7 +710,7 @@ mod tests {
                 assert!(s.nodes[&id].session_id.is_none());
                 assert!(!s.nodes[&id].first_turn_done);
             }
-            rt.finish_turn(id, super::TurnOutcome { final_text: String::new(), error: None });
+            rt.finish_turn(id, rt.turn_seq_of(id), super::TurnOutcome { final_text: String::new(), error: None });
             let next = prepare_test_turn(&rt, id);
             assert!(next.session.is_none() && next.first_turn);
             emit_session(&rt, id, "fresh-after-reset");

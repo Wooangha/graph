@@ -28,10 +28,10 @@ pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 3] = {
 
 impl AgentRuntime {
     /// Reads the CLI's JSON event stream until it exits.
-    pub(super) fn drive_cli(&self, id: u64, runtime: Rt, mut child: Child) -> TurnOutcome {
+    pub(super) fn drive_cli(&self, id: u64, seq: u64, runtime: Rt, mut child: Child) -> TurnOutcome {
         let stdout = child.stdout.take();
         let err_tail = StderrTail::spawn(child.stderr.take());
-        let child = self.register_process(id, child);
+        let child = self.register_process(id, seq, child);
 
         let mut out = TurnOutcome { final_text: String::new(), error: None };
         let mut last_touch = Instant::now();
@@ -42,7 +42,7 @@ impl AgentRuntime {
                     Rt::ClaudeCli => parse_claude(&v),
                     Rt::CodexCli | Rt::Agy => parse_codex(&v),
                 };
-                if !self.apply_turn_events(id, events, &mut out, &mut last_touch) {
+                if !self.apply_turn_events(id, seq, events, &mut out, &mut last_touch) {
                     break;
                 }
             }
@@ -107,6 +107,7 @@ pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, Vec<TurnFile>)>
 
     cmd.current_dir(workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_no_window(&mut cmd);
+    super::proc::tree_command(&mut cmd);
 
     let mut child =
         cmd.spawn().map_err(|e| anyhow::anyhow!("{} 실행 실패 ({}): {e}", job.node.runtime.label(), program.display()))?;
@@ -453,7 +454,7 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: system.into(),
             prompt: "hello".into(),
-            program: Some(shim),
+            program: Some(shim), turn_seq: 0,
         };
         let (mut child, files) = super::spawn_cli(&job).expect("the shim starts");
         let mut out = String::new();
@@ -483,7 +484,7 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: "SYSTEM".into(),
             prompt: "hi".into(),
-            program: None,
+            program: None, turn_seq: 0,
         };
         let (cmd, prompt) = build_claude_command(&job, std::path::Path::new("claude.exe"), std::path::Path::new("m.json"));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -509,7 +510,7 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: String::new(),
             prompt: "Inspect orchestration tools".into(),
-            program: None,
+            program: None, turn_seq: 0,
         };
         let (claude, _) = build_claude_command(&job, std::path::Path::new("claude"), std::path::Path::new("mcp.json"));
         let claude_args: Vec<_> = claude.get_args().map(|arg| arg.to_string_lossy()).collect();
