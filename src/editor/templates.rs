@@ -16,6 +16,7 @@ use super::theme::{BG, BORDER, BORDER_STRONG, FAINT, MUTED, TEXT};
 pub struct Template {
     pub name: &'static str,
     pub summary: &'static str,
+    pub first_message: &'static str,
     pub build: fn(&mut Graph),
 }
 
@@ -23,15 +24,20 @@ pub const TEMPLATES: &[Template] = &[
     Template {
         name: "리뷰 팀",
         summary: "리더가 구현자와 리뷰어에게 나눠 맡기고 결과를 모아요",
+        first_message: "이 저장소 구조를 파악하고 개선할 부분 하나를 구현·리뷰해 주세요.",
         build: build_review_team,
     },
     Template {
         name: "조사 → 작성",
         summary: "조사 → 초안 작성 → 검토가 차례로 이어져요",
+        first_message: "핵심 주제를 조사해 근거와 함께 짧은 요약 문서를 작성해 주세요.",
         build: build_research_pipeline,
     },
     Template {
-        name: "3-런타임 토론", summary: "Claude · Codex · Agy가 한 그룹에서 토론해요", build: build_debate
+        name: "3-런타임 토론",
+        summary: "Claude · Codex · Agy가 한 그룹에서 토론해요",
+        first_message: "현재 프로젝트의 가장 큰 기술 부채와 우선 해결 방안을 토론해 주세요.",
+        build: build_debate,
     },
 ];
 
@@ -135,6 +141,40 @@ fn build_debate(g: &mut Graph) {
 /// Builds `template` into a fresh graph.
 pub fn apply(template: &Template, g: &mut Graph) {
     (template.build)(g);
+}
+
+/// Builds `template` into `g`, replacing any runtime listed in `swaps`.
+pub fn apply_with_swaps(template: &Template, g: &mut Graph, swaps: &[(Runtime, Runtime)]) {
+    apply(template, g);
+    if swaps.is_empty() {
+        return;
+    }
+    for node in &mut g.nodes {
+        if let Some(&(_, replacement)) = swaps.iter().find(|(from, _)| *from == node.runtime) {
+            node.runtime = replacement;
+        }
+    }
+}
+
+/// Collects the distinct runtimes required by `template` by applying it to a scratch [`Graph`].
+pub fn required_runtimes(template: &Template) -> Vec<Runtime> {
+    let mut scratch = Graph::default();
+    apply(template, &mut scratch);
+    let mut runtimes = Vec::new();
+    for node in &scratch.nodes {
+        if !runtimes.contains(&node.runtime) {
+            runtimes.push(node.runtime);
+        }
+    }
+    runtimes
+}
+
+/// Picks the entry/leader node of a freshly applied template graph (for selection and first-message prefill).
+pub fn primary_node(g: &Graph) -> Option<u64> {
+    if let Some(leader) = g.groups.first().and_then(|grp| grp.leader()) {
+        return Some(leader);
+    }
+    g.nodes.iter().find(|n| !g.edges.iter().any(|e| e.to == n.id)).or_else(|| g.nodes.first()).map(|n| n.id)
 }
 
 /// A saved agent setup that can be added to any graph.
@@ -405,9 +445,23 @@ mod tests {
         for t in TEMPLATES {
             let g = built(t);
             assert!(!g.nodes.is_empty(), "{}", t.name);
+            assert!(!t.first_message.trim().is_empty(), "{}", t.name);
+            assert!(primary_node(&g).is_some(), "{}", t.name);
             g.validate_names().unwrap_or_else(|e| panic!("{}: {e}", t.name));
             assert!(g.nodes.iter().all(|n| !n.system_prompt.is_empty()), "{}", t.name);
         }
+    }
+
+    #[test]
+    fn required_runtimes_and_swaps_work_via_scratch_graph() {
+        assert_eq!(required_runtimes(&TEMPLATES[0]), vec![Runtime::ClaudeCli, Runtime::CodexCli]);
+        assert_eq!(required_runtimes(&TEMPLATES[1]), vec![Runtime::ClaudeCli, Runtime::CodexCli]);
+        assert_eq!(required_runtimes(&TEMPLATES[2]), vec![Runtime::ClaudeCli, Runtime::CodexCli, Runtime::Agy]);
+
+        let mut g = Graph::default();
+        apply_with_swaps(&TEMPLATES[0], &mut g, &[(Runtime::CodexCli, Runtime::ClaudeCli)]);
+        assert!(g.nodes.iter().all(|n| n.runtime == Runtime::ClaudeCli));
+        assert_eq!(primary_node(&g), Some(g.resolve("lead").unwrap().id));
     }
 
     #[test]

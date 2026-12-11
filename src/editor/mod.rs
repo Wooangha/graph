@@ -12,6 +12,7 @@ mod machines_ui;
 mod markdown;
 mod nav;
 mod palette;
+mod picker_cards;
 mod remote_backend_card;
 mod remote_fs_modal;
 mod remote_images;

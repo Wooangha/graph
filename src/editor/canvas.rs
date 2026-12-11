@@ -859,17 +859,20 @@ impl GraphEditor {
             })
         };
 
-        let empty_hint = self.graph.nodes.is_empty().then(|| {
-            div()
-                .absolute()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child("위의 \"추가\" 버튼으로 에이전트를 만들어 보세요")
-        });
+        let empty_hint =
+            (self.graph.nodes.is_empty() && self.view == super::machines_ui::ViewState::Ready).then(|| {
+                div().absolute().size_full().flex().items_center().justify_center().p_6().child(
+                    self.render_template_cards(
+                        super::picker_cards::PickerOpts {
+                            mode: super::picker_cards::PickerMode::EmptyCanvas,
+                            only_installed: false,
+                            show_runtimes: true,
+                            id_prefix: "empty-canvas",
+                        },
+                        cx,
+                    ),
+                )
+            });
 
         div()
             .id("canvas")
