@@ -125,7 +125,7 @@ impl GraphEditor {
                     .child(label),
             )
             .child(copy_button("term-copy", copied).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let text = this.terminal.read(cx).text();
+                let text = this.terminal.read(cx).copy_text();
                 this.copy_text("terminal-output".into(), text, cx);
             })))
             .child(icon_button("term-clear", "⌫", "지우기").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

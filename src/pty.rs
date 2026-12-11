@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term};
@@ -161,6 +163,7 @@ impl PtyTerminal {
         // Typing jumps back to the live screen.
         {
             let mut t = self.term.lock();
+            t.selection = None;
             if t.grid().display_offset() != 0 {
                 t.scroll_display(Scroll::Bottom);
                 self.version.fetch_add(1, Ordering::Release);
@@ -218,6 +221,47 @@ impl PtyTerminal {
         // Let the shell redraw its prompt on a clean screen.
         self.write(b"\x0c");
         self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Starts a selection at a grid point (`line` counts from the top of the live screen).
+    pub fn select_start(&self, ty: SelectionType, point: Point, side: Side) {
+        self.term.lock().selection = Some(Selection::new(ty, point, side));
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn select_update(&self, point: Point, side: Side) {
+        if let Some(sel) = self.term.lock().selection.as_mut() {
+            sel.update(point, side);
+        }
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Drops a selection that covers nothing (a plain click).
+    pub fn select_finish(&self) {
+        let mut t = self.term.lock();
+        if t.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            t.selection = None;
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.lock().selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    pub fn clear_selection(&self) {
+        let mut t = self.term.lock();
+        if t.selection.take().is_some() {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn display_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
     }
 
     /// Runs `f` with the locked emulator (for drawing).
@@ -280,6 +324,16 @@ mod tests {
         t.write(b"$x = 'pty' + 'ok'\r");
         t.write(b"Write-Output \"[$x]\"\r");
         assert!(wait_for("[ptyok]"), "screen was:\n{}", t.text());
+        // Select the output word by cells and read it back.
+        let screen = t.text();
+        let (row, line) = screen.lines().enumerate().find(|(_, l)| l.starts_with("[ptyok]")).expect("output line");
+        let col = line.find("[ptyok]").unwrap();
+        use alacritty_terminal::index::{Column, Line};
+        t.select_start(SelectionType::Simple, Point::new(Line(row as i32), Column(col)), Side::Left);
+        t.select_update(Point::new(Line(row as i32), Column(col + 6)), Side::Right);
+        assert_eq!(t.selection_text().as_deref(), Some("[ptyok]"));
+        t.clear_selection();
+        assert!(!t.has_selection());
         t.resize(60, 20);
         assert_eq!(t.size(), (60, 20));
         t.write(b"exit\r");

@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
-    FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollWheelEvent, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, point,
     prelude::*, px, rgb,
 };
@@ -41,6 +43,10 @@ pub struct TerminalView {
     /// IME composition shown at the cursor until it is committed.
     marked: Option<String>,
     seen: u64,
+    /// Where the grid was last laid out, to map the mouse to cells.
+    bounds: Option<Bounds<Pixels>>,
+    /// A mouse drag is extending the selection.
+    selecting: bool,
 }
 
 impl TerminalView {
@@ -61,7 +67,7 @@ impl TerminalView {
             }
         })
         .detach();
-        Self { pty: None, error: None, cwd, focus: cx.focus_handle(), cell_w: None, marked: None, seen: 0 }
+        Self { pty: None, error: None, cwd, focus: cx.focus_handle(), cell_w: None, marked: None, seen: 0, bounds: None, selecting: false }
     }
 
     pub fn cwd(&self) -> &Path {
@@ -96,6 +102,79 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The selection if there is one, else everything.
+    pub fn copy_text(&self) -> String {
+        self.pty.as_ref().and_then(|p| p.selection_text()).unwrap_or_else(|| self.text())
+    }
+
+    /// The grid cell under a window position, and which half of it.
+    fn cell_at(&self, pos: Point<Pixels>) -> Option<(GridPoint, Side)> {
+        let (p, b, w) = (self.pty.as_ref()?, self.bounds?, self.cell_w?);
+        let (cols, rows) = p.size();
+        let x = f32::from(pos.x - b.origin.x) - PAD_X;
+        let y = f32::from(pos.y - b.origin.y) - PAD_Y;
+        let colf = (x / w).max(0.);
+        let col = (colf.floor() as usize).min(cols as usize - 1);
+        let side = if x < 0. || colf.fract() < 0.5 { Side::Left } else { Side::Right };
+        let row = ((y / LINE_H).floor().max(0.) as i32).min(rows as i32 - 1);
+        let line = row - p.display_offset() as i32;
+        Some((GridPoint::new(Line(line), Column(col)), side))
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        if let (Some(p), Some((point, side))) = (self.pty.clone(), self.cell_at(e.position)) {
+            if e.modifiers.shift && p.has_selection() {
+                p.select_update(point, side);
+            } else {
+                let ty = match e.click_count {
+                    0 | 1 => SelectionType::Simple,
+                    2 => SelectionType::Semantic,
+                    _ => SelectionType::Lines,
+                };
+                p.select_start(ty, point, side);
+            }
+            self.selecting = true;
+        }
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || e.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let (Some(p), Some(b)) = (self.pty.clone(), self.bounds) else { return };
+        // Dragging past the top or bottom edge scrolls through history.
+        if e.position.y < b.origin.y {
+            p.scroll(1);
+        } else if e.position.y > b.origin.y + b.size.height {
+            p.scroll(-1);
+        }
+        if let Some((point, side)) = self.cell_at(e.position) {
+            p.select_update(point, side);
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.selecting) {
+            if let Some(p) = &self.pty {
+                p.select_finish();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Copies the selection to the clipboard and clears it; false when nothing is selected.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.pty.clone() else { return false };
+        let Some(text) = p.selection_text() else { return false };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        p.clear_selection();
+        cx.notify();
+        true
+    }
+
     pub fn text(&self) -> String {
         self.pty.as_ref().map(|p| p.text()).unwrap_or_default()
     }
@@ -116,6 +195,7 @@ impl TerminalView {
 
     /// Starts the shell once the drawer has a size, and keeps the grid matched to it.
     fn fit(&mut self, bounds: Bounds<Pixels>, cell_w: f32) {
+        self.bounds = Some(bounds);
         let cols = ((f32::from(bounds.size.width) - PAD_X * 2.) / cell_w).floor().max(10.) as u16;
         let rows = ((f32::from(bounds.size.height) - PAD_Y * 2.) / LINE_H).floor().max(2.) as u16;
         match &self.pty {
@@ -138,8 +218,20 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        // Ctrl+C copies when something is selected (else it interrupts); Ctrl+Shift+C copies the
+        // selection or, without one, everything.
+        if m.control && k.key == "c" && self.copy_selection(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if m.control && m.shift && k.key == "c" {
             cx.write_to_clipboard(ClipboardItem::new_string(p.text()));
+            cx.stop_propagation();
+            return;
+        }
+        if k.key == "escape" && p.has_selection() {
+            p.clear_selection();
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -315,6 +407,7 @@ impl Render for TerminalView {
                 let content = t.renderable_content();
                 let offset = content.display_offset as i32;
                 let colors = content.colors;
+                let selection = content.selection;
                 let n_rows = t.grid().screen_lines();
                 rows = (0..n_rows).map(|_| Row { text: String::new(), runs: Vec::new() }).collect();
                 for item in content.display_iter {
@@ -331,6 +424,10 @@ impl Render for TerminalView {
                         let dfg: Hsla = rgb(TEXT).into();
                         let dbg: Hsla = rgb(CODE_BG).into();
                         (fg, bg) = (Some(bg.unwrap_or(dbg)), Some(fg.unwrap_or(dfg)));
+                    }
+                    if selection.is_some_and(|s| s.contains(item.point)) {
+                        bg = Some(alpha(ACCENT, 0x66).into());
+                        fg = Some(rgb(0xffffff).into());
                     }
                     if cell.flags.contains(Flags::DIM) {
                         fg = Some(fg.unwrap_or_else(|| rgb(TEXT).into()).opacity(0.6));
@@ -414,18 +511,18 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_scroll_wheel(cx.listener(Self::scroll))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus);
-                    this.paste(cx);
+                    // Like Windows Terminal: right-click copies a selection, else pastes.
+                    if !this.copy_selection(cx) {
+                        this.paste(cx);
+                    }
                 }),
             )
             .relative()
