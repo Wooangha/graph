@@ -14,6 +14,9 @@ use crate::client::{Backend, connect_remote};
 use crate::remote::{RemoteApiError, SshTunnel};
 
 mod askpass;
+// The desktop app runs these rules; the headless build only has the tests.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub mod conn;
 mod ssh_input;
 mod ssh_support;
 #[allow(unused_imports)]

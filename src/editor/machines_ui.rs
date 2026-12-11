@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, point, prelude::*, px, rgb};
 
 use crate::client::{Backend, StoreClient};
+use crate::machines::conn::{PollAction, Reconnect};
 use crate::machines::{self, ConnState, ConnectInfo, ConnectStep, MachineCfg, MachineId};
 use crate::remote::{RemoteApiError, SshTunnel};
 use crate::runtime::AgentRuntime;
@@ -24,9 +25,6 @@ use super::nav::UnreadTracker;
 use super::term_view::TerminalView;
 use super::theme::{ACCENT, AMBER, BG, BORDER, FAINT, GREEN, MUTED, PANEL, RAISED, RED, TEXT, alpha};
 use super::{GraphEditor, workspace_dir};
-
-const RETRY_MIN_S: u64 = 2;
-const RETRY_MAX_S: u64 = 60;
 
 /// A replacement machine must never accept callbacks from a removed machine with the same id.
 fn next_machine_epoch() -> u64 {
@@ -74,22 +72,19 @@ pub(super) struct MachineConn {
     cancel: Option<Arc<AtomicBool>>,
     /// Round trip of the last `/api/graphs` poll.
     pub(super) rtt_ms: Option<u32>,
-    /// Connecting asked the user something (password, code): no automatic retries.
-    pub(super) interactive_auth: bool,
     pub(super) index: StoreIndex,
     pub(super) status: HashMap<String, serde_json::Value>,
     pub(super) unread: UnreadTracker,
     /// The graph last shown from this machine, to come back to it.
     pub(super) last_graph: Option<String>,
-    pub(super) retry_at: Option<Instant>,
-    backoff_s: u64,
+    /// When and whether it is retried (see `machines::conn`).
+    pub(super) reconnect: Reconnect,
     /// Globally unique for each instance and operation, including machines reusing a saved id.
     epoch: u64,
     /// The connection epoch a `/api/graphs` poll is running for.
     status_in_flight: Option<u64>,
     /// Bumped by every store change, so an older poll can't bring back a stale graph list.
     store_seq: u64,
-    fails: u32,
     /// This PC's collapse state (remote machines keep theirs in `cfg`).
     local_collapsed: bool,
 }
@@ -116,17 +111,14 @@ impl MachineConn {
             info: None,
             cancel: None,
             rtt_ms: None,
-            interactive_auth: false,
             index: StoreIndex::default(),
             status: HashMap::new(),
             unread: UnreadTracker::default(),
             last_graph: None,
-            retry_at: None,
-            backoff_s: RETRY_MIN_S,
+            reconnect: Reconnect::default(),
             epoch: next_machine_epoch(),
             status_in_flight: None,
             store_seq: 0,
-            fails: 0,
             local_collapsed: false,
         }
     }
@@ -156,7 +148,7 @@ impl MachineConn {
         }
         self.epoch = next_machine_epoch();
         self.state = ConnState::Installing;
-        self.retry_at = None;
+        self.reconnect.cancel();
         self.status_in_flight = None;
         Some((self.epoch, self.cfg.clone()))
     }
@@ -170,7 +162,7 @@ impl MachineConn {
         self.cancel_connect();
         self.epoch = next_machine_epoch();
         self.state = ConnState::Connecting;
-        self.retry_at = None;
+        self.reconnect.cancel();
         self.status_in_flight = None;
         self.step = None;
         self.step_cell = Arc::new(Mutex::new(None));
@@ -199,15 +191,8 @@ impl MachineConn {
         self.info = Some(info.clone());
         self.cancel = None;
         self.step = None;
-        self.retry_at = None;
-        self.backoff_s = RETRY_MIN_S;
-        self.fails = 0;
+        self.reconnect.connected();
         self.status_in_flight = None;
-    }
-
-    fn schedule_retry(&mut self) {
-        self.retry_at = Some(Instant::now() + Duration::from_secs(self.backoff_s));
-        self.backoff_s = (self.backoff_s * 2).min(RETRY_MAX_S);
     }
 
     fn stop_tunnel(&mut self) {
@@ -232,7 +217,7 @@ impl MachineConn {
 
     /// Seconds until the next automatic retry.
     pub(super) fn retry_in(&self) -> Option<u64> {
-        self.retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs() + 1)
+        self.reconnect.retry_in(Instant::now())
     }
 }
 
@@ -561,12 +546,9 @@ impl GraphEditor {
                 }
             }
             Err(state) => {
-                let retry = matches!(state, ConnState::Error(_)) && m.cfg.auto_connect && !m.interactive_auth;
+                m.reconnect.attempt_failed(&state, m.cfg.auto_connect, Instant::now());
                 m.state = state;
                 m.step = None;
-                if retry {
-                    m.schedule_retry();
-                }
                 if self.pending_open.as_ref().is_some_and(|p| p.machine == id) {
                     self.pending_open = None;
                 }
@@ -582,12 +564,7 @@ impl GraphEditor {
         m.stop_tunnel();
         m.status_in_flight = None;
         m.rtt_ms = None;
-        m.state = ConnState::Error(why.to_string());
-        // A machine that needs a typed password would pop the question on every retry; it waits
-        // for "다시 연결" instead.
-        if !m.interactive_auth {
-            m.schedule_retry();
-        }
+        m.state = m.reconnect.dropped(why, Instant::now());
         // The graph on screen is mirrored over that tunnel: stop sending into it right away.
         if *id == self.active_machine
             && let Some(b) = self.runtime.binding()
@@ -616,7 +593,7 @@ impl GraphEditor {
         m.epoch = next_machine_epoch();
         m.state = ConnState::Off;
         m.step = None;
-        m.retry_at = None;
+        m.reconnect.cancel();
         if self.pending_open.as_ref().is_some_and(|p| p.machine == id) {
             self.pending_open = None;
         }
@@ -627,14 +604,8 @@ impl GraphEditor {
     /// connected machine now and retry the dropped ones without waiting for their backoff.
     pub(super) fn on_wake(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        for m in &mut self.machines {
-            if m.is_local() || !m.cfg.auto_connect {
-                continue;
-            }
-            if matches!(m.state, ConnState::Error(_)) && !m.interactive_auth {
-                m.backoff_s = RETRY_MIN_S;
-                m.retry_at = Some(now);
-            }
+        for m in self.machines.iter_mut().filter(|m| !m.is_local()) {
+            m.reconnect.woke(&m.state, m.cfg.auto_connect, now);
         }
         self.poll_machines(cx);
     }
@@ -646,7 +617,7 @@ impl GraphEditor {
         let backend = m.backend.clone();
         m.epoch = next_machine_epoch();
         m.state = ConnState::Installing;
-        m.retry_at = None;
+        m.reconnect.cancel();
         m.status_in_flight = None;
         let (epoch, cfg, label) = (m.epoch, m.cfg.clone(), m.label().to_string());
         let root = self.store_root.clone();
@@ -691,7 +662,7 @@ impl GraphEditor {
     /// "지금 다시 연결": skip the wait.
     pub(super) fn reconnect_now(&mut self, id: MachineId, cx: &mut Context<Self>) {
         if let Some(m) = self.machine_mut(&id) {
-            m.backoff_s = RETRY_MIN_S;
+            m.reconnect.retry_now();
         }
         self.connect_machine(id, cx);
     }
@@ -703,12 +674,12 @@ impl GraphEditor {
         let mut retry = Vec::new();
         let mut refresh = Vec::new();
         for m in &self.machines {
-            if m.connected() && m.tunnel.as_ref().is_some_and(|t| !t.is_alive()) {
-                dropped.push(m.id.clone());
-            } else if m.connected() {
-                refresh.push(m.id.clone());
-            } else if !matches!(m.state, ConnState::Connecting | ConnState::Installing) && m.retry_at.is_some_and(|t| now >= t) {
-                retry.push(m.id.clone());
+            let tunnel_alive = m.tunnel.as_ref().map(|t| t.is_alive());
+            match m.reconnect.poll_action(&m.state, tunnel_alive, now) {
+                PollAction::Drop => dropped.push(m.id.clone()),
+                PollAction::Refresh => refresh.push(m.id.clone()),
+                PollAction::Retry => retry.push(m.id.clone()),
+                PollAction::Nothing => {}
             }
         }
         for id in dropped {
@@ -742,13 +713,13 @@ impl GraphEditor {
                 m.status_in_flight = None;
                 let v = match got {
                     Ok(v) => {
-                        m.fails = 0;
+                        m.reconnect.poll_ok();
                         m.rtt_ms = Some(took.as_millis().min(u32::MAX as u128) as u32);
                         v
                     }
                     Err(_) => {
-                        m.fails += 1;
-                        if !m.is_local() && m.fails >= 2 {
+                        let remote = !m.is_local();
+                        if m.reconnect.poll_failed(remote) {
                             this.mark_dropped(&id, "원격 백엔드가 응답하지 않아요.");
                             cx.notify();
                         }
@@ -812,7 +783,7 @@ impl GraphEditor {
             m.stop_tunnel();
             m.backend = None;
             m.status_in_flight = None;
-            m.retry_at = None;
+            m.reconnect.cancel();
             m.step = None;
             m.state = ConnState::Off;
         }
@@ -1162,7 +1133,7 @@ impl GraphEditor {
             ConnState::Error(e) => {
                 let when = match m.retry_in() {
                     Some(s) => format!(" · {s}초 후 다시 시도"),
-                    None if m.interactive_auth => " · [지금 다시 연결]을 누르면 비밀번호를 물어요".to_string(),
+                    None if m.reconnect.interactive_auth => " · [지금 다시 연결]을 누르면 비밀번호를 물어요".to_string(),
                     None => String::new(),
                 };
                 ("⚠", RED, format!("{label} 연결 끊김{when} — {}", e.lines().next().unwrap_or("")))
@@ -1345,18 +1316,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_backoff_doubles_up_to_a_minute() {
-        let mut m = MachineConn::remote(MachineCfg { id: "w".into(), target: "w".into(), ..Default::default() });
-        let mut waits = Vec::new();
-        for _ in 0..7 {
-            m.schedule_retry();
-            waits.push(m.backoff_s);
-        }
-        assert_eq!(waits, vec![4, 8, 16, 32, 60, 60, 60]);
-        assert!(m.retry_at.is_some());
-    }
-
-    #[test]
     fn renaming_or_folding_a_machine_keeps_its_connection() {
         let a = MachineCfg { id: "w".into(), label: "Work".into(), target: "me@box".into(), ssh_port: Some(22), ..Default::default() };
         assert!(same_connection(&a, &MachineCfg { label: "Renamed".into(), collapsed: true, ..a.clone() }));
@@ -1400,7 +1359,7 @@ mod tests {
         let mut m = MachineConn::remote(MachineCfg { id: "w".into(), target: "w".into(), ..Default::default() });
         m.state = ConnState::NotInstalled("command not found".into());
         let prior_epoch = m.epoch;
-        m.schedule_retry();
+        m.reconnect.schedule(Instant::now());
         m.status_in_flight = Some(prior_epoch);
 
         let (epoch, cfg) = m.begin_install().expect("missing backend can be installed");
@@ -1408,7 +1367,7 @@ mod tests {
         assert_eq!(m.epoch, epoch);
         assert_eq!(cfg, m.cfg);
         assert_eq!(m.state, ConnState::Installing);
-        assert!(m.retry_at.is_none());
+        assert!(m.reconnect.retry_at.is_none());
         assert_eq!(m.status_in_flight, None);
         assert!(!m.connected());
         assert!(m.begin_install().is_none(), "an installation must not start twice");

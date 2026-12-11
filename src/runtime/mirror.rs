@@ -25,11 +25,12 @@ const MAX_MIRROR_LOG: usize = 4000;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 const MIRROR_WAIT_S: u64 = 8;
 
-/// The request never got an answer from the backend (connection refused or reset, timeout),
-/// as opposed to the backend answering with an error.
+/// The request never got a real answer from the backend: refused, reset, timed out, or cut off
+/// mid-response (a server going away can do any of these). Only a backend that answered with
+/// an error status refused the request; everything else is sent again (edits and actions are
+/// safe to repeat).
 fn is_transport_error(error: &anyhow::Error) -> bool {
     error.chain().all(|c| c.downcast_ref::<RemoteApiError>().is_none())
-        && error.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some())
 }
 
 pub(super) fn action_error(error: &anyhow::Error) -> String {
@@ -62,6 +63,8 @@ pub struct Binding {
 struct Outbox {
     jobs: VecDeque<Job>,
     graph: Option<(Graph, u64)>,
+    /// The binding that took over after a reconnect: a send that fails here afterwards goes there.
+    successor: Option<std::sync::Weak<Binding>>,
 }
 
 enum Job {
@@ -94,18 +97,23 @@ impl Binding {
 
     /// Next queued job, or `None` once the mirror is closed and everything queued was sent
     /// (switching graphs right after an edit or a stop still delivers it).
+    ///
+    /// While the backend is unreachable nothing is handed out (checked here, under the lock, so
+    /// a job queued just as the connection drops can't slip out to a dead backend); it is sent
+    /// when the connection returns, or stays for the next connection's mirror to take over.
     fn next_job(&self) -> Option<(Job, Option<(Graph, u64)>)> {
         let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(job) = out.jobs.pop_front() {
+            let connected = self.connected.load(Ordering::Relaxed);
+            if connected && let Some(job) = out.jobs.pop_front() {
                 let graph = matches!(job, Job::PushGraph).then(|| out.graph.take()).flatten();
                 self.sending.store(true, Ordering::Relaxed);
                 return Some((job, graph));
             }
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Relaxed) && (!connected || out.jobs.is_empty()) {
                 return None;
             }
-            out = self.outbox_ready.wait_timeout(out, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+            out = self.outbox_ready.wait_timeout(out, Duration::from_millis(300)).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -113,6 +121,13 @@ impl Binding {
     /// only if no newer one was queued meanwhile.
     fn requeue_front(&self, job: Job, graph: Option<(Graph, u64)>) {
         let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        // Handed over while this one was on its way: it belongs to the new connection now.
+        if let Some(next) = out.successor.as_ref().and_then(std::sync::Weak::upgrade) {
+            drop(out);
+            next.requeue_front(job, graph);
+            next.outbox_ready.notify_one();
+            return;
+        }
         if let Some(g) = graph
             && out.graph.is_none()
         {
@@ -135,14 +150,19 @@ impl Binding {
         !out.jobs.is_empty() || out.graph.is_some()
     }
 
-    /// Moves everything not yet sent to `to` (the same graph on a new connection).
-    fn hand_over(&self, to: &Binding) {
-        let taken = std::mem::take(&mut *self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
+    /// Moves everything not yet sent to `to` (the same graph on a new connection), including
+    /// a send still in flight here if it fails later.
+    fn hand_over(&self, to: &Arc<Binding>) {
+        let (taken_jobs, taken_graph) = {
+            let mut mine = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+            mine.successor = Some(Arc::downgrade(to));
+            (std::mem::take(&mut mine.jobs), mine.graph.take())
+        };
         let mut out = to.outbox.lock().unwrap_or_else(|e| e.into_inner());
-        if taken.graph.is_some() {
-            out.graph = taken.graph;
+        if taken_graph.is_some() {
+            out.graph = taken_graph;
         }
-        let mut jobs = taken.jobs;
+        let mut jobs = taken_jobs;
         jobs.extend(std::mem::take(&mut out.jobs));
         out.jobs = jobs;
         to.outbox_ready.notify_one();
@@ -252,17 +272,8 @@ impl AgentRuntime {
         let sender = rt.clone();
         std::thread::spawn(move || {
             let b = sender.remote.clone().expect("mirror binding");
-            loop {
-                // While the backend is unreachable, hold everything: it is sent when the
-                // connection comes back, or handed to the runtime of the next connection.
-                if !b.connected.load(Ordering::Relaxed) {
-                    if b.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(300));
-                    continue;
-                }
-                let Some((job, graph)) = b.next_job() else { break };
+            // Waits while the backend is unreachable (see `next_job`).
+            while let Some((job, graph)) = b.next_job() {
                 // A send that never reached the backend (the tunnel just died) is kept and
                 // retried, or handed to the next connection; a refusal by the backend is final.
                 let lost = match job {
@@ -480,7 +491,7 @@ mod tests {
             client: RemoteClient::new(1, "t".into()),
             graph_id: graph_id.into(),
             stop: AtomicBool::new(false),
-            connected: AtomicBool::new(false),
+            connected: AtomicBool::new(true),
             last_error: Mutex::new(None),
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
@@ -511,7 +522,7 @@ mod tests {
 
     #[test]
     fn unsent_work_moves_to_the_next_connection_ahead_of_newer_work() {
-        let (old, new) = (binding("g"), binding("g"));
+        let (old, new) = (binding("g"), Arc::new(binding("g")));
         old.post("/node/1/stop", json!({}));
         old.enqueue(Job::PushGraph, Some((graph("edit"), 3)));
         new.post("/node/2/reset", json!({}));
@@ -524,6 +535,76 @@ mod tests {
         assert_eq!(g.unwrap().0.workspace, "edit");
         let (third, _) = new.next_job().unwrap();
         assert!(matches!(third, Job::Post(ref p, _) if p == "/node/2/reset"));
+    }
+
+    #[test]
+    fn a_send_that_fails_after_the_handover_follows_to_the_new_connection() {
+        let (old, new) = (binding("g"), Arc::new(binding("g")));
+        old.post("/node/1/stop", json!({}));
+        // The sender took the stop, then the tunnel died; the handover happens meanwhile.
+        let (in_flight, _) = old.next_job().unwrap();
+        old.hand_over(&new);
+        old.requeue_front(in_flight, None);
+        assert!(!old.unsent(), "nothing may be left behind on the dead connection");
+        let (job, _) = new.next_job().unwrap();
+        assert!(matches!(job, Job::Post(ref p, _) if p == "/node/1/stop"));
+    }
+
+    /// The reconnect path end to end over real HTTP: edits made while the backend is gone are
+    /// held, handed to the mirror of the new connection (as the app does after a reconnect,
+    /// `adopt_unsent`), and arrive.
+    #[test]
+    fn edits_made_while_the_backend_is_gone_arrive_after_reconnecting() {
+        use crate::model::Runtime;
+        use crate::remote::{RemoteClient, RemoteServer};
+
+        let dir = std::env::temp_dir().join(format!("aig-reconnect-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::Store::in_dir(dir.clone());
+        let mut index = crate::store::StoreIndex::default();
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
+        g.node_mut(node).unwrap().max_turns = 0; // never launches a CLI
+        let meta = store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
+        let hub = crate::daemon::Hub::open(store).unwrap();
+        let backend_rt = hub.graph(&meta.id).unwrap().rt.clone();
+        let first = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
+        let token = first.token().to_string();
+        let old = AgentRuntime::attach(RemoteClient::new(first.port(), token.clone()), &meta.id).unwrap();
+
+        // The connection dies (the tunnel's server side goes away), then the user edits.
+        first.stop();
+        let mut edited = old.lock().graph.clone();
+        let mut rev = old.lock().graph_rev;
+        let second = edited.add_agent(Runtime::CodexCli, 100.0, 0.0);
+        edited.node_mut(second).unwrap().name = "made-offline".into();
+        old.sync_editor(&mut edited, &mut rev);
+        old.set_archived(node, true);
+        let b = old.binding().unwrap().clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The sender tried, found nobody, and kept both for later.
+        while (b.is_connected() || b.sending.load(Ordering::Relaxed)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!b.is_connected(), "a dead backend must be noticed");
+        assert!(b.unsent(), "the edit and the action must be held, not dropped");
+        assert!(backend_rt.lock().graph.node(second).is_none());
+
+        // Reconnect: a new server (another port, as a new tunnel has), a new mirror, the handover.
+        let again = RemoteServer::start("127.0.0.1:0", Some(token.clone()), hub.clone()).unwrap();
+        let new = AgentRuntime::attach(RemoteClient::new(again.port(), token), &meta.id).unwrap();
+        new.adopt_unsent(&old);
+        old.shutdown();
+        new.wait_sent();
+
+        let s = backend_rt.lock();
+        assert!(s.graph.node(second).is_some_and(|n| n.name == "made-offline"), "the offline edit arrived");
+        assert!(s.graph.node(node).is_some_and(|n| n.archived), "the offline action arrived");
+        drop(s);
+        new.shutdown();
+        again.stop();
+        hub.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -546,7 +627,9 @@ mod tests {
     fn transport_failures_are_retried_but_backend_refusals_are_not() {
         let io = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")).context("메시지");
         assert!(is_transport_error(&io));
-        let refused = anyhow::anyhow!("보관한 에이전트예요").context("메시지");
+        let cut_off = anyhow::anyhow!("PUT /graph: invalid JSON response").context("메시지");
+        assert!(is_transport_error(&cut_off), "a reply cut off by a dying server was never answered");
+        let refused = anyhow::Error::new(RemoteApiError::refused(409, "보관한 에이전트예요")).context("메시지");
         assert!(!is_transport_error(&refused));
     }
 

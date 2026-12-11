@@ -21,6 +21,14 @@ impl std::fmt::Display for RemoteApiError {
 
 impl std::error::Error for RemoteApiError {}
 
+#[cfg(test)]
+impl RemoteApiError {
+    /// A backend refusal, for tests of how callers treat one.
+    pub(crate) fn refused(status: u16, message: &str) -> Self {
+        Self { status, message: message.into(), method: "POST".into(), path: "/test".into() }
+    }
+}
+
 /// A dependency-free HTTP/1.1 JSON client for a [`RemoteServer`] on `127.0.0.1:<port>`
 /// (usually the local end of an [`SshTunnel`]).
 #[derive(Clone, Debug)]

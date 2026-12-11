@@ -39,7 +39,7 @@ impl GraphEditor {
             // A machine that had to ask is not retried on its own later (it would ask again).
             if let Some(label) = req.prompt.machine.clone() {
                 for m in self.machines.iter_mut().filter(|m| m.label() == label) {
-                    m.interactive_auth = true;
+                    m.reconnect.interactive_auth = true;
                 }
             }
             self.askpass_next = Some(req);

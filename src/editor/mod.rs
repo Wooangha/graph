@@ -620,7 +620,7 @@ impl GraphEditor {
             changed = true;
         }
         // The disconnect banner counts down to the next retry.
-        if ticks % 12 == 0 && self.machine(&self.active_machine).is_some_and(|m| m.retry_at.is_some()) {
+        if ticks % 12 == 0 && self.machine(&self.active_machine).is_some_and(|m| m.reconnect.retry_at.is_some()) {
             changed = true;
         }
         if ticks % 25 == 0 {
