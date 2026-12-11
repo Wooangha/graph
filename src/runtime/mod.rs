@@ -309,6 +309,11 @@ impl AgentRuntime {
                         st.resumed = true;
                     }
                     st.inbox.extend(q.inbox.iter().cloned());
+                    if let Some(retry_at_ms) = q.quota_retry_at_ms {
+                        st.quota_retry_at_ms = Some(retry_at_ms);
+                        st.failure_kind = Some(health::FailureKind::Quota);
+                        st.status = Status::Error;
+                    }
                 }
             } else if st.log.last().is_some_and(|l| l.kind != LogKind::System || !l.text.starts_with("──")) {
                 st.push_log(
@@ -373,8 +378,15 @@ impl AgentRuntime {
                 usage.insert(n.id, st.usage);
                 dropped_entries.insert(n.id, st.dropped_entries);
                 let running = st.current.clone().filter(|_| st.status == Status::Running);
-                if running.is_some() || !st.inbox.is_empty() {
-                    queues.insert(n.id, SavedQueue { running, inbox: st.inbox.iter().cloned().collect() });
+                if running.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
+                    queues.insert(
+                        n.id,
+                        SavedQueue {
+                            running,
+                            inbox: st.inbox.iter().cloned().collect(),
+                            quota_retry_at_ms: st.quota_retry_at_ms,
+                        },
+                    );
                 }
             }
         }
@@ -491,6 +503,35 @@ impl AgentRuntime {
         self.bump();
     }
 
+    /// Wakes a quota-waiting (or quota-errored) node immediately instead of waiting for `quota_retry_at_ms`.
+    pub fn retry_quota_now(&self, node: u64) {
+        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/retry_now"), serde_json::json!({})); return; }
+        let mut s = self.lock();
+        let mut need_retry_req = None;
+        if let Some(n) = s.nodes.get_mut(&node) {
+            n.quota_retry_at_ms = None;
+            n.failure_kind = None;
+            if n.status == Status::Error {
+                n.status = Status::Idle;
+            }
+            n.push_log(LogKind::System, "↻ 한도 대기를 건너뛰고 지금 다시 시도해요");
+            if n.inbox.is_empty() {
+                need_retry_req = s
+                    .requests
+                    .values()
+                    .filter(|r| r.to == node && !r.open && r.status == RequestStatus::Error)
+                    .max_by_key(|r| r.id)
+                    .map(|r| r.id);
+            }
+        }
+        s.refresh_status(node);
+        drop(s);
+        if let Some(rid) = need_retry_req {
+            let _ = self.retry_request(rid);
+        }
+        self.bump();
+    }
+
     /// Kill all processes, drop all queued messages, close every open request.
     pub fn stop_all(&self) {
         if let Some(b) = &self.remote { b.post("/stop_all", serde_json::json!({})); return; }
@@ -498,6 +539,12 @@ impl AgentRuntime {
         let now_ms = chrono::Local::now().timestamp_millis();
         for n in s.nodes.values_mut() {
             n.inbox.clear();
+            n.quota_retry_at_ms = None;
+            n.quota_retries = 0;
+            if n.failure_kind == Some(health::FailureKind::Quota) && n.status == Status::Error {
+                n.failure_kind = None;
+                n.status = Status::Idle;
+            }
             if n.status == Status::Running || n.process.is_some() {
                 stop_turn(n);
             }
@@ -660,6 +707,12 @@ fn stop_node_locked(s: &mut State, node: u64) {
     for &target in &targets {
         if let Some(n) = s.nodes.get_mut(&target) {
             n.inbox.clear();
+            n.quota_retry_at_ms = None;
+            n.quota_retries = 0;
+            if n.failure_kind == Some(health::FailureKind::Quota) && n.status == Status::Error {
+                n.failure_kind = None;
+                n.status = Status::Idle;
+            }
             if n.status == Status::Running || n.process.is_some() {
                 stop_turn(n);
             } else {

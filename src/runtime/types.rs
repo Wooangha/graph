@@ -145,6 +145,9 @@ pub struct SavedQueue {
     /// The item the node was working on when it was saved (runs again first).
     pub running: Option<InboxItem>,
     pub inbox: Vec<InboxItem>,
+    /// Unix epoch milliseconds when a quota-limited node should automatically revive.
+    #[serde(default)]
+    pub quota_retry_at_ms: Option<i64>,
 }
 
 pub struct NodeState {
@@ -157,6 +160,10 @@ pub struct NodeState {
     pub draft: Option<LogEntry>,
     pub dropped_entries: u64,
     pub failure_kind: Option<super::health::FailureKind>,
+    /// Unix epoch milliseconds when a quota-limited node will automatically revive.
+    pub quota_retry_at_ms: Option<i64>,
+    /// Consecutive quota retry attempts (reset on success or manual stop).
+    pub(super) quota_retries: u32,
     pub turns: u32,
     pub usage: Usage,
     pub active: Option<ReqId>,
@@ -196,6 +203,8 @@ impl NodeState {
             draft: None,
             dropped_entries: 0,
             failure_kind: None,
+            quota_retry_at_ms: None,
+            quota_retries: 0,
             turns: 0,
             usage: Usage::default(),
             active: None,

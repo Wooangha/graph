@@ -569,6 +569,7 @@ struct NodeSnap {
     dropped: u64,
     draft: Option<LogEntry>,
     failure: Option<crate::runtime::health::FailureKind>,
+    quota_retry_at_ms: Option<i64>,
     queue: Vec<QueueRow>,
     retry: Option<(u64, RequestStatus)>,
     working_tool: Option<String>,
@@ -596,6 +597,8 @@ struct FeedParams<'a> {
     run_strip: Option<AnyElement>,
     /// One-line fix for a failed node ("터미널에서 해당 CLI에 로그인해 주세요").
     failure_hint: Option<&'static str>,
+    /// Scheduled automatic revival after a quota limit: `(node_id, retry_at_ms)`.
+    quota_retry: Option<(u64, i64)>,
     member_chips: Option<AnyElement>,
     /// Running + queued items above the composer.
     queue_panel: Option<AnyElement>,
@@ -910,6 +913,7 @@ impl GraphEditor {
                         dropped: st.dropped_entries,
                         draft: st.draft.clone(),
                         failure: (st.status == Status::Error).then_some(st.failure_kind).flatten(),
+                        quota_retry_at_ms: st.quota_retry_at_ms,
                         queue: queue_rows(st.current.as_ref(), &st.inbox, &s.requests, st.resumed, &name_of),
                         retry: retryable_request(id, s.requests.values()),
                     }
@@ -917,7 +921,7 @@ impl GraphEditor {
                 None => NodeSnap::default(),
             }
         };
-        let NodeSnap { log, session, run, hidden_older, dropped, draft, failure, queue, retry, working_tool } = snap;
+        let NodeSnap { log, session, run, hidden_older, dropped, draft, failure, quota_retry_at_ms, queue, retry, working_tool } = snap;
         let node_meta = self.graph.node(id).map(|n| (n.name.clone(), n.runtime.color()));
         let timeout_min = self.graph.node(id).map_or(30, |n| n.timeout_min);
         let total = log.last().map_or(0, |e| e.seq as usize + 1);
@@ -948,7 +952,8 @@ impl GraphEditor {
             hidden_older,
             dropped,
             run_strip: run.map(|r| render_run_strip(r, timeout_min)),
-            failure_hint: failure.map(|f| f.hint()),
+            failure_hint: if quota_retry_at_ms.is_some() { None } else { failure.map(|f| f.hint()) },
+            quota_retry: quota_retry_at_ms.map(|at| (id, at)),
             member_chips: None,
             queue_panel,
             queue_len,
@@ -1266,6 +1271,7 @@ impl GraphEditor {
             dropped: 0,
             run_strip: None,
             failure_hint: None,
+            quota_retry: None,
             member_chips: Some(chips),
             queue_panel: None,
             queue_len: 0,
@@ -1488,18 +1494,56 @@ impl GraphEditor {
                 )
             });
 
-        let failure_banner = p.failure_hint.map(|hint| {
-            div()
-                .flex_none()
-                .px_4()
-                .py_1()
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .bg(alpha(RED, 0x12))
-                .text_xs()
-                .text_color(rgb(RED))
-                .child(format!("⚠ {hint}"))
-        });
+        let failure_banner = if let Some((nid, at_ms)) = p.quota_retry {
+            let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
+            Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .bg(alpha(AMBER, 0x18))
+                    .text_xs()
+                    .text_color(rgb(AMBER))
+                    .child(div().flex_1().child(format!("⏳ 한도 복구 대기 · {eta} 자동 재개")))
+                    .child(
+                        div()
+                            .id("quota-retry-now")
+                            .flex_none()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(alpha(AMBER, 0x2a))
+                            .border_1()
+                            .border_color(alpha(AMBER, 0x77))
+                            .text_color(rgb(TEXT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(AMBER, 0x44)))
+                            .child("지금 재시도")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.runtime.retry_quota_now(nid);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        } else {
+            p.failure_hint.map(|hint| {
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .bg(alpha(RED, 0x12))
+                    .text_xs()
+                    .text_color(rgb(RED))
+                    .child(format!("⚠ {hint}"))
+            })
+        };
         let composer = self.render_composer(p.session.as_deref(), p.to_label, p.to_color, cx);
         div()
             .flex_1()

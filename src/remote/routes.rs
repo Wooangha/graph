@@ -228,6 +228,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "dropped_entries": st.dropped_entries,
                 "resumed": st.resumed,
                 "failure_kind": st.failure_kind,
+                "quota_retry_at_ms": st.quota_retry_at_ms,
                 "first_seq": first,
                 "next_seq": next,
                 "idle_ms": st.idle_ms(),
@@ -394,6 +395,10 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
         }
         "stop" => {
             rt.stop_node(id);
+            Ok(json!({ "ok": true }))
+        }
+        "retry_now" => {
+            rt.retry_quota_now(id);
             Ok(json!({ "ok": true }))
         }
         "reset" => {

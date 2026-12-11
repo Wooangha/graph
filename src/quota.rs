@@ -6,7 +6,6 @@
 //!   stream-json` emits a `rate_limit_event` each turn; the runtime records the latest here.
 //! - Antigravity has `agy usage --json`, a quota lookup that spends no model tokens.
 
-#[cfg(any(feature = "gui", test))]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -31,8 +30,8 @@ pub struct AccountQuota {
     pub observed_at: Option<i64>,
 }
 
-#[cfg(any(feature = "gui", test))]
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub enum QuotaInfo {
     Available(AccountQuota),
     /// The CLI can report it, but there is nothing to read yet.
@@ -46,7 +45,6 @@ pub fn now_secs() -> i64 {
 }
 
 /// "5시간", "주간", or a plain duration for other window lengths.
-#[cfg(any(feature = "gui", test))]
 pub fn window_label(minutes: u64) -> String {
     match minutes {
         300 => "5시간".into(),
@@ -58,7 +56,7 @@ pub fn window_label(minutes: u64) -> String {
 }
 
 /// "2시간 14분 후 초기화" style countdown.
-#[cfg(any(feature = "gui", test))]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn reset_text(resets_at: i64, now: i64) -> String {
     let left = resets_at - now;
     if left <= 0 {
@@ -77,6 +75,207 @@ pub fn reset_text(resets_at: i64, now: i64) -> String {
     format!("{span} 후 초기화")
 }
 
+/// Short remaining span without suffix, e.g. "2시간 14분" or "1분 미만".
+pub fn remaining_span(resets_at: i64, now: i64) -> String {
+    let left = resets_at - now;
+    if left <= 0 {
+        return "곧".into();
+    }
+    let total_mins = (left + 59) / 60;
+    let (d, h, m) = (total_mins / 1440, total_mins % 1440 / 60, total_mins % 60);
+    match (d, h, m) {
+        (0, 0, m) => format!("{m}분"),
+        (0, h, 0) => format!("{h}시간"),
+        (0, h, m) => format!("{h}시간 {m}분"),
+        (d, 0, _) => format!("{d}일"),
+        (d, h, _) => format!("{d}일 {h}시간"),
+    }
+}
+
+/// Human-friendly local clock + countdown for a scheduled quota revival, e.g. "05:38 (1시간 42분 후)".
+pub fn format_retry_eta(retry_at_secs: i64, now_secs: i64) -> String {
+    let clock = chrono::DateTime::from_timestamp(retry_at_secs, 0)
+        .map(|utc| utc.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| "곧".into());
+    let span = remaining_span(retry_at_secs, now_secs);
+    if span == "곧" {
+        format!("{clock} (곧)")
+    } else {
+        format!("{clock} ({span} 후)")
+    }
+}
+
+/// Parses a quota reset timestamp from CLI error text (e.g. "try again at 5:38 AM",
+/// "resets at 17:38", "in 2h 15m", "in 45 minutes", or RFC3339).
+pub fn parse_quota_reset_secs(text: &str, now_secs: i64) -> Option<i64> {
+    // 1. RFC3339 timestamp anywhere in the text (e.g. 2026-12-12T05:38:00Z).
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | ':' | '+' | '.'));
+        if cleaned.len() >= 19
+            && cleaned.contains('T')
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(cleaned)
+        {
+            let ts = dt.timestamp();
+            if ts > now_secs {
+                return Some(ts);
+            }
+        }
+    }
+
+    let lower = text.to_ascii_lowercase();
+
+    // 2. Relative duration: "in 2h 15m", "in 45 minutes", "in 30s", "2시간 15분 후", "45분 후".
+    if let Some(delta) = parse_relative_duration_secs(&lower)
+        && delta > 0
+    {
+        return Some(now_secs + delta);
+    }
+
+    // 3. Wall-clock time: "at 5:38 AM", "at 5:38 PM", "at 17:38", "5:38 am".
+    if let Some((hour24, min)) = parse_clock_hhmm(&lower)
+        && let Some(ts) = next_local_clock_secs(hour24, min, now_secs)
+    {
+        return Some(ts);
+    }
+
+    None
+}
+
+fn parse_relative_duration_secs(lower: &str) -> Option<i64> {
+    let mut total: i64 = 0;
+    let mut found = false;
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
+        // Combined token like "2h", "15m", "30s", "2시간", "15분"
+        if let Some(n) = clean.strip_suffix("시간").and_then(|s| s.parse::<i64>().ok()) {
+            total += n * 3600;
+            found = true;
+            continue;
+        }
+        if let Some(n) = clean.strip_suffix("분").and_then(|s| s.parse::<i64>().ok()) {
+            total += n * 60;
+            found = true;
+            continue;
+        }
+        if let Some(n) = clean.strip_suffix('h').and_then(|s| s.parse::<i64>().ok()) {
+            total += n * 3600;
+            found = true;
+            continue;
+        }
+        if let Some(n) = clean.strip_suffix('m').and_then(|s| s.parse::<i64>().ok()) {
+            total += n * 60;
+            found = true;
+            continue;
+        }
+        if let Some(n) = clean.strip_suffix('s').and_then(|s| s.parse::<i64>().ok()) {
+            total += n;
+            found = true;
+            continue;
+        }
+        // Separated token like "45 minutes", "2 hours", "30 seconds"
+        if let Ok(n) = clean.parse::<i64>()
+            && let Some(next) = tokens.get(i + 1)
+        {
+            let unit = next.trim_matches(|c: char| !c.is_alphabetic());
+            if matches!(unit, "hour" | "hours" | "hr" | "hrs") {
+                total += n * 3600;
+                found = true;
+            } else if matches!(unit, "minute" | "minutes" | "min" | "mins") {
+                total += n * 60;
+                found = true;
+            } else if matches!(unit, "second" | "seconds" | "sec" | "secs") {
+                total += n;
+                found = true;
+            }
+        }
+    }
+    found.then_some(total)
+}
+
+fn parse_clock_hhmm(lower: &str) -> Option<(u32, u32)> {
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+        let (hm, inline_ampm) = if let Some(s) = clean.strip_suffix("am") {
+            (s, Some("am"))
+        } else if let Some(s) = clean.strip_suffix("pm") {
+            (s, Some("pm"))
+        } else {
+            (clean, None)
+        };
+        let Some((h_str, m_str)) = hm.split_once(':') else { continue };
+        let Ok(h) = h_str.parse::<u32>() else { continue };
+        let Ok(m) = m_str.parse::<u32>() else { continue };
+        if m >= 60 {
+            continue;
+        }
+        let next_ampm = inline_ampm.or_else(|| {
+            tokens
+                .get(i + 1)
+                .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic()))
+                .filter(|t| matches!(*t, "am" | "pm"))
+        });
+        let hour24 = match next_ampm {
+            Some("am") if (1..=12).contains(&h) => h % 12,
+            Some("pm") if (1..=12).contains(&h) => (h % 12) + 12,
+            None if h < 24 => h,
+            _ => continue,
+        };
+        return Some((hour24, m));
+    }
+    None
+}
+
+fn next_local_clock_secs(hour24: u32, min: u32, now_secs: i64) -> Option<i64> {
+    use chrono::{Local, TimeZone};
+    let now_local = chrono::DateTime::from_timestamp(now_secs, 0)?.with_timezone(&Local);
+    let today = now_local.date_naive().and_hms_opt(hour24, min, 0)?;
+    let candidate = Local.from_local_datetime(&today).earliest()?;
+    if candidate.timestamp() > now_secs {
+        return Some(candidate.timestamp());
+    }
+    let tomorrow = (now_local.date_naive() + chrono::Duration::days(1)).and_hms_opt(hour24, min, 0)?;
+    Some(Local.from_local_datetime(&tomorrow).earliest()?.timestamp())
+}
+
+/// Computes the Unix timestamp (seconds) when a quota-limited node should automatically revive.
+/// Uses the error text first, then the runtime's local quota window `resets_at`, then progressive backoff.
+pub fn quota_retry_at_secs(
+    runtime: crate::model::Runtime,
+    error_text: &str,
+    now_secs: i64,
+    prior_retries: u32,
+) -> i64 {
+    const BUFFER_SECS: i64 = 15;
+    if let Some(ts) = parse_quota_reset_secs(error_text, now_secs) {
+        return ts + BUFFER_SECS;
+    }
+    let account_quota = match runtime {
+        crate::model::Runtime::ClaudeCli => claude_quota_latest(),
+        crate::model::Runtime::CodexCli => codex_home().and_then(|h| match read_codex_quota(&h) {
+            QuotaInfo::Available(q) => Some(q),
+            QuotaInfo::Missing(_) => None,
+        }),
+        crate::model::Runtime::Agy => None,
+    };
+    if let Some(q) = account_quota {
+        let exhausted_reset = q
+            .windows
+            .iter()
+            .filter(|w| w.used_percent >= 99.0)
+            .filter_map(|w| w.resets_at)
+            .filter(|&ts| ts > now_secs)
+            .min();
+        let any_reset = q.windows.iter().filter_map(|w| w.resets_at).filter(|&ts| ts > now_secs).min();
+        if let Some(ts) = exhausted_reset.or(any_reset) {
+            return ts + BUFFER_SECS;
+        }
+    }
+    const BACKOFF_SECS: [i64; 4] = [120, 300, 900, 1800];
+    now_secs + BACKOFF_SECS[(prior_retries as usize).min(BACKOFF_SECS.len() - 1)]
+}
+
 /// "방금", "12분 전", "3시간 전", "2일 전".
 #[cfg(any(feature = "gui", test))]
 pub fn age_text(at: i64, now: i64) -> String {
@@ -92,7 +291,6 @@ pub fn age_text(at: i64, now: i64) -> String {
 // ---- Codex ----
 
 /// Parses a Codex `rate_limits` object (`primary` / `secondary` windows).
-#[cfg(any(feature = "gui", test))]
 pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
     let windows: Vec<LimitWindow> = ["primary", "secondary"]
         .iter()
@@ -119,7 +317,6 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
 }
 
 /// The newest `rate_limits` in one rollout file, with the line's timestamp.
-#[cfg(any(feature = "gui", test))]
 fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
     let text = std::fs::read_to_string(path).ok()?;
     text.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(|line| {
@@ -134,7 +331,6 @@ fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
 }
 
 /// Newest-first `.jsonl` files under `dir`, descending the YYYY/MM/DD tree by name.
-#[cfg(any(feature = "gui", test))]
 fn newest_rollouts(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -151,7 +347,6 @@ fn newest_rollouts(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[cfg(any(feature = "gui", test))]
 pub fn read_codex_quota(codex_home: &Path) -> QuotaInfo {
     let mut files = Vec::new();
     newest_rollouts(&codex_home.join("sessions"), 5, &mut files);
@@ -372,7 +567,6 @@ pub fn read_agy() -> QuotaInfo {
 }
 
 /// `~/.codex` (or `$CODEX_HOME`).
-#[cfg(feature = "gui")]
 pub fn codex_home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("CODEX_HOME") {
         return Some(PathBuf::from(h));
@@ -553,5 +747,23 @@ mod tests {
         assert_eq!(reset_text(59, 0), "1분 후 초기화");
         assert_eq!(age_text(100, 110), "방금");
         assert_eq!(age_text(0, 3 * 3600), "3시간 전");
+    }
+
+    #[test]
+    fn parses_quota_reset_times_from_cli_errors() {
+        let now = 1_765_470_000;
+        // Relative durations (English & Korean)
+        assert_eq!(parse_quota_reset_secs("Rate limit exceeded. Try again in 2h 15m.", now), Some(now + 2 * 3600 + 15 * 60));
+        assert_eq!(parse_quota_reset_secs("Please retry in 45 minutes.", now), Some(now + 45 * 60));
+        assert_eq!(parse_quota_reset_secs("한도 초과: 30분 후 다시 시도", now), Some(now + 30 * 60));
+        // RFC3339
+        assert!(parse_quota_reset_secs("resets at 2099-01-01T00:00:00Z", now).unwrap() > now);
+        // Wall clock ("try again at 5:38 AM") always resolves to a future local timestamp within 24h
+        let at = parse_quota_reset_secs("You've hit your usage limit. try again at 5:38 AM.", now).unwrap();
+        assert!(at > now && at <= now + 86_400);
+        // Backoff fallback when no reset time is present
+        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 0), now + 120);
+        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 1), now + 300);
+        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 9), now + 1800);
     }
 }

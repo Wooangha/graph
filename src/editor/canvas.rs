@@ -1097,7 +1097,14 @@ impl GraphEditor {
                                 .sum();
                             (Some((waiting_telemetry_text(pending), None, BLUE)), false)
                         }
-                        Status::Error => (Some((error_telemetry_text(&st.log), None, RED)), false),
+                        Status::Error => {
+                            if let Some(at_ms) = st.quota_retry_at_ms {
+                                let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
+                                (Some((format!("⏳ {eta} 복구"), None, AMBER)), false)
+                            } else {
+                                (Some((error_telemetry_text(&st.log), None, RED)), false)
+                            }
+                        }
                         _ => (None, false),
                     };
                     (st.status, st.queued(), st.turns, live_line, idle_warn)

@@ -207,11 +207,12 @@ impl AgentRuntime {
         let ids: Vec<u64> = s.nodes.keys().copied().collect();
         // Killed turns whose CLI never reached EOF (a stuck pipe, an orphan holding it open).
         let mut overdue = Vec::new();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
-            let (running, has_mail) = {
+            let (running, has_mail, quota_retry_at_ms) = {
                 let n = &s.nodes[&id];
-                (n.status == Status::Running, !n.inbox.is_empty())
+                (n.status == Status::Running, !n.inbox.is_empty(), n.quota_retry_at_ms)
             };
 
             if running {
@@ -223,6 +224,18 @@ impl AgentRuntime {
                     overdue.push((id, n.turn_seq));
                 }
                 continue;
+            }
+            if let Some(retry_at_ms) = quota_retry_at_ms {
+                if s.paused || now_ms < retry_at_ms {
+                    continue;
+                }
+                if let Some(n) = s.nodes.get_mut(&id) {
+                    n.quota_retry_at_ms = None;
+                    n.failure_kind = None;
+                    n.status = Status::Idle;
+                    n.push_log(LogKind::System, "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다.");
+                }
+                changed = true;
             }
             if !has_mail || s.paused {
                 continue;
@@ -383,8 +396,8 @@ impl AgentRuntime {
         n.process = None;
         let active = n.active.take();
         let killed = n.kill_reason.take();
+        let current_item = n.current.take();
         n.status = Status::Idle;
-        n.current = None;
         if let Some(draft) = n.draft.take() {
             n.push_log(LogKind::Assistant, draft.text);
         }
@@ -408,17 +421,49 @@ impl AgentRuntime {
             }
             (None, Some(err)) => {
                 let kind = super::health::classify_failure(&err);
-                let err = format!("{}\n{err}", kind.hint());
-                if let Some(n) = s.nodes.get_mut(&id) { n.failure_kind = Some(kind); }
-                s.log(id, LogKind::Error, err.clone());
-                if let Some(r) = active {
-                    s.deliver_reply(r, format!("[system_error] {err}"), true);
-                }
-                if let Some(n) = s.nodes.get_mut(&id) {
-                    n.status = Status::Error;
+                let err_display = format!("{}\n{err}", kind.hint());
+                if kind == super::health::FailureKind::Quota
+                    && let Some(item) = current_item
+                {
+                    let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
+                    let now_secs = crate::quota::now_secs();
+                    let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
+                    let retry_at_secs = crate::quota::quota_retry_at_secs(runtime, &err, now_secs, prior_retries);
+                    let eta = crate::quota::format_retry_eta(retry_at_secs, now_secs);
+                    if let Some(n) = s.nodes.get_mut(&id) {
+                        n.failure_kind = Some(kind);
+                        n.quota_retry_at_ms = Some(retry_at_secs * 1000);
+                        n.quota_retries = n.quota_retries.saturating_add(1);
+                        n.resumed = true;
+                        n.inbox.push_front(item);
+                        n.status = Status::Error;
+                    }
+                    s.log(id, LogKind::Error, err_display);
+                    s.log(
+                        id,
+                        LogKind::System,
+                        format!("⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다."),
+                    );
+                } else {
+                    if let Some(n) = s.nodes.get_mut(&id) {
+                        n.failure_kind = Some(kind);
+                        n.quota_retry_at_ms = None;
+                    }
+                    s.log(id, LogKind::Error, err_display.clone());
+                    if let Some(r) = active {
+                        s.deliver_reply(r, format!("[system_error] {err_display}"), true);
+                    }
+                    if let Some(n) = s.nodes.get_mut(&id) {
+                        n.status = Status::Error;
+                    }
                 }
             }
             (None, None) => {
+                if let Some(n) = s.nodes.get_mut(&id) {
+                    n.quota_retries = 0;
+                    n.quota_retry_at_ms = None;
+                    n.failure_kind = None;
+                }
                 if let Some(r) = active {
                     let unread_reply = has_unread_reply_for(&s, id, r);
                     let can_auto = !unread_reply && s.requests.get(&r).is_some_and(|q| q.open && q.pending == 0);
@@ -769,5 +814,71 @@ mod tests {
         let s = rt.lock();
         assert_eq!(s.requests[&7].status, RequestStatus::Interrupted);
         assert!(s.requests[&7].reply.is_none());
+    }
+
+    #[test]
+    fn quota_failure_schedules_revival_and_wakes_when_reset_time_arrives() {
+        let (rt, id) = runtime_with_node();
+        let req_id = 11;
+        {
+            let mut s = rt.lock();
+            s.requests.insert(
+                req_id,
+                Request {
+                    id: req_id,
+                    from: Party::User,
+                    to: id,
+                    content: "finish the task".into(),
+                    open: true,
+                    status: RequestStatus::Open,
+                    ..Default::default()
+                },
+            );
+            let n = s.nodes.get_mut(&id).unwrap();
+            n.status = Status::Running;
+            n.turn_seq = 1;
+            n.active = Some(req_id);
+            n.current = Some(InboxItem::Request(req_id));
+        }
+
+        // Simulate a Codex-style quota failure with a reset time.
+        rt.finish_turn(
+            id,
+            1,
+            super::TurnOutcome {
+                final_text: String::new(),
+                error: Some("You've hit your usage limit. Try again in 30 minutes.".into()),
+            },
+        );
+
+        {
+            let s = rt.lock();
+            let n = &s.nodes[&id];
+            assert_eq!(n.status, Status::Error);
+            assert_eq!(n.failure_kind, Some(crate::runtime::health::FailureKind::Quota));
+            assert!(n.quota_retry_at_ms.is_some());
+            assert!(n.resumed);
+            assert_eq!(n.inbox.front(), Some(&InboxItem::Request(req_id)));
+            assert!(s.requests[&req_id].open, "request must stay open while waiting for quota reset");
+        }
+
+        // Before the reset time, tick does not start the queued turn.
+        assert!(!rt.tick());
+        assert_eq!(rt.lock().nodes[&id].status, Status::Error);
+
+        // Once the reset time passes (or retry_quota_now is called), the node wakes cleanly.
+        {
+            let mut s = rt.lock();
+            s.nodes.get_mut(&id).unwrap().quota_retry_at_ms = Some(chrono::Utc::now().timestamp_millis() - 1000);
+            // Close the request so tick wakes the node and skips launching a real CLI in unit tests.
+            s.requests.get_mut(&req_id).unwrap().open = false;
+        }
+        assert!(rt.tick());
+        let s = rt.lock();
+        let n = &s.nodes[&id];
+        assert!(n.quota_retry_at_ms.is_none());
+        assert!(n.failure_kind.is_none());
+        assert_eq!(n.status, Status::Idle);
+        assert!(n.log.iter().any(|e| e.kind == crate::runtime::LogKind::System && e.text.contains("자동으로 다시 깨워")));
     }
 }
