@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
-use crate::model::{NODE_H, Runtime};
 use crate::client::{DirEntry, DirListing};
 use crate::daemon::Hub;
+use crate::model::{NODE_H, Runtime};
 use crate::runtime::{AgentRuntime, Party};
 use crate::terminal::{TermLineKind, TerminalRunner};
 
@@ -48,8 +48,8 @@ mod server;
 mod tunnel;
 
 pub use client::*;
-use routes::*;
 pub(crate) use routes::encode_base64;
+use routes::*;
 pub use server::*;
 pub use tunnel::*;
 
@@ -85,7 +85,11 @@ mod tests {
         n.name = "boss".into();
         n.max_turns = 0;
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("aig-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!(
+            "aig-remote-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let store = crate::store::Store::in_dir(dir.clone());
         let mut index = crate::store::StoreIndex::default();
         let project = crate::model::Project { graph: g, ..Default::default() };
@@ -123,21 +127,34 @@ mod tests {
         f.hub.store_op("delete_graph", &json!({ "id": graph })).unwrap();
         assert!(f.hub.active().is_err(), "filesystem routes must not require a graph");
 
-        let listing: DirListing = serde_json::from_value(client(&f).call("GET", &fs_endpoint(&browse.join(".")), None).unwrap()).unwrap();
+        let listing: DirListing =
+            serde_json::from_value(client(&f).call("GET", &fs_endpoint(&browse.join(".")), None).unwrap()).unwrap();
         let resolved = browse.canonicalize().unwrap();
         assert_eq!(listing.path, strip_windows_verbatim(&resolved));
         assert_eq!(listing.parent, resolved.parent().map(strip_windows_verbatim));
-        assert_eq!(listing.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["Bravo", "alpha", "marker-file", "project", "z-last"]);
+        assert_eq!(
+            listing.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+            ["Bravo", "alpha", "marker-file", "project", "z-last"]
+        );
         for entry in &listing.dirs {
             assert_eq!(entry.path, strip_windows_verbatim(&resolved.join(&entry.name)));
             assert!(Path::new(&entry.path).is_absolute());
             assert_eq!(entry.has_ai_graph, entry.name == "project");
         }
 
-        let hidden: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{}&hidden=1", fs_endpoint(&browse)), None).unwrap()).unwrap();
-        assert_eq!(hidden.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), [".secret", "Bravo", "alpha", "marker-file", "project", "z-last"]);
+        let hidden: DirListing = serde_json::from_value(
+            client(&f).call("GET", &format!("{}&hidden=1", fs_endpoint(&browse)), None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            hidden.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+            [".secret", "Bravo", "alpha", "marker-file", "project", "z-last"]
+        );
         for flag in ["0", "true"] {
-            let visible: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{}&hidden={flag}", fs_endpoint(&browse)), None).unwrap()).unwrap();
+            let visible: DirListing = serde_json::from_value(
+                client(&f).call("GET", &format!("{}&hidden={flag}", fs_endpoint(&browse)), None).unwrap(),
+            )
+            .unwrap();
             assert_eq!(visible, listing, "only hidden=1 reveals dot directories");
         }
     }
@@ -155,8 +172,12 @@ mod tests {
         let endpoint = fs_endpoint(&browse);
         let visible: DirListing = serde_json::from_value(client(&f).call("GET", &endpoint, None).unwrap()).unwrap();
         assert_eq!(visible.dirs.len(), 200);
-        assert_eq!(visible.dirs.iter().map(|entry| entry.name.clone()).collect::<Vec<_>>(), (0..200).map(|i| format!("dir-{i:03}")).collect::<Vec<_>>());
-        let hidden: DirListing = serde_json::from_value(client(&f).call("GET", &format!("{endpoint}&hidden=1"), None).unwrap()).unwrap();
+        assert_eq!(
+            visible.dirs.iter().map(|entry| entry.name.clone()).collect::<Vec<_>>(),
+            (0..200).map(|i| format!("dir-{i:03}")).collect::<Vec<_>>()
+        );
+        let hidden: DirListing =
+            serde_json::from_value(client(&f).call("GET", &format!("{endpoint}&hidden=1"), None).unwrap()).unwrap();
         assert_eq!(hidden.dirs.len(), 200);
         assert_eq!(hidden.dirs.first().unwrap().name, ".hidden-dir");
         assert_eq!(hidden.dirs.last().unwrap().name, "dir-198");
@@ -192,18 +213,22 @@ mod tests {
         let browse = f.dir.join("한글 space & # + %");
         let child = browse.join("sub & = # + % 한글");
         std::fs::create_dir_all(child.join(".ai-graph")).unwrap();
-        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let backend =
+            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
         let input = browse.join(".").to_string_lossy().into_owned();
         let listing = backend.list_dir(Some(&input), false).unwrap();
-        assert_eq!(listing, DirListing {
-            path: strip_windows_verbatim(&browse.canonicalize().unwrap()),
-            parent: browse.canonicalize().unwrap().parent().map(strip_windows_verbatim),
-            dirs: vec![DirEntry {
-                name: "sub & = # + % 한글".into(),
-                path: strip_windows_verbatim(&child.canonicalize().unwrap()),
-                has_ai_graph: true,
-            }],
-        });
+        assert_eq!(
+            listing,
+            DirListing {
+                path: strip_windows_verbatim(&browse.canonicalize().unwrap()),
+                parent: browse.canonicalize().unwrap().parent().map(strip_windows_verbatim),
+                dirs: vec![DirEntry {
+                    name: "sub & = # + % 한글".into(),
+                    path: strip_windows_verbatim(&child.canonicalize().unwrap()),
+                    has_ai_graph: true,
+                }],
+            }
+        );
         assert_eq!(backend.list_dir(Some(&listing.path), false).unwrap(), listing);
         let entered = backend.list_dir(Some(&listing.dirs[0].path), false).unwrap();
         assert_eq!(entered.parent.as_deref(), Some(listing.path.as_str()));
@@ -215,7 +240,8 @@ mod tests {
     #[test]
     fn fs_list_uses_the_backend_home_and_returns_no_parent_for_roots() {
         let f = fixture();
-        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let backend =
+            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
         #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE");
         #[cfg(not(windows))]
@@ -259,12 +285,19 @@ mod tests {
         assert!(wait_for(|| {
             let s = mirror.lock();
             s.requests.get(&second.request_id).is_some_and(|r| r.status == RequestStatus::Cancelled)
-                && s.nodes[&f.node].inbox.len() == 1 && s.nodes[&f.node].queued() == 1
+                && s.nodes[&f.node].inbox.len() == 1
+                && s.nodes[&f.node].queued() == 1
         }));
         f.rt.stop_node(f.node);
         let retried = mirror.retry_request(first.request_id).unwrap();
         assert_ne!(retried.request_id, first.request_id);
-        let entry = LogEntry { seq: 500, time: "12:00:00".into(), ms: 1_712_345_678_901, kind: LogKind::Assistant, text: "kept".into() };
+        let entry = LogEntry {
+            seq: 500,
+            time: "12:00:00".into(),
+            ms: 1_712_345_678_901,
+            kind: LogKind::Assistant,
+            text: "kept".into(),
+        };
         {
             let mut s = f.rt.lock();
             let n = s.nodes.get_mut(&f.node).unwrap();
@@ -277,21 +310,31 @@ mod tests {
         assert!(wait_for(|| {
             let s = mirror.lock();
             let n = &s.nodes[&f.node];
-            n.dropped_entries == 500 && n.current == Some(InboxItem::Request(first.request_id))
+            n.dropped_entries == 500
+                && n.current == Some(InboxItem::Request(first.request_id))
                 && n.draft.as_ref().is_some_and(|d| d.text == "streamed draft")
-                && n.log.len() == 1 && n.log[0].seq == 500 && n.log[0].ms == 1_712_345_678_901
+                && n.log.len() == 1
+                && n.log[0].seq == 500
+                && n.log[0].ms == 1_712_345_678_901
                 && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
         }));
         f.rt.set_archived(f.node, true);
-        let error = client(&f).send_message(f.node, "rejected" ).unwrap_err();
+        let error = client(&f).send_message(f.node, "rejected").unwrap_err();
         let api = error.downcast_ref::<RemoteApiError>().unwrap();
         assert_eq!(api.status, 409);
         assert_eq!(api.message, "보관한 에이전트예요. 먼저 복원해 주세요");
-        assert_eq!(mirror.user_message(f.node, "rejected".into()).unwrap_err().to_string(), "보관한 에이전트예요. 먼저 복원해 주세요");
-        assert_eq!(mirror.user_message(999, "missing".into()).unwrap_err().to_string(), "대상 에이전트가 없어요 (#999)");
+        assert_eq!(
+            mirror.user_message(f.node, "rejected".into()).unwrap_err().to_string(),
+            "보관한 에이전트예요. 먼저 복원해 주세요"
+        );
+        assert_eq!(
+            mirror.user_message(999, "missing".into()).unwrap_err().to_string(),
+            "대상 에이전트가 없어요 (#999)"
+        );
         assert_eq!(mirror.binding().unwrap().last_error().unwrap(), "대상 에이전트가 없어요 (#999)");
         mirror.shutdown();
-        let health: crate::runtime::health::HealthReport = serde_json::from_value(client(&f).call("GET", "/api/health", None).unwrap()).unwrap();
+        let health: crate::runtime::health::HealthReport =
+            serde_json::from_value(client(&f).call("GET", "/api/health", None).unwrap()).unwrap();
         assert_eq!(health.runtimes.len(), 3);
         assert!(health.workdirs.iter().any(|w| w.node_id == f.node));
     }
@@ -389,7 +432,8 @@ mod tests {
         assert_eq!(ping["build_id"], crate::client::build_id());
         assert_eq!(ping["os"], std::env::consts::OS);
 
-        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "test remote".into()).unwrap();
+        let backend =
+            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "test remote".into()).unwrap();
         assert_eq!(backend.info.proto, ping["proto"].as_u64().unwrap() as u32);
         assert_eq!(backend.info.version, ping["build_id"].as_str().unwrap());
         assert_eq!(backend.remote_label.as_deref(), Some("test remote"));
@@ -424,22 +468,38 @@ mod tests {
         c.send_message(f.node, "hello remote").unwrap();
         {
             let s = f.rt.lock();
-            assert!(s.requests.values().any(|r| r.from == Party::User && r.to == f.node && r.content == "hello remote"));
+            assert!(
+                s.requests.values().any(|r| r.from == Party::User && r.to == f.node && r.content == "hello remote")
+            );
             assert!(s.nodes[&f.node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hello remote"));
         }
         let log = c.fetch_node_log(f.node, 0).unwrap();
         let entries = log["entries"].as_array().unwrap();
         assert!(entries.iter().any(|e| e["kind"] == "UserIn" && e["text"] == "hello remote"));
         let next = log["next_seq"].as_u64().unwrap();
-        assert!(c.fetch_node_log(f.node, next).unwrap()["entries"].as_array().unwrap().iter().all(|e| e["seq"].as_u64().unwrap() >= next));
+        assert!(
+            c.fetch_node_log(f.node, next).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["seq"].as_u64().unwrap() >= next)
+        );
         let state = c.fetch_state().unwrap();
-        assert!(state["requests"].as_array().unwrap().iter().any(|r| r["content"] == "hello remote" && r["from_name"] == "user"));
+        assert!(
+            state["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["content"] == "hello remote" && r["from_name"] == "user")
+        );
 
         assert!(c.send_message(f.node, "   ").is_err());
         assert!(c.send_message(9999, "x").is_err());
 
         c.stop_all().unwrap();
-        assert!(f.rt.lock().nodes[&f.node].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("전체 정지")));
+        assert!(
+            f.rt.lock().nodes[&f.node].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("전체 정지"))
+        );
         assert!(wait_for(|| f.rt.lock().requests.values().all(|r| !r.open)));
     }
 
@@ -535,7 +595,10 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abcd"));
         assert!(!ct_eq(b"", b"a"));
         assert_eq!(percent_decode("a%20b+c%2"), "a b c%2");
-        assert_eq!(parse_query("since=5&token=ab%3D"), vec![("since".into(), "5".into()), ("token".into(), "ab=".into())]);
+        assert_eq!(
+            parse_query("since=5&token=ab%3D"),
+            vec![("since".into(), "5".into()), ("token".into(), "ab=".into())]
+        );
         assert_eq!(decode_chunked(b"3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
         let (code, body) = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         assert_eq!((code, body.as_str()), (200, "{}"));
@@ -546,7 +609,11 @@ mod tests {
         let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"), Some("bastion"), true);
         let joined = args.join(" ");
         assert!(joined.starts_with("-N -T -C -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o BatchMode=yes"));
-        assert!(joined.contains("-J bastion") && joined.contains("-p 2222") && joined.contains("-o IdentitiesOnly=yes -i C:\\keys\\id"));
+        assert!(
+            joined.contains("-J bastion")
+                && joined.contains("-p 2222")
+                && joined.contains("-o IdentitiesOnly=yes -i C:\\keys\\id")
+        );
         assert!(joined.ends_with("-L 127.0.0.1:5000:127.0.0.1:7878 -- me@box"));
         let askpass_args = ssh_args("me@box", 7878, 5000, None, None, None, false);
         assert!(!askpass_args.iter().any(|a| a.contains("BatchMode")));
@@ -560,7 +627,8 @@ mod tests {
 
     #[test]
     fn daemon_log_redacts_tokens_and_reads_tail() {
-        let redacted = redact_log_secrets("url: http://127.0.0.1:7878/?token=abcdef0123456789&x=1\nAuth: Bearer secret123");
+        let redacted =
+            redact_log_secrets("url: http://127.0.0.1:7878/?token=abcdef0123456789&x=1\nAuth: Bearer secret123");
         assert!(!redacted.contains("abcdef0123456789"));
         assert!(!redacted.contains("secret123"));
         assert!(redacted.contains("token=***&x=1"));
@@ -578,7 +646,8 @@ mod tests {
     #[test]
     fn raw_attachment_endpoint_allows_uploaded_and_blocks_outside_paths() {
         let f = fixture();
-        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "att".into()).unwrap();
+        let backend =
+            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "att".into()).unwrap();
         let saved = backend.upload_attachment("png", b"\x89PNG\r\n\x1a\ntest").unwrap();
         let fetched = backend.fetch_file(&saved.to_string_lossy()).unwrap();
         assert_eq!(fetched, b"\x89PNG\r\n\x1a\ntest");
@@ -611,7 +680,8 @@ mod backend_tests {
         let mut g = Graph::default();
         let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
         g.node_mut(node).unwrap().max_turns = 0; // never launches a CLI
-        let meta = store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
+        let meta =
+            store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
         store.set_active(&mut index, Some(meta.id.clone())).unwrap();
         let hub = Hub::open(store).unwrap();
         let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
@@ -627,7 +697,9 @@ mod backend_tests {
 
         // A chat message goes to the backend and its log comes back through the long poll.
         mirror.user_message(node, "hi from the app".into()).unwrap();
-        assert!(backend_rt.lock().nodes[&node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hi from the app"));
+        assert!(
+            backend_rt.lock().nodes[&node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hi from the app")
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while !mirror.lock().nodes.get(&node).is_some_and(|n| n.log.iter().any(|e| e.text == "hi from the app")) {
             assert!(Instant::now() < deadline, "mirror never saw the log entry");

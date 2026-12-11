@@ -3,7 +3,6 @@
 //! Each node talks to `/mcp/<token>`. The token identifies the caller, so `from`
 //! is never taken from tool arguments and edges are enforced server-side.
 
-
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -145,7 +144,9 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         Some(c) => {
                             let mentions: Vec<String> = match &args["mentions"] {
                                 Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-                                Value::String(s) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect(),
+                                Value::String(s) => {
+                                    s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect()
+                                }
                                 _ => Vec::new(),
                             };
                             rt.tool_post_group(node, c, &mentions)
@@ -299,7 +300,8 @@ fn tool_defs() -> Value {
 fn group_schema() -> Value {
     let mut member = agent_schema();
     member.as_object_mut().unwrap().remove("required");
-    member["properties"]["allow_spawn"]["description"] = json!("New group members start with spawning disabled, including the leader.");
+    member["properties"]["allow_spawn"]["description"] =
+        json!("New group members start with spawning disabled, including the leader.");
     json!({
         "type": "object",
         "properties": {
@@ -352,10 +354,16 @@ mod tests {
     }
 
     fn call(rt: &AgentRuntime, node: u64, name: &str, args: Value) -> Value {
-        handle(rt, node, json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": name, "arguments": args }
-        })).unwrap()["result"].clone()
+        handle(
+            rt,
+            node,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        )
+        .unwrap()["result"]
+            .clone()
     }
 
     fn success(rt: &AgentRuntime, node: u64, name: &str, args: Value) -> Value {
@@ -387,9 +395,7 @@ mod tests {
     fn orchestration_tools_expose_optional_activity_and_log_arguments() {
         let tools = tool_defs();
         let defs = tools.as_array().unwrap();
-        let schema = |name| {
-            &defs.iter().find(|tool| tool["name"] == name).expect("tool registered")["inputSchema"]
-        };
+        let schema = |name| &defs.iter().find(|tool| tool["name"] == name).expect("tool registered")["inputSchema"];
         let peers = schema("list_peers");
         assert_eq!(peers["properties"]["include_archived"]["type"], "boolean");
         assert_eq!(peers["properties"]["include_archived"]["default"], false);
@@ -421,17 +427,27 @@ mod tests {
         graph.node_mut(caller).unwrap().allow_spawn = true;
         rt.sync_graph(&graph);
 
-        let listed = handle(rt, caller, json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
-        })).unwrap();
+        let listed = handle(
+            rt,
+            caller,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+            }),
+        )
+        .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
         for name in ["spawn_group", "archive_group", "peek_log"] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }
 
-        let group = success(rt, caller, "spawn_group", json!({
-            "kind": "vector", "description": "Wire-test team", "name": "wire-team"
-        }));
+        let group = success(
+            rt,
+            caller,
+            "spawn_group",
+            json!({
+                "kind": "vector", "description": "Wire-test team", "name": "wire-team"
+            }),
+        );
         assert_eq!(group["members"].as_array().unwrap().len(), 2);
         let leader = group["leader"].as_u64().unwrap();
         let gid = group["id"].as_u64().unwrap().to_string();
@@ -442,7 +458,10 @@ mod tests {
         assert_eq!(empty["entries"], json!([]));
         assert_eq!(call(rt, caller, "peek_log", json!({ "target": target, "limit": -1 }))["isError"], true);
         assert_eq!(call(rt, caller, "list_peers", json!({ "include_archived": "true" }))["isError"], true);
-        assert_eq!(call(rt, leader, "spawn_group", json!({ "kind": "array", "description": "Denied" }))["isError"], true);
+        assert_eq!(
+            call(rt, leader, "spawn_group", json!({ "kind": "array", "description": "Denied" }))["isError"],
+            true
+        );
 
         let peers = success(rt, caller, "list_peers", json!({}));
         assert_eq!(peers["peers"].as_array().unwrap().len(), 1);

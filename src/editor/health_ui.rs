@@ -70,10 +70,8 @@ pub fn health_poll_due(
 
 /// The graphs that report a save error in a `/api/graphs` status map, as (id, message).
 pub fn save_errors(status: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = status
-        .iter()
-        .filter_map(|(id, v)| v["save_error"].as_str().map(|e| (id.clone(), e.to_string())))
-        .collect();
+    let mut out: Vec<(String, String)> =
+        status.iter().filter_map(|(id, v)| v["save_error"].as_str().map(|e| (id.clone(), e.to_string()))).collect();
     out.sort();
     out
 }
@@ -169,10 +167,21 @@ impl GraphEditor {
                                 .items_center()
                                 .gap_2()
                                 .child(dot(h.runtime.color(), 7.5))
-                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(h.runtime.label()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child(h.runtime.label()),
+                                )
                                 .child(div().text_xs().text_color(rgb(color)).child(status_label(h)))
                                 .when(ok, |d| {
-                                    d.child(div().text_xs().text_color(rgb(FAINT)).child(h.version.clone().unwrap_or_default()))
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(FAINT))
+                                            .child(h.version.clone().unwrap_or_default()),
+                                    )
                                 }),
                         )
                         .children(unavailable_hint(h).map(|t| div().text_xs().text_color(rgb(RED)).child(t)))
@@ -191,7 +200,9 @@ impl GraphEditor {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("실행 환경 점검"))
+                    .child(
+                        div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("실행 환경 점검"),
+                    )
                     .child(div().flex_1())
                     .child(
                         ghost("health-refresh")
@@ -211,17 +222,20 @@ impl GraphEditor {
                     .child(format!("점검 실패: {e} · 30초 뒤 자동으로 다시 시도하거나 '↻ 다시 점검'을 눌러 주세요"))
             }))
             .when(missing > 0, |d| {
-                d.child(div().text_xs().text_color(rgb(RED)).child(format!("작업 폴더가 없는 노드 {missing}개 — 노드 설정에서 폴더를 다시 골라 주세요")))
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(RED))
+                        .child(format!("작업 폴더가 없는 노드 {missing}개 — 노드 설정에서 폴더를 다시 골라 주세요")),
+                )
             })
             .when_some(diag, |d, text| {
-                d.child(
-                    div().flex().child(
-                        chip("health-copy", "진단 복사", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.copy_text("health-diagnostics".to_string(), text.clone(), cx);
-                            this.notice("진단 내용을 복사했어요.");
-                        })),
-                    ),
-                )
+                d.child(div().flex().child(chip("health-copy", "진단 복사", false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.copy_text("health-diagnostics".to_string(), text.clone(), cx);
+                        this.notice("진단 내용을 복사했어요.");
+                    },
+                ))))
             })
             .child(div().text_xs().text_color(rgb(MUTED)).child("버전이 보여도 로그인 상태까지 확인한 건 아니에요."))
             .into_any_element()
@@ -279,8 +293,10 @@ mod tests {
     fn health_polling_stops_while_loading_when_known_and_during_backoff() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
-        let known = HealthReport { checked_ms: 0, runtimes: vec![rt(Runtime::ClaudeCli, "available")], workdirs: vec![] };
-        let checking = HealthReport { checked_ms: 0, runtimes: vec![rt(Runtime::ClaudeCli, "checking")], workdirs: vec![] };
+        let known =
+            HealthReport { checked_ms: 0, runtimes: vec![rt(Runtime::ClaudeCli, "available")], workdirs: vec![] };
+        let checking =
+            HealthReport { checked_ms: 0, runtimes: vec![rt(Runtime::ClaudeCli, "checking")], workdirs: vec![] };
         assert!(health_poll_due(false, None, None, now)); // nothing yet
         assert!(!health_poll_due(true, None, None, now)); // a check is running
         assert!(!health_poll_due(false, Some(&known), None, now)); // all known

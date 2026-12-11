@@ -14,8 +14,14 @@ env:
 
 jobs:
   windows-gui:
-    name: Windows (GUI + Headless)
+    name: Windows ${{ matrix.toolchain }} (GUI + Headless)
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        # MSVC is what most Windows users build with; the GNU toolchain is what this project is
+        # developed on.
+        toolchain: [stable-x86_64-pc-windows-msvc, stable-x86_64-pc-windows-gnu]
     defaults:
       run:
         shell: bash
@@ -26,14 +32,15 @@ jobs:
 
       - name: Install Rust toolchain with clippy & rustfmt
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal
+          rustup default ${{ matrix.toolchain }}
           rustup component add clippy rustfmt
 
       - name: Check formatting
-        run: cargo fmt --all -- --check || true
+        run: cargo fmt --all -- --check
 
       - name: Clippy (all targets)
-        run: cargo clippy --all-targets --locked
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build & test (GUI)
         run: cargo test --locked
@@ -54,8 +61,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup component add clippy rustfmt
 
-      - name: Clippy (headless)
-        run: cargo clippy --no-default-features --locked
+      - name: Clippy (headless, all targets)
+        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
 
       - name: Build & test (headless)
         run: cargo test --no-default-features --locked

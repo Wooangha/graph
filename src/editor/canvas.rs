@@ -4,9 +4,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollWheelEvent, Window, canvas,
-    div, point, prelude::*, px, rgb,
+    AnyElement, ClickEvent, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, ScrollWheelEvent, Window, canvas, div, point, prelude::*, px, rgb,
 };
 
 use crate::model::{Edge, Graph, GroupKind, NODE_H, NODE_W};
@@ -14,8 +13,8 @@ use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
 use super::components::{dot, ghost, port_dot, status_pill};
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE,
-    RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE, RAISED, RED, SURFACE,
+    TEXT, add, alpha, preview, status_color, sub,
 };
 use super::{Drag, DuplicateSelected, FitView, GraphEditor};
 
@@ -47,11 +46,7 @@ impl GraphEditor {
             return false;
         }
         if let Some(g) = self.graph.group(id) {
-            return g
-                .members
-                .iter()
-                .filter_map(|m| self.graph.node(*m))
-                .all(|n| n.archived);
+            return g.members.iter().filter_map(|m| self.graph.node(*m)).all(|n| n.archived);
         }
         self.graph.node(id).is_some_and(|n| n.archived)
     }
@@ -73,17 +68,9 @@ impl GraphEditor {
             let y0 = ms.iter().map(|n| n.y).fold(f32::MAX, f32::min);
             let x1 = ms.iter().map(|n| n.x + NODE_W).fold(f32::MIN, f32::max);
             let y1 = ms.iter().map(|n| n.y + NODE_H).fold(f32::MIN, f32::max);
-            return Some((
-                x0 - GROUP_PAD,
-                y0 - GROUP_HEAD,
-                x1 - x0 + GROUP_PAD * 2.,
-                y1 - y0 + GROUP_HEAD + GROUP_PAD,
-            ));
+            return Some((x0 - GROUP_PAD, y0 - GROUP_HEAD, x1 - x0 + GROUP_PAD * 2., y1 - y0 + GROUP_HEAD + GROUP_PAD));
         }
-        self.graph
-            .node(id)
-            .filter(|n| !(self.hide_archived && n.archived))
-            .map(|n| (n.x, n.y, NODE_W, NODE_H))
+        self.graph.node(id).filter(|n| !(self.hide_archived && n.archived)).map(|n| (n.x, n.y, NODE_W, NODE_H))
     }
 
     fn in_port(&self, id: u64) -> Option<Point<Pixels>> {
@@ -113,10 +100,7 @@ impl GraphEditor {
             for r in 0..16 {
                 let (x, y) = (x0 + c as f32 * (NODE_W + 60.0), y0 + r as f32 * 40.0);
                 let clear = taken.iter().all(|(tx, ty, tw, th)| {
-                    x + w + MARGIN <= *tx
-                        || *tx + tw + MARGIN <= x
-                        || y + h + MARGIN <= *ty
-                        || *ty + th + MARGIN <= y
+                    x + w + MARGIN <= *tx || *tx + tw + MARGIN <= x || y + h + MARGIN <= *ty || *ty + th + MARGIN <= y
                 });
                 if clear {
                     return (x, y);
@@ -175,12 +159,7 @@ impl GraphEditor {
             if self.selected.is_some_and(|id| self.is_endpoint_hidden(id)) {
                 self.select(None, cx);
             }
-            let hidden: Vec<u64> = self
-                .multi
-                .iter()
-                .copied()
-                .filter(|id| self.is_endpoint_hidden(*id))
-                .collect();
+            let hidden: Vec<u64> = self.multi.iter().copied().filter(|id| self.is_endpoint_hidden(*id)).collect();
             for id in hidden {
                 self.multi.remove(&id);
             }
@@ -189,13 +168,7 @@ impl GraphEditor {
     }
 
     pub(super) fn delete_archived_nodes(&mut self, cx: &mut Context<Self>) {
-        let archived_ids: Vec<u64> = self
-            .graph
-            .nodes
-            .iter()
-            .filter(|n| n.archived)
-            .map(|n| n.id)
-            .collect();
+        let archived_ids: Vec<u64> = self.graph.nodes.iter().filter(|n| n.archived).map(|n| n.id).collect();
         if archived_ids.is_empty() {
             return;
         }
@@ -233,12 +206,7 @@ impl GraphEditor {
 
     /// Duplicates the currently selected agent node (Ctrl+D) using `Graph::duplicate_node`
     /// and syncs through the standard graph-edit path.
-    pub(super) fn duplicate_selected(
-        &mut self,
-        _: &DuplicateSelected,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn duplicate_selected(&mut self, _: &DuplicateSelected, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
         if self.graph.node(id).is_none() {
             return;
@@ -255,11 +223,7 @@ impl GraphEditor {
     fn is_point_on_node(&self, local: Point<Pixels>) -> bool {
         let (x, y) = (f32::from(local.x - self.pan.x), f32::from(local.y - self.pan.y));
         self.graph.nodes.iter().any(|n| {
-            !(self.hide_archived && n.archived)
-                && x >= n.x
-                && x <= n.x + NODE_W
-                && y >= n.y
-                && y <= n.y + NODE_H
+            !(self.hide_archived && n.archived) && x >= n.x && x <= n.x + NODE_W && y >= n.y && y <= n.y + NODE_H
         })
     }
 
@@ -291,10 +255,7 @@ impl GraphEditor {
         for id in ids {
             self.graph.remove_node(id);
         }
-        if self
-            .selected
-            .is_some_and(|s| self.graph.node(s).is_none() && self.graph.group(s).is_none())
-        {
+        if self.selected.is_some_and(|s| self.graph.node(s).is_none() && self.graph.group(s).is_none()) {
             self.select(None, cx);
         }
         self.sync();
@@ -431,9 +392,8 @@ impl GraphEditor {
                 self.multi = ids
                     .into_iter()
                     .filter(|id| {
-                        self.endpoint_rect(*id).is_some_and(|(rx, ry, rw, rh)| {
-                            rx < x + w && x < rx + rw && ry < y + h && y < ry + rh
-                        })
+                        self.endpoint_rect(*id)
+                            .is_some_and(|(rx, ry, rw, rh)| rx < x + w && x < rx + rw && ry < y + h && y < ry + rh)
                     })
                     .collect();
                 if self.multi.len() == 1 {
@@ -473,10 +433,7 @@ impl GraphEditor {
         let (x, y, w, h) = self.endpoint_rect(gid)?;
         let (running, used) = {
             let s = self.runtime.lock();
-            let running = g
-                .members
-                .iter()
-                .any(|m| s.nodes.get(m).is_some_and(|n| n.status == Status::Running));
+            let running = g.members.iter().any(|m| s.nodes.get(m).is_some_and(|n| n.status == Status::Running));
             (running, s.group_turns.get(&gid).copied().unwrap_or(0))
         };
         let selected = self.selected == Some(gid) || self.multi.contains(&gid);
@@ -529,11 +486,7 @@ impl GraphEditor {
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT))
-                                .child(g.name.clone()),
+                            div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(g.name.clone()),
                         )
                         .child(
                             div()
@@ -645,9 +598,7 @@ impl GraphEditor {
             }
         }
         let pending = match self.drag {
-            Drag::Connect { from } => {
-                self.out_port(from).map(|a| (a, sub(self.mouse, self.canvas_origin.get())))
-            }
+            Drag::Connect { from } => self.out_port(from).map(|a| (a, sub(self.mouse, self.canvas_origin.get()))),
             _ => None,
         };
 
@@ -699,8 +650,7 @@ impl GraphEditor {
             .filter(|id| Some(*id) != self.selected)
             .collect();
         order.extend(
-            self.selected
-                .filter(|id| self.graph.node(*id).is_some_and(|n| !(self.hide_archived && n.archived))),
+            self.selected.filter(|id| self.graph.node(*id).is_some_and(|n| !(self.hide_archived && n.archived))),
         );
         let nodes: Vec<_> = order.into_iter().map(|id| self.render_node(id, cx)).collect();
         let gids: Vec<u64> = self.graph.groups.iter().map(|g| g.id).collect();
@@ -712,11 +662,16 @@ impl GraphEditor {
         // Backend state the user must see: restored work waiting for a decision, or a lost link.
         let (paused, queued_after_restart) = {
             let s = self.runtime.lock();
-            (s.paused, s.nodes.values().map(|n| n.queued()).sum::<usize>() + s.requests.values().filter(|r| r.open).count())
+            (
+                s.paused,
+                s.nodes.values().map(|n| n.queued()).sum::<usize>() + s.requests.values().filter(|r| r.open).count(),
+            )
         };
-        let link_error = self.runtime.binding().filter(|b| !b.is_connected()).map(|b| {
-            b.last_error().unwrap_or_else(|| "백엔드에 연결 중…".to_string())
-        });
+        let link_error = self
+            .runtime
+            .binding()
+            .filter(|b| !b.is_connected())
+            .map(|b| b.last_error().unwrap_or_else(|| "백엔드에 연결 중…".to_string()));
         let banner = if let Some(err) = link_error {
             Some(
                 div()
@@ -796,10 +751,7 @@ impl GraphEditor {
             Some(PendingDelete::Canvas(ids)) => {
                 let running_ids: HashSet<u64> = {
                     let s = self.runtime.lock();
-                    s.nodes
-                        .iter()
-                        .filter_map(|(&id, st)| (st.status == Status::Running).then_some(id))
-                        .collect()
+                    s.nodes.iter().filter_map(|(&id, st)| (st.status == Status::Running).then_some(id)).collect()
                 };
                 let msg = canvas_delete_confirm_text(&self.graph, &running_ids, ids);
                 Some(
@@ -883,7 +835,9 @@ impl GraphEditor {
             let fraction = self.runtime.lock().budget_fraction();
             let pct = fraction.map_or(String::new(), |f| format!(" {:.0}%", f * 100.0));
             let shown = match level {
-                super::budget_ui::BudgetLevel::Spent => Some((RED, format!("예산 소진{pct} · 새 턴이 시작되지 않아요"))),
+                super::budget_ui::BudgetLevel::Spent => {
+                    Some((RED, format!("예산 소진{pct} · 새 턴이 시작되지 않아요")))
+                }
                 super::budget_ui::BudgetLevel::Warning => Some((AMBER, format!("예산{pct} 사용"))),
                 super::budget_ui::BudgetLevel::Fine => None,
             };
@@ -967,24 +921,20 @@ impl GraphEditor {
                     .justify_between()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(alpha(BG, 0xcc))
-                                    .text_xs()
-                                    .text_color(rgb(FAINT))
-                                    .child("오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
-                            ),
+                        div().flex_1().min_w_0().flex().child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(alpha(BG, 0xcc))
+                                .text_xs()
+                                .text_color(rgb(FAINT))
+                                .child("오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
+                        ),
                     )
                     .child(self.render_canvas_controls(cx)),
             )
@@ -1069,23 +1019,12 @@ impl GraphEditor {
                 Some(st) => {
                     let (live_line, idle_warn) = match st.status {
                         Status::Running => {
-                            let active_created_ms = st
-                                .active
-                                .and_then(|rid| s.requests.get(&rid).map(|r| r.created_ms))
-                                .or_else(|| {
-                                    s.requests
-                                        .values()
-                                        .filter(|r| r.to == id && r.open)
-                                        .map(|r| r.created_ms)
-                                        .max()
+                            let active_created_ms =
+                                st.active.and_then(|rid| s.requests.get(&rid).map(|r| r.created_ms)).or_else(|| {
+                                    s.requests.values().filter(|r| r.to == id && r.open).map(|r| r.created_ms).max()
                                 });
-                            let (left, right, color, warn) = running_card_telemetry(
-                                &st.log,
-                                active_created_ms,
-                                now_ms,
-                                st.idle_ms(),
-                                n.timeout_min,
-                            );
+                            let (left, right, color, warn) =
+                                running_card_telemetry(&st.log, active_created_ms, now_ms, st.idle_ms(), n.timeout_min);
                             (Some((left, right, color)), warn)
                         }
                         Status::Waiting => {
@@ -1247,17 +1186,9 @@ impl GraphEditor {
                     .text_xs()
                     .text_color(rgb(desc_color))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(desc_text),
+                        div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(desc_text),
                     )
-                    .when_some(desc_right, |d, right| {
-                        d.child(div().flex_none().whitespace_nowrap().child(right))
-                    }),
+                    .when_some(desc_right, |d, right| d.child(div().flex_none().whitespace_nowrap().child(right))),
             )
             // Metadata footer row: model pill, parent badge, queue/turn counts
             .child(
@@ -1279,12 +1210,7 @@ impl GraphEditor {
                             .child(preview(&model, 20)),
                     )
                     .when_some(spawned_by, |d, p| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(PURPLE))
-                                .child(format!("↳ {}", preview(&p, 9))),
-                        )
+                        d.child(div().flex_none().text_color(rgb(PURPLE)).child(format!("↳ {}", preview(&p, 9))))
                     })
                     .child(div().flex_1())
                     .when(queued > 0, |d| {
@@ -1331,10 +1257,7 @@ fn controls(a: Point<Pixels>, b: Point<Pixels>) -> (Point<Pixels>, Point<Pixels>
 
 fn bezier_mid(a: Point<Pixels>, b: Point<Pixels>) -> Point<Pixels> {
     let (c1, c2) = controls(a, b);
-    point(
-        (a.x + c1.x * 3. + c2.x * 3. + b.x) / 8.,
-        (a.y + c1.y * 3. + c2.y * 3. + b.y) / 8.,
-    )
+    point((a.x + c1.x * 3. + c2.x * 3. + b.x) / 8., (a.y + c1.y * 3. + c2.y * 3. + b.y) / 8.)
 }
 
 fn bezier_point(a: Point<Pixels>, b: Point<Pixels>, t: f32) -> (f32, f32) {
@@ -1344,14 +1267,10 @@ fn bezier_point(a: Point<Pixels>, b: Point<Pixels>, t: f32) -> (f32, f32) {
     let tt = t * t;
     let uuu = uu * u;
     let ttt = tt * t;
-    let x = uuu * f32::from(a.x)
-        + 3.0 * uu * t * f32::from(c1.x)
-        + 3.0 * u * tt * f32::from(c2.x)
-        + ttt * f32::from(b.x);
-    let y = uuu * f32::from(a.y)
-        + 3.0 * uu * t * f32::from(c1.y)
-        + 3.0 * u * tt * f32::from(c2.y)
-        + ttt * f32::from(b.y);
+    let x =
+        uuu * f32::from(a.x) + 3.0 * uu * t * f32::from(c1.x) + 3.0 * u * tt * f32::from(c2.x) + ttt * f32::from(b.x);
+    let y =
+        uuu * f32::from(a.y) + 3.0 * uu * t * f32::from(c1.y) + 3.0 * u * tt * f32::from(c2.y) + ttt * f32::from(b.y);
     (x, y)
 }
 
@@ -1359,11 +1278,7 @@ fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f
     let dx = bx - ax;
     let dy = by - ay;
     let len_sq = dx * dx + dy * dy;
-    let t = if len_sq <= f32::EPSILON {
-        0.0
-    } else {
-        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
-    };
+    let t = if len_sq <= f32::EPSILON { 0.0 } else { (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0) };
     let cx = ax + t * dx;
     let cy = ay + t * dy;
     (px - cx).powi(2) + (py - cy).powi(2)
@@ -1417,11 +1332,7 @@ fn is_idle_warning(idle_ms: u64, timeout_min: u32) -> bool {
 /// Compact silent duration for the card countdown ("45초", "12분").
 fn format_idle_short(idle_ms: u64) -> String {
     let secs = idle_ms / 1000;
-    if secs < 60 {
-        format!("{secs}초")
-    } else {
-        format!("{}분", secs / 60)
-    }
+    if secs < 60 { format!("{secs}초") } else { format!("{}분", secs / 60) }
 }
 
 pub(super) fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
@@ -1457,9 +1368,7 @@ fn running_card_telemetry(
 ) -> (String, Option<String>, u32, bool) {
     let limit_min = timeout_min.max(1);
     let warn = is_idle_warning(idle_ms, limit_min);
-    let elapsed = active_created_ms
-        .filter(|&ms| ms > 0)
-        .map(|ms| format_duration_ms((now_ms - ms).max(0)));
+    let elapsed = active_created_ms.filter(|&ms| ms > 0).map(|ms| format_duration_ms((now_ms - ms).max(0)));
     if warn {
         let label = format!("⚠ 출력 없음 {} / {}분", format_idle_short(idle_ms), limit_min);
         return (label, elapsed, AMBER, true);
@@ -1529,10 +1438,7 @@ fn canvas_delete_confirm_text(graph: &Graph, running_ids: &HashSet<u64>, ids: &[
     };
 
     if !running_names.is_empty() {
-        format!(
-            "{target} 실행 중인 에이전트({})가 중지되고 세션·로그가 삭제돼요.",
-            running_names.join(", ")
-        )
+        format!("{target} 실행 중인 에이전트({})가 중지되고 세션·로그가 삭제돼요.", running_names.join(", "))
     } else {
         format!("{target} 세션과 로그가 함께 삭제돼요.")
     }
@@ -1548,10 +1454,7 @@ mod tests {
 
     #[test]
     fn running_telemetry_uses_latest_turn_activity_and_duration() {
-        let log = vec![
-            entry(LogKind::Tool, "old_tool(prev.rs)"),
-            entry(LogKind::UserIn, "new turn"),
-        ];
+        let log = vec![entry(LogKind::Tool, "old_tool(prev.rs)"), entry(LogKind::UserIn, "new turn")];
         // Does not leak stale tool from the previous turn.
         assert_eq!(
             running_card_telemetry(&log, Some(10_000), 22_000, 5_000, 30),
@@ -1568,10 +1471,7 @@ mod tests {
             ("⚙ read_file(canvas.rs)".into(), Some(format_duration_ms(24_000)), ACCENT, false)
         );
 
-        let log3 = vec![
-            entry(LogKind::RequestIn, "req"),
-            entry(LogKind::Thinking, "계획 세우는 중"),
-        ];
+        let log3 = vec![entry(LogKind::RequestIn, "req"), entry(LogKind::Thinking, "계획 세우는 중")];
         assert_eq!(
             running_card_telemetry(&log3, Some(1_000), 66_000, 15_000, 30),
             ("⚙ 생각: 계획 세우는 중".into(), Some(format_duration_ms(65_000)), ACCENT, false)
@@ -1581,8 +1481,7 @@ mod tests {
     #[test]
     fn running_telemetry_shows_silent_countdown_and_turns_amber_at_75_percent() {
         // 12 min / 30 min (40%) -> silent countdown, still accent.
-        let (left, right, color, warn) =
-            running_card_telemetry(&[], Some(0), 720_000, 12 * 60_000, 30);
+        let (left, right, color, warn) = running_card_telemetry(&[], Some(0), 720_000, 12 * 60_000, 30);
         assert_eq!(left, "⚙ 출력 없음 12분 / 30분");
         assert_eq!(right, None);
         assert_eq!(color, ACCENT);
@@ -1592,8 +1491,7 @@ mod tests {
         assert!(!is_idle_warning(22 * 60_000 + 29_999, 30));
         assert!(is_idle_warning(22 * 60_000 + 30_000, 30));
 
-        let (left, right, color, warn) =
-            running_card_telemetry(&[], Some(1_000), 1_000 + 23 * 60_000, 23 * 60_000, 30);
+        let (left, right, color, warn) = running_card_telemetry(&[], Some(1_000), 1_000 + 23 * 60_000, 23 * 60_000, 30);
         assert_eq!(left, "⚠ 출력 없음 23분 / 30분");
         assert_eq!(right, Some(format_duration_ms(23 * 60_000)));
         assert_eq!(color, AMBER);

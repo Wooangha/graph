@@ -126,7 +126,9 @@ impl Reconnect {
             PollAction::Drop
         } else if connected {
             PollAction::Refresh
-        } else if !matches!(state, ConnState::Connecting | ConnState::Installing) && self.retry_at.is_some_and(|t| now >= t) {
+        } else if !matches!(state, ConnState::Connecting | ConnState::Installing)
+            && self.retry_at.is_some_and(|t| now >= t)
+        {
             PollAction::Retry
         } else {
             PollAction::Nothing

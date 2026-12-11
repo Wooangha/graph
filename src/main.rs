@@ -7,9 +7,9 @@ mod editor;
 mod machines;
 mod mcp;
 mod model;
-mod quota;
 #[cfg(feature = "gui")]
 mod pty;
+mod quota;
 mod remote;
 mod runtime;
 mod store;
@@ -58,7 +58,9 @@ fn main() {
     run_desktop(&args);
     #[cfg(not(feature = "gui"))]
     {
-        eprintln!("이 바이너리는 서버용 헤드리스 빌드예요. daemon, connect-info, status, stop, machine 명령을 사용하세요. 데스크톱 창은 GUI 빌드에서 열 수 있어요.");
+        eprintln!(
+            "이 바이너리는 서버용 헤드리스 빌드예요. daemon, connect-info, status, stop, machine 명령을 사용하세요. 데스크톱 창은 GUI 빌드에서 열 수 있어요."
+        );
         std::process::exit(2);
     }
 }
@@ -148,7 +150,10 @@ fn desktop_args(args: &[String]) -> anyhow::Result<(Option<String>, Vec<String>)
     while let Some(arg) = args.next() {
         if arg == "--remote" {
             anyhow::ensure!(remote.is_none(), "--remote may only be specified once");
-            let value = args.next().filter(|value| !value.starts_with('-')).ok_or_else(|| anyhow::anyhow!("--remote requires a machine label or SSH target"))?;
+            let value = args
+                .next()
+                .filter(|value| !value.starts_with('-'))
+                .ok_or_else(|| anyhow::anyhow!("--remote requires a machine label or SSH target"))?;
             remote = Some(value.clone());
         } else {
             workspace.push(arg.clone());
@@ -169,7 +174,9 @@ fn workspace_to_open(args: &[String], remote: bool) -> Option<String> {
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_dir())
         .or_else(|| std::env::current_dir().ok().filter(|path| path.join(store::WORKSPACE_DIR).is_dir()))
-        .map(|path| std::fs::canonicalize(&path).unwrap_or(path).display().to_string().trim_start_matches(r"\\?\").to_string())
+        .map(|path| {
+            std::fs::canonicalize(&path).unwrap_or(path).display().to_string().trim_start_matches(r"\\?\").to_string()
+        })
 }
 
 fn connect_info_command(args: &[String]) {
@@ -213,22 +220,29 @@ fn connect_info_command(args: &[String]) {
 
 fn find_machine<'a>(list: &'a [machines::MachineCfg], selector: &str) -> Option<&'a machines::MachineCfg> {
     // Stable ids take precedence when another machine happens to use that id as its label.
-    list.iter().find(|cfg| cfg.id == selector)
+    list.iter()
+        .find(|cfg| cfg.id == selector)
         .or_else(|| list.iter().find(|cfg| cfg.label == selector))
         .or_else(|| list.iter().find(|cfg| cfg.target == selector))
         .or_else(|| {
             // `machine add host:2222` stores its port separately; accept the original spelling.
             let (target, port) = machines::parse_ssh_target(selector);
-            port.and_then(|port| list.iter().find(|cfg| {
-                let (saved_target, saved_port) = machines::parse_ssh_target(&cfg.target);
-                saved_target == target && cfg.ssh_port.or(saved_port) == Some(port)
-            }))
+            port.and_then(|port| {
+                list.iter().find(|cfg| {
+                    let (saved_target, saved_port) = machines::parse_ssh_target(&cfg.target);
+                    saved_target == target && cfg.ssh_port.or(saved_port) == Some(port)
+                })
+            })
         })
 }
 
 fn parse_machine_add(args: &[String], existing: &[machines::MachineCfg]) -> anyhow::Result<machines::MachineCfg> {
     use anyhow::{anyhow, bail, ensure};
-    let raw_target = args.first().filter(|target| !target.starts_with('-')).ok_or_else(|| anyhow!("usage: ai-graph machine add <target> [--label L] [--ssh-port P] [-i KEY] [--cmd PATH] [--port N --token T]"))?;
+    let raw_target = args.first().filter(|target| !target.starts_with('-')).ok_or_else(|| {
+        anyhow!(
+            "usage: ai-graph machine add <target> [--label L] [--ssh-port P] [-i KEY] [--cmd PATH] [--port N --token T]"
+        )
+    })?;
     let (target, ssh_port) = machines::parse_ssh_target(raw_target);
     ensure!(!target.trim().is_empty(), "SSH target must not be empty");
     let mut cfg = machines::MachineCfg { target, ssh_port, label: raw_target.clone(), ..Default::default() };
@@ -236,7 +250,10 @@ fn parse_machine_add(args: &[String], existing: &[machines::MachineCfg]) -> anyh
     let mut manual_token = None;
     let mut options = args[1..].iter();
     while let Some(option) = options.next() {
-        ensure!(matches!(option.as_str(), "--label" | "--ssh-port" | "-i" | "--cmd" | "--port" | "--token"), "unknown machine add option {option}");
+        ensure!(
+            matches!(option.as_str(), "--label" | "--ssh-port" | "-i" | "--cmd" | "--port" | "--token"),
+            "unknown machine add option {option}"
+        );
         let value = options.next().ok_or_else(|| anyhow!("{option} requires a value"))?;
         match option.as_str() {
             "--label" => cfg.label = value.trim().to_string(),
@@ -250,8 +267,10 @@ fn parse_machine_add(args: &[String], existing: &[machines::MachineCfg]) -> anyh
     }
     ensure!(!cfg.label.is_empty(), "machine label must not be empty");
     match (manual_port, manual_token) {
-        (Some(port), Some(token)) if !token.trim().is_empty() => cfg.manual = Some(machines::ManualEndpoint { port, token }),
-        (None, None) => {},
+        (Some(port), Some(token)) if !token.trim().is_empty() => {
+            cfg.manual = Some(machines::ManualEndpoint { port, token })
+        }
+        (None, None) => {}
         _ => bail!("manual endpoints require both --port and a nonempty --token"),
     }
     cfg.id = machines::slug_for(&cfg.label, existing);
@@ -267,7 +286,9 @@ fn nonzero_port(value: &str) -> anyhow::Result<u16> {
 fn parse_machine_install(args: &[String]) -> anyhow::Result<(&str, Option<&str>)> {
     match args {
         [selector] if !selector.starts_with('-') => Ok((selector, None)),
-        [selector, option, source] if !selector.starts_with('-') && option == "--from" && !source.trim().is_empty() => Ok((selector, Some(source))),
+        [selector, option, source] if !selector.starts_with('-') && option == "--from" && !source.trim().is_empty() => {
+            Ok((selector, Some(source)))
+        }
         _ => anyhow::bail!("usage: ai-graph machine install <id-or-label> [--from <path-or-url>]"),
     }
 }
@@ -322,7 +343,8 @@ fn machine_command(args: &[String]) -> anyhow::Result<()> {
                 println!("Removed {id}");
             } else {
                 println!("Connecting to {} ({})…", cfg.label, cfg.target);
-                let (_backend, _tunnel, info) = machines::bootstrap(cfg).map_err(|state| anyhow!("{}", connection_state_text(&state)))?;
+                let (_backend, _tunnel, info) =
+                    machines::bootstrap(cfg).map_err(|state| anyhow!("{}", connection_state_text(&state)))?;
                 print_machine_connection(&info);
             }
         }
@@ -337,7 +359,9 @@ fn connection_state_text(state: &machines::ConnState) -> String {
         ConnState::Off => "Disconnected".into(),
         ConnState::Connecting => "Connecting".into(),
         ConnState::Installing => "Installing".into(),
-        ConnState::Connected { proto_mismatch, remote_os } => format!("Connected ({remote_os}){}", if *proto_mismatch { " — protocol mismatch" } else { "" }),
+        ConnState::Connected { proto_mismatch, remote_os } => {
+            format!("Connected ({remote_os}){}", if *proto_mismatch { " — protocol mismatch" } else { "" })
+        }
         ConnState::AuthErr(error) => format!("SSH authentication failed: {error}"),
         ConnState::NotInstalled(error) => format!("AI Graph is not installed: {error}"),
         ConnState::Error(error) => format!("Connection failed: {error}"),
@@ -345,7 +369,10 @@ fn connection_state_text(state: &machines::ConnState) -> String {
 }
 
 fn print_machine_connection(info: &machines::ConnectInfo) {
-    println!("  Connected: pid {}, port {}, OS {}, protocol {}, build {}", info.pid, info.port, info.os, info.proto, info.build_id);
+    println!(
+        "  Connected: pid {}, port {}, OS {}, protocol {}, build {}",
+        info.pid, info.port, info.os, info.proto, info.build_id
+    );
     warn_protocol_mismatch(info);
 }
 
@@ -513,8 +540,14 @@ pub fn filetest(args: &[String]) {
             for (id, r) in &ids {
                 let file = dir.join(format!("{}.txt", r.label().to_lowercase()));
                 let content = std::fs::read_to_string(&file).unwrap_or_default();
-                println!("{:<12} {}", r.label(), if content.trim() == "ok" { "PASS".to_string() } else { format!("FAIL ({:?})", content) });
-                for e in s.nodes[id].log.iter().filter(|e| matches!(e.kind, runtime::LogKind::Error | runtime::LogKind::Tool | runtime::LogKind::System)) {
+                println!(
+                    "{:<12} {}",
+                    r.label(),
+                    if content.trim() == "ok" { "PASS".to_string() } else { format!("FAIL ({:?})", content) }
+                );
+                for e in s.nodes[id].log.iter().filter(|e| {
+                    matches!(e.kind, runtime::LogKind::Error | runtime::LogKind::Tool | runtime::LogKind::System)
+                }) {
                     println!("    {:?}: {}", e.kind, e.text.chars().take(160).collect::<String>());
                 }
             }
@@ -551,11 +584,19 @@ fn backend_command(cmd: &str) {
                 } else {
                     format!(
                         "실행 {} · 답장 대기 {} · 오류 {} · 열린 요청 {}{}",
-                        st["running"], st["waiting"], st["errors"], st["open_requests"],
+                        st["running"],
+                        st["waiting"],
+                        st["errors"],
+                        st["open_requests"],
                         if st["paused"].as_bool() == Some(true) { " · 멈춘 작업 있음" } else { "" }
                     )
                 };
-                println!("  - {} [{}] {}", g["name"].as_str().unwrap_or(id), g["workspace"].as_str().unwrap_or(""), state);
+                println!(
+                    "  - {} [{}] {}",
+                    g["name"].as_str().unwrap_or(id),
+                    g["workspace"].as_str().unwrap_or(""),
+                    state
+                );
             }
         }
         Err(e) => eprintln!("그래프 목록을 읽지 못했어요: {e:#}"),
@@ -585,9 +626,25 @@ mod command_tests {
 
     #[test]
     fn machine_add_combines_target_and_explicit_options() {
-        let cfg = parse_machine_add(&args(&[
-            "user@box:2222", "--label", "Work Box", "--ssh-port", "2200", "-i", "C:\\keys\\work key", "--cmd", "/opt/ai-graph", "--port", "7878", "--token", "secret",
-        ]), &[]).unwrap();
+        let cfg = parse_machine_add(
+            &args(&[
+                "user@box:2222",
+                "--label",
+                "Work Box",
+                "--ssh-port",
+                "2200",
+                "-i",
+                "C:\\keys\\work key",
+                "--cmd",
+                "/opt/ai-graph",
+                "--port",
+                "7878",
+                "--token",
+                "secret",
+            ]),
+            &[],
+        )
+        .unwrap();
         assert_eq!(cfg.target, "user@box");
         assert_eq!(cfg.ssh_port, Some(2200));
         assert_eq!(cfg.label, "Work Box");
@@ -595,17 +652,22 @@ mod command_tests {
         assert_eq!(cfg.remote_cmd.as_deref(), Some("/opt/ai-graph"));
         assert_eq!(cfg.manual, Some(machines::ManualEndpoint { port: 7878, token: "secret".into() }));
         assert!(cfg.auto_connect);
-        let second = parse_machine_add(&args(&["other", "--label", "Work Box"]), &[cfg.clone()]).unwrap();
+        let second = parse_machine_add(&args(&["other", "--label", "Work Box"]), std::slice::from_ref(&cfg)).unwrap();
         assert_ne!(second.id, cfg.id);
     }
 
     #[test]
     fn machine_add_rejects_incomplete_manual_endpoints_and_bad_ports() {
         for options in [
-            args(&[]), args(&["box", "--label"]), args(&["box", "--label", " "]),
-            args(&["box", "--port", "7878"]), args(&["box", "--token", "secret"]),
-            args(&["box", "--port", "7878", "--token", " "]), args(&["box", "--ssh-port", "0"]),
-            args(&["box", "--ssh-port", "65536"]), args(&["box", "--unknown", "value"]),
+            args(&[]),
+            args(&["box", "--label"]),
+            args(&["box", "--label", " "]),
+            args(&["box", "--port", "7878"]),
+            args(&["box", "--token", "secret"]),
+            args(&["box", "--port", "7878", "--token", " "]),
+            args(&["box", "--ssh-port", "0"]),
+            args(&["box", "--ssh-port", "65536"]),
+            args(&["box", "--unknown", "value"]),
         ] {
             assert!(parse_machine_add(&options, &[]).is_err(), "accepted {options:?}");
         }
@@ -613,8 +675,19 @@ mod command_tests {
 
     #[test]
     fn machine_selection_prefers_id_then_accepts_label_or_target() {
-        let first = machines::MachineCfg { id: "work".into(), label: "Work PC".into(), target: "me@box".into(), ssh_port: Some(2222), ..Default::default() };
-        let second = machines::MachineCfg { id: "other".into(), label: "work".into(), target: "me@other".into(), ..Default::default() };
+        let first = machines::MachineCfg {
+            id: "work".into(),
+            label: "Work PC".into(),
+            target: "me@box".into(),
+            ssh_port: Some(2222),
+            ..Default::default()
+        };
+        let second = machines::MachineCfg {
+            id: "other".into(),
+            label: "work".into(),
+            target: "me@other".into(),
+            ..Default::default()
+        };
         let list = vec![second, first];
         for selector in ["work", "Work PC", "me@box", "me@box:2222"] {
             assert_eq!(find_machine(&list, selector).unwrap().id, "work");
@@ -627,12 +700,27 @@ mod command_tests {
     fn machine_install_accepts_default_source_file_or_url_and_rejects_bad_options() {
         for (input, selector, source) in [
             (args(&["work"]), "work", None),
-            (args(&["work", "--from", "C:\\remote bins\\ai-graph-linux-x86_64"]), "work", Some("C:\\remote bins\\ai-graph-linux-x86_64")),
-            (args(&["work", "--from", "https://example.com/ai-graph-linux-x86_64"]), "work", Some("https://example.com/ai-graph-linux-x86_64")),
+            (
+                args(&["work", "--from", "C:\\remote bins\\ai-graph-linux-x86_64"]),
+                "work",
+                Some("C:\\remote bins\\ai-graph-linux-x86_64"),
+            ),
+            (
+                args(&["work", "--from", "https://example.com/ai-graph-linux-x86_64"]),
+                "work",
+                Some("https://example.com/ai-graph-linux-x86_64"),
+            ),
         ] {
             assert_eq!(parse_machine_install(&input).unwrap(), (selector, source));
         }
-        for input in [args(&[]), args(&["--from"]), args(&["work", "--from"]), args(&["work", "--from", " "]), args(&["work", "--other", "file"]), args(&["work", "extra"])] {
+        for input in [
+            args(&[]),
+            args(&["--from"]),
+            args(&["work", "--from"]),
+            args(&["work", "--from", " "]),
+            args(&["work", "--other", "file"]),
+            args(&["work", "extra"]),
+        ] {
             assert!(parse_machine_install(&input).is_err(), "accepted {input:?}");
         }
     }

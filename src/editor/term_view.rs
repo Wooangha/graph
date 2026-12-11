@@ -12,10 +12,10 @@ use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
-    FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollWheelEvent, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, point,
-    prelude::*, px, rgb,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, FontStyle,
+    FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollWheelEvent, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, point, prelude::*,
+    px, rgb,
 };
 
 use crate::pty::{PtyTerminal, TermMode};
@@ -404,7 +404,10 @@ fn key_bytes(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bo
             if alt { vec![0x1b, b] } else { vec![b] }
         }
         _ if alt => {
-            let c = key_char.filter(|c| !c.is_empty()).map(str::to_string).or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
+            let c = key_char
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
             let mut v = vec![0x1b];
             v.extend_from_slice(c.as_bytes());
             v
@@ -571,7 +574,9 @@ impl Render for TerminalView {
                     .text_color(rgb(TEXT))
                     .child(m.clone()),
                 (None, true, CursorShape::Beam) => base.w(px(2.)).h(px(LINE_H)).bg(rgb(ACCENT)),
-                (None, true, CursorShape::Underline) => base.top(px(y + LINE_H - 2.)).w(px(cell_w)).h(px(2.)).bg(rgb(ACCENT)),
+                (None, true, CursorShape::Underline) => {
+                    base.top(px(y + LINE_H - 2.)).w(px(cell_w)).h(px(2.)).bg(rgb(ACCENT))
+                }
                 (None, true, _) => base.w(px(cell_w)).h(px(LINE_H)).bg(alpha(ACCENT, 0xaa)),
                 (None, false, _) => base.w(px(cell_w)).h(px(LINE_H)).border_1().border_color(alpha(ACCENT, 0x99)),
             }
@@ -628,7 +633,16 @@ impl Render for TerminalView {
             .child(div().absolute().left(px(PAD_X)).top(px(PAD_Y)).flex().flex_col().children(lines))
             .children(cursor_el)
             .when_some(error, |d, e| {
-                d.child(div().absolute().left(px(PAD_X)).top(px(PAD_Y)).font_family("Malgun Gothic").text_sm().text_color(rgb(RED)).child(e))
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(PAD_X))
+                        .top(px(PAD_Y))
+                        .font_family("Malgun Gothic")
+                        .text_sm()
+                        .text_color(rgb(RED))
+                        .child(e),
+                )
             })
             .when(exited, |d| {
                 d.child(
@@ -652,7 +666,13 @@ impl Focusable for TerminalView {
 }
 
 impl EntityInputHandler for TerminalView {
-    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
         Some(String::new())
     }
 
@@ -690,7 +710,13 @@ impl EntityInputHandler for TerminalView {
         cx.notify();
     }
 
-    fn bounds_for_range(&mut self, _: Range<usize>, element: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
         // Put the IME candidate window next to the cursor.
         let (row, col) = self.pty.as_ref().map(|p| {
             p.with_term(|t| {

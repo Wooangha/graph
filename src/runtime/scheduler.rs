@@ -76,7 +76,11 @@ pub(super) enum Ev {
     Final(String),
     Failed(String),
     /// Tokens (and cost, when the CLI reports it) used by the turn.
-    Usage { input: u64, output: u64, cost: Option<f64> },
+    Usage {
+        input: u64,
+        output: u64,
+        cost: Option<f64>,
+    },
 }
 
 /// Captures the trailing lines of a child process's `stderr` on a background thread.
@@ -169,7 +173,9 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                 let draft = node.draft.get_or_insert_with(|| {
                     let now = chrono::Local::now();
                     super::LogEntry {
-                        seq, kind: LogKind::Assistant, text: String::new(),
+                        seq,
+                        kind: LogKind::Assistant,
+                        text: String::new(),
                         time: now.format("%H:%M:%S").to_string(),
                         ms: now.timestamp_millis().max(0) as u64,
                     }
@@ -233,7 +239,10 @@ impl AgentRuntime {
                     n.quota_retry_at_ms = None;
                     n.failure_kind = None;
                     n.status = Status::Idle;
-                    n.push_log(LogKind::System, "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다.");
+                    n.push_log(
+                        LogKind::System,
+                        "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다.",
+                    );
                 }
                 changed = true;
             }
@@ -408,7 +417,11 @@ impl AgentRuntime {
 
         match (killed, out.error) {
             (Some(reason), _) => {
-                let msg = if reason == "timeout" { "응답 없음으로 시간 초과됐어요" } else { "사용자가 중지했어요" };
+                let msg = if reason == "timeout" {
+                    "응답 없음으로 시간 초과됐어요"
+                } else {
+                    "사용자가 중지했어요"
+                };
                 s.log(id, LogKind::Error, format!("■ {msg}"));
                 if let Some(r) = active {
                     s.deliver_reply(r, format!("[system_error] {msg}"), true);
@@ -442,7 +455,9 @@ impl AgentRuntime {
                     s.log(
                         id,
                         LogKind::System,
-                        format!("⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다."),
+                        format!(
+                            "⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다."
+                        ),
                     );
                 } else {
                     if let Some(n) = s.nodes.get_mut(&id) {
@@ -468,11 +483,8 @@ impl AgentRuntime {
                     let unread_reply = has_unread_reply_for(&s, id, r);
                     let can_auto = !unread_reply && s.requests.get(&r).is_some_and(|q| q.open && q.pending == 0);
                     if can_auto {
-                        let text = if out.final_text.trim().is_empty() {
-                            "(빈 응답)".to_string()
-                        } else {
-                            out.final_text
-                        };
+                        let text =
+                            if out.final_text.trim().is_empty() { "(빈 응답)".to_string() } else { out.final_text };
                         s.deliver_reply(r, text, false);
                     }
                 }
@@ -584,8 +596,7 @@ fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqI
                 format!("← {who} 답장 (req {child}): {content}"),
             );
             let tag = if *error { "error for" } else { "reply to" };
-            let parent_txt =
-                parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
+            let parent_txt = parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
             let prompt = format!(
                 "[{tag} your request {child}, from {who}]{parent_txt}\n{content}\n\n---\nReplies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
             );
@@ -594,13 +605,7 @@ fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqI
     }
 }
 
-fn begin_turn(
-    s: &mut State,
-    id: u64,
-    mut node_cfg: AgentNode,
-    active: Option<ReqId>,
-    prompt: String,
-) -> TurnJob {
+fn begin_turn(s: &mut State, id: u64, mut node_cfg: AgentNode, active: Option<ReqId>, prompt: String) -> TurnJob {
     let system = s.system_text(&node_cfg);
     let workdir = s.graph.workdir_for(&node_cfg);
     node_cfg.model = s.graph.model_for(&node_cfg);
@@ -666,9 +671,7 @@ mod tests {
 
     use crate::model::{Graph, Runtime};
 
-    use super::super::{
-        AgentRuntime, InboxItem, NodeState, Party, Request, RequestStatus, State, Status,
-    };
+    use super::super::{AgentRuntime, InboxItem, NodeState, Party, Request, RequestStatus, State, Status};
 
     fn runtime_with_node() -> (AgentRuntime, u64) {
         let mut g = Graph::default();
@@ -717,7 +720,13 @@ mod tests {
 
     fn emit_session(rt: &AgentRuntime, id: u64, session: &str) {
         let mut outcome = super::TurnOutcome { final_text: String::new(), error: None };
-        assert!(rt.apply_turn_events(id, rt.turn_seq_of(id), vec![super::Ev::Session(session.into())], &mut outcome, &mut std::time::Instant::now()));
+        assert!(rt.apply_turn_events(
+            id,
+            rt.turn_seq_of(id),
+            vec![super::Ev::Session(session.into())],
+            &mut outcome,
+            &mut std::time::Instant::now()
+        ));
     }
 
     #[test]
@@ -750,7 +759,11 @@ mod tests {
             prepare_test_turn(&rt, id);
             emit_session(&rt, id, "original");
             assert_eq!(rt.lock().nodes[&id].session_id.as_deref(), Some("original"));
-            if reset_all { rt.reset_all_sessions(); } else { rt.reset_session(id); }
+            if reset_all {
+                rt.reset_all_sessions();
+            } else {
+                rt.reset_session(id);
+            }
             emit_session(&rt, id, "late-after-reset");
             {
                 let s = rt.lock();
@@ -879,6 +892,8 @@ mod tests {
         assert!(n.quota_retry_at_ms.is_none());
         assert!(n.failure_kind.is_none());
         assert_eq!(n.status, Status::Idle);
-        assert!(n.log.iter().any(|e| e.kind == crate::runtime::LogKind::System && e.text.contains("자동으로 다시 깨워")));
+        assert!(
+            n.log.iter().any(|e| e.kind == crate::runtime::LogKind::System && e.text.contains("자동으로 다시 깨워"))
+        );
     }
 }

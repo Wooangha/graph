@@ -212,4 +212,3 @@ pub(super) fn drain_stderr(mut pipe: impl std::io::Read, sink: Arc<Mutex<String>
         }
     }
 }
-

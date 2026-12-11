@@ -15,12 +15,12 @@ use crate::model::{AgentNode, Graph, GroupKind, Runtime};
 use super::acp::{ACP_MODE, ACP_MODEL, ACP_NEW_FALLBACK, ACP_OPEN, ACP_PROMPT, Acp};
 use super::cli::{build_codex_command, parse_claude, parse_codex, tool_brief};
 use super::scheduler::{
-    Ev, StderrTail, TurnJob, TurnOutcome, apply_events_to_node, check_turn_budget,
-    collect_tail_lines, configure_no_window,
+    Ev, StderrTail, TurnJob, TurnOutcome, apply_events_to_node, check_turn_budget, collect_tail_lines,
+    configure_no_window,
 };
 use super::{
-    AgentRuntime, InboxItem, LogKind, NodeState, Party, Request, RequestStatus, State, Status,
-    build_request_tree, format_duration_ms,
+    AgentRuntime, InboxItem, LogKind, NodeState, Party, Request, RequestStatus, State, Status, build_request_tree,
+    format_duration_ms,
 };
 
 fn state() -> State {
@@ -93,7 +93,8 @@ fn log_epoch_millis_are_generated_and_legacy_entries_default_to_zero() {
     assert_eq!(restored.ms, entry.ms);
     let legacy: super::LogEntry = serde_json::from_value(json!({
         "time": "12:00:00", "kind": "System", "text": "legacy"
-    })).unwrap();
+    }))
+    .unwrap();
     assert_eq!(legacy.ms, 0);
 }
 
@@ -214,7 +215,10 @@ fn restored_running_requests_and_requests_with_children_cannot_be_cancelled() {
     let restored = offline(Graph::default());
     restored.resume_project(&project, false);
     assert!(restored.is_paused());
-    assert_eq!(restored.cancel_queued(started).unwrap_err().to_string(), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+    assert_eq!(
+        restored.cancel_queued(started).unwrap_err().to_string(),
+        "이미 시작한 요청은 중지 버튼을 사용해 주세요"
+    );
     restored.cancel_queued(queued).unwrap();
     {
         let s = restored.lock();
@@ -253,7 +257,9 @@ fn dropped_log_count_and_full_kept_log() {
     let rt = offline(state().graph);
     {
         let mut s = rt.lock();
-        for i in 0..2201 { s.log(1, LogKind::System, i.to_string()); }
+        for i in 0..2201 {
+            s.log(1, LogKind::System, i.to_string());
+        }
         assert_eq!(s.nodes[&1].dropped_entries, 400);
         assert_eq!(s.nodes[&1].log.len(), 1801);
         assert_eq!(s.nodes[&1].log.first().unwrap().text, "400");
@@ -271,14 +277,9 @@ impl RuntimeAttachmentFiles {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "ai-graph-runtime-images-{}-{timestamp}-{sequence}",
-            std::process::id()
-        ));
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ai-graph-runtime-images-{}-{timestamp}-{sequence}", std::process::id()));
         std::fs::create_dir(&dir).expect("create runtime attachment fixture directory");
         Self { dir, paths: Vec::new() }
     }
@@ -309,7 +310,8 @@ fn image_test_job(prompt: String) -> TurnJob {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "SYSTEM_RULES".into(),
         prompt,
-        program: None, turn_seq: 0,
+        program: None,
+        turn_seq: 0,
     }
 }
 
@@ -338,9 +340,8 @@ fn codex_command_attaches_each_image_in_fresh_and_resumed_turns() {
         assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args[args.len() - 1], "-");
 
-        let image_flags: Vec<_> = args.iter().enumerate()
-            .filter_map(|(index, arg)| (*arg == "-i").then_some(index))
-            .collect();
+        let image_flags: Vec<_> =
+            args.iter().enumerate().filter_map(|(index, arg)| (*arg == "-i").then_some(index)).collect();
         assert_eq!(image_flags.len(), images.len());
         for (index, image) in image_flags.into_iter().zip(&images) {
             assert!(index >= scope_start && index + 1 < args.len() - 2);
@@ -364,7 +365,7 @@ fn codex_command_attaches_each_image_in_fresh_and_resumed_turns() {
 fn image_guidance_is_shared_by_text_runtimes_and_ignores_invalid_attachments() {
     let mut files = RuntimeAttachmentFiles::new();
     let image = files.write("attached image.webp");
-    let message = crate::attachments::compose_message_with_images("Inspect it.", &[image.clone()]);
+    let message = crate::attachments::compose_message_with_images("Inspect it.", std::slice::from_ref(&image));
     for runtime in Runtime::ALL {
         let mut job = image_test_job(message.clone());
         job.node.runtime = runtime;
@@ -376,10 +377,8 @@ fn image_guidance_is_shared_by_text_runtimes_and_ignores_invalid_attachments() {
 
     let non_image = files.write("notes.txt");
     let missing = files.dir.join("missing.png");
-    let invalid = format!(
-        "No usable images.\n![missing](<{}>)\n![notes](<{}>)",
-        missing.display(), non_image.display()
-    );
+    let invalid =
+        format!("No usable images.\n![missing](<{}>)\n![notes](<{}>)", missing.display(), non_image.display());
     for message in ["Plain user prompt".to_string(), invalid] {
         let mut job = image_test_job(message.clone());
         job.first_turn = false;
@@ -396,7 +395,8 @@ fn acp_sends_image_guidance_in_standard_text_prompt_after_model_and_mode() {
     let mut files = RuntimeAttachmentFiles::new();
     let image = files.write("그림 with spaces.png");
     let mut job = image_test_job(crate::attachments::compose_message_with_images(
-        "Describe the attachment.", &[image.clone()]
+        "Describe the attachment.",
+        std::slice::from_ref(&image),
     ));
     job.node.runtime = Runtime::Agy;
     job.node.model = "image-test-model".into();
@@ -436,9 +436,8 @@ fn acp_sends_image_guidance_in_standard_text_prompt_after_model_and_mode() {
 fn acp_resume_fallback_preserves_image_guidance_without_duplication() {
     let mut files = RuntimeAttachmentFiles::new();
     let image = files.write("resume image.png");
-    let mut job = image_test_job(crate::attachments::compose_message_with_images(
-        "Continue with this image.", &[image]
-    ));
+    let mut job =
+        image_test_job(crate::attachments::compose_message_with_images("Continue with this image.", &[image]));
     job.node.runtime = Runtime::Agy;
     job.first_turn = false;
     job.session = Some("old-image-session".into());
@@ -547,9 +546,10 @@ fn group_tools_route_and_gate() {
     let mut seen = rt.lock().graph_rev;
     let added = rt.tool_add_member(m[1], &json!({"name": "extra", "description": "helps"})).unwrap();
     let new_id = added["id"].as_u64().unwrap();
-    let mut editor = Graph::default();
-    editor.nodes = rt.lock().graph.nodes.iter().filter(|n| n.id != new_id).cloned().collect();
-    editor.groups = rt.lock().graph.groups.clone();
+    // One lock at a time: both temporaries of a single `let` would live to its end (deadlock).
+    let nodes = rt.lock().graph.nodes.iter().filter(|n| n.id != new_id).cloned().collect();
+    let groups = rt.lock().graph.groups.clone();
+    let mut editor = Graph { nodes, groups, ..Graph::default() };
     editor.groups[0].members.retain(|x| *x != new_id);
     let update = rt.take_graph_update(&mut seen).expect("runtime graph changed");
     editor.absorb(&update);
@@ -581,8 +581,8 @@ fn spawn_group_tools_create_connected_vector_and_array_members() {
         };
         let created = rt.tool_spawn_group(caller, &args).unwrap();
         let gid = created["id"].as_u64().unwrap();
-        let ids: Vec<_> = created["members"].as_array().unwrap().iter()
-            .map(|member| member["id"].as_u64().unwrap()).collect();
+        let ids: Vec<_> =
+            created["members"].as_array().unwrap().iter().map(|member| member["id"].as_u64().unwrap()).collect();
         assert_eq!(ids.len(), 2, "empty member specifications create two defaults");
         assert_eq!(created["kind"], kind);
         assert_eq!(created["leader"], ids[0]);
@@ -667,9 +667,10 @@ fn archive_group_tool_archives_every_member_and_fails_queued_requests() {
     let members = rt.lock().graph.group(gid).unwrap().members.clone();
     let (requests, revision) = {
         let mut state = rt.lock();
-        let requests = members.iter().map(|&member| {
-            state.new_request(Party::Node(caller), member, "queued work".into(), None)
-        }).collect::<Vec<_>>();
+        let requests = members
+            .iter()
+            .map(|&member| state.new_request(Party::Node(caller), member, "queued work".into(), None))
+            .collect::<Vec<_>>();
         (requests, state.graph_rev)
     };
     let result = rt.tool_archive_group(caller, "workers").unwrap();
@@ -733,14 +734,18 @@ fn archive_group_tool_closes_running_and_queued_requests_without_duplicate_repli
             assert_eq!(state.requests[&id].status, RequestStatus::Error);
             assert!(state.requests[&id].reply.is_some());
         }
-        let mut reply_ids = state.nodes[&caller].inbox.iter().map(|item| {
-            let InboxItem::Reply { child, from, error, .. } = item else {
-                panic!("the caller should receive only archive error replies");
-            };
-            assert_eq!(*from, member);
-            assert!(*error);
-            *child
-        }).collect::<Vec<_>>();
+        let mut reply_ids = state.nodes[&caller]
+            .inbox
+            .iter()
+            .map(|item| {
+                let InboxItem::Reply { child, from, error, .. } = item else {
+                    panic!("the caller should receive only archive error replies");
+                };
+                assert_eq!(*from, member);
+                assert!(*error);
+                *child
+            })
+            .collect::<Vec<_>>();
         reply_ids.sort_unstable();
         assert_eq!(reply_ids, vec![active, queued]);
         [state.requests[&active].reply.clone(), state.requests[&queued].reply.clone()]
@@ -837,8 +842,7 @@ fn list_peers_reports_live_activity_and_only_my_open_requests() {
     assert!(summary.starts_with(&last_tool.chars().take(90).collect::<String>()));
 
     let all = rt.tool_list_peers(caller, true);
-    let archived_peer = all["peers"].as_array().unwrap().iter()
-        .find(|entry| entry["id"] == archived).unwrap();
+    let archived_peer = all["peers"].as_array().unwrap().iter().find(|entry| entry["id"] == archived).unwrap();
     assert_eq!(all["peers"].as_array().unwrap().len(), 2);
     assert_eq!(archived_peer["archived"], true);
     assert!(archived_peer["active_request"].is_null());
@@ -932,8 +936,7 @@ fn orchestration_tools_require_a_live_spawn_capable_group_leader() {
     assert!(rt.tool_archive_group(caller, &child_group.to_string()).is_err());
     assert!(rt.tool_peek_log(caller, &child.to_string(), None).is_err());
     let state = rt.lock();
-    assert!(state.graph.group(child_group).unwrap().members.iter()
-        .all(|&id| !state.graph.node(id).unwrap().archived));
+    assert!(state.graph.group(child_group).unwrap().members.iter().all(|&id| !state.graph.node(id).unwrap().archived));
 }
 
 #[test]
@@ -982,8 +985,7 @@ fn early_child_reply_keeps_parent_open() {
 
 #[test]
 fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
-    let mut node = AgentNode::default();
-    node.allow_shell = false;
+    let node = AgentNode { allow_shell: false, ..AgentNode::default() };
     let job = TurnJob {
         node,
         workdir: PathBuf::from("."),
@@ -992,7 +994,8 @@ fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "sys".into(),
         prompt: "hi".into(),
-        program: None, turn_seq: 0,
+        program: None,
+        turn_seq: 0,
     };
     let acp = Acp::new(&job);
 
@@ -1035,7 +1038,8 @@ fn acp_resume_fallback_preserves_system_prompt() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "SYSTEM_RULES".into(),
         prompt: "USER_PROMPT".into(),
-        program: None, turn_seq: 0,
+        program: None,
+        turn_seq: 0,
     };
     let mut acp = Acp::new(&job);
     assert!(!acp.prompt.contains("SYSTEM_RULES"));
@@ -1114,11 +1118,7 @@ fn apply_events_updates_node_state_and_outcome() {
     assert!(node.usage.has_cost);
     assert_eq!(node.log.len(), 2);
 
-    apply_events_to_node(
-        &mut node,
-        vec![Ev::Final("final answer".into()), Ev::Failed("boom".into())],
-        &mut out,
-    );
+    apply_events_to_node(&mut node, vec![Ev::Final("final answer".into()), Ev::Failed("boom".into())], &mut out);
     assert_eq!(out.final_text, "final answer");
     assert_eq!(out.error.as_deref(), Some("boom"));
 }
@@ -1187,7 +1187,8 @@ fn tool_brief_strips_graph_prefix_and_formats_single_arg() {
 #[test]
 fn cli_keeps_long_tool_results_and_thinking_without_splitting_utf8() {
     let text = "도구 출력".repeat(150);
-    let result = parse_claude(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}));
+    let result =
+        parse_claude(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}));
     assert!(result.iter().any(|ev| matches!(ev, Ev::Log(LogKind::ToolResult, t) if t == &text)));
     let thought = "thinking".repeat(250);
     let result = parse_codex(&json!({"type": "item.completed", "item": {"type": "reasoning", "text": thought}}));
@@ -1200,7 +1201,13 @@ fn cli_keeps_long_tool_results_and_thinking_without_splitting_utf8() {
 fn budgets_and_usage_survive_project_roundtrip() {
     let rt = offline(state().graph);
     let mut out = TurnOutcome { final_text: String::new(), error: None };
-    rt.apply_turn_events(1, rt.turn_seq_of(1), vec![Ev::Usage { input: 40_000, output: 5_000, cost: Some(0.8) }], &mut out, &mut Instant::now());
+    rt.apply_turn_events(
+        1,
+        rt.turn_seq_of(1),
+        vec![Ev::Usage { input: 40_000, output: 5_000, cost: Some(0.8) }],
+        &mut out,
+        &mut Instant::now(),
+    );
     {
         let mut s = rt.lock();
         s.graph.limits.max_tokens = 50_000;
@@ -1217,7 +1224,13 @@ fn budgets_and_usage_survive_project_roundtrip() {
     assert_eq!(restored.lock().total_usage.input_tokens, 40_000);
     assert_eq!(restored.lock().nodes[&1].usage.cost_usd, 0.8);
     assert_eq!(restored.lock().nodes[&1].dropped_entries, 200);
-    restored.apply_turn_events(1, restored.turn_seq_of(1), vec![Ev::Usage { input: 5_000, output: 0, cost: Some(0.2) }], &mut out, &mut Instant::now());
+    restored.apply_turn_events(
+        1,
+        restored.turn_seq_of(1),
+        vec![Ev::Usage { input: 5_000, output: 0, cost: Some(0.2) }],
+        &mut out,
+        &mut Instant::now(),
+    );
     let mut s = restored.lock();
     assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).unwrap().contains("토큰 예산"));
     s.graph.limits.max_tokens = 0;
@@ -1238,7 +1251,11 @@ fn drafts_update_one_bubble_and_commit_once() {
     assert!(node.draft.is_none());
     assert_eq!(node.log.len(), 1);
     assert_eq!(node.log[0].text, "hello world");
-    apply_events_to_node(&mut node, vec![Ev::Draft("next".into()), Ev::Log(LogKind::Thinking, "thought".into())], &mut out);
+    apply_events_to_node(
+        &mut node,
+        vec![Ev::Draft("next".into()), Ev::Log(LogKind::Thinking, "thought".into())],
+        &mut out,
+    );
     assert_eq!(node.draft.as_ref().unwrap().seq, node.log.last().unwrap().seq + 1);
     apply_events_to_node(&mut node, vec![Ev::Text("next".into())], &mut out);
     assert_eq!(node.log.len(), 3);
@@ -1255,7 +1272,8 @@ fn acp_handles_updates_and_prompt_completion() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "sys".into(),
         prompt: "hi".into(),
-        program: None, turn_seq: 0,
+        program: None,
+        turn_seq: 0,
     };
     let mut acp = Acp::new(&job);
 
@@ -1366,10 +1384,7 @@ fn stderr_tail_waits_for_drain_and_bounds_stalled_pipe() {
     }
 
     let (tx, rx) = mpsc::channel();
-    let stalled = StderrTail::spawn_reader(StalledReader {
-        first: Some(b"partial stderr\n".to_vec()),
-        unblock: rx,
-    });
+    let stalled = StderrTail::spawn_reader(StalledReader { first: Some(b"partial stderr\n".to_vec()), unblock: rx });
     let start = Instant::now();
     let text = stalled.text_with_timeout(Duration::from_millis(60));
     let elapsed = start.elapsed();
@@ -1430,15 +1445,19 @@ fn stop_running_node_closes_active_and_queued_requests_without_duplicate_replies
             assert_eq!(s.requests[&id].status, RequestStatus::Error);
             assert_eq!(s.requests[&id].reply.as_deref(), Some("[system_error] 사용자가 중지했어요"));
         }
-        let mut reply_ids = s.nodes[&a].inbox.iter().map(|item| {
-            let InboxItem::Reply { child, from, content, error } = item else {
-                panic!("the sender should receive only stop error replies");
-            };
-            assert_eq!(*from, b);
-            assert_eq!(content, "[system_error] 사용자가 중지했어요");
-            assert!(*error);
-            *child
-        }).collect::<Vec<_>>();
+        let mut reply_ids = s.nodes[&a]
+            .inbox
+            .iter()
+            .map(|item| {
+                let InboxItem::Reply { child, from, content, error } = item else {
+                    panic!("the sender should receive only stop error replies");
+                };
+                assert_eq!(*from, b);
+                assert_eq!(content, "[system_error] 사용자가 중지했어요");
+                assert!(*error);
+                *child
+            })
+            .collect::<Vec<_>>();
         reply_ids.sort_unstable();
         assert_eq!(reply_ids, vec![req1, req2]);
     }
@@ -1593,10 +1612,7 @@ fn shutdown_stops_scheduler_and_mcp_threads() {
     for h in handles {
         h.join().expect("runtime thread should exit cleanly");
     }
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "shutdown should terminate scheduler and MCP threads promptly"
-    );
+    assert!(start.elapsed() < Duration::from_secs(2), "shutdown should terminate scheduler and MCP threads promptly");
 }
 
 #[test]
@@ -1764,7 +1780,11 @@ fn stopping_a_turn_kills_the_whole_process_tree_and_the_next_turn_is_clean() {
             if Instant::now() >= deadline {
                 let s = rt.lock();
                 let n = &s.nodes[&node];
-                panic!("timed out waiting: {what}; status {:?}, log {:?}", n.status, n.log.iter().map(|e| (e.kind, e.text.clone())).collect::<Vec<_>>());
+                panic!(
+                    "timed out waiting: {what}; status {:?}, log {:?}",
+                    n.status,
+                    n.log.iter().map(|e| (e.kind, e.text.clone())).collect::<Vec<_>>()
+                );
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1785,7 +1805,11 @@ fn stopping_a_turn_kills_the_whole_process_tree_and_the_next_turn_is_clean() {
     wait("the stopped turn to end", Duration::from_secs(10), &|s| s.nodes[&node].status != Status::Running);
     // Killing only the top process would leave the grandchild holding the output for a minute;
     // the turn ends well before the forced-finish grace period would kick in.
-    assert!(stopped.elapsed() < super::scheduler::KILL_GRACE, "the tree was killed, not waited out: {:?}", stopped.elapsed());
+    assert!(
+        stopped.elapsed() < super::scheduler::KILL_GRACE,
+        "the tree was killed, not waited out: {:?}",
+        stopped.elapsed()
+    );
 
     let second = rt.user_message(node, "second".into()).unwrap().request_id;
     wait("the second turn's answer", Duration::from_secs(10), &|s| s.requests.get(&second).is_some_and(|r| !r.open));
@@ -1848,7 +1872,8 @@ fn a_killed_turn_that_never_exits_is_finished_after_the_grace_period() {
     }
     rt.tick();
     assert_eq!(rt.lock().nodes[&a].status, Status::Running, "it gets its grace period first");
-    rt.lock().nodes.get_mut(&a).unwrap().killed_at = Some(Instant::now() - super::scheduler::KILL_GRACE - Duration::from_millis(1));
+    rt.lock().nodes.get_mut(&a).unwrap().killed_at =
+        Some(Instant::now() - super::scheduler::KILL_GRACE - Duration::from_millis(1));
     rt.tick();
     let s = rt.lock();
     let n = &s.nodes[&a];

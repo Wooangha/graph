@@ -12,13 +12,9 @@ use anyhow::{Context, bail};
 
 /// Whether the file name has one of the image extensions supported by chat.
 pub fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["png", "jpg", "jpeg", "webp", "gif", "bmp"]
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ["png", "jpg", "jpeg", "webp", "gif", "bmp"].iter().any(|supported| ext.eq_ignore_ascii_case(supported))
+    })
 }
 
 /// Persistent clipboard storage, with a temporary-directory fallback.
@@ -39,10 +35,8 @@ pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Path
     }
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create image attachment directory {}", dir.display()))?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_millis();
+    let timestamp =
+        SystemTime::now().duration_since(UNIX_EPOCH).context("system clock is before the Unix epoch")?.as_millis();
     loop {
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("paste-{timestamp}-{sequence}.{ext}"));
@@ -50,15 +44,13 @@ pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Path
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to create image attachment {}", path.display()));
+                return Err(error).with_context(|| format!("failed to create image attachment {}", path.display()));
             }
         };
         if let Err(error) = file.write_all(bytes) {
             drop(file);
             let _ = fs::remove_file(&path);
-            return Err(error)
-                .with_context(|| format!("failed to save image attachment {}", path.display()));
+            return Err(error).with_context(|| format!("failed to save image attachment {}", path.display()));
         }
         return Ok(path);
     }
@@ -84,8 +76,7 @@ pub fn compose_message_with_images(text: &str, images: &[PathBuf]) -> String {
             message.push('\n');
         }
         let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        let label = label.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]")
-            .replace(['\r', '\n'], " ");
+        let label = label.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]").replace(['\r', '\n'], " ");
         // A remote (POSIX) backend's path is absolute there even when this PC is Windows.
         let absolute = if path.is_absolute() || path.to_string_lossy().starts_with('/') {
             path.clone()
@@ -154,11 +145,16 @@ fn image_target(text: &str, start: usize) -> Option<(&str, usize)> {
     while cursor < bytes.len() {
         match bytes[cursor] {
             b'\\' if bytes.get(cursor + 1).is_some_and(|byte| b"\\[]".contains(byte)) => cursor += 2,
-            b'[' => { brackets += 1; cursor += 1; }
+            b'[' => {
+                brackets += 1;
+                cursor += 1;
+            }
             b']' => {
                 brackets -= 1;
                 cursor += 1;
-                if brackets == 0 { break; }
+                if brackets == 0 {
+                    break;
+                }
             }
             _ => cursor += 1,
         }
@@ -167,12 +163,16 @@ fn image_target(text: &str, start: usize) -> Option<(&str, usize)> {
         return None;
     }
     cursor += 1;
-    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) { cursor += 1; }
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor += 1;
+    }
     if bytes.get(cursor) == Some(&b'<') {
         let target_start = cursor + 1;
         let close = text[target_start..].find('>')? + target_start;
         let mut end = close + 1;
-        while bytes.get(end).is_some_and(u8::is_ascii_whitespace) { end += 1; }
+        while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+            end += 1;
+        }
         if bytes.get(end) != Some(&b')') {
             end = skip_title(bytes, end)?;
         }
@@ -194,14 +194,18 @@ fn image_target(text: &str, start: usize) -> Option<(&str, usize)> {
 
 fn skip_title(bytes: &[u8], mut cursor: usize) -> Option<usize> {
     let delimiter = *bytes.get(cursor)?;
-    if !matches!(delimiter, b'\'' | b'"') { return None; }
+    if !matches!(delimiter, b'\'' | b'"') {
+        return None;
+    }
     cursor += 1;
     while cursor < bytes.len() {
         match bytes[cursor] {
             b'\\' => cursor += 2,
             byte if byte == delimiter => {
                 cursor += 1;
-                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) { cursor += 1; }
+                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                    cursor += 1;
+                }
                 return Some(cursor);
             }
             _ => cursor += 1,
@@ -219,10 +223,12 @@ fn existing_image_path(target: &str) -> Option<PathBuf> {
     for (index, byte) in target.bytes().enumerate() {
         if byte.is_ascii_whitespace() {
             let suffix = target[index..].trim_start();
-            if let Some(end) = skip_title(suffix.as_bytes(), 0) {
-                if end == suffix.len() {
-                    let path = local_path(target[..index].trim())?;
-                    if is_image_path(&path) && path.is_file() { return Some(path); }
+            if let Some(end) = skip_title(suffix.as_bytes(), 0)
+                && end == suffix.len()
+            {
+                let path = local_path(target[..index].trim())?;
+                if is_image_path(&path) && path.is_file() {
+                    return Some(path);
                 }
             }
         }
@@ -261,7 +267,8 @@ fn local_path(target: &str) -> Option<PathBuf> {
     // This prevents treating remote URLs or shell-style schemes as files.
     if let Some(colon) = target.find(':') {
         let bytes = target.as_bytes();
-        if colon != 1 || !bytes[0].is_ascii_alphabetic()
+        if colon != 1
+            || !bytes[0].is_ascii_alphabetic()
             || !bytes.get(2).is_some_and(|byte| matches!(byte, b'/' | b'\\'))
         {
             return None;
@@ -316,14 +323,18 @@ mod tests {
 
         fn file(&self, name: &str) -> PathBuf {
             let path = self.0.join(name);
-            if let Some(parent) = path.parent() { fs::create_dir_all(parent).unwrap(); }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
             fs::write(&path, b"test image").unwrap();
             path
         }
     }
 
     impl Drop for TempDir {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -357,10 +368,8 @@ mod tests {
     #[test]
     fn composed_messages_round_trip_korean_spaces_parentheses_and_url_characters() {
         let directory = TempDir::new();
-        let paths = vec![
-            directory.file("한글 폴더 (one)/사진 [붙여넣기] (1).PNG"),
-            directory.file("literal %20 #1.bmp"),
-        ];
+        let paths =
+            vec![directory.file("한글 폴더 (one)/사진 [붙여넣기] (1).PNG"), directory.file("literal %20 #1.bmp")];
         let message = compose_message_with_images("이미지를 확인해 주세요.  \n", &paths);
         assert!(message.starts_with("이미지를 확인해 주세요.\n\n!["));
         assert!(message.contains("file:///"));
@@ -382,8 +391,10 @@ mod tests {
         let third = directory.file("literal%20.webp");
         let message = format!(
             "![첫 번째](<{}>)\n![second]({})\n![literal]({})\n{}\n![duplicate](<{}>)",
-            first.display(), second.display(), third.display(),
-            compose_message_with_images("", &[first.clone()]),
+            first.display(),
+            second.display(),
+            third.display(),
+            compose_message_with_images("", std::slice::from_ref(&first)),
             first.parent().unwrap().join(".").join(first.file_name().unwrap()).display(),
         );
         assert_eq!(extract_image_paths(&message), vec![first, second, third]);
@@ -393,7 +404,7 @@ mod tests {
     fn extracts_file_urls_with_percent_encoding_and_localhost() {
         let directory = TempDir::new();
         let path = directory.file("파일 이름 (URL).jpeg");
-        let message = compose_message_with_images("", &[path.clone()]);
+        let message = compose_message_with_images("", std::slice::from_ref(&path));
         let localhost = message.replace("file:///", "FILE://localhost/");
         assert_eq!(extract_image_paths(&localhost), vec![path]);
     }
@@ -410,11 +421,19 @@ mod tests {
              ![remote](https://example.com/a.png) ![remote-file](file://server/a.png) \n\
              ![bad-escape](file:///bad%ZZ.png) ![bad-utf8](file:///bad%FF.png) \n\
              ![nul](file:///bad%00.png) \\![escaped](<{}>) ![unclosed](<{}>",
-            directory.0.join("missing.png").display(), text_file.display(),
-            image_directory.display(), image.display(), image.display(),
+            directory.0.join("missing.png").display(),
+            text_file.display(),
+            image_directory.display(),
+            image.display(),
+            image.display(),
         );
         assert!(extract_image_paths(&message).is_empty());
-        for remote in ["https://example.com/a.png", "file://server/a.png", "file:////server/share/a.png", "file:///%5Cserver/share/a.png"] {
+        for remote in [
+            "https://example.com/a.png",
+            "file://server/a.png",
+            "file:////server/share/a.png",
+            "file:///%5Cserver/share/a.png",
+        ] {
             assert!(local_path(remote).is_none(), "{remote}");
         }
     }

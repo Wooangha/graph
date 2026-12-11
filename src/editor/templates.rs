@@ -31,9 +31,7 @@ pub const TEMPLATES: &[Template] = &[
         build: build_research_pipeline,
     },
     Template {
-        name: "3-런타임 토론",
-        summary: "Claude · Codex · Agy가 한 그룹에서 토론해요",
-        build: build_debate,
+        name: "3-런타임 토론", summary: "Claude · Codex · Agy가 한 그룹에서 토론해요", build: build_debate
     },
 ];
 
@@ -302,7 +300,9 @@ impl GraphEditor {
         match save_presets(&next, self.presets_writable) {
             Ok(()) => {
                 self.presets = next;
-                self.notice(format!("'{name}' 프리셋으로 저장했어요. 개요나 Ctrl+K에서 다른 그래프에도 추가할 수 있어요."));
+                self.notice(format!(
+                    "'{name}' 프리셋으로 저장했어요. 개요나 Ctrl+K에서 다른 그래프에도 추가할 수 있어요."
+                ));
             }
             Err(e) => self.notice_error(e),
         }
@@ -375,15 +375,14 @@ impl GraphEditor {
         });
         card()
             .gap_2p5()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("템플릿으로 새 그래프"))
+            .child(
+                div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("템플릿으로 새 그래프"),
+            )
             .children(templates)
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("내 프리셋"))
             .when(self.presets.is_empty(), |d| {
                 d.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child("에이전트 설정 탭의 '프리셋으로 저장'으로 만들어요."),
+                    div().text_xs().text_color(rgb(FAINT)).child("에이전트 설정 탭의 '프리셋으로 저장'으로 만들어요."),
                 )
             })
             .children(presets)
@@ -418,11 +417,8 @@ mod tests {
         assert!(g.can_send(lead, g.resolve("coder").unwrap().id));
         assert!(g.can_send(lead, g.resolve("reviewer").unwrap().id));
         let p = built(&TEMPLATES[1]);
-        let (r, w, e) = (
-            p.resolve("researcher").unwrap().id,
-            p.resolve("writer").unwrap().id,
-            p.resolve("editor").unwrap().id,
-        );
+        let (r, w, e) =
+            (p.resolve("researcher").unwrap().id, p.resolve("writer").unwrap().id, p.resolve("editor").unwrap().id);
         assert!(p.can_send(r, w) && p.can_send(w, e));
         assert!(!p.can_send(e, r));
     }

@@ -27,7 +27,8 @@ impl RemoteServer {
             Some(t) => t,
             None => random_token(),
         };
-        let server = Arc::new(tiny_http::Server::http(bind_addr).map_err(|e| anyhow::anyhow!("binding {bind_addr}: {e}"))?);
+        let server =
+            Arc::new(tiny_http::Server::http(bind_addr).map_err(|e| anyhow::anyhow!("binding {bind_addr}: {e}"))?);
         let addr = server.server_addr().to_ip().context("the remote server has no IP address")?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let ctx = Arc::new(Ctx { token: token.clone(), hub });
@@ -108,7 +109,6 @@ pub(super) fn serve(server: Arc<tiny_http::Server>, ctx: Arc<Ctx>, shutdown: Arc
     }
 }
 
-
 pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
@@ -148,16 +148,11 @@ pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
     }
 }
 
-
 pub(super) fn authorized(req: &tiny_http::Request, query: &[(String, String)], token: &str) -> bool {
-    let header = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Authorization"))
-        .and_then(|h| {
-            let v = h.value.as_str().trim();
-            v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(str::trim)
-        });
+    let header = req.headers().iter().find(|h| h.field.equiv("Authorization")).and_then(|h| {
+        let v = h.value.as_str().trim();
+        v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(str::trim)
+    });
     if let Some(given) = header
         && ct_eq(given.as_bytes(), token.as_bytes())
     {
@@ -184,12 +179,7 @@ pub(crate) fn random_token() -> String {
     let mut out = String::with_capacity(64);
     for i in 0..4u64 {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        );
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
         h.write_u64(i);
         h.write_u32(std::process::id());
@@ -287,7 +277,6 @@ pub(super) fn respond_html(req: tiny_http::Request) {
         ));
     req.respond(resp).ok();
 }
-
 
 // ───────────────────────────── web console ─────────────────────────────
 

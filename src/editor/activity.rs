@@ -5,21 +5,21 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Entity, FontWeight, Focusable, ScrollHandle, SharedString, Subscription,
-    Window, div, img, point, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight, ScrollHandle, SharedString,
+    Subscription, Window, div, img, point, prelude::*, px, relative, rgb,
 };
 
 use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status};
 use crate::text_input::{Changed, Submit, TextInput};
 
-use super::timeline::TimelineFilter;
-use super::{GraphEditor, OverviewTab, Tab};
 use super::components::{chip, copy_button, dot, ghost};
 use super::markdown::render_markdown;
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, GREEN, LOG_RENDER_MAX, MUTED,
-    PANEL, PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, GREEN, LOG_RENDER_MAX, MUTED, PANEL, PURPLE,
+    RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
 };
+use super::timeline::TimelineFilter;
+use super::{GraphEditor, OverviewTab, Tab};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivityFilter {
@@ -56,11 +56,7 @@ pub fn parse_routed_message(kind: LogKind, text: &str) -> Option<RoutedMessage<'
 
     let (peer_part, req_id) = if let Some((before, after)) = header.rsplit_once(" (req ") {
         if let Some(num_str) = after.strip_suffix(')') {
-            if let Ok(id) = num_str.trim().parse::<u64>() {
-                (before.trim(), Some(id))
-            } else {
-                (header.trim(), None)
-            }
+            if let Ok(id) = num_str.trim().parse::<u64>() { (before.trim(), Some(id)) } else { (header.trim(), None) }
         } else {
             (header.trim(), None)
         }
@@ -82,18 +78,11 @@ pub enum ActivityItem {
     /// Normal chat / request / reply / error / system message.
     Message(LogEntry),
     /// A `ReplyOut` whose body duplicates the immediately preceding `Assistant` response.
-    ReplyDelivered {
-        entry: LogEntry,
-        target: Option<String>,
-        req_id: Option<u64>,
-    },
+    ReplyDelivered { entry: LogEntry, target: Option<String>, req_id: Option<u64> },
     /// A single `Thinking` / `Tool` / `ToolResult` entry shown as a compact collapsible row.
     CompactWork(LogEntry),
     /// Two or more consecutive `Thinking` / `Tool` / `ToolResult` entries grouped together.
-    WorkGroup {
-        group_id: u64,
-        entries: Vec<LogEntry>,
-    },
+    WorkGroup { group_id: u64, entries: Vec<LogEntry> },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -359,7 +348,15 @@ impl SearchBox {
             which(&mut this.act).step(true);
             cx.notify();
         });
-        Self { open: false, input, query: String::new(), current: 0, count: 0, jump: false, _subs: vec![changed, submit] }
+        Self {
+            open: false,
+            input,
+            query: String::new(),
+            current: 0,
+            count: 0,
+            jump: false,
+            _subs: vec![changed, submit],
+        }
     }
 
     /// The lowercased query while the box is open, else empty (no highlighting, no hits).
@@ -372,7 +369,8 @@ impl SearchBox {
         if self.count == 0 {
             return;
         }
-        self.current = if forward { (self.current + 1) % self.count } else { (self.current + self.count - 1) % self.count };
+        self.current =
+            if forward { (self.current + 1) % self.count } else { (self.current + self.count - 1) % self.count };
         self.jump = true;
     }
 }
@@ -497,12 +495,11 @@ pub fn queue_rows(
             cancel: None,
         },
     };
-    let mut rows: Vec<QueueRow> = current.iter().map(|i| row(i, true)).chain(inbox.iter().map(|i| row(i, false))).collect();
+    let mut rows: Vec<QueueRow> =
+        current.iter().map(|i| row(i, true)).chain(inbox.iter().map(|i| row(i, false))).collect();
     // After a restart the first waiting item is already being re-run: only "중지" applies to it.
-    if resumed {
-        if let Some(first) = rows.iter_mut().find(|r| !r.running) {
-            first.cancel = None;
-        }
+    if resumed && let Some(first) = rows.iter_mut().find(|r| !r.running) {
+        first.cancel = None;
     }
     rows
 }
@@ -519,10 +516,7 @@ pub fn retryable_request<'a>(node: u64, requests: impl Iterator<Item = &'a Reque
 
 /// First line of the newest tool entry: what a running node is doing right now.
 pub fn last_tool_line(log: &[LogEntry]) -> Option<String> {
-    log.iter()
-        .rev()
-        .find(|e| e.kind == LogKind::Tool)
-        .map(|e| preview(e.text.lines().next().unwrap_or(""), 70))
+    log.iter().rev().find(|e| e.kind == LogKind::Tool).map(|e| preview(e.text.lines().next().unwrap_or(""), 70))
 }
 
 /// A node's log as Markdown, oldest first. `dropped` entries fell off the retained log.
@@ -653,36 +647,24 @@ fn search_row(
                 .child(sb.input.clone()),
         )
         .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child(counter))
-        .child(
-            ghost(SharedString::from(format!("{id}-search-prev")))
-                .flex_none()
-                .px_2()
-                .child("▲")
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    which(this).step(false);
-                    cx.notify();
-                })),
-        )
-        .child(
-            ghost(SharedString::from(format!("{id}-search-next")))
-                .flex_none()
-                .px_2()
-                .child("▼")
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    which(this).step(true);
-                    cx.notify();
-                })),
-        )
-        .child(
-            ghost(SharedString::from(format!("{id}-search-close")))
-                .flex_none()
-                .px_2()
-                .child("×")
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    which(this).open = false;
-                    cx.notify();
-                })),
-        )
+        .child(ghost(SharedString::from(format!("{id}-search-prev"))).flex_none().px_2().child("▲").on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                which(this).step(false);
+                cx.notify();
+            }),
+        ))
+        .child(ghost(SharedString::from(format!("{id}-search-next"))).flex_none().px_2().child("▼").on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                which(this).step(true);
+                cx.notify();
+            }),
+        ))
+        .child(ghost(SharedString::from(format!("{id}-search-close"))).flex_none().px_2().child("×").on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                which(this).open = false;
+                cx.notify();
+            }),
+        ))
         .into_any_element()
 }
 
@@ -850,15 +832,12 @@ impl GraphEditor {
         let Some(sel) = self.selected else { return };
         let mid = self.active_machine.clone();
         let gid = self.active_graph_id.clone();
-        let draft = ChatDraft {
-            text: self.chat.read(cx).text().to_string(),
-            images: std::mem::take(&mut self.pending_images),
-        };
+        let draft =
+            ChatDraft { text: self.chat.read(cx).text().to_string(), images: std::mem::take(&mut self.pending_images) };
         let graph = &self.graph;
         // Drafts of deleted nodes and groups go away with them.
-        self.chat_drafts.retain(|(m, g, id), _| {
-            *m != mid || *g != gid || graph.node(*id).is_some() || graph.group(*id).is_some()
-        });
+        self.chat_drafts
+            .retain(|(m, g, id), _| *m != mid || *g != gid || graph.node(*id).is_some() || graph.group(*id).is_some());
         let exists = graph.node(sel).is_some() || graph.group(sel).is_some();
         if exists && (!draft.text.trim().is_empty() || !draft.images.is_empty()) {
             self.chat_drafts.insert((mid, gid, sel), draft);
@@ -921,18 +900,27 @@ impl GraphEditor {
                 None => NodeSnap::default(),
             }
         };
-        let NodeSnap { log, session, run, hidden_older, dropped, draft, failure, quota_retry_at_ms, queue, retry, working_tool } = snap;
+        let NodeSnap {
+            log,
+            session,
+            run,
+            hidden_older,
+            dropped,
+            draft,
+            failure,
+            quota_retry_at_ms,
+            queue,
+            retry,
+            working_tool,
+        } = snap;
         let node_meta = self.graph.node(id).map(|n| (n.name.clone(), n.runtime.color()));
         let timeout_min = self.graph.node(id).map_or(30, |n| n.timeout_min);
         let total = log.last().map_or(0, |e| e.seq as usize + 1);
         let filter = self.activity_filter;
 
-
         let (items, stats) = prepare_activity_items(&log, filter);
-        let feed: Vec<FeedItem> = items
-            .into_iter()
-            .map(|item| FeedItem { item, meta: node_meta.clone(), sender: None })
-            .collect();
+        let feed: Vec<FeedItem> =
+            items.into_iter().map(|item| FeedItem { item, meta: node_meta.clone(), sender: None }).collect();
 
         // Who the composer sends to: the node itself, or "group → leader" for a group.
         let to_name = node_meta.as_ref().map_or_else(|| "?".to_string(), |(n, _)| n.clone());
@@ -988,7 +976,15 @@ impl GraphEditor {
                         .text_color(rgb(if r.running { ACCENT } else { FAINT }))
                         .child(if r.running { "진행" } else { "대기" }),
                 )
-                .child(div().flex_none().max_w(px(150.)).overflow_hidden().whitespace_nowrap().text_color(rgb(MUTED)).child(r.who))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(150.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(MUTED))
+                        .child(r.who),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1159,7 +1155,8 @@ impl GraphEditor {
             let s = self.runtime.lock();
             s.nodes.get(&node).map(|st| (st.log.clone(), st.dropped_entries)).unwrap_or_default()
         };
-        let markdown = export_markdown(&name, &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), &log, dropped);
+        let markdown =
+            export_markdown(&name, &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), &log, dropped);
         let dir = (!self.graph.workspace.trim().is_empty())
             .then(|| std::path::PathBuf::from(&self.graph.workspace))
             .or_else(|| std::env::current_dir().ok())
@@ -1306,14 +1303,9 @@ impl GraphEditor {
 
         // Scrolling: follow the bottom, or jump to a search hit / a request that was clicked.
         let (near_bottom, offset_y) = scroll_position(&self.log_scroll);
-        let mut action = self.log_follow.update(
-            p.key.clone(),
-            p.total,
-            near_bottom,
-            offset_y,
-            self.last_log_len == 0,
-            |prev| (p.added)(prev),
-        );
+        let mut action =
+            self.log_follow
+                .update(p.key.clone(), p.total, near_bottom, offset_y, self.last_log_len == 0, |prev| (p.added)(prev));
         self.last_log_len = p.total.max(1);
         let mut jump_to: Option<usize> = None;
         if self.act.search.jump {
@@ -1361,8 +1353,7 @@ impl GraphEditor {
             .into_iter()
             .enumerate()
             .map(|(i, f)| {
-                let highlighted = current_item == Some(i)
-                    || (focus_rid.is_some() && item_req_id(&f.item) == focus_rid);
+                let highlighted = current_item == Some(i) || (focus_rid.is_some() && item_req_id(&f.item) == focus_rid);
                 let sender = f.sender;
                 let el = self.render_activity_item(f.item, f.meta.as_ref(), cx);
                 if sender.is_none() && !highlighted {
@@ -1463,36 +1454,29 @@ impl GraphEditor {
             .children(retry_el);
 
         // The "↓ N개 새 항목" button floats over the bottom of the log.
-        let log_area = div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .flex()
-            .flex_col()
-            .child(log_view)
-            .when(new_count > 0, |d| {
-                d.child(
-                    div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
-                        div()
-                            .id("log-new-items")
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(ACCENT))
-                            .text_color(rgb(BG))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0xec9578)))
-                            .child(format!("↓ {new_count}개 새 항목"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.log_follow.jumped_to_bottom();
-                                this.log_scroll.scroll_to_bottom();
-                                cx.notify();
-                            })),
-                    ),
-                )
-            });
+        let log_area = div().flex_1().min_h_0().relative().flex().flex_col().child(log_view).when(new_count > 0, |d| {
+            d.child(
+                div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
+                    div()
+                        .id("log-new-items")
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(ACCENT))
+                        .text_color(rgb(BG))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0xec9578)))
+                        .child(format!("↓ {new_count}개 새 항목"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.log_follow.jumped_to_bottom();
+                            this.log_scroll.scroll_to_bottom();
+                            cx.notify();
+                        })),
+                ),
+            )
+        });
 
         let failure_banner = if let Some((nid, at_ms)) = p.quota_retry {
             let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
@@ -1652,12 +1636,10 @@ impl GraphEditor {
                             .gap_2()
                             .text_xs()
                             .text_color(rgb(FAINT))
-                            .child(
-                                div().min_w_0().overflow_hidden().whitespace_nowrap().child(format!(
-                                    "세션 {}",
-                                    session.map(|s| preview(s, 14)).unwrap_or_else(|| "새로 시작".into())
-                                )),
-                            )
+                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(format!(
+                                "세션 {}",
+                                session.map(|s| preview(s, 14)).unwrap_or_else(|| "새로 시작".into())
+                            )))
                             .child(div().flex_1())
                             .child(
                                 ghost("attach-chat-image")
@@ -1805,21 +1787,31 @@ impl GraphEditor {
                             .object_fit(gpui::ObjectFit::Contain)
                             .rounded_md()
                             .with_fallback(|| {
-                                div().size(px(48.)).flex().items_center().justify_center()
-                                    .text_color(rgb(FAINT)).child("🖼").into_any_element()
+                                div()
+                                    .size(px(48.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(FAINT))
+                                    .child("🖼")
+                                    .into_any_element()
                             }),
                     )
                     .child(
-                        div().w(px(112.)).overflow_hidden().whitespace_nowrap()
-                            .text_xs().text_color(rgb(MUTED)).child(filename),
+                        div()
+                            .w(px(112.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(filename),
                     )
-                    .child(
-                        ghost(("remove-chat-image", idx)).flex_none().px_1().py_0p5().child("×")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.pending_images.retain(|image| image != &remove_path);
-                                cx.notify();
-                            })),
-                    )
+                    .child(ghost(("remove-chat-image", idx)).flex_none().px_1().py_0p5().child("×").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.pending_images.retain(|image| image != &remove_path);
+                            cx.notify();
+                        }),
+                    ))
             }))
             .into_any_element()
     }
@@ -1830,11 +1822,8 @@ impl GraphEditor {
         export_node: Option<u64>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let chat_label = if stats.chat_count > 0 {
-            format!("대화만 · {}", stats.chat_count)
-        } else {
-            "대화만".to_string()
-        };
+        let chat_label =
+            if stats.chat_count > 0 { format!("대화만 · {}", stats.chat_count) } else { "대화만".to_string() };
         let all_label = if stats.work_count > 0 {
             format!("전체 로그 · 도구·생각 {}", stats.work_count)
         } else {
@@ -1854,22 +1843,18 @@ impl GraphEditor {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
-            .child(
-                chip("act-chat", chat_label, self.activity_filter == ActivityFilter::ChatOnly).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.activity_filter = ActivityFilter::ChatOnly;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                chip("act-all", all_label, self.activity_filter == ActivityFilter::All).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.activity_filter = ActivityFilter::All;
-                        cx.notify();
-                    }),
-                ),
-            )
+            .child(chip("act-chat", chat_label, self.activity_filter == ActivityFilter::ChatOnly).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.activity_filter = ActivityFilter::ChatOnly;
+                    cx.notify();
+                }),
+            ))
+            .child(chip("act-all", all_label, self.activity_filter == ActivityFilter::All).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.activity_filter = ActivityFilter::All;
+                    cx.notify();
+                },
+            )))
             .child(chip("act-errors", "오류만", kind == KindFilter::Errors).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.act.toggle_kind(KindFilter::Errors);
@@ -1895,13 +1880,15 @@ impl GraphEditor {
                 )))
             })
             .when_some(export_node, |d, node| {
-                d.child(chip("act-export", "⤓ Markdown", false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| this.export_log_markdown(node, cx),
-                )))
+                d.child(
+                    chip("act-export", "⤓ Markdown", false)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.export_log_markdown(node, cx))),
+                )
             })
-            .child(chip("act-search", "🔍 찾기 Ctrl+F", self.act.search.open).on_click(cx.listener(
-                |this, _: &ClickEvent, window, cx| this.toggle_log_search(window, cx),
-            )))
+            .child(
+                chip("act-search", "🔍 찾기 Ctrl+F", self.act.search.open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_log_search(window, cx))),
+            )
     }
 
     fn render_activity_item(
@@ -1971,12 +1958,7 @@ impl GraphEditor {
                     .when_some(req_id, |d, rid| d.child(req_badge(("req-jump", seq), rid, cx)))
                     .child(div().flex_1())
                     .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time.clone()))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(FAINT))
-                            .child(if expanded { "▾" } else { "▸" }),
-                    ),
+                    .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(if expanded { "▾" } else { "▸" })),
             )
             .when(expanded, |d| {
                 let md = render_markdown(&copy_key, &body, self.copied_key.as_deref(), &self.log_views, cx);
@@ -1998,14 +1980,12 @@ impl GraphEditor {
                                 .items_center()
                                 .justify_between()
                                 .child(div().text_xs().text_color(rgb(MUTED)).child("전송된 답장 전문"))
-                                .child(
-                                    copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy_text(key_clone.clone(), copy_payload.clone(), cx);
-                                        }),
-                                    ),
-                                ),
+                                .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_text(key_clone.clone(), copy_payload.clone(), cx);
+                                    }),
+                                )),
                         )
                         .child(md),
                 )
@@ -2077,13 +2057,11 @@ impl GraphEditor {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(AMBER))
-                            .child(if expanded { "▾" } else { "▸" }),
-                    )
+                    .child(div().flex_none().text_xs().text_color(rgb(AMBER)).child(if expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -2189,13 +2167,11 @@ impl GraphEditor {
                             .child(line_preview),
                     )
                     .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(rgb(FAINT))
-                            .child(if expanded { "▾" } else { "▸" }),
-                    ),
+                    .child(div().flex_none().text_size(px(10.)).text_color(rgb(FAINT)).child(if expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    })),
             )
             .when(expanded, |d| {
                 d.child(
@@ -2215,15 +2191,18 @@ impl GraphEditor {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(format!("{badge_label} 전문")))
                                 .child(
-                                    copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy_text(key_clone.clone(), raw_text.clone(), cx);
-                                        }),
-                                    ),
-                                ),
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(FAINT))
+                                        .child(format!("{badge_label} 전문")),
+                                )
+                                .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_text(key_clone.clone(), raw_text.clone(), cx);
+                                    }),
+                                )),
                         )
                         .child(
                             div()
@@ -2237,7 +2216,13 @@ impl GraphEditor {
                                 .child(if is_mono {
                                     self.log_views.plain(&copy_key, &entry.text, cx).into_any_element()
                                 } else {
-                                    render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx)
+                                    render_markdown(
+                                        &copy_key,
+                                        &entry.text,
+                                        self.copied_key.as_deref(),
+                                        &self.log_views,
+                                        cx,
+                                    )
                                 }),
                         ),
                 )
@@ -2290,29 +2275,22 @@ impl GraphEditor {
                                 )
                                 .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time))
                                 .child(div().flex_1())
-                                .child(
-                                    copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy_text(key_for_copy.clone(), raw_text.clone(), cx);
-                                        }),
-                                    ),
-                                ),
+                                .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_text(key_for_copy.clone(), raw_text.clone(), cx);
+                                    }),
+                                )),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .line_height(relative(1.55))
-                                .text_color(rgb(TEXT))
-                                .child(render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx)),
-                        ),
+                        .child(div().text_sm().line_height(relative(1.55)).text_color(rgb(TEXT)).child(
+                            render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx),
+                        )),
                 )
                 .into_any_element(),
 
             LogKind::Assistant => {
-                let (agent_name, agent_color) = node_meta
-                    .map(|(n, c)| (n.clone(), *c))
-                    .unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
+                let (agent_name, agent_color) =
+                    node_meta.map(|(n, c)| (n.clone(), *c)).unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
                 let md = render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx);
                 div()
                     .w_full()
@@ -2343,14 +2321,12 @@ impl GraphEditor {
                             )
                             .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time))
                             .child(div().flex_1())
-                            .child(
-                                copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text(key_for_copy.clone(), raw_text.clone(), cx);
-                                    }),
-                                ),
-                            ),
+                            .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_text(key_for_copy.clone(), raw_text.clone(), cx);
+                                }),
+                            )),
                     )
                     .child(md)
                     .into_any_element()
@@ -2429,14 +2405,12 @@ impl GraphEditor {
                             .when_some(req_id, |d, rid| d.child(req_badge(("req-jump", seq), rid, cx)))
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time))
-                            .child(
-                                copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text(key_for_copy.clone(), copy_payload.clone(), cx);
-                                    }),
-                                ),
-                            ),
+                            .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_text(key_for_copy.clone(), copy_payload.clone(), cx);
+                                }),
+                            )),
                     )
                     .child(body_el)
                     .into_any_element()
@@ -2461,9 +2435,7 @@ impl GraphEditor {
                 )
                 .into_any_element(),
 
-            LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => {
-                self.render_compact_work_row(entry, cx)
-            }
+            LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => self.render_compact_work_row(entry, cx),
         }
     }
 }
@@ -2693,7 +2665,16 @@ mod tests {
     }
 
     fn req(id: u64, from: Party, to: u64, status: RequestStatus, open: bool, content: &str) -> Request {
-        Request { id, from, to, status, open, content: content.into(), created_at: "12:00:00".into(), ..Default::default() }
+        Request {
+            id,
+            from,
+            to,
+            status,
+            open,
+            content: content.into(),
+            created_at: "12:00:00".into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2737,7 +2718,11 @@ mod tests {
 
     #[test]
     fn working_card_shows_the_newest_tool_line() {
-        let log = vec![mk(1, LogKind::Tool, "Read a.rs"), mk(2, LogKind::ToolResult, "ok"), mk(3, LogKind::Tool, "$ cargo build\nmore")];
+        let log = vec![
+            mk(1, LogKind::Tool, "Read a.rs"),
+            mk(2, LogKind::ToolResult, "ok"),
+            mk(3, LogKind::Tool, "$ cargo build\nmore"),
+        ];
         assert_eq!(last_tool_line(&log).as_deref(), Some("$ cargo build"));
         assert_eq!(last_tool_line(&log[..0]), None);
     }
@@ -2761,7 +2746,13 @@ mod tests {
     #[test]
     fn team_feed_orders_by_epoch_ms_then_clock_time() {
         let at = |ms: u64, time: &str| {
-            ActivityItem::Message(LogEntry { time: time.into(), kind: LogKind::Assistant, text: String::new(), seq: 1, ms })
+            ActivityItem::Message(LogEntry {
+                time: time.into(),
+                kind: LogKind::Assistant,
+                text: String::new(),
+                seq: 1,
+                ms,
+            })
         };
         // 23:59 on day 1 (ms 100) comes before 00:01 on day 2 (ms 200) even though its label is "later".
         assert!(item_time_key(&at(100, "23:59:00")) < item_time_key(&at(200, "00:01:00")));

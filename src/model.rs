@@ -323,11 +323,13 @@ impl Graph {
 
     pub fn validate_names(&self) -> Result<(), String> {
         let mut names = HashSet::new();
-        for name in self.nodes.iter().map(|n| n.name.trim())
-            .chain(self.groups.iter().map(|g| g.name.trim()))
-        {
-            if name.is_empty() { return Err("이름을 입력해 주세요".into()); }
-            if !names.insert(name) { return Err(format!("이미 사용 중인 이름이에요: {name}")); }
+        for name in self.nodes.iter().map(|n| n.name.trim()).chain(self.groups.iter().map(|g| g.name.trim())) {
+            if name.is_empty() {
+                return Err("이름을 입력해 주세요".into());
+            }
+            if !names.insert(name) {
+                return Err(format!("이미 사용 중인 이름이에요: {name}"));
+            }
         }
         Ok(())
     }
@@ -354,11 +356,7 @@ impl Graph {
     /// The folder a node works in: its own override, else the project workspace, else the app's folder.
     pub fn workdir_for(&self, node: &AgentNode) -> std::path::PathBuf {
         let pick = if !node.workdir.trim().is_empty() { node.workdir.trim() } else { self.workspace.trim() };
-        if pick.is_empty() {
-            std::env::current_dir().unwrap_or_default()
-        } else {
-            std::path::PathBuf::from(pick)
-        }
+        if pick.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(pick) }
     }
 
     /// The model a node runs with: its own, else the project default for its runtime, else "" (CLI default).
@@ -423,12 +421,8 @@ impl Graph {
 
     fn unique_name(&self, base: &str) -> String {
         let base = base.trim();
-        let names: HashSet<&str> = self
-            .nodes
-            .iter()
-            .map(|n| n.name.trim())
-            .chain(self.groups.iter().map(|g| g.name.trim()))
-            .collect();
+        let names: HashSet<&str> =
+            self.nodes.iter().map(|n| n.name.trim()).chain(self.groups.iter().map(|g| g.name.trim())).collect();
         if !base.is_empty() && !names.contains(base) {
             return base.to_string();
         }
@@ -438,7 +432,8 @@ impl Graph {
 
     /// `base-1`, `base-2`, … : the first number no agent or group uses yet.
     fn numbered_name(&self, base: &str) -> String {
-        let used: HashSet<&str> = self.nodes.iter().map(|n| n.name.as_str()).chain(self.groups.iter().map(|g| g.name.as_str())).collect();
+        let used: HashSet<&str> =
+            self.nodes.iter().map(|n| n.name.as_str()).chain(self.groups.iter().map(|g| g.name.as_str())).collect();
         (1..).map(|i| format!("{base}-{i}")).find(|n| !used.contains(n.as_str())).unwrap()
     }
 
@@ -634,8 +629,11 @@ impl Graph {
     /// A new agent made by `parent`, inheriting at most its permissions. Not placed or linked.
     fn child_of(&self, parent: &AgentNode, spec: NewAgent, depth: u32) -> AgentNode {
         let runtime = spec.runtime.unwrap_or(parent.runtime);
-        let model = spec.model.unwrap_or_else(|| if runtime == parent.runtime { parent.model.clone() } else { String::new() });
-        let effort = spec.effort.unwrap_or_else(|| if runtime == parent.runtime { parent.effort.clone() } else { String::new() });
+        let model =
+            spec.model.unwrap_or_else(|| if runtime == parent.runtime { parent.model.clone() } else { String::new() });
+        let effort = spec
+            .effort
+            .unwrap_or_else(|| if runtime == parent.runtime { parent.effort.clone() } else { String::new() });
         AgentNode {
             id: self.next_id(),
             name: self.unique_name(spec.name.as_deref().map(str::trim).unwrap_or("").replace(' ', "-").as_str()),
@@ -665,7 +663,9 @@ impl Graph {
             return Err("you are not allowed to create agents (allow_spawn is off for you)".into());
         }
         if p.group.is_some() && !self.is_leader(parent) {
-            return Err("group members other than the leader cannot spawn nodes; in a vector group use add_member".into());
+            return Err(
+                "group members other than the leader cannot spawn nodes; in a vector group use add_member".into()
+            );
         }
         let depth = p.spawn_depth + 1;
         let l = self.limits;
@@ -677,7 +677,10 @@ impl Graph {
         }
         let kids = self.nodes.iter().filter(|n| n.spawned_by == Some(parent) && !n.archived).count() as u32;
         if kids >= l.max_children {
-            return Err(format!("you already have {kids} live children (max {}); archive one with archive_node first", l.max_children));
+            return Err(format!(
+                "you already have {kids} live children (max {}); archive one with archive_node first",
+                l.max_children
+            ));
         }
         let mut child = self.child_of(&p, spec, depth);
         let src = self.endpoint_of(parent);
@@ -720,7 +723,10 @@ impl Graph {
         }
         let kids = self.nodes.iter().filter(|n| n.spawned_by == Some(parent) && !n.archived).count();
         if member_count > (limits.max_children as usize).saturating_sub(kids) {
-            return Err(format!("creating {member_count} members would exceed your live children limit ({})", limits.max_children));
+            return Err(format!(
+                "creating {member_count} members would exceed your live children limit ({})",
+                limits.max_children
+            ));
         }
         let max_members = spec.max_members.unwrap_or_else(|| Group::default().max_members.max(member_count as u32));
         if member_count > max_members as usize {
@@ -954,6 +960,36 @@ pub struct Project {
     pub dropped_entries: HashMap<u64, u64>,
 }
 
+/// Path of the Antigravity CLI: on PATH, else its default install folder.
+pub fn agy_path() -> std::path::PathBuf {
+    let local =
+        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("agy").join("bin").join("agy.exe"));
+    match local {
+        Some(p) if p.is_file() => p,
+        _ => std::path::PathBuf::from("agy"),
+    }
+}
+
+/// Models from `agy models` (one "id<TAB>name" per line). Run once, lazily.
+fn agy_models() -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), "기본값".to_string())];
+    let mut cmd = std::process::Command::new(agy_path());
+    cmd.arg("models");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(o) = cmd.output() {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some((id, name)) = line.split_once('\t') {
+                out.push((id.trim().to_string(), name.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,7 +1083,9 @@ mod tests {
         let n = g.node_mut(p).unwrap();
         n.allow_spawn = true;
         n.allow_shell = false;
-        let c = g.spawn_child(p, NewAgent { allow_shell: Some(true), allow_spawn: Some(true), ..Default::default() }).unwrap();
+        let c = g
+            .spawn_child(p, NewAgent { allow_shell: Some(true), allow_spawn: Some(true), ..Default::default() })
+            .unwrap();
         let child = g.node(c).unwrap();
         assert!(!child.allow_shell, "cannot exceed the parent's permissions");
         assert!(!child.allow_spawn, "depth limit 1 leaves no room to spawn");
@@ -1069,17 +1107,31 @@ mod tests {
         p.workdir = "workdir".into();
         p.max_turns = 12;
         p.timeout_min = 7;
-        let (gid, members) = g.spawn_group(parent, NewGroup {
-            kind: GroupKind::Vector,
-            name: Some("Worker team".into()),
-            description: "Review and implement".into(),
-            members: vec![
-                NewAgent { name: Some("leader".into()), allow_shell: Some(true), allow_spawn: Some(true), ..Default::default() },
-                NewAgent { name: Some("worker".into()), runtime: Some(Runtime::ClaudeCli), ..Default::default() },
-            ],
-            max_members: Some(3),
-            max_turns: Some(24),
-        }).unwrap();
+        let (gid, members) = g
+            .spawn_group(
+                parent,
+                NewGroup {
+                    kind: GroupKind::Vector,
+                    name: Some("Worker team".into()),
+                    description: "Review and implement".into(),
+                    members: vec![
+                        NewAgent {
+                            name: Some("leader".into()),
+                            allow_shell: Some(true),
+                            allow_spawn: Some(true),
+                            ..Default::default()
+                        },
+                        NewAgent {
+                            name: Some("worker".into()),
+                            runtime: Some(Runtime::ClaudeCli),
+                            ..Default::default()
+                        },
+                    ],
+                    max_members: Some(3),
+                    max_turns: Some(24),
+                },
+            )
+            .unwrap();
         let group = g.group(gid).unwrap();
         assert_eq!(group.kind, GroupKind::Vector);
         assert_eq!(group.name, "Worker-team");
@@ -1127,7 +1179,11 @@ mod tests {
         fn rejected_without_changes(graph: &mut Graph, parent: u64, spec: NewGroup) {
             let before = serde_json::to_value(&*graph).unwrap();
             assert!(graph.spawn_group(parent, spec).is_err());
-            assert_eq!(serde_json::to_value(&*graph).unwrap(), before, "rejection must leave ids, nodes, groups and edges unchanged");
+            assert_eq!(
+                serde_json::to_value(&*graph).unwrap(),
+                before,
+                "rejection must leave ids, nodes, groups and edges unchanged"
+            );
         }
 
         let mut base = Graph::default();
@@ -1236,14 +1292,19 @@ mod tests {
         editor.node_mut(parent).unwrap().allow_spawn = true;
         let mut rt = editor.clone();
         editor.node_mut(parent).unwrap().description = "user edit".into();
-        let (gid, members) = rt.spawn_group(parent, NewGroup {
-            kind: GroupKind::Vector,
-            name: Some("runtime-group".into()),
-            description: "created while running".into(),
-            max_members: Some(4),
-            max_turns: Some(15),
-            ..Default::default()
-        }).unwrap();
+        let (gid, members) = rt
+            .spawn_group(
+                parent,
+                NewGroup {
+                    kind: GroupKind::Vector,
+                    name: Some("runtime-group".into()),
+                    description: "created while running".into(),
+                    max_members: Some(4),
+                    max_turns: Some(15),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         rt.node_mut(members[1]).unwrap().archived = true;
 
         editor.absorb(&rt);
@@ -1286,33 +1347,4 @@ mod tests {
         assert!(xa < xg0 && xg0 == xg1 && xg0 < xb, "columns follow DAG depth");
         assert!(g.node(gm[1]).unwrap().y >= g.node(gm[0]).unwrap().y + NODE_H + GROUP_GAP - 1.0);
     }
-}
-
-/// Path of the Antigravity CLI: on PATH, else its default install folder.
-pub fn agy_path() -> std::path::PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("agy").join("bin").join("agy.exe"));
-    match local {
-        Some(p) if p.is_file() => p,
-        _ => std::path::PathBuf::from("agy"),
-    }
-}
-
-/// Models from `agy models` (one "id<TAB>name" per line). Run once, lazily.
-fn agy_models() -> Vec<(String, String)> {
-    let mut out = vec![(String::new(), "기본값".to_string())];
-    let mut cmd = std::process::Command::new(agy_path());
-    cmd.arg("models");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    if let Ok(o) = cmd.output() {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            if let Some((id, name)) = line.split_once('\t') {
-                out.push((id.trim().to_string(), name.trim().to_string()));
-            }
-        }
-    }
-    out
 }

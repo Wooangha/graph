@@ -35,7 +35,10 @@ impl State {
         let limits = self.graph.limits;
         let mut fraction: Option<f64> = None;
         if limits.max_tokens > 0 && self.total_usage.has_usage {
-            fraction = Some((self.total_usage.input_tokens.saturating_add(self.total_usage.output_tokens)) as f64 / limits.max_tokens as f64);
+            fraction = Some(
+                (self.total_usage.input_tokens.saturating_add(self.total_usage.output_tokens)) as f64
+                    / limits.max_tokens as f64,
+            );
         }
         if limits.max_cost_usd > 0.0 && self.total_usage.has_cost {
             let cost = self.total_usage.cost_usd / limits.max_cost_usd;
@@ -61,13 +64,7 @@ impl State {
         }
     }
 
-    pub(super) fn new_request(
-        &mut self,
-        from: Party,
-        to: u64,
-        content: String,
-        parent: Option<ReqId>,
-    ) -> ReqId {
+    pub(super) fn new_request(&mut self, from: Party, to: u64, content: String, parent: Option<ReqId>) -> ReqId {
         self.next_req += 1;
         let id = self.next_req;
         let now = chrono::Local::now();

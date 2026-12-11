@@ -98,11 +98,7 @@ pub fn format_retry_eta(retry_at_secs: i64, now_secs: i64) -> String {
         .map(|utc| utc.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_else(|| "곧".into());
     let span = remaining_span(retry_at_secs, now_secs);
-    if span == "곧" {
-        format!("{clock} (곧)")
-    } else {
-        format!("{clock} ({span} 후)")
-    }
+    if span == "곧" { format!("{clock} (곧)") } else { format!("{clock} ({span} 후)") }
 }
 
 /// Parses a quota reset timestamp from CLI error text (e.g. "try again at 5:38 AM",
@@ -241,12 +237,7 @@ fn next_local_clock_secs(hour24: u32, min: u32, now_secs: i64) -> Option<i64> {
 
 /// Computes the Unix timestamp (seconds) when a quota-limited node should automatically revive.
 /// Uses the error text first, then the runtime's local quota window `resets_at`, then progressive backoff.
-pub fn quota_retry_at_secs(
-    runtime: crate::model::Runtime,
-    error_text: &str,
-    now_secs: i64,
-    prior_retries: u32,
-) -> i64 {
+pub fn quota_retry_at_secs(runtime: crate::model::Runtime, error_text: &str, now_secs: i64, prior_retries: u32) -> i64 {
     const BUFFER_SECS: i64 = 15;
     if let Some(ts) = parse_quota_reset_secs(error_text, now_secs) {
         return ts + BUFFER_SECS;
@@ -307,12 +298,10 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
     if windows.is_empty() {
         return None;
     }
-    let note = rl["rate_limit_reached_type"]
-        .as_str()
-        .map(|t| format!("한도 도달 ({t})"))
-        .or_else(|| (rl["credits"]["has_credits"] == true).then(|| {
-            format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?"))
-        }));
+    let note = rl["rate_limit_reached_type"].as_str().map(|t| format!("한도 도달 ({t})")).or_else(|| {
+        (rl["credits"]["has_credits"] == true)
+            .then(|| format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?")))
+    });
     Some(AccountQuota { windows, plan: rl["plan_type"].as_str().map(String::from), note, observed_at: None })
 }
 
@@ -322,10 +311,8 @@ fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
     text.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(|line| {
         let v: Value = serde_json::from_str(line).ok()?;
         let mut q = parse_codex_rate_limits(&v["payload"]["rate_limits"])?;
-        q.observed_at = v["timestamp"]
-            .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.timestamp());
+        q.observed_at =
+            v["timestamp"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp());
         Some(q)
     })
 }
@@ -351,7 +338,9 @@ pub fn read_codex_quota(codex_home: &Path) -> QuotaInfo {
     let mut files = Vec::new();
     newest_rollouts(&codex_home.join("sessions"), 5, &mut files);
     if files.is_empty() {
-        return QuotaInfo::Missing("Codex 세션 기록(~/.codex/sessions)이 없어요. Codex를 한 번 실행하면 표시돼요.".into());
+        return QuotaInfo::Missing(
+            "Codex 세션 기록(~/.codex/sessions)이 없어요. Codex를 한 번 실행하면 표시돼요.".into(),
+        );
     }
     files
         .iter()
@@ -450,9 +439,7 @@ pub fn set_claude_quota_cache(quota: Option<AccountQuota>) {
 pub fn claude_quota() -> QuotaInfo {
     match claude_quota_latest() {
         Some(q) => QuotaInfo::Available(q),
-        None => QuotaInfo::Missing(
-            "Claude 에이전트가 한 턴 돌면 표시돼요".into(),
-        ),
+        None => QuotaInfo::Missing("Claude 에이전트가 한 턴 돌면 표시돼요".into()),
     }
 }
 
@@ -563,7 +550,9 @@ pub fn read_agy() -> QuotaInfo {
         .and_then(|v| parse_agy_usage_json(&v))
         .or_else(|| parse_agy_usage_text(&out))
         .map(QuotaInfo::Available)
-        .unwrap_or_else(|| QuotaInfo::Missing("agy usage 출력에서 한도 정보를 읽지 못했어요 (로그인 필요할 수 있어요).".into()))
+        .unwrap_or_else(|| {
+            QuotaInfo::Missing("agy usage 출력에서 한도 정보를 읽지 못했어요 (로그인 필요할 수 있어요).".into())
+        })
 }
 
 /// `~/.codex` (or `$CODEX_HOME`).
@@ -571,9 +560,7 @@ pub fn codex_home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("CODEX_HOME") {
         return Some(PathBuf::from(h));
     }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|h| PathBuf::from(h).join(".codex"))
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".codex"))
 }
 
 /// Blocking read of the file-backed quotas; run it off the UI thread.
@@ -650,7 +637,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(q.windows[0].used_percent, 30.);
         assert_eq!(q.observed_at, Some(1796826048));
-        assert!(matches!(read_codex_quota(Path::new("Z:/no/such/dir")), QuotaInfo::Missing(message) if !message.is_empty()));
+        assert!(
+            matches!(read_codex_quota(Path::new("Z:/no/such/dir")), QuotaInfo::Missing(message) if !message.is_empty())
+        );
     }
 
     #[test]
@@ -669,7 +658,9 @@ mod tests {
         assert_eq!(q.windows[1].label, "주간");
         assert_eq!(q.note.as_deref(), Some("한도 경고 구간"));
         // Older events carry only the top-level window.
-        let q = parse_claude_rate_limit(&json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.1})).unwrap();
+        let q =
+            parse_claude_rate_limit(&json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.1}))
+                .unwrap();
         assert_eq!(q.windows.len(), 1);
         assert_eq!(q.note, None);
         assert!(parse_claude_rate_limit(&json!({"status": "allowed"})).is_none());
@@ -753,7 +744,10 @@ mod tests {
     fn parses_quota_reset_times_from_cli_errors() {
         let now = 1_765_470_000;
         // Relative durations (English & Korean)
-        assert_eq!(parse_quota_reset_secs("Rate limit exceeded. Try again in 2h 15m.", now), Some(now + 2 * 3600 + 15 * 60));
+        assert_eq!(
+            parse_quota_reset_secs("Rate limit exceeded. Try again in 2h 15m.", now),
+            Some(now + 2 * 3600 + 15 * 60)
+        );
         assert_eq!(parse_quota_reset_secs("Please retry in 45 minutes.", now), Some(now + 45 * 60));
         assert_eq!(parse_quota_reset_secs("한도 초과: 30분 후 다시 시도", now), Some(now + 30 * 60));
         // RFC3339

@@ -1,14 +1,12 @@
 //! Reusable low-level UI building blocks (buttons, pills, switches, cards, ports).
 
-use gpui::{
-    CursorStyle, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px, relative, rgb,
-};
+use gpui::{CursorStyle, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px, relative, rgb};
 
 use crate::runtime::Status;
 
 use super::theme::{
-    ACCENT, ACCENT_SOFT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PORT, RAISED, RED,
-    SURFACE, TEXT, alpha, status_color,
+    ACCENT, ACCENT_SOFT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PORT, RAISED, RED, SURFACE, TEXT,
+    alpha, status_color,
 };
 
 pub fn dot(color: u32, size: f32) -> gpui::Div {
@@ -43,23 +41,11 @@ pub fn status_pill(s: Status) -> impl IntoElement {
 }
 
 pub fn section_label(s: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .px_2()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(MUTED))
-        .child(s.into())
+    div().px_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(s.into())
 }
 
 pub fn card() -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .p_4()
-        .rounded_xl()
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(BORDER))
+    div().flex().flex_col().p_4().rounded_xl().bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
 }
 
 pub fn setting(label: &'static str, content: impl IntoElement) -> impl IntoElement {
@@ -67,13 +53,7 @@ pub fn setting(label: &'static str, content: impl IntoElement) -> impl IntoEleme
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(TEXT))
-                .child(label),
-        )
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(label))
         .child(content)
 }
 
@@ -114,10 +94,7 @@ pub fn copy_button(id: impl Into<ElementId>, copied: bool) -> Stateful<gpui::Div
         .border_1()
         .cursor_pointer()
         .when(copied, |d| {
-            d.bg(alpha(GREEN, 0x20))
-                .border_color(alpha(GREEN, 0x66))
-                .text_color(rgb(GREEN))
-                .child("복사됨 ✓")
+            d.bg(alpha(GREEN, 0x20)).border_color(alpha(GREEN, 0x66)).text_color(rgb(GREEN)).child("복사됨 ✓")
         })
         .when(!copied, |d| {
             d.bg(alpha(RAISED, 0x88))
@@ -166,9 +143,7 @@ pub fn tab_button(id: &'static str, label: impl Into<SharedString>, on: bool) ->
         .cursor_pointer()
         .when(on, |d| d.border_color(rgb(ACCENT)).text_color(rgb(TEXT)))
         .when(!on, |d| {
-            d.border_color(gpui::transparent_black())
-                .text_color(rgb(FAINT))
-                .hover(|s| s.text_color(rgb(MUTED)))
+            d.border_color(gpui::transparent_black()).text_color(rgb(FAINT)).hover(|s| s.text_color(rgb(MUTED)))
         })
         .child(label)
 }
@@ -254,7 +229,14 @@ pub fn meter_row(label: impl Into<SharedString>, detail: impl Into<SharedString>
                 .flex()
                 .items_baseline()
                 .gap_2()
-                .child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(label.into()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT))
+                        .child(label.into()),
+                )
                 .child(div().flex_1())
                 .child(
                     div()

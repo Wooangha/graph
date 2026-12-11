@@ -226,7 +226,8 @@ impl TerminalRunner {
             *cursor = None;
             return None;
         }
-        let index = cursor.map_or(state.history.len() - 1, |index| index.saturating_sub(1).min(state.history.len() - 1));
+        let index =
+            cursor.map_or(state.history.len() - 1, |index| index.saturating_sub(1).min(state.history.len() - 1));
         *cursor = Some(index);
         Some(state.history[index].clone())
     }
@@ -322,7 +323,9 @@ impl TerminalRunner {
         }
         match result {
             Ok(status) if !status.success() => {
-                let text = status.code().map_or_else(|| "프로세스가 신호로 종료됐어요.".into(), |code| format!("종료 코드 {code}"));
+                let text = status
+                    .code()
+                    .map_or_else(|| "프로세스가 신호로 종료됐어요.".into(), |code| format!("종료 코드 {code}"));
                 state.push_line(TermLineKind::System, text);
             }
             Err(error) => state.push_line(TermLineKind::Stderr, format!("프로세스 상태를 확인하지 못했어요: {error}")),
@@ -619,12 +622,7 @@ pub fn open_external_ssh_terminal(shell: &SshShell) -> anyhow::Result<()> {
             return Ok(());
         }
         // Spawn `ssh` directly in a fresh console window to avoid `cmd.exe` metacharacter hazards.
-        if Command::new("ssh")
-            .args(&ssh_args)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .is_ok()
-        {
+        if Command::new("ssh").args(&ssh_args).creation_flags(CREATE_NEW_CONSOLE).spawn().is_ok() {
             return Ok(());
         }
         Command::new("cmd.exe")
@@ -789,7 +787,18 @@ mod tests {
 
     #[test]
     fn cd_parser_leaves_shell_expressions_to_the_shell() {
-        for command in ["cdfoo", "Set-LocationExtra x", "cd x; echo hi", "cd x | pwd", "cd x && pwd", "cd x\necho hi", "cd\nWrite-Output 'hello'", "Set-Location\r\nWrite-Output 'hello'", "cd $env:TEMP", "cd -LiteralPath x"] {
+        for command in [
+            "cdfoo",
+            "Set-LocationExtra x",
+            "cd x; echo hi",
+            "cd x | pwd",
+            "cd x && pwd",
+            "cd x\necho hi",
+            "cd\nWrite-Output 'hello'",
+            "Set-Location\r\nWrite-Output 'hello'",
+            "cd $env:TEMP",
+            "cd -LiteralPath x",
+        ] {
             assert_eq!(cd_argument(command), None, "{command}");
         }
         assert_eq!(cd_argument("cd 'a; b & c'"), Some("a; b & c".into()));
@@ -897,7 +906,9 @@ mod tests {
         #[cfg(not(windows))]
         let command = "printf 'started-term\\n'; exec sleep 30";
         runner.run_command(command).unwrap();
-        wait_until(&runner, || runner.snapshot(20).2.iter().any(|line| line.kind == TermLineKind::Stdout && line.text == "started-term"));
+        wait_until(&runner, || {
+            runner.snapshot(20).2.iter().any(|line| line.kind == TermLineKind::Stdout && line.text == "started-term")
+        });
         assert!(runner.is_running());
         assert_eq!(runner.run_command("clear"), Err("이미 실행 중인 명령이 있어요. 먼저 중지해 주세요.".into()));
         runner.set_cwd(root.0.parent().unwrap().to_path_buf());

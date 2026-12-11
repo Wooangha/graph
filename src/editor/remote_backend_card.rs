@@ -33,10 +33,7 @@ fn version_mismatch(remote_version: Option<&str>, proto_mismatch: bool, local_ve
     if proto_mismatch {
         return true;
     }
-    remote_version
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .is_some_and(|v| v != local_version.trim())
+    remote_version.map(str::trim).filter(|v| !v.is_empty()).is_some_and(|v| v != local_version.trim())
 }
 
 fn os_display_label(os: &str) -> &str {
@@ -56,11 +53,7 @@ impl GraphEditor {
             return;
         }
         let machine = self.active_machine.clone();
-        let prev_text = self
-            .remote_log
-            .as_ref()
-            .filter(|v| v.machine == machine)
-            .and_then(|v| v.text.clone());
+        let prev_text = self.remote_log.as_ref().filter(|v| v.machine == machine).and_then(|v| v.text.clone());
         let Some(backend) = self.backend().cloned() else {
             self.remote_log = Some(RemoteLogView {
                 machine,
@@ -112,17 +105,11 @@ impl GraphEditor {
         let connected = m.connected();
         let proto_mismatch = matches!(m.state, ConnState::Connected { proto_mismatch: true, .. });
         let info = m.info.as_ref();
-        let os_raw = if !m.remote_os().trim().is_empty() {
-            m.remote_os()
-        } else {
-            info.map(|i| i.os.as_str()).unwrap_or("")
-        };
+        let os_raw =
+            if !m.remote_os().trim().is_empty() { m.remote_os() } else { info.map(|i| i.os.as_str()).unwrap_or("") };
         let os_label = os_display_label(os_raw).to_string();
         let pid = info.and_then(|i| (i.pid > 0).then_some(i.pid));
-        let remote_ver = info
-            .map(|i| i.app_version.trim())
-            .filter(|v| !v.is_empty())
-            .map(String::from);
+        let remote_ver = info.map(|i| i.app_version.trim()).filter(|v| !v.is_empty()).map(String::from);
         let mismatch = version_mismatch(remote_ver.as_deref(), proto_mismatch, LOCAL_APP_VERSION);
         let running = running_agent_count(&self.graph_status);
         let confirming_update = self.confirm_remote_update.as_ref() == Some(&machine_id);
@@ -149,17 +136,11 @@ impl GraphEditor {
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(rgb(AMBER))
-                        .child(if confirming_update {
-                            format!("실행 중인 에이전트 {running}명이 멈출 수 있어요. 한 번 더 누르면 업데이트하고 재시작해요.")
-                        } else {
-                            "원격 ai-graph 버전이 이 앱과 달라요. 업데이트 후 원격 데몬을 다시 시작할 수 있어요.".to_string()
-                        }),
-                )
+                .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(AMBER)).child(if confirming_update {
+                    format!("실행 중인 에이전트 {running}명이 멈출 수 있어요. 한 번 더 누르면 업데이트하고 재시작해요.")
+                } else {
+                    "원격 ai-graph 버전이 이 앱과 달라요. 업데이트 후 원격 데몬을 다시 시작할 수 있어요.".to_string()
+                }))
                 .child(
                     div()
                         .flex()
@@ -221,7 +202,13 @@ impl GraphEditor {
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child("daemon.log (최근 100줄)"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(MUTED))
+                                .child("daemon.log (최근 100줄)"),
+                        )
                         .child(div().flex_1())
                         .child(
                             ghost("remote-log-refresh")
@@ -288,7 +275,13 @@ impl GraphEditor {
                                 .items_center()
                                 .gap_2()
                                 .child(dot(if connected { GREEN } else { AMBER }, 7.))
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(label))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child(label),
+                                )
                                 .when(mismatch, |d| {
                                     d.child(
                                         div()
@@ -303,12 +296,11 @@ impl GraphEditor {
                                     )
                                 })
                                 .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(FAINT))
-                                        .child(if connected { "연결됨" } else { "연결 대기" }),
-                                ),
+                                .child(div().text_xs().text_color(rgb(FAINT)).child(if connected {
+                                    "연결됨"
+                                } else {
+                                    "연결 대기"
+                                })),
                         )
                         .child(div().text_xs().text_color(rgb(MUTED)).child(meta_line))
                         .children(update_section)
@@ -319,7 +311,11 @@ impl GraphEditor {
                                     .border_color(rgb(BORDER))
                                     .text_xs()
                                     .when(log_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                                    .child(if log_open { "▾ 데몬 로그 숨기기" } else { "▸ 데몬 로그 보기" })
+                                    .child(if log_open {
+                                        "▾ 데몬 로그 숨기기"
+                                    } else {
+                                        "▸ 데몬 로그 보기"
+                                    })
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if log_open {
                                             this.remote_log = None;

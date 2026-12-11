@@ -8,12 +8,19 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::Runtime;
 use super::scheduler::configure_no_window;
+use crate::model::Runtime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FailureKind { NotInstalled, Auth, Quota, Network, MissingFolder, Other }
+pub enum FailureKind {
+    NotInstalled,
+    Auth,
+    Quota,
+    Network,
+    MissingFolder,
+    Other,
+}
 
 impl FailureKind {
     pub fn hint(self) -> &'static str {
@@ -31,12 +38,47 @@ impl FailureKind {
 pub fn classify_failure(text: &str) -> FailureKind {
     let text = text.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|s| text.contains(s));
-    if has(&["작업 폴더가 없", "working directory", "workdir does not exist"]) { FailureKind::MissingFolder }
-    else if has(&["os error 2", "os error 3", "program not found", "command not found", "is not recognized", "cannot find the file", "지정된 파일을 찾을"]) { FailureKind::NotInstalled }
-    else if has(&["unauthorized", "unauthenticated", "authentication", "not logged in", "login required", "please log in", "invalid api key", "401", "로그인"]) { FailureKind::Auth }
-    else if has(&["quota", "rate limit", "rate_limit", "429", "usage limit", "credit balance", "billing", "한도"]) { FailureKind::Quota }
-    else if has(&["connection", "network", "dns", "timed out", "timeout", "econn", "proxy", "fetch failed", "네트워크"]) { FailureKind::Network }
-    else { FailureKind::Other }
+    if has(&["작업 폴더가 없", "working directory", "workdir does not exist"]) {
+        FailureKind::MissingFolder
+    } else if has(&[
+        "os error 2",
+        "os error 3",
+        "program not found",
+        "command not found",
+        "is not recognized",
+        "cannot find the file",
+        "지정된 파일을 찾을",
+    ]) {
+        FailureKind::NotInstalled
+    } else if has(&[
+        "unauthorized",
+        "unauthenticated",
+        "authentication",
+        "not logged in",
+        "login required",
+        "please log in",
+        "invalid api key",
+        "401",
+        "로그인",
+    ]) {
+        FailureKind::Auth
+    } else if has(&["quota", "rate limit", "rate_limit", "429", "usage limit", "credit balance", "billing", "한도"]) {
+        FailureKind::Quota
+    } else if has(&[
+        "connection",
+        "network",
+        "dns",
+        "timed out",
+        "timeout",
+        "econn",
+        "proxy",
+        "fetch failed",
+        "네트워크",
+    ]) {
+        FailureKind::Network
+    } else {
+        FailureKind::Other
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,14 +109,20 @@ pub struct HealthReport {
 }
 
 pub(super) fn program(runtime: Runtime) -> &'static str {
-    match runtime { Runtime::ClaudeCli => "claude", Runtime::CodexCli => "codex", Runtime::Agy => "agy" }
+    match runtime {
+        Runtime::ClaudeCli => "claude",
+        Runtime::CodexCli => "codex",
+        Runtime::Agy => "agy",
+    }
 }
 
 fn find_in(name: &str, paths: impl Iterator<Item = PathBuf>, extensions: &[String]) -> Option<PathBuf> {
     for dir in paths {
         for ext in extensions {
             let path = dir.join(format!("{name}{ext}"));
-            if path.is_file() { return Some(path); }
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     None
@@ -87,14 +135,19 @@ pub fn executable(runtime: Runtime) -> Option<PathBuf> {
     #[cfg(not(windows))]
     let extensions = vec![String::new()];
     find_in(program(runtime), std::env::split_paths(&path), &extensions).or_else(|| {
-        if runtime != Runtime::Agy { return None; }
+        if runtime != Runtime::Agy {
+            return None;
+        }
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy").join("bin");
         find_in("agy", std::iter::once(dir), &extensions)
     })
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum VersionError { TimedOut, Other(String) }
+enum VersionError {
+    TimedOut,
+    Other(String),
+}
 
 struct VersionFailure {
     kind: FailureKind,
@@ -149,7 +202,9 @@ fn terminate_version(child: &mut Child) {
     {
         let mut cmd = Command::new("taskkill.exe");
         cmd.args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         configure_no_window(&mut cmd);
         if let Ok(mut killer) = cmd.spawn() {
             let deadline = Instant::now() + Duration::from_millis(500);
@@ -157,7 +212,11 @@ fn terminate_version(child: &mut Child) {
                 match killer.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-                    _ => { killer.kill().ok(); killer.wait().ok(); break; }
+                    _ => {
+                        killer.kill().ok();
+                        killer.wait().ok();
+                        break;
+                    }
                 }
             }
         }
@@ -183,8 +242,12 @@ fn run_version(mut cmd: Command, timeout: Duration) -> Result<String, VersionErr
     configure_no_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| VersionError::Other(e.to_string()))?;
     let mut readers = Vec::new();
-    if let Some(stdout) = child.stdout.take() { readers.push(capture_output(stdout)); }
-    if let Some(stderr) = child.stderr.take() { readers.push(capture_output(stderr)); }
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(capture_output(stdout));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(capture_output(stderr));
+    }
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -192,30 +255,47 @@ fn run_version(mut cmd: Command, timeout: Duration) -> Result<String, VersionErr
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             other => {
                 terminate_version(&mut child);
-                return Err(match other { Err(e) => VersionError::Other(e.to_string()), _ => VersionError::TimedOut });
+                return Err(match other {
+                    Err(e) => VersionError::Other(e.to_string()),
+                    _ => VersionError::TimedOut,
+                });
             }
         }
     };
     // Descendants may retain pipe handles after the direct child exits. Never join indefinitely.
     let output = collect_output(readers, Duration::from_millis(200));
-    if !status.success() { return Err(VersionError::Other(format!("{status}: {}", output.trim()))); }
+    if !status.success() {
+        return Err(VersionError::Other(format!("{status}: {}", output.trim())));
+    }
     Ok(output.lines().next().unwrap_or("").trim().to_string())
 }
 
 fn probe(runtime: Runtime) -> RuntimeHealth {
-    let mut health = RuntimeHealth { runtime, path: None, version: None, status: "unavailable".into(), failure_kind: None, hint: None, diagnostic: None };
+    let mut health = RuntimeHealth {
+        runtime,
+        path: None,
+        version: None,
+        status: "unavailable".into(),
+        failure_kind: None,
+        hint: None,
+        diagnostic: None,
+    };
     let result = match executable(runtime) {
         Some(path) => {
             health.path = Some(path.display().to_string());
             version(&path, Duration::from_secs(2)).map_err(version_failure)
         }
         None => Err(VersionFailure {
-            kind: FailureKind::NotInstalled, hint: FailureKind::NotInstalled.hint().into(),
+            kind: FailureKind::NotInstalled,
+            hint: FailureKind::NotInstalled.hint().into(),
             diagnostic: format!("{}: program not found", program(runtime)),
         }),
     };
     match result {
-        Ok(version) => { health.status = "available".into(); health.version = Some(version); }
+        Ok(version) => {
+            health.status = "available".into();
+            health.version = Some(version);
+        }
         Err(failure) => {
             health.failure_kind = Some(failure.kind);
             health.hint = Some(failure.hint);
@@ -228,24 +308,40 @@ fn probe(runtime: Runtime) -> RuntimeHealth {
 /// Starts one bounded background scan per backend process; reads never spawn a CLI.
 pub fn cached() -> Arc<Mutex<HealthReport>> {
     static CACHE: OnceLock<Arc<Mutex<HealthReport>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let report = Arc::new(Mutex::new(HealthReport {
-            checked_ms: 0,
-            runtimes: Runtime::ALL.into_iter().map(|runtime| RuntimeHealth {
-                runtime, path: None, version: None, status: "checking".into(), failure_kind: None, hint: None, diagnostic: None,
-            }).collect(),
-            workdirs: Vec::new(),
-        }));
-        let scan = report.clone();
-        std::thread::spawn(move || {
-            let runtimes = Runtime::ALL.into_iter().map(|runtime| std::thread::spawn(move || probe(runtime)))
-                .collect::<Vec<_>>().into_iter().filter_map(|thread| thread.join().ok()).collect();
-            let mut report = scan.lock().unwrap_or_else(|e| e.into_inner());
-            report.runtimes = runtimes;
-            report.checked_ms = chrono::Utc::now().timestamp_millis();
-        });
-        report
-    }).clone()
+    CACHE
+        .get_or_init(|| {
+            let report = Arc::new(Mutex::new(HealthReport {
+                checked_ms: 0,
+                runtimes: Runtime::ALL
+                    .into_iter()
+                    .map(|runtime| RuntimeHealth {
+                        runtime,
+                        path: None,
+                        version: None,
+                        status: "checking".into(),
+                        failure_kind: None,
+                        hint: None,
+                        diagnostic: None,
+                    })
+                    .collect(),
+                workdirs: Vec::new(),
+            }));
+            let scan = report.clone();
+            std::thread::spawn(move || {
+                let runtimes = Runtime::ALL
+                    .into_iter()
+                    .map(|runtime| std::thread::spawn(move || probe(runtime)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .filter_map(|thread| thread.join().ok())
+                    .collect();
+                let mut report = scan.lock().unwrap_or_else(|e| e.into_inner());
+                report.runtimes = runtimes;
+                report.checked_ms = chrono::Utc::now().timestamp_millis();
+            });
+            report
+        })
+        .clone()
 }
 
 #[cfg(test)]
@@ -261,7 +357,10 @@ mod tests {
             ("429 rate_limit exceeded", FailureKind::Quota),
             ("fetch failed: network connection", FailureKind::Network),
             ("unexpected response", FailureKind::Other),
-        ] { assert_eq!(classify_failure(text), kind); assert!(!kind.hint().is_empty()); }
+        ] {
+            assert_eq!(classify_failure(text), kind);
+            assert!(!kind.hint().is_empty());
+        }
     }
 
     #[test]
@@ -288,7 +387,12 @@ mod tests {
         #[cfg(windows)]
         let mut noisy = Command::new("powershell.exe");
         #[cfg(windows)]
-        noisy.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.Write('x' * 262144); [Console]::Error.Write('y' * 262144)"]);
+        noisy.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.Write('x' * 262144); [Console]::Error.Write('y' * 262144)",
+        ]);
         #[cfg(not(windows))]
         let mut noisy = Command::new("sh");
         #[cfg(not(windows))]

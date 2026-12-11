@@ -258,7 +258,8 @@ pub(super) fn state_hint(state: &ConnState) -> Option<String> {
     if let Some(d) = machines::diagnose_ssh_error(state) {
         return Some(d.title);
     }
-    let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(140).collect::<String>();
+    let first =
+        |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(140).collect::<String>();
     match state {
         ConnState::Error(e) => Some(first(e)),
         _ => None,
@@ -414,7 +415,9 @@ impl GraphEditor {
     /// Bootstraps the machine over SSH (starting its backend if needed) off the UI thread.
     /// Does nothing while an attempt is already running.
     pub(super) fn connect_machine(&mut self, id: MachineId, cx: &mut Context<Self>) {
-        let Some((epoch, cfg, step, cancel)) = self.machine_mut(&id).and_then(MachineConn::begin_connect) else { return };
+        let Some((epoch, cfg, step, cancel)) = self.machine_mut(&id).and_then(MachineConn::begin_connect) else {
+            return;
+        };
         // Questions from this attempt name the machine, so the dialog can say who is asking.
         let label = if cfg.label.trim().is_empty() { cfg.target.clone() } else { cfg.label.clone() };
         let askpass = self.askpass.as_ref().map(|a| a.env().with_machine(label));
@@ -464,10 +467,15 @@ impl GraphEditor {
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel)) })
+                .spawn(async move {
+                    machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel))
+                })
                 .await;
             this.update(cx, |this, cx| {
-                let Some(m) = this.machine_mut(&id).filter(|m| m.epoch == epoch && m.state == ConnState::Installing) else { return };
+                let Some(m) = this.machine_mut(&id).filter(|m| m.epoch == epoch && m.state == ConnState::Installing)
+                else {
+                    return;
+                };
                 let label = m.label().to_string();
                 match got {
                     Ok(path) => {
@@ -588,7 +596,11 @@ impl GraphEditor {
 
     /// "취소" while connecting or installing: kills its `ssh` and leaves the machine off.
     pub(super) fn stop_connecting(&mut self, id: MachineId, cx: &mut Context<Self>) {
-        let Some(m) = self.machine_mut(&id).filter(|m| matches!(m.state, ConnState::Connecting | ConnState::Installing)) else { return };
+        let Some(m) =
+            self.machine_mut(&id).filter(|m| matches!(m.state, ConnState::Connecting | ConnState::Installing))
+        else {
+            return;
+        };
         m.cancel_connect();
         m.epoch = next_machine_epoch();
         m.state = ConnState::Off;
@@ -628,7 +640,8 @@ impl GraphEditor {
             let got = cx
                 .background_executor()
                 .spawn(async move {
-                    let path = machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel))?;
+                    let path =
+                        machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel))?;
                     if let Some(b) = backend {
                         b.shutdown().ok();
                     }
@@ -843,8 +856,10 @@ impl GraphEditor {
                 id
             }
             None => {
-                let saved: Vec<MachineCfg> = self.machines.iter().filter(|m| !m.is_local()).map(|m| m.cfg.clone()).collect();
-                let slug = machines::slug_for(if cfg.label.trim().is_empty() { &cfg.target } else { &cfg.label }, &saved);
+                let saved: Vec<MachineCfg> =
+                    self.machines.iter().filter(|m| !m.is_local()).map(|m| m.cfg.clone()).collect();
+                let slug =
+                    machines::slug_for(if cfg.label.trim().is_empty() { &cfg.target } else { &cfg.label }, &saved);
                 let m = MachineConn::remote(MachineCfg { id: slug, ..cfg });
                 let id = m.id.clone();
                 self.machines.push(m);
@@ -899,7 +914,11 @@ impl GraphEditor {
         }
         let before = self.view.clone();
         let name = index.graph(&target).map_or_else(|| "그래프".to_string(), |g| g.name.clone());
-        self.view = ViewState::Loading(if on_screen { format!("'{name}' 여는 중…") } else { format!("{label} · '{name}' 여는 중…") });
+        self.view = ViewState::Loading(if on_screen {
+            format!("'{name}' 여는 중…")
+        } else {
+            format!("{label} · '{name}' 여는 중…")
+        });
         cx.notify();
         let client = backend.client.clone();
         let wanted = target.clone();
@@ -925,7 +944,14 @@ impl GraphEditor {
 
     /// Opening a graph failed: a deleted graph falls back to another one (or the empty view);
     /// anything else leaves an "unavailable" view on that machine with a retry.
-    fn open_failed(&mut self, machine: MachineId, target: String, before: ViewState, e: anyhow::Error, cx: &mut Context<Self>) {
+    fn open_failed(
+        &mut self,
+        machine: MachineId,
+        target: String,
+        before: ViewState,
+        e: anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
         let gone = e.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 404);
         if gone {
             let on_screen = machine == self.active_machine;
@@ -955,7 +981,13 @@ impl GraphEditor {
 
     /// The window's first moments, off the UI thread: read the graph list, open the folder given
     /// on the command line, make a first graph on an empty PC, then show a graph.
-    pub(super) fn start_up(&mut self, machine: MachineId, open_workspace: Option<String>, make_first: bool, cx: &mut Context<Self>) {
+    pub(super) fn start_up(
+        &mut self,
+        machine: MachineId,
+        open_workspace: Option<String>,
+        make_first: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.refresh_backend_settings(cx);
         let target = machine.clone();
         self.store_op(
@@ -1094,7 +1126,11 @@ impl GraphEditor {
         self.reload_budget_inputs(cx);
         self.restore_chat_draft(cx);
         if !same_machine {
-            self.notice(if local { "이 PC로 돌아왔어요.".to_string() } else { format!("{label}의 그래프를 보고 있어요.") });
+            self.notice(if local {
+                "이 PC로 돌아왔어요.".to_string()
+            } else {
+                format!("{label}의 그래프를 보고 있어요.")
+            });
         }
         cx.notify();
     }
@@ -1123,11 +1159,9 @@ impl GraphEditor {
         let m = self.machine(&self.active_machine).filter(|m| !m.is_local() && !m.connected())?;
         let label = m.label().to_string();
         let (icon, color, text) = match &m.state {
-            ConnState::Connecting => (
-                "◐",
-                AMBER,
-                format!("{label}에 다시 연결하는 중… {}", m.step.as_ref().map_or("", |s| s.label())),
-            ),
+            ConnState::Connecting => {
+                ("◐", AMBER, format!("{label}에 다시 연결하는 중… {}", m.step.as_ref().map_or("", |s| s.label())))
+            }
             ConnState::Installing => ("◐", ACCENT, format!("{label}에 ai-graph를 설치하는 중…")),
             ConnState::AuthErr(_) => ("🔒", RED, format!("{label} · SSH 인증이 필요해요")),
             ConnState::NotInstalled(_) => ("!", RED, format!("{label}에 ai-graph가 없어요")),
@@ -1135,7 +1169,9 @@ impl GraphEditor {
             ConnState::Error(e) => {
                 let when = match m.retry_in() {
                     Some(s) => format!(" · {s}초 후 다시 시도"),
-                    None if m.reconnect.interactive_auth => " · [지금 다시 연결]을 누르면 비밀번호를 물어요".to_string(),
+                    None if m.reconnect.interactive_auth => {
+                        " · [지금 다시 연결]을 누르면 비밀번호를 물어요".to_string()
+                    }
                     None => String::new(),
                 };
                 ("⚠", RED, format!("{label} 연결 끊김{when} — {}", e.lines().next().unwrap_or("")))
@@ -1194,9 +1230,11 @@ impl GraphEditor {
                     },
                 ))
                 .when(can_retry, |d| {
-                    d.child(btn("banner-retry", "지금 다시 연결").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.reconnect_now(id_retry.clone(), cx);
-                    })))
+                    d.child(btn("banner-retry", "지금 다시 연결").on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.reconnect_now(id_retry.clone(), cx);
+                        },
+                    )))
                 })
                 .when(connecting, |d| {
                     d.child(btn("banner-stop", "취소").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1204,9 +1242,11 @@ impl GraphEditor {
                     })))
                 })
                 .when(fixable, |d| {
-                    d.child(btn("banner-fix", "인증/설치 설정").on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                        this.open_machine_dialog(Some(id_fix.clone()), w, cx);
-                    })))
+                    d.child(btn("banner-fix", "인증/설치 설정").on_click(cx.listener(
+                        move |this, _: &ClickEvent, w, cx| {
+                            this.open_machine_dialog(Some(id_fix.clone()), w, cx);
+                        },
+                    )))
                 })
                 .child(btn("banner-home", "이 PC로").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.open_graph(MachineId::Local, None, cx);
@@ -1251,21 +1291,31 @@ impl GraphEditor {
                 .child(text)
         };
         let (content, solid): (AnyElement, bool) = match &self.view {
-            ViewState::Loading(what) => (card(what.clone(), "잠시만요. 그동안 이전 화면은 바꿀 수 없어요.".into()).into_any_element(), false),
+            ViewState::Loading(what) => {
+                (card(what.clone(), "잠시만요. 그동안 이전 화면은 바꿀 수 없어요.".into()).into_any_element(), false)
+            }
             ViewState::Empty => {
                 let ws = self.store_index.workspaces.first().map(|w| w.path.clone()).unwrap_or_default();
                 (
-                    card(format!("{label}에는 아직 그래프가 없어요"), "새 그래프를 만들거나 폴더를 워크스페이스로 추가하세요.".into())
-                        .child(button("empty-new-graph", "새 그래프 만들기").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    card(
+                        format!("{label}에는 아직 그래프가 없어요"),
+                        "새 그래프를 만들거나 폴더를 워크스페이스로 추가하세요.".into(),
+                    )
+                    .child(button("empty-new-graph", "새 그래프 만들기").on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
                             this.create_graph_on(this.active_machine.clone(), ws.clone(), cx);
-                        })))
-                        .into_any_element(),
+                        },
+                    )))
+                    .into_any_element(),
                     true,
                 )
             }
             ViewState::Unavailable(msg) => (
                 card("그래프를 열 수 없어요".into(), msg.clone())
-                    .child(button("view-retry", "다시 시도").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_view(cx))))
+                    .child(
+                        button("view-retry", "다시 시도")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_view(cx))),
+                    )
                     .into_any_element(),
                 true,
             ),
@@ -1280,7 +1330,7 @@ impl GraphEditor {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(if solid { rgb(BG).into() } else { alpha(BG, 0x88) })
+                .bg(if solid { rgb(BG) } else { alpha(BG, 0x88) })
                 // Swallow clicks and drags so nothing behind it changes.
                 .occlude()
                 .child(content)
@@ -1308,7 +1358,9 @@ impl GraphEditor {
             .text_size(px(11.))
             .text_color(rgb(FAINT))
             .cursor_pointer()
-            .hover(move |s| if danger { s.bg(alpha(RED, 0x22)).text_color(rgb(RED)) } else { s.bg(rgb(BG)).text_color(rgb(TEXT)) })
+            .hover(move |s| {
+                if danger { s.bg(alpha(RED, 0x22)).text_color(rgb(RED)) } else { s.bg(rgb(BG)).text_color(rgb(TEXT)) }
+            })
             .child(label)
     }
 }
@@ -1319,7 +1371,13 @@ mod tests {
 
     #[test]
     fn renaming_or_folding_a_machine_keeps_its_connection() {
-        let a = MachineCfg { id: "w".into(), label: "Work".into(), target: "me@box".into(), ssh_port: Some(22), ..Default::default() };
+        let a = MachineCfg {
+            id: "w".into(),
+            label: "Work".into(),
+            target: "me@box".into(),
+            ssh_port: Some(22),
+            ..Default::default()
+        };
         assert!(same_connection(&a, &MachineCfg { label: "Renamed".into(), collapsed: true, ..a.clone() }));
         assert!(!same_connection(&a, &MachineCfg { ssh_port: Some(2222), ..a.clone() }));
         assert!(!same_connection(&a, &MachineCfg { proxy_jump: Some("bastion".into()), ..a.clone() }));
@@ -1379,7 +1437,12 @@ mod tests {
 
     #[test]
     fn recreated_machine_with_same_id_rejects_removed_installation_epoch() {
-        let cfg = MachineCfg { id: "workbox".into(), label: "Workbox".into(), target: "old-host".into(), ..Default::default() };
+        let cfg = MachineCfg {
+            id: "workbox".into(),
+            label: "Workbox".into(),
+            target: "old-host".into(),
+            ..Default::default()
+        };
         let mut removed = MachineConn::remote(cfg.clone());
         let removed_instance_epoch = removed.epoch;
         removed.state = ConnState::NotInstalled("command not found".into());
@@ -1393,9 +1456,13 @@ mod tests {
         replacement.state = ConnState::NotInstalled("command not found".into());
         let (replacement_install_epoch, _) = replacement.begin_install().unwrap();
 
-        let epochs = [removed_instance_epoch, removed_install_epoch, replacement_instance_epoch, replacement_install_epoch];
+        let epochs =
+            [removed_instance_epoch, removed_install_epoch, replacement_instance_epoch, replacement_install_epoch];
         assert_eq!(epochs.into_iter().collect::<std::collections::HashSet<_>>().len(), 4);
         assert_eq!(replacement.state, ConnState::Installing);
-        assert_ne!(replacement.epoch, removed_install_epoch, "the old callback must not match the replacement's active installation");
+        assert_ne!(
+            replacement.epoch, removed_install_epoch,
+            "the old callback must not match the replacement's active installation"
+        );
     }
 }

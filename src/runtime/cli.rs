@@ -109,8 +109,9 @@ pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, Vec<TurnFile>)>
     configure_no_window(&mut cmd);
     super::proc::tree_command(&mut cmd);
 
-    let mut child =
-        cmd.spawn().map_err(|e| anyhow::anyhow!("{} 실행 실패 ({}): {e}", job.node.runtime.label(), program.display()))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("{} 실행 실패 ({}): {e}", job.node.runtime.label(), program.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(prompt.as_bytes())?;
     }
@@ -146,7 +147,8 @@ fn write_turn_file(job: &TurnJob, name: &str, contents: &str) -> anyhow::Result<
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = turns_dir();
     let path = dir.join(format!("{}-{seq}-{name}", job.node.id));
-    write_private(&dir, &path, contents).map_err(|e| anyhow::anyhow!("임시 파일을 쓰지 못했어요 ({}): {e}", path.display()))?;
+    write_private(&dir, &path, contents)
+        .map_err(|e| anyhow::anyhow!("임시 파일을 쓰지 못했어요 ({}): {e}", path.display()))?;
     Ok(TurnFile(path))
 }
 
@@ -254,11 +256,7 @@ pub(super) fn build_codex_command(job: &TurnJob, program: &Path) -> (Command, St
 
     // Codex has no system-prompt flag; the first turn carries it.
     let user_prompt = job.prompt_with_image_guidance();
-    let prompt = if job.first_turn {
-        format!("{}\n\n===\n\n{}", job.system, user_prompt)
-    } else {
-        user_prompt
-    };
+    let prompt = if job.first_turn { format!("{}\n\n===\n\n{}", job.system, user_prompt) } else { user_prompt };
     (cmd, prompt)
 }
 
@@ -268,13 +266,19 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
     let path = pick(&["file_path", "path", "file", "target_file", "TargetFile", "AbsolutePath"]);
     match name.to_ascii_lowercase().as_str() {
         "bash" | "shell" | "run_command" | "command" | "exec_command" => {
-            if let Some(cmd) = pick(&["command", "cmd", "CommandLine"]) { return format!("$ {}", short(cmd, 160)); }
+            if let Some(cmd) = pick(&["command", "cmd", "CommandLine"]) {
+                return format!("$ {}", short(cmd, 160));
+            }
         }
         "read" | "read_file" | "view_file" => {
-            if let Some(path) = path { return format!("Read {}", short(path, 160)); }
+            if let Some(path) = path {
+                return format!("Read {}", short(path, 160));
+            }
         }
         "edit" | "write" | "write_file" | "edit_file" | "replace_file_content" | "multiedit" => {
-            if let Some(path) = path { return format!("Edit {}", short(path, 160)); }
+            if let Some(path) = path {
+                return format!("Edit {}", short(path, 160));
+            }
         }
         "send_message" => {
             if let Some(to) = pick(&["target", "to", "recipient"]) {
@@ -289,11 +293,9 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
         _ => {}
     }
     let args = match input {
-        Value::Object(m) if m.len() == 1 => m
-            .values()
-            .next()
-            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_default(),
+        Value::Object(m) if m.len() == 1 => {
+            m.values().next().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default()
+        }
         Value::Null => String::new(),
         v => v.to_string(),
     };
@@ -348,9 +350,7 @@ fn parse_claude_user(v: &Value, out: &mut Vec<Ev>) {
         }
         let text = match &b["content"] {
             Value::String(s) => s.clone(),
-            Value::Array(parts) => {
-                parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n")
-            }
+            Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
             other => other.to_string(),
         };
         let kind = if b["is_error"] == true { LogKind::Error } else { LogKind::ToolResult };
@@ -402,10 +402,7 @@ pub(super) fn parse_codex(v: &Value) -> Vec<Ev> {
             }
         }
         Some("turn.failed") => {
-            let msg = v["error"]["message"]
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| v["error"].to_string());
+            let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v["error"].to_string());
             out.push(Ev::Failed(short(&msg, 500)));
         }
         Some("error") => {
@@ -448,7 +445,9 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
                     Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                     None => result.as_str().map(String::from).unwrap_or_else(|| result.to_string()),
                 };
-                if !text.trim().is_empty() { out.push(Ev::Log(LogKind::ToolResult, retained(&text, 6144))); }
+                if !text.trim().is_empty() {
+                    out.push(Ev::Log(LogKind::ToolResult, retained(&text, 6144)));
+                }
             }
         }
         Some("file_change") => {
@@ -456,13 +455,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|c| {
-                    format!(
-                        "{} {}",
-                        c["kind"].as_str().unwrap_or(""),
-                        c["path"].as_str().unwrap_or("")
-                    )
-                })
+                .map(|c| format!("{} {}", c["kind"].as_str().unwrap_or(""), c["path"].as_str().unwrap_or("")))
                 .collect();
             out.push(Ev::Log(LogKind::Tool, format!("파일 변경: {}", files.join(", "))));
         }
@@ -504,7 +497,8 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: system.into(),
             prompt: "hello".into(),
-            program: Some(shim), turn_seq: 0,
+            program: Some(shim),
+            turn_seq: 0,
         };
         let (mut child, files) = super::spawn_cli(&job).expect("the shim starts");
         let mut out = String::new();
@@ -515,7 +509,10 @@ mod tests {
         let stdin = std::fs::read_to_string(dir.join("stdin.txt")).unwrap();
         assert!(stdin.contains("A & B \"quoted\" | <x> %PATH% ^caret") && stdin.contains("hello"), "{stdin}");
         let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
-        assert!(!args.contains("A & B") && !args.contains("Rule 1"), "the system prompt stays off the command line: {args}");
+        assert!(
+            !args.contains("A & B") && !args.contains("Rule 1"),
+            "the system prompt stays off the command line: {args}"
+        );
         assert!(args.contains("--mcp-config"));
         assert!(files.iter().all(|f| f.0.is_file()), "the MCP config exists while the turn runs");
         let paths: Vec<_> = files.iter().map(|f| f.0.clone()).collect();
@@ -548,7 +545,11 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
         // A process that is still running, besides this one.
         #[cfg(windows)]
-        let mut other = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut other = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         #[cfg(unix)]
         let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let dirs = [std::process::id(), other.id(), u32::MAX - 7].map(|pid| root.join("turns").join(pid.to_string()));
@@ -575,19 +576,23 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: "SYSTEM".into(),
             prompt: "hi".into(),
-            program: None, turn_seq: 0,
+            program: None,
+            turn_seq: 0,
         };
-        let (cmd, prompt) = build_claude_command(&job, std::path::Path::new("claude.exe"), std::path::Path::new("m.json"));
+        let (cmd, prompt) =
+            build_claude_command(&job, std::path::Path::new("claude.exe"), std::path::Path::new("m.json"));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.windows(2).any(|p| p[0] == "--mcp-config" && p[1] == "m.json"));
         assert!(args.windows(2).any(|p| p[0] == "--append-system-prompt" && p[1] == "SYSTEM"));
         assert!(!prompt.contains("SYSTEM"));
         // Through a batch shim the first turn's prompt carries it; later turns don't repeat it.
-        let (cmd, prompt) = build_claude_command(&job, std::path::Path::new("claude.CMD"), std::path::Path::new("m.json"));
+        let (cmd, prompt) =
+            build_claude_command(&job, std::path::Path::new("claude.CMD"), std::path::Path::new("m.json"));
         assert!(!cmd.get_args().any(|a| a == "--append-system-prompt" || a == "SYSTEM"));
         assert!(prompt.starts_with("SYSTEM") && prompt.ends_with("hi"));
         let later = TurnJob { first_turn: false, ..job };
-        let (_, prompt) = build_claude_command(&later, std::path::Path::new("claude.cmd"), std::path::Path::new("m.json"));
+        let (_, prompt) =
+            build_claude_command(&later, std::path::Path::new("claude.cmd"), std::path::Path::new("m.json"));
         assert_eq!(prompt, "hi");
     }
 
@@ -601,12 +606,13 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: String::new(),
             prompt: "Inspect orchestration tools".into(),
-            program: None, turn_seq: 0,
+            program: None,
+            turn_seq: 0,
         };
         let (claude, _) = build_claude_command(&job, std::path::Path::new("claude"), std::path::Path::new("mcp.json"));
         let claude_args: Vec<_> = claude.get_args().map(|arg| arg.to_string_lossy()).collect();
-        let allowlist = claude_args.windows(2)
-            .find(|pair| pair[0] == "--allowedTools").unwrap()[1].split(',').collect::<Vec<_>>();
+        let allowlist =
+            claude_args.windows(2).find(|pair| pair[0] == "--allowedTools").unwrap()[1].split(',').collect::<Vec<_>>();
         let (codex, _) = build_codex_command(&job, std::path::Path::new("codex"));
         let codex_args: Vec<_> = codex.get_args().map(|arg| arg.to_string_lossy()).collect();
         for tool in ["spawn_group", "archive_group", "peek_log"] {

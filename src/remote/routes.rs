@@ -8,7 +8,13 @@ pub(super) fn api_err(code: u16, msg: impl Into<String>) -> (u16, String) {
     (code, msg.into())
 }
 
-pub(super) fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String, String)], body: &Value) -> ApiResult {
+pub(super) fn route(
+    ctx: &Ctx,
+    method: &tiny_http::Method,
+    segs: &[&str],
+    query: &[(String, String)],
+    body: &Value,
+) -> ApiResult {
     use tiny_http::Method::{Get, Post, Put};
     let hub = &ctx.hub;
     let internal = |e: anyhow::Error| api_err(400, format!("{e:#}"));
@@ -40,7 +46,8 @@ pub(super) fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query:
         (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),
         (Get, ["api", "settings"]) => return Ok(serde_json::to_value(hub.settings()).unwrap_or_default()),
         (Put, ["api", "settings"]) => {
-            let s: crate::daemon::Settings = serde_json::from_value(body.clone()).map_err(|e| api_err(400, e.to_string()))?;
+            let s: crate::daemon::Settings =
+                serde_json::from_value(body.clone()).map_err(|e| api_err(400, e.to_string()))?;
             hub.set_settings(s).map_err(internal)?;
             return Ok(serde_json::to_value(hub.settings()).unwrap_or_default());
         }
@@ -68,9 +75,10 @@ pub(super) fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query:
     }
     // Graph routes: `/api/g/<id>/...` for a given graph, plain `/api/...` for the active one.
     let (loaded, rest): (_, Vec<&str>) = match segs {
-        ["api", "g", gid, rest @ ..] => {
-            (hub.graph(gid).map_err(|e| api_err(404, format!("{e:#}")))?, std::iter::once("api").chain(rest.iter().copied()).collect())
-        }
+        ["api", "g", gid, rest @ ..] => (
+            hub.graph(gid).map_err(|e| api_err(404, format!("{e:#}")))?,
+            std::iter::once("api").chain(rest.iter().copied()).collect(),
+        ),
         _ => (hub.active().map_err(|e| api_err(404, format!("{e:#}")))?, segs.to_vec()),
     };
     let rt = &loaded.rt;
@@ -150,7 +158,8 @@ pub(super) fn list_directory(query: &[(String, String)]) -> ApiResult {
             const HOME_VAR: &str = "USERPROFILE";
             #[cfg(not(windows))]
             const HOME_VAR: &str = "HOME";
-            let home = std::env::var_os(HOME_VAR).filter(|home| !home.is_empty())
+            let home = std::env::var_os(HOME_VAR)
+                .filter(|home| !home.is_empty())
                 .ok_or_else(|| api_err(500, format!("the backend's {HOME_VAR} is not set")))?;
             PathBuf::from(home)
         }
@@ -177,11 +186,8 @@ pub(super) fn list_directory(query: &[(String, String)]) -> ApiResult {
     }
     dirs.sort_by(|left, right| left.name.cmp(&right.name));
     dirs.truncate(MAX_FS_DIRS);
-    let listing = DirListing {
-        parent: path.parent().map(strip_windows_verbatim),
-        path: strip_windows_verbatim(&path),
-        dirs,
-    };
+    let listing =
+        DirListing { parent: path.parent().map(strip_windows_verbatim), path: strip_windows_verbatim(&path), dirs };
     serde_json::to_value(listing).map_err(|error| api_err(500, format!("serializing directory listing: {error}")))
 }
 
@@ -420,9 +426,11 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
 
 pub(super) fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
     let runtime_name = body["runtime"].as_str().unwrap_or("claude");
-    let runtime = Runtime::parse(runtime_name).ok_or_else(|| api_err(400, format!("unknown runtime {runtime_name:?}")))?;
+    let runtime =
+        Runtime::parse(runtime_name).ok_or_else(|| api_err(400, format!("unknown runtime {runtime_name:?}")))?;
     let text = |k: &str| body[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-    let (name, description, system_prompt, model) = (text("name"), text("description"), text("system_prompt"), text("model"));
+    let (name, description, system_prompt, model) =
+        (text("name"), text("description"), text("system_prompt"), text("model"));
     let effort = text("effort");
 
     let mut s = rt.lock();
@@ -604,14 +612,19 @@ pub(super) fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-pub(super) fn read_allowed_attachment_bytes(hub: &Hub, query: &[(String, String)]) -> Result<(Vec<u8>, &'static str), (u16, String)> {
-    let raw_path = query_get(query, "path").map(str::trim).filter(|p| !p.is_empty())
+pub(super) fn read_allowed_attachment_bytes(
+    hub: &Hub,
+    query: &[(String, String)],
+) -> Result<(Vec<u8>, &'static str), (u16, String)> {
+    let raw_path = query_get(query, "path")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
         .ok_or_else(|| api_err(400, "`path` query parameter is required"))?;
     if raw_path.chars().any(char::is_control) {
         return Err(api_err(400, "invalid attachment path"));
     }
-    let canonical = PathBuf::from(raw_path).canonicalize()
-        .map_err(|e| api_err(404, format!("attachment not found: {e}")))?;
+    let canonical =
+        PathBuf::from(raw_path).canonicalize().map_err(|e| api_err(404, format!("attachment not found: {e}")))?;
     if !canonical.is_file() {
         return Err(api_err(400, "attachment path is not a file"));
     }
@@ -692,4 +705,3 @@ pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
     }
     Ok(out)
 }
-

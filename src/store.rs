@@ -284,7 +284,8 @@ impl Store {
         found.sort();
         let mut index = StoreIndex::default();
         for (id, path) in found {
-            let Some(project) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()) else {
+            let Some(project) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok())
+            else {
                 continue;
             };
             let updated_at_ms = std::fs::metadata(&path)
@@ -343,7 +344,13 @@ impl Store {
 
     /// Saves `project` as a new graph in `workspace` and writes the index. An empty `name` gets a
     /// default one. If the project has no workspace folder of its own, the saved copy gets this one.
-    pub fn create_graph(&self, index: &mut StoreIndex, workspace: &str, name: &str, project: &Project) -> Result<GraphMeta> {
+    pub fn create_graph(
+        &self,
+        index: &mut StoreIndex,
+        workspace: &str,
+        name: &str,
+        project: &Project,
+    ) -> Result<GraphMeta> {
         let workspace = self.ensure_workspace(index, workspace);
         let name = match name.trim() {
             "" => Self::default_name(index, &workspace),
@@ -472,19 +479,19 @@ impl Store {
     /// Graphs whose workspace isn't registered are left out (the mutating API and `load_index`
     /// always register it).
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    pub fn grouped<'a>(index: &'a StoreIndex) -> Vec<(&'a WorkspaceGroup, Vec<&'a GraphMeta>)> {
+    pub fn grouped(index: &StoreIndex) -> Vec<(&WorkspaceGroup, Vec<&GraphMeta>)> {
         index
             .workspaces
             .iter()
             .map(|w| {
-                let mut graphs: Vec<&GraphMeta> = index.graphs.iter().filter(|g| same_workspace(&g.workspace, &w.path)).collect();
+                let mut graphs: Vec<&GraphMeta> =
+                    index.graphs.iter().filter(|g| same_workspace(&g.workspace, &w.path)).collect();
                 graphs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.name.cmp(&b.name)));
                 (w, graphs)
             })
             .collect()
     }
 }
-
 
 // ───────────────────────────── workspace graph files ─────────────────────────────
 
@@ -696,7 +703,10 @@ mod tests {
         let mut p = project(2, "");
         let node = p.graph.nodes[0].id;
         p.graph.nodes[0].session_id = Some("sess-123".into());
-        p.logs.insert(node, vec![LogEntry { time: "10:00".into(), ms: 0, kind: LogKind::Assistant, text: "안녕".into(), seq: 0 }]);
+        p.logs.insert(
+            node,
+            vec![LogEntry { time: "10:00".into(), ms: 0, kind: LogKind::Assistant, text: "안녕".into(), seq: 0 }],
+        );
         p.requests.push(Request { to: node, content: "do it".into(), ..Default::default() });
         let a = s.create_graph(&mut idx, &ws_a, "", &p).unwrap();
         assert_eq!(a.name, "그래프 1");
@@ -823,8 +833,12 @@ mod tests {
         let groups = Store::grouped(&idx);
         let view: Vec<(&str, Vec<&str>)> =
             groups.iter().map(|(w, gs)| (w.path.as_str(), gs.iter().map(|g| g.name.as_str()).collect())).collect();
-        let (one, two, three) = (normalize_workspace("/one"), normalize_workspace("/two"), normalize_workspace("/three"));
-        assert_eq!(view, vec![(one.as_str(), vec!["new", "mid", "old"]), (two.as_str(), vec!["x", "y"]), (three.as_str(), vec![])]);
+        let (one, two, three) =
+            (normalize_workspace("/one"), normalize_workspace("/two"), normalize_workspace("/three"));
+        assert_eq!(
+            view,
+            vec![(one.as_str(), vec!["new", "mid", "old"]), (two.as_str(), vec!["x", "y"]), (three.as_str(), vec![])]
+        );
     }
 
     fn corrupt_backups(s: &Store) -> usize {
@@ -944,10 +958,13 @@ mod tests {
         };
         s.save_index(&raw).unwrap();
         let idx = s.load_index().unwrap();
-        assert_eq!(idx.workspaces, vec![
-            WorkspaceGroup { path: normalize_workspace("/a"), collapsed: true },
-            WorkspaceGroup { path: normalize_workspace("/b"), collapsed: false },
-        ]);
+        assert_eq!(
+            idx.workspaces,
+            vec![
+                WorkspaceGroup { path: normalize_workspace("/a"), collapsed: true },
+                WorkspaceGroup { path: normalize_workspace("/b"), collapsed: false },
+            ]
+        );
         assert_eq!(idx.graphs.len(), 1);
         assert_eq!(idx.graphs[0].workspace, normalize_workspace("/b"));
         assert_eq!(idx.active_graph.as_deref(), Some("g1"));

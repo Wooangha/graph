@@ -30,8 +30,7 @@ pub fn build_request_tree(requests: &[Request]) -> Vec<(ReqId, usize)> {
     }
 
     // Include any isolated nodes (e.g., corrupted cyclic parent links in a loaded file).
-    let mut remaining: Vec<ReqId> =
-        requests.iter().map(|r| r.id).filter(|id| !visited.contains(id)).collect();
+    let mut remaining: Vec<ReqId> = requests.iter().map(|r| r.id).filter(|id| !visited.contains(id)).collect();
     remaining.sort_unstable_by(|a, b| b.cmp(a));
     for id in remaining {
         walk_tree(id, 0, &children, &mut visited, &mut out);

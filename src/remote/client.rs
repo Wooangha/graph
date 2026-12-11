@@ -41,7 +41,12 @@ pub struct RemoteClient {
 
 impl RemoteClient {
     pub fn new(base_port: u16, token: String) -> Self {
-        Self { host: "127.0.0.1".into(), port: base_port, token: token.trim().to_string(), timeout: Duration::from_secs(5) }
+        Self {
+            host: "127.0.0.1".into(),
+            port: base_port,
+            token: token.trim().to_string(),
+            timeout: Duration::from_secs(5),
+        }
     }
 
     /// The same client with another read/write timeout (long polls need more than 5 s).
@@ -137,7 +142,9 @@ impl RemoteClient {
         };
         if !(200..300).contains(&code) {
             let msg = value["error"].as_str().unwrap_or("request failed");
-            return Err(RemoteApiError { status: code, message: msg.into(), method: method.into(), path: path.into() }.into());
+            return Err(
+                RemoteApiError { status: code, message: msg.into(), method: method.into(), path: path.into() }.into()
+            );
         }
         Ok(value)
     }
@@ -152,12 +159,14 @@ impl RemoteClient {
     pub fn request_raw_bytes(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, Vec<u8>)> {
         let deadline = Instant::now() + self.timeout;
         let remaining = || -> anyhow::Result<Duration> {
-            deadline.checked_duration_since(Instant::now())
+            deadline
+                .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| anyhow::anyhow!("{method} {path}: request timed out after {:?}", self.timeout))
         };
         let addr: SocketAddr = format!("{}:{}", self.host, self.port).parse().context("invalid remote address")?;
-        let mut stream = TcpStream::connect_timeout(&addr, remaining()?).with_context(|| format!("connecting to {addr}"))?;
+        let mut stream =
+            TcpStream::connect_timeout(&addr, remaining()?).with_context(|| format!("connecting to {addr}"))?;
         stream.set_write_timeout(Some(remaining()?))?;
         let payload = body.map(Value::to_string).unwrap_or_default();
         let mut head = format!(
@@ -210,7 +219,8 @@ pub(super) fn parse_http_response_bytes(raw: &[u8]) -> anyhow::Result<(u16, Vec<
     let head = std::str::from_utf8(&raw[..split]).context("non-UTF-8 HTTP headers")?;
     let mut lines = head.split("\r\n");
     let status = lines.next().unwrap_or_default();
-    let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).context("malformed HTTP status line")?;
+    let code: u16 =
+        status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).context("malformed HTTP status line")?;
     let (mut chunked, mut length) = (false, None);
     for line in lines {
         let Some((k, v)) = line.split_once(':') else { continue };
@@ -236,7 +246,8 @@ pub(super) fn decode_chunked(mut b: &[u8]) -> anyhow::Result<Vec<u8>> {
     loop {
         let pos = find(b, b"\r\n").context("malformed chunk header")?;
         let line = std::str::from_utf8(&b[..pos])?;
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
+        let size =
+            usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
         b = &b[pos + 2..];
         if size == 0 {
             return Ok(out);
@@ -248,4 +259,3 @@ pub(super) fn decode_chunked(mut b: &[u8]) -> anyhow::Result<Vec<u8>> {
         b = b[size..].strip_prefix(b"\r\n").unwrap_or(&b[size..]);
     }
 }
-

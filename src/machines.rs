@@ -20,7 +20,11 @@ pub mod conn;
 mod ssh_input;
 mod ssh_support;
 #[allow(unused_imports)]
-pub use askpass::{AskpassEnv, AskpassKind, AskpassPrompt, AskpassRequest, AskpassServer, apply_askpass_env, run_askpass_if_invoked};
+pub use askpass::{
+    AskpassEnv, AskpassKind, AskpassPrompt, AskpassRequest, AskpassServer, apply_askpass_env, run_askpass_if_invoked,
+};
+#[cfg(test)]
+use ssh_input::parse_ssh_config_hosts;
 #[allow(unused_imports)]
 pub use ssh_input::{ParsedSshInput, SshConfigEntry, local_ssh_keys, parse_ssh_input, ssh_config_entries};
 #[allow(unused_imports)]
@@ -28,8 +32,6 @@ pub use ssh_support::{
     ConnectStep, DiagnosisKind, SshAgentStatus, SshDiagnosis, check_ssh_agent, diagnose_ssh_error,
     ensure_local_ssh_key, is_encrypted_ssh_key, key_setup_remote_command, remove_known_host,
 };
-#[cfg(test)]
-use ssh_input::parse_ssh_config_hosts;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -86,7 +88,10 @@ pub enum ConnState {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     Installing,
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    Connected { proto_mismatch: bool, remote_os: String },
+    Connected {
+        proto_mismatch: bool,
+        remote_os: String,
+    },
     AuthErr(String),
     NotInstalled(String),
     Error(String),
@@ -195,7 +200,8 @@ pub fn parse_ssh_target(raw: &str) -> (String, Option<u16>) {
     };
     if let Some(separator) = port_separator {
         let suffix = &host[separator + 1..];
-        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        if !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
             && let Ok(port) = suffix.parse::<u16>()
             && port != 0
         {
@@ -233,7 +239,10 @@ pub fn slug_for(label_or_target: &str, existing: &[MachineCfg]) -> String {
 }
 
 pub fn load_machines(root: &Path) -> Vec<MachineCfg> {
-    std::fs::read(root.join("machines.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    std::fs::read(root.join("machines.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -243,9 +252,16 @@ static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub fn save_machines(root: &Path, list: &[MachineCfg]) -> Result<()> {
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let path = root.join("machines.json");
-    let tmp = root.join(format!("machines.json.{}-{}.tmp", std::process::id(), SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+    let tmp = root.join(format!(
+        "machines.json.{}-{}.tmp",
+        std::process::id(),
+        SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
     let bytes = serde_json::to_vec_pretty(list).context("serializing machines")?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .with_context(|| format!("creating {}", tmp.display()))?;
     let result = (|| -> Result<()> {
         file.write_all(&bytes).with_context(|| format!("writing {}", tmp.display()))?;
@@ -284,7 +300,10 @@ pub fn parse_connect_info_stdout(stdout: &str) -> Result<ConnectInfo> {
 
 pub fn classify_ssh_error(exit_code: Option<i32>, stderr: &str) -> ConnState {
     let message = if stderr.trim().is_empty() {
-        exit_code.map_or_else(|| "SSH failed without an exit code".to_string(), |code| format!("SSH exited with status {code}"))
+        exit_code.map_or_else(
+            || "SSH failed without an exit code".to_string(),
+            |code| format!("SSH exited with status {code}"),
+        )
     } else {
         stderr.trim().to_string()
     };
@@ -307,7 +326,9 @@ pub fn classify_ssh_error(exit_code: Option<i32>, stderr: &str) -> ConnState {
     {
         ConnState::AuthErr(message)
     } else if exit_code == Some(127)
-        || ["not recognized", "command not found", "실행할 수 있는 프로그램"].iter().any(|needle| lowercase.contains(needle))
+        || ["not recognized", "command not found", "실행할 수 있는 프로그램"]
+            .iter()
+            .any(|needle| lowercase.contains(needle))
     {
         ConnState::NotInstalled(message)
     } else {
@@ -347,11 +368,7 @@ fn bootstrap_args(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>) -> Vec<
 
 fn bootstrap_args_with_options(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>, batch_mode: bool) -> Vec<String> {
     let mut args = ssh_args_with_options(cfg, target, ssh_port, batch_mode);
-    args.extend([
-        remote_command(cfg.remote_cmd.as_deref()),
-        "connect-info".to_string(),
-        "--json".to_string(),
-    ]);
+    args.extend([remote_command(cfg.remote_cmd.as_deref()), "connect-info".to_string(), "--json".to_string()]);
     args
 }
 
@@ -392,7 +409,8 @@ fn validate_target(target: &str, ssh_port: Option<u16>) -> Result<()> {
     }
     if host.contains([':', '[', ']']) {
         let address = if host.starts_with('[') && host.ends_with(']') { &host[1..host.len() - 1] } else { host };
-        let (address, scope) = address.split_once('%').map_or((address, None), |(address, scope)| (address, Some(scope)));
+        let (address, scope) =
+            address.split_once('%').map_or((address, None), |(address, scope)| (address, Some(scope)));
         if address.parse::<std::net::Ipv6Addr>().is_err() || scope.is_some_and(str::is_empty) {
             bail!("invalid SSH hostname or port {host:?}");
         }
@@ -456,7 +474,8 @@ pub fn detect_remote_platform_with_options(
     {
         return Ok(platform);
     }
-    if matches!(classify_ssh_error(first.status.code(), &String::from_utf8_lossy(&first.stderr)), ConnState::AuthErr(_)) {
+    if matches!(classify_ssh_error(first.status.code(), &String::from_utf8_lossy(&first.stderr)), ConnState::AuthErr(_))
+    {
         bail!("SSH 인증에 실패했어요: {}", output_diagnostics(&first));
     }
     let fallback_cmd = ssh_command_with_options(cfg, "cmd /c echo %OS% %PROCESSOR_ARCHITECTURE%", askpass)?;
@@ -472,7 +491,11 @@ pub fn detect_remote_platform_with_options(
     {
         return Ok(platform);
     }
-    bail!("원격 플랫폼 확인에 실패했어요. uname: {}; Windows 확인: {}", output_diagnostics(&first), output_diagnostics(&fallback))
+    bail!(
+        "원격 플랫폼 확인에 실패했어요. uname: {}; Windows 확인: {}",
+        output_diagnostics(&first),
+        output_diagnostics(&fallback)
+    )
 }
 
 /// Finds a platform binary next to this app, in the store, or the matching current executable.
@@ -483,7 +506,12 @@ pub fn find_local_prebuilt(platform: &RemotePlatform, store_root: &Path) -> Opti
     find_local_prebuilt_at(platform, store_root, executable.as_deref(), &current_platform)
 }
 
-fn find_local_prebuilt_at(platform: &RemotePlatform, store_root: &Path, executable: Option<&Path>, current_platform: &RemotePlatform) -> Option<PathBuf> {
+fn find_local_prebuilt_at(
+    platform: &RemotePlatform,
+    store_root: &Path,
+    executable: Option<&Path>,
+    current_platform: &RemotePlatform,
+) -> Option<PathBuf> {
     let artifact = platform.artifact_name();
     if let Some(path) = executable.and_then(Path::parent).map(|dir| dir.join("remote-bins").join(&artifact))
         && path.is_file()
@@ -510,7 +538,11 @@ pub fn release_base_url(store_root: &Path) -> Option<String> {
 }
 
 fn release_base_from_sources(environment: Option<&str>, file: Option<&str>) -> Option<String> {
-    environment.into_iter().chain(file.and_then(|contents| contents.lines().next())).map(str::trim).find(|value| !value.is_empty())
+    environment
+        .into_iter()
+        .chain(file.and_then(|contents| contents.lines().next()))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
         .map(|value| value.trim_end_matches('/').to_string())
 }
 
@@ -521,7 +553,9 @@ enum InstallSource {
 }
 
 fn validate_download_url(url: &str) -> Result<()> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
         .context("설치 URL은 http:// 또는 https://로 시작해야 해요")?;
     let host = rest.split('/').next().unwrap_or_default();
     if host.is_empty() || !url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/%+=,@".contains(&b)) {
@@ -530,7 +564,13 @@ fn validate_download_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn select_install_source(platform: &RemotePlatform, store_root: &Path, source_override: Option<&str>, prebuilt: Option<PathBuf>, release_base: Option<&str>) -> Result<InstallSource> {
+fn select_install_source(
+    platform: &RemotePlatform,
+    store_root: &Path,
+    source_override: Option<&str>,
+    prebuilt: Option<PathBuf>,
+    release_base: Option<&str>,
+) -> Result<InstallSource> {
     if let Some(source) = source_override {
         if source.starts_with("https://") || source.starts_with("http://") || source.contains("://") {
             validate_download_url(source)?;
@@ -552,7 +592,8 @@ fn select_install_source(platform: &RemotePlatform, store_root: &Path, source_ov
     }
     bail!(
         "원격 설치에 필요한 {} 파일을 찾지 못했어요. {}에 파일을 넣거나 AI_GRAPH_RELEASE_URL을 설정해주세요. 또는 `ai-graph machine install <라벨> --from <경로 또는 URL>`을 실행해주세요.",
-        platform.artifact_name(), store_root.join("remote-bins").join(platform.artifact_name()).display()
+        platform.artifact_name(),
+        store_root.join("remote-bins").join(platform.artifact_name()).display()
     )
 }
 
@@ -565,7 +606,8 @@ fn remote_install_script(source: &InstallSource) -> String {
         InstallSource::File(_) => "cat > \"$tmp\"\n".to_string(),
         InstallSource::Url(url) => format!(
             "if command -v curl >/dev/null 2>&1; then\n  curl -fsSL --connect-timeout 8 --max-time 120 -- {} > \"$tmp\"\nelif command -v wget >/dev/null 2>&1; then\n  wget -qO- -T 15 -- {} > \"$tmp\"\nelse\n  printf '%s\\n' 'curl or wget is required for remote installation' >&2\n  exit 1\nfi\n",
-            posix_shell_quote(url), posix_shell_quote(url)
+            posix_shell_quote(url),
+            posix_shell_quote(url)
         ),
     };
     let prefix = r#"set -eu
@@ -587,7 +629,11 @@ printf '%s\n' "$install_dir/ai-graph"
 }
 
 fn parse_installed_path(stdout: &str) -> Result<String> {
-    let path = stdout.lines().rev().map(str::trim).find(|line| !line.is_empty())
+    let path = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
         .context("원격 설치가 실행 파일 경로를 반환하지 않았어요")?;
     if !path.starts_with('/') || !path.ends_with("/ai-graph") || path.chars().any(char::is_control) {
         bail!("원격 설치가 올바른 절대 경로를 반환하지 않았어요: {path}");
@@ -603,7 +649,11 @@ fn download_url_locally(url: &str, dest: &Path, cancel: Option<&Arc<AtomicBool>>
     }
     let tmp = dest.with_extension(format!("download-{}.tmp", std::process::id()));
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--connect-timeout", "10", "--max-time", "180", "-o"]).arg(&tmp).arg("--").arg(url).stdin(Stdio::null());
+    cmd.args(["-fsSL", "--connect-timeout", "10", "--max-time", "180", "-o"])
+        .arg(&tmp)
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -637,7 +687,8 @@ fn run_install_source(
     let script = remote_install_script(source);
     let mut command = ssh_command_with_options(cfg, &format!("sh -c {}", posix_shell_quote(&script)), askpass)?;
     if let InstallSource::File(path) = source {
-        let file = std::fs::File::open(path).with_context(|| format!("설치 파일을 열지 못했어요: {}", path.display()))?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("설치 파일을 열지 못했어요: {}", path.display()))?;
         // Let SSH stream directly from the file while `run_cancellable_command` drains stdout/stderr.
         command.stdin(Stdio::from(file));
     }
@@ -705,15 +756,21 @@ pub fn install_remote_with_options(
     bail!("원격 설치에 실패했어요: {first_err}")
 }
 
-fn parse_bootstrap_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> std::result::Result<ConnectInfo, ConnState> {
+fn parse_bootstrap_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> std::result::Result<ConnectInfo, ConnState> {
     let parsed = parse_connect_info_stdout(stdout);
     // connect-info reports startup failures as JSON on stdout and exits with status 1.
     // Keep that error even when SSH itself did not write any diagnostics.
     if let Ok(info) = &parsed
         && !info.ok
     {
-        let message = info.error.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("the remote daemon could not start");
-        let detail = if stderr.trim().is_empty() { message.to_string() } else { format!("{message}\n{}", stderr.trim()) };
+        let message =
+            info.error.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("the remote daemon could not start");
+        let detail =
+            if stderr.trim().is_empty() { message.to_string() } else { format!("{message}\n{}", stderr.trim()) };
         return Err(classify_ssh_error(exit_code, &detail));
     }
     if exit_code != Some(0) {
@@ -737,7 +794,10 @@ pub fn bootstrap(cfg: &MachineCfg) -> std::result::Result<(Backend, Arc<SshTunne
 }
 
 /// Connects with progress notifications and reports an automatically discovered executable.
-fn run_cancellable_command(mut command: Command, cancel: Option<&Arc<AtomicBool>>) -> std::result::Result<std::process::Output, ConnState> {
+fn run_cancellable_command(
+    mut command: Command,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> std::result::Result<std::process::Output, ConnState> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(ConnState::Off);
     }
@@ -810,8 +870,17 @@ pub fn bootstrap_with_options<F: FnMut(ConnectStep)>(
             return Err(ConnState::Error("the manual endpoint needs a nonzero port and a token".into()));
         }
         ConnectInfo {
-            ok: true, port: endpoint.port, token: endpoint.token.clone(), pid: 0, build_id: String::new(),
-            app_version: String::new(), proto: 0, os: String::new(), store_root: String::new(), home: String::new(), error: None,
+            ok: true,
+            port: endpoint.port,
+            token: endpoint.token.clone(),
+            pid: 0,
+            build_id: String::new(),
+            app_version: String::new(),
+            proto: 0,
+            os: String::new(),
+            store_root: String::new(),
+            home: String::new(),
+            error: None,
         }
     } else {
         on_step(ConnectStep::RemoteDaemon);
@@ -925,7 +994,9 @@ fn daemon_info_with_fallback<F: FnOnce() -> std::result::Result<std::process::Ou
     let stdout = String::from_utf8_lossy(&first.stdout);
     let stderr = String::from_utf8_lossy(&first.stderr);
     match parse_bootstrap_output(first.status.code(), &stdout, &stderr) {
-        Err(ConnState::NotInstalled(_)) if cfg.remote_cmd.as_deref().is_none_or(|command| command.trim().is_empty()) => {
+        Err(ConnState::NotInstalled(_))
+            if cfg.remote_cmd.as_deref().is_none_or(|command| command.trim().is_empty()) =>
+        {
             let output = discover()?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -939,7 +1010,8 @@ fn daemon_info_with_fallback<F: FnOnce() -> std::result::Result<std::process::Ou
 fn discovered_daemon_path(stdout: &str) -> Option<String> {
     stdout.lines().rev().find_map(|line| {
         let path = line.strip_prefix("__AIG_CMD__=")?;
-        (path.starts_with('/') && path.ends_with("/.ai-graph/bin/ai-graph") && !path.chars().any(char::is_control)).then(|| path.to_string())
+        (path.starts_with('/') && path.ends_with("/.ai-graph/bin/ai-graph") && !path.chars().any(char::is_control))
+            .then(|| path.to_string())
     })
 }
 
@@ -987,21 +1059,44 @@ mod tests {
             let mut attempts = 0;
             let (info, found) = daemon_info_with_fallback(&cfg, &missing, || {
                 attempts += 1;
-                Ok(ssh_output(0, &format!("banner\n__AIG_CMD__=/home/O'Brien $work/.ai-graph/bin/ai-graph\n{success}\n"), ""))
-            }).unwrap();
+                Ok(ssh_output(
+                    0,
+                    &format!("banner\n__AIG_CMD__=/home/O'Brien $work/.ai-graph/bin/ai-graph\n{success}\n"),
+                    "",
+                ))
+            })
+            .unwrap();
             assert_eq!(attempts, 1);
             assert_eq!(info.port, 7878);
             assert_eq!(found.as_deref(), Some("/home/O'Brien $work/.ai-graph/bin/ai-graph"));
         }
         let configured = MachineCfg { remote_cmd: Some("/opt/custom/ai-graph".into()), ..Default::default() };
-        assert!(matches!(daemon_info_with_fallback(&configured, &missing, || panic!("explicit command must not fall back")), Err(ConnState::NotInstalled(_))));
+        assert!(matches!(
+            daemon_info_with_fallback(&configured, &missing, || panic!("explicit command must not fall back")),
+            Err(ConnState::NotInstalled(_))
+        ));
         for stderr in ["Permission denied (publickey)", "Connection timed out"] {
-            assert!(daemon_info_with_fallback(&MachineCfg::default(), &ssh_output(255, "", stderr), || panic!("SSH failure must not retry a command")).is_err());
+            assert!(
+                daemon_info_with_fallback(&MachineCfg::default(), &ssh_output(255, "", stderr), || panic!(
+                    "SSH failure must not retry a command"
+                ))
+                .is_err()
+            );
         }
-        let (_, found) = daemon_info_with_fallback(&MachineCfg::default(), &ssh_output(0, success, ""), || panic!("working default must not fall back")).unwrap();
+        let (_, found) = daemon_info_with_fallback(&MachineCfg::default(), &ssh_output(0, success, ""), || {
+            panic!("working default must not fall back")
+        })
+        .unwrap();
         assert!(found.is_none());
-        assert!(matches!(daemon_info_with_fallback(&MachineCfg::default(), &missing, || Ok(ssh_output(127, "", ""))), Err(ConnState::NotInstalled(_))));
-        for bad in ["__AIG_CMD__=relative/.ai-graph/bin/ai-graph", "__AIG_CMD__=/tmp/other", "banner /home/me/.ai-graph/bin/ai-graph"] {
+        assert!(matches!(
+            daemon_info_with_fallback(&MachineCfg::default(), &missing, || Ok(ssh_output(127, "", ""))),
+            Err(ConnState::NotInstalled(_))
+        ));
+        for bad in [
+            "__AIG_CMD__=relative/.ai-graph/bin/ai-graph",
+            "__AIG_CMD__=/tmp/other",
+            "banner /home/me/.ai-graph/bin/ai-graph",
+        ] {
             assert!(discovered_daemon_path(bad).is_none());
         }
     }
@@ -1011,7 +1106,11 @@ mod tests {
         let mut steps = Vec::new();
         assert!(bootstrap_with_progress(&MachineCfg::default(), |step| steps.push(step)).is_err());
         assert!(steps.is_empty());
-        let cfg = MachineCfg { target: "workbox".into(), manual: Some(ManualEndpoint { port: 0, token: "secret".into() }), ..Default::default() };
+        let cfg = MachineCfg {
+            target: "workbox".into(),
+            manual: Some(ManualEndpoint { port: 0, token: "secret".into() }),
+            ..Default::default()
+        };
         assert!(bootstrap_with_progress(&cfg, |step| steps.push(step)).is_err());
         assert_eq!(steps, [ConnectStep::SshProbe]);
     }
@@ -1064,9 +1163,16 @@ mod tests {
         let dir = TestDir::new();
         assert!(load_machines(&dir.0).is_empty());
         let machines = vec![MachineCfg {
-            id: "work".into(), label: "Work".into(), target: "me@host".into(), ssh_port: Some(2222),
-            identity_file: Some("C:\\my keys\\id".into()), proxy_jump: Some("bastion".into()), remote_cmd: Some("custom-ai-graph".into()),
-            manual: Some(ManualEndpoint { port: 7878, token: "secret".into() }), auto_connect: false, collapsed: true,
+            id: "work".into(),
+            label: "Work".into(),
+            target: "me@host".into(),
+            ssh_port: Some(2222),
+            identity_file: Some("C:\\my keys\\id".into()),
+            proxy_jump: Some("bastion".into()),
+            remote_cmd: Some("custom-ai-graph".into()),
+            manual: Some(ManualEndpoint { port: 7878, token: "secret".into() }),
+            auto_connect: false,
+            collapsed: true,
         }];
         save_machines(&dir.0, &machines).unwrap();
         assert_eq!(load_machines(&dir.0), machines);
@@ -1121,7 +1227,10 @@ mod tests {
             assert_eq!(classify_ssh_error(Some(1), text), ConnState::NotInstalled(text.to_string()));
         }
         assert!(matches!(classify_ssh_error(Some(127), ""), ConnState::NotInstalled(_)));
-        assert_eq!(classify_ssh_error(Some(255), " Connection refused \n"), ConnState::Error("Connection refused".into()));
+        assert_eq!(
+            classify_ssh_error(Some(255), " Connection refused \n"),
+            ConnState::Error("Connection refused".into())
+        );
         assert_eq!(classify_ssh_error(None, ""), ConnState::Error("SSH failed without an exit code".into()));
     }
 
@@ -1130,13 +1239,32 @@ mod tests {
         let success = "Welcome\n{\"ok\":true,\"port\":7878,\"token\":\"secret\"}\n";
         assert_eq!(parse_bootstrap_output(Some(0), success, "").unwrap().port, 7878);
         let failed = r#"{"ok":false,"error":"cannot create daemon.log: disk full"}"#;
-        assert_eq!(parse_bootstrap_output(Some(1), failed, "").unwrap_err(), ConnState::Error("cannot create daemon.log: disk full".into()));
-        assert_eq!(parse_bootstrap_output(Some(0), failed, "").unwrap_err(), ConnState::Error("cannot create daemon.log: disk full".into()));
-        assert!(matches!(parse_bootstrap_output(Some(255), failed, "Permission denied (publickey)."), Err(ConnState::AuthErr(message)) if message.contains("disk full") && message.contains("Permission denied")));
-        assert_eq!(parse_bootstrap_output(Some(255), "", "Permission denied (publickey).").unwrap_err(), ConnState::AuthErr("Permission denied (publickey).".into()));
-        assert!(matches!(parse_bootstrap_output(Some(0), "banner only", ""), Err(ConnState::Error(message)) if message.contains("JSON line")));
-        assert_eq!(parse_bootstrap_output(Some(127), "ai-graph: command not found", "").unwrap_err(), ConnState::NotInstalled("ai-graph: command not found".into()));
-        assert_eq!(parse_bootstrap_output(Some(1), success, "").unwrap_err(), ConnState::Error("SSH exited with status 1".into()));
+        assert_eq!(
+            parse_bootstrap_output(Some(1), failed, "").unwrap_err(),
+            ConnState::Error("cannot create daemon.log: disk full".into())
+        );
+        assert_eq!(
+            parse_bootstrap_output(Some(0), failed, "").unwrap_err(),
+            ConnState::Error("cannot create daemon.log: disk full".into())
+        );
+        assert!(
+            matches!(parse_bootstrap_output(Some(255), failed, "Permission denied (publickey)."), Err(ConnState::AuthErr(message)) if message.contains("disk full") && message.contains("Permission denied"))
+        );
+        assert_eq!(
+            parse_bootstrap_output(Some(255), "", "Permission denied (publickey).").unwrap_err(),
+            ConnState::AuthErr("Permission denied (publickey).".into())
+        );
+        assert!(
+            matches!(parse_bootstrap_output(Some(0), "banner only", ""), Err(ConnState::Error(message)) if message.contains("JSON line"))
+        );
+        assert_eq!(
+            parse_bootstrap_output(Some(127), "ai-graph: command not found", "").unwrap_err(),
+            ConnState::NotInstalled("ai-graph: command not found".into())
+        );
+        assert_eq!(
+            parse_bootstrap_output(Some(1), success, "").unwrap_err(),
+            ConnState::Error("SSH exited with status 1".into())
+        );
         assert!(parse_bootstrap_output(Some(0), r#"{"ok":true,"port":0,"token":"secret"}"#, "").is_err());
         assert!(parse_bootstrap_output(Some(0), r#"{"ok":true,"port":7878,"token":" "}"#, "").is_err());
         // Marked connect-info survives unrelated rc/MOTD JSON lines.
@@ -1148,44 +1276,121 @@ mod tests {
         assert_eq!(parsed.home, "/home/me");
         // Extra OpenSSH and Korean Windows errors classify accurately.
         assert!(matches!(classify_ssh_error(Some(255), "Too many authentication failures"), ConnState::AuthErr(_)));
-        assert!(matches!(classify_ssh_error(Some(255), "WARNING: UNPROTECTED PRIVATE KEY FILE!"), ConnState::AuthErr(_)));
-        assert!(matches!(classify_ssh_error(Some(1), "'ai-graph'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램이 아닙니다."), ConnState::NotInstalled(_)));
+        assert!(matches!(
+            classify_ssh_error(Some(255), "WARNING: UNPROTECTED PRIVATE KEY FILE!"),
+            ConnState::AuthErr(_)
+        ));
+        assert!(matches!(
+            classify_ssh_error(Some(1), "'ai-graph'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램이 아닙니다."),
+            ConnState::NotInstalled(_)
+        ));
     }
 
     #[test]
     fn bootstrap_command_uses_noninteractive_options_and_explicit_arguments() {
         let cfg = MachineCfg {
-            identity_file: Some("C:\\my keys\\id".into()), remote_cmd: Some("custom-ai-graph".into()), ..Default::default()
+            identity_file: Some("C:\\my keys\\id".into()),
+            remote_cmd: Some("custom-ai-graph".into()),
+            ..Default::default()
         };
-        assert_eq!(bootstrap_args(&cfg, "me@box", Some(2222)), vec![
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
-            "-p", "2222", "-o", "IdentitiesOnly=yes", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
-        ]);
+        assert_eq!(
+            bootstrap_args(&cfg, "me@box", Some(2222)),
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-p",
+                "2222",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "C:\\my keys\\id",
+                "--",
+                "me@box",
+                "custom-ai-graph",
+                "connect-info",
+                "--json",
+            ]
+        );
         let jumped = MachineCfg { proxy_jump: Some("bastion".into()), ..cfg };
-        assert_eq!(bootstrap_args(&jumped, "me@box", Some(2222)), vec![
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
-            "-J", "bastion", "-p", "2222", "-o", "IdentitiesOnly=yes", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
-        ]);
-        assert_eq!(&bootstrap_args(&MachineCfg::default(), "box", None)[6..], ["--", "box", "ai-graph", "connect-info", "--json"]);
+        assert_eq!(
+            bootstrap_args(&jumped, "me@box", Some(2222)),
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-J",
+                "bastion",
+                "-p",
+                "2222",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "C:\\my keys\\id",
+                "--",
+                "me@box",
+                "custom-ai-graph",
+                "connect-info",
+                "--json",
+            ]
+        );
+        assert_eq!(
+            &bootstrap_args(&MachineCfg::default(), "box", None)[6..],
+            ["--", "box", "ai-graph", "connect-info", "--json"]
+        );
         assert_eq!(remote_command(Some("/opt/my apps/ai-graph")), "'/opt/my apps/ai-graph'");
         assert_eq!(remote_command(Some("/usr/local/bin/ai-graph")), "'/usr/local/bin/ai-graph'");
-        assert_eq!(remote_command(Some("/Users/O'Brien/.ai-graph/bin/ai-graph")), "'/Users/O'\\''Brien/.ai-graph/bin/ai-graph'");
-        assert_eq!(remote_command(Some("/home/alice$work/.ai-graph/bin/ai-graph")), "'/home/alice$work/.ai-graph/bin/ai-graph'");
-        assert_eq!(remote_command(Some("/home/alice`work`/.ai-graph/bin/ai-graph")), "'/home/alice`work`/.ai-graph/bin/ai-graph'");
+        assert_eq!(
+            remote_command(Some("/Users/O'Brien/.ai-graph/bin/ai-graph")),
+            "'/Users/O'\\''Brien/.ai-graph/bin/ai-graph'"
+        );
+        assert_eq!(
+            remote_command(Some("/home/alice$work/.ai-graph/bin/ai-graph")),
+            "'/home/alice$work/.ai-graph/bin/ai-graph'"
+        );
+        assert_eq!(
+            remote_command(Some("/home/alice`work`/.ai-graph/bin/ai-graph")),
+            "'/home/alice`work`/.ai-graph/bin/ai-graph'"
+        );
         assert_eq!(remote_command(Some("C:\\Program Files\\ai-graph.exe")), "\"C:\\Program Files\\ai-graph.exe\"");
         assert_eq!(remote_command(Some("\"C:\\Program Files\\ai-graph.exe\"")), "\"C:\\Program Files\\ai-graph.exe\"");
     }
 
     #[test]
     fn bootstrap_rejects_invalid_inputs_without_launching_ssh() {
-        for target in ["", "-oProxyCommand=bad", "user@box bad", "user@bo\nx", "user@", "@box", "host:0", "host:65536", "host:ssh", "[::1"] {
+        for target in [
+            "",
+            "-oProxyCommand=bad",
+            "user@box bad",
+            "user@bo\nx",
+            "user@",
+            "@box",
+            "host:0",
+            "host:65536",
+            "host:ssh",
+            "[::1",
+        ] {
             let result = bootstrap(&MachineCfg { target: target.into(), ..Default::default() });
             assert!(matches!(result, Err(ConnState::Error(_))), "{target:?}");
         }
-        for manual in [ManualEndpoint { port: 0, token: "token".into() }, ManualEndpoint { port: 7878, token: " ".into() }] {
-            assert!(matches!(bootstrap(&MachineCfg { target: "box".into(), manual: Some(manual), ..Default::default() }), Err(ConnState::Error(_))));
+        for manual in
+            [ManualEndpoint { port: 0, token: "token".into() }, ManualEndpoint { port: 7878, token: " ".into() }]
+        {
+            assert!(matches!(
+                bootstrap(&MachineCfg { target: "box".into(), manual: Some(manual), ..Default::default() }),
+                Err(ConnState::Error(_))
+            ));
         }
-        assert!(matches!(bootstrap(&MachineCfg { target: "box".into(), ssh_port: Some(0), ..Default::default() }), Err(ConnState::Error(_))));
+        assert!(matches!(
+            bootstrap(&MachineCfg { target: "box".into(), ssh_port: Some(0), ..Default::default() }),
+            Err(ConnState::Error(_))
+        ));
         for target in ["user@host", "::1", "user@[::1]", "fe80::1%eth0", "user@[fe80::1%eth0]"] {
             assert!(validate_target(target, None).is_ok(), "{target}");
         }
@@ -1209,8 +1414,19 @@ mod tests {
             assert_eq!(platform.artifact_name(), artifact);
             assert_eq!(platform.is_posix(), os != "windows");
         }
-        assert_eq!(RemotePlatform { os: "macos".into(), arch: "aarch64".into() }.artifact_name(), "ai-graph-macos-arm64");
-        for output in ["", "unrelated banner", "FreeBSD amd64", "Linux", "Linux ../../binary", "Linux $(id)", "Windows_NT %PROCESSOR_ARCHITECTURE%"] {
+        assert_eq!(
+            RemotePlatform { os: "macos".into(), arch: "aarch64".into() }.artifact_name(),
+            "ai-graph-macos-arm64"
+        );
+        for output in [
+            "",
+            "unrelated banner",
+            "FreeBSD amd64",
+            "Linux",
+            "Linux ../../binary",
+            "Linux $(id)",
+            "Windows_NT %PROCESSOR_ARCHITECTURE%",
+        ] {
             assert!(parse_uname_sm(output).is_err(), "{output}");
         }
     }
@@ -1236,7 +1452,10 @@ mod tests {
         assert_eq!(find_local_prebuilt_at(&linux, &store_dir, None, &windows), Some(stored.clone()));
         std::fs::remove_file(&stored).unwrap();
         assert_eq!(find_local_prebuilt_at(&linux, &store_dir, Some(&executable), &linux), Some(executable.clone()));
-        assert!(find_local_prebuilt_at(&linux, &store_dir, Some(&executable), &windows).is_none(), "never send a Windows exe to Linux");
+        assert!(
+            find_local_prebuilt_at(&linux, &store_dir, Some(&executable), &windows).is_none(),
+            "never send a Windows exe to Linux"
+        );
         let mac_arm = RemotePlatform { os: "macos".into(), arch: "arm64".into() };
         let mac_rust_arch = RemotePlatform { os: "macos".into(), arch: "aarch64".into() };
         assert_eq!(find_local_prebuilt_at(&mac_arm, &store_dir, Some(&executable), &mac_rust_arch), Some(executable));
@@ -1244,10 +1463,19 @@ mod tests {
 
     #[test]
     fn release_configuration_prefers_nonempty_environment_and_trims_slashes() {
-        assert_eq!(release_base_from_sources(Some(" https://env.example/releases/// \n"), Some("https://file.example/")), Some("https://env.example/releases".into()));
-        assert_eq!(release_base_from_sources(Some(" \n"), Some(" https://file.example/releases/\r\n")), Some("https://file.example/releases".into()));
+        assert_eq!(
+            release_base_from_sources(Some(" https://env.example/releases/// \n"), Some("https://file.example/")),
+            Some("https://env.example/releases".into())
+        );
+        assert_eq!(
+            release_base_from_sources(Some(" \n"), Some(" https://file.example/releases/\r\n")),
+            Some("https://file.example/releases".into())
+        );
         assert_eq!(release_base_from_sources(None, Some("\n")), None);
-        assert_eq!(release_base_from_sources(None, Some("https://file.example/releases/\n# a second-line comment\n")), Some("https://file.example/releases".into()));
+        assert_eq!(
+            release_base_from_sources(None, Some("https://file.example/releases/\n# a second-line comment\n")),
+            Some("https://file.example/releases".into())
+        );
         assert_eq!(release_base_from_sources(None, Some("\nhttps://ignored.example/releases\n")), None);
         assert_eq!(release_base_from_sources(Some(" \n"), Some("  \nhttps://ignored.example/releases\n")), None);
         assert_eq!(release_base_from_sources(None, None), None);
@@ -1262,13 +1490,45 @@ mod tests {
         std::fs::write(&prebuilt, b"binary").unwrap();
         std::fs::write(&explicit, b"binary").unwrap();
         let explicit_string = explicit.to_str().unwrap();
-        assert_eq!(select_install_source(&platform, &dir.0, Some("https://override.example/ai-graph"), Some(prebuilt.clone()), Some("https://release.example" )).unwrap(), InstallSource::Url("https://override.example/ai-graph".into()));
-        assert_eq!(select_install_source(&platform, &dir.0, Some(explicit_string), Some(prebuilt.clone()), Some("https://release.example")).unwrap(), InstallSource::File(explicit));
-        assert_eq!(select_install_source(&platform, &dir.0, None, Some(prebuilt.clone()), Some("https://release.example")).unwrap(), InstallSource::File(prebuilt));
-        assert_eq!(select_install_source(&platform, &dir.0, None, None, Some("https://release.example///")).unwrap(), InstallSource::Url("https://release.example/ai-graph-linux-aarch64".into()));
-        assert!(select_install_source(&platform, &dir.0, Some("missing-file"), None, Some("https://release.example")).is_err());
+        assert_eq!(
+            select_install_source(
+                &platform,
+                &dir.0,
+                Some("https://override.example/ai-graph"),
+                Some(prebuilt.clone()),
+                Some("https://release.example")
+            )
+            .unwrap(),
+            InstallSource::Url("https://override.example/ai-graph".into())
+        );
+        assert_eq!(
+            select_install_source(
+                &platform,
+                &dir.0,
+                Some(explicit_string),
+                Some(prebuilt.clone()),
+                Some("https://release.example")
+            )
+            .unwrap(),
+            InstallSource::File(explicit)
+        );
+        assert_eq!(
+            select_install_source(&platform, &dir.0, None, Some(prebuilt.clone()), Some("https://release.example"))
+                .unwrap(),
+            InstallSource::File(prebuilt)
+        );
+        assert_eq!(
+            select_install_source(&platform, &dir.0, None, None, Some("https://release.example///")).unwrap(),
+            InstallSource::Url("https://release.example/ai-graph-linux-aarch64".into())
+        );
+        assert!(
+            select_install_source(&platform, &dir.0, Some("missing-file"), None, Some("https://release.example"))
+                .is_err()
+        );
         let missing = select_install_source(&platform, &dir.0, None, None, None).unwrap_err().to_string();
-        for expected in ["ai-graph-linux-aarch64", "AI_GRAPH_RELEASE_URL", "ai-graph machine install <라벨> --from <경로 또는 URL>"] {
+        for expected in
+            ["ai-graph-linux-aarch64", "AI_GRAPH_RELEASE_URL", "ai-graph machine install <라벨> --from <경로 또는 URL>"]
+        {
             assert!(missing.contains(expected), "{missing}");
         }
         assert!(missing.contains(dir.0.join("remote-bins").join(platform.artifact_name()).to_str().unwrap()));
@@ -1277,14 +1537,33 @@ mod tests {
     #[test]
     fn download_urls_reject_shell_injection_and_unsupported_schemes_before_ssh() {
         for url in [
-            "https://example.com/releases/ai-graph-linux-x86_64", "http://127.0.0.1:8080/releases/v1.2/ai-graph", "https://example.com/a%20b",
+            "https://example.com/releases/ai-graph-linux-x86_64",
+            "http://127.0.0.1:8080/releases/v1.2/ai-graph",
+            "https://example.com/a%20b",
         ] {
             assert!(validate_download_url(url).is_ok(), "{url}");
         }
         for url in [
-            "ftp://example.com/binary", "https:///binary", "https://example.com/a b", "https://example.com/a\nb", "https://example.com/a\rb", "https://example.com/a\0b",
-            "https://example.com/a'b", "https://example.com/a\"b", "https://example.com/a;b", "https://example.com/$(id)", "https://example.com/`id`", "https://example.com/a&b",
-            "https://example.com/a|b", "https://example.com/a>b", "https://example.com/a<b", "https://example.com/a\\b", "https://example.com/{a,b}", "https://example.com/a*b", "https://example.com/a?b", "https://example.com/a!b",
+            "ftp://example.com/binary",
+            "https:///binary",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://example.com/a\0b",
+            "https://example.com/a'b",
+            "https://example.com/a\"b",
+            "https://example.com/a;b",
+            "https://example.com/$(id)",
+            "https://example.com/`id`",
+            "https://example.com/a&b",
+            "https://example.com/a|b",
+            "https://example.com/a>b",
+            "https://example.com/a<b",
+            "https://example.com/a\\b",
+            "https://example.com/{a,b}",
+            "https://example.com/a*b",
+            "https://example.com/a?b",
+            "https://example.com/a!b",
         ] {
             assert!(validate_download_url(url).is_err(), "{url:?}");
         }
@@ -1299,7 +1578,13 @@ mod tests {
         let script = remote_install_script(&local);
         assert!(script.contains("cat > \"$tmp\""));
         assert!(!script.contains("local path"));
-        for expected in ["mktemp", "trap 'rm -f \"$tmp\"' 0", "chmod 755 \"$tmp\"", "mv -f \"$tmp\" \"$install_dir/ai-graph\"", "printf '%s\\n' \"$install_dir/ai-graph\""] {
+        for expected in [
+            "mktemp",
+            "trap 'rm -f \"$tmp\"' 0",
+            "chmod 755 \"$tmp\"",
+            "mv -f \"$tmp\" \"$install_dir/ai-graph\"",
+            "printf '%s\\n' \"$install_dir/ai-graph\"",
+        ] {
             assert!(script.contains(expected), "{expected}");
         }
         let download = remote_install_script(&InstallSource::Url("https://example.com/ai-graph".into()));
@@ -1319,17 +1604,30 @@ mod tests {
         let bytes = b"\x7fELF\0binary\xffpayload\n";
         std::fs::write(&incoming, bytes).unwrap();
         let script = remote_install_script(&InstallSource::File(incoming.clone()));
-        let installed = Command::new("sh").arg("-c").arg(&script).env("HOME", &dir.0)
-            .stdin(Stdio::from(std::fs::File::open(&incoming).unwrap())).output().unwrap();
+        let installed = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", &dir.0)
+            .stdin(Stdio::from(std::fs::File::open(&incoming).unwrap()))
+            .output()
+            .unwrap();
         assert!(installed.status.success(), "{}", output_diagnostics(&installed));
         let installed_path = PathBuf::from(parse_installed_path(&String::from_utf8_lossy(&installed.stdout)).unwrap());
         assert_eq!(std::fs::read(&installed_path).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&installed_path).unwrap().permissions().mode() & 0o777, 0o755);
-        let failed = Command::new("sh").arg("-c").arg(&script).env("HOME", &dir.0)
-            .stdin(Stdio::null()).output().unwrap();
+        let failed =
+            Command::new("sh").arg("-c").arg(&script).env("HOME", &dir.0).stdin(Stdio::null()).output().unwrap();
         assert!(!failed.status.success());
-        assert_eq!(std::fs::read(&installed_path).unwrap(), bytes, "failed installation must retain the old executable");
-        assert_eq!(std::fs::read_dir(installed_path.parent().unwrap()).unwrap().count(), 1, "failed temporary file is removed");
+        assert_eq!(
+            std::fs::read(&installed_path).unwrap(),
+            bytes,
+            "failed installation must retain the old executable"
+        );
+        assert_eq!(
+            std::fs::read_dir(installed_path.parent().unwrap()).unwrap().count(),
+            1,
+            "failed temporary file is removed"
+        );
     }
 
     #[cfg(unix)]
@@ -1351,19 +1649,56 @@ mod tests {
 
     #[test]
     fn installed_path_parser_ignores_banners_and_requires_final_absolute_executable() {
-        assert_eq!(parse_installed_path("Welcome\r\n/home/me/.ai-graph/bin/ai-graph\r\n\n").unwrap(), "/home/me/.ai-graph/bin/ai-graph");
-        assert_eq!(parse_installed_path("banner\n/Users/My User/.ai-graph/bin/ai-graph\n").unwrap(), "/Users/My User/.ai-graph/bin/ai-graph");
-        for output in ["", "banner", "relative/ai-graph", "/tmp/other-binary", "error: /home/me/.ai-graph/bin/ai-graph", "/home/me/.ai-graph/bin/ai-graph\nfailed", "/home/\0me/ai-graph"] {
+        assert_eq!(
+            parse_installed_path("Welcome\r\n/home/me/.ai-graph/bin/ai-graph\r\n\n").unwrap(),
+            "/home/me/.ai-graph/bin/ai-graph"
+        );
+        assert_eq!(
+            parse_installed_path("banner\n/Users/My User/.ai-graph/bin/ai-graph\n").unwrap(),
+            "/Users/My User/.ai-graph/bin/ai-graph"
+        );
+        for output in [
+            "",
+            "banner",
+            "relative/ai-graph",
+            "/tmp/other-binary",
+            "error: /home/me/.ai-graph/bin/ai-graph",
+            "/home/me/.ai-graph/bin/ai-graph\nfailed",
+            "/home/\0me/ai-graph",
+        ] {
             assert!(parse_installed_path(output).is_err(), "{output:?}");
         }
     }
 
     #[test]
     fn installer_ssh_command_keeps_transport_options_and_port_override() {
-        let cfg = MachineCfg { target: "me@box:2222".into(), identity_file: Some("C:\\keys with spaces\\id".into()), ..Default::default() };
+        let cfg = MachineCfg {
+            target: "me@box:2222".into(),
+            identity_file: Some("C:\\keys with spaces\\id".into()),
+            ..Default::default()
+        };
         let command = ssh_command(&cfg, "uname -sm").unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new", "-p", "2222", "-o", "IdentitiesOnly=yes", "-i", "C:\\keys with spaces\\id", "--", "me@box", "uname -sm"]);
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-p",
+                "2222",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "C:\\keys with spaces\\id",
+                "--",
+                "me@box",
+                "uname -sm"
+            ]
+        );
         let cfg = MachineCfg { ssh_port: Some(2200), ..cfg };
         assert!(ssh_command(&cfg, "uname -sm").unwrap().get_args().any(|arg| arg == "2200"));
     }

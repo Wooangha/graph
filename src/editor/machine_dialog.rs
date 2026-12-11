@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    Focusable,
-    AnyElement, ClickEvent, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, PathPromptOptions,
-    SharedString, Subscription, Window, div, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
+    PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px, relative, rgb,
 };
 
-use crate::machines::{self, ConnState, ConnectStep, DiagnosisKind, MachineCfg, MachineId, ManualEndpoint, SshAgentStatus, SshConfigEntry};
+use crate::machines::{
+    self, ConnState, ConnectStep, DiagnosisKind, MachineCfg, MachineId, ManualEndpoint, SshAgentStatus, SshConfigEntry,
+};
 use crate::text_input::{Changed, Submit, TextInput};
 
 use super::GraphEditor;
@@ -174,7 +175,12 @@ impl MachineDialog {
 }
 
 impl GraphEditor {
-    pub(super) fn open_machine_dialog(&mut self, editing: Option<MachineId>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_machine_dialog(
+        &mut self,
+        editing: Option<MachineId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let base = editing
             .as_ref()
             .and_then(|id| self.machine(id))
@@ -195,13 +201,19 @@ impl GraphEditor {
         let remote_cmd = input(&f.remote_cmd, "ai-graph (PATH에 없으면 전체 경로)", cx);
         let manual_port = input(&f.manual_port, "원격 데몬 포트", cx);
         let manual_token = input(&f.manual_token, "접속 토큰", cx);
-        let mut subs: Vec<Subscription> = [&target, &label, &ssh_port, &identity, &proxy_jump, &remote_cmd, &manual_port, &manual_token]
-            .into_iter()
-            .map(|i| cx.subscribe_in(i, window, |this: &mut Self, _, _: &Submit, w, cx| this.submit_machine_dialog(w, cx)))
-            .collect();
+        let mut subs: Vec<Subscription> =
+            [&target, &label, &ssh_port, &identity, &proxy_jump, &remote_cmd, &manual_port, &manual_token]
+                .into_iter()
+                .map(|i| {
+                    cx.subscribe_in(i, window, |this: &mut Self, _, _: &Submit, w, cx| {
+                        this.submit_machine_dialog(w, cx)
+                    })
+                })
+                .collect();
         // A key path typed by hand is checked too (once typing pauses).
         subs.push(cx.subscribe(&identity, |this: &mut Self, _, _: &Changed, cx| this.refresh_key_check(cx)));
-        let advanced = !f.ssh_port.is_empty() || !f.proxy_jump.is_empty() || !f.remote_cmd.is_empty() || !f.manual_port.is_empty();
+        let advanced =
+            !f.ssh_port.is_empty() || !f.proxy_jump.is_empty() || !f.remote_cmd.is_empty() || !f.manual_port.is_empty();
         window.focus(&target.focus_handle(cx));
         self.machine_dialog = Some(MachineDialog {
             editing,
@@ -291,7 +303,9 @@ impl GraphEditor {
                 let running = this
                     .update(cx, |this, cx| {
                         cx.notify();
-                        this.machine_dialog.as_ref().is_some_and(|d| d.test_gen == test_id && matches!(d.test, TestState::Running { .. }))
+                        this.machine_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.test_gen == test_id && matches!(d.test, TestState::Running { .. }))
                     })
                     .unwrap_or(false);
                 if !running {
@@ -444,9 +458,11 @@ impl GraphEditor {
                                 .text_color(rgb(MUTED))
                                 .child(cmd),
                         )
-                        .child(copy_button(key, copied.as_deref() == Some(key)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.copy_text(key.into(), c.clone(), cx);
-                        })))
+                        .child(copy_button(key, copied.as_deref() == Some(key)).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.copy_text(key.into(), c.clone(), cx);
+                            },
+                        )))
                 }))
                 .into_any_element(),
         )
@@ -488,7 +504,13 @@ impl GraphEditor {
             d.stop_test();
         }
         self.setup_connect = Some(cfg.clone());
-        self.run_ssh_setup_in_terminal(cfg, machines::key_setup_remote_command(&pubkey), format!("{label} 키 등록"), window, cx);
+        self.run_ssh_setup_in_terminal(
+            cfg,
+            machines::key_setup_remote_command(&pubkey),
+            format!("{label} 키 등록"),
+            window,
+            cx,
+        );
     }
 
     /// "연결" on the key setup drawer: save the machine (with the new key) and connect.
@@ -524,7 +546,8 @@ impl GraphEditor {
     }
 
     fn pick_dialog_key_file(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        let rx =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -551,23 +574,18 @@ impl GraphEditor {
         let fields = d.fields(cx);
         let parsed = machines::parse_ssh_input(&fields.target);
         let field = |label: &'static str, input: &Entity<TextInput>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_sm()
-                        .text_color(rgb(TEXT))
-                        .child(input.clone()),
-                )
+            div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(MUTED)).child(label)).child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .child(input.clone()),
+            )
         };
         let chip = |id: SharedString, text: String, sub: Option<String>, on: bool| {
             div()
@@ -579,7 +597,7 @@ impl GraphEditor {
                 .py(px(2.))
                 .rounded_full()
                 .border_1()
-                .border_color(if on { alpha(ACCENT, 0xaa) } else { rgb(BORDER).into() })
+                .border_color(if on { alpha(ACCENT, 0xaa) } else { rgb(BORDER) })
                 .bg(if on { alpha(ACCENT, 0x1c) } else { alpha(ACCENT, 0x00) })
                 .text_xs()
                 .text_color(rgb(if on { TEXT } else { MUTED }))
@@ -600,8 +618,13 @@ impl GraphEditor {
 
         // What the SSH field will connect to, once parsed.
         let preview = (!fields.target.trim().is_empty() && !parsed.target.is_empty()).then(|| {
-            let port = if fields.ssh_port.trim().is_empty() { parsed.ssh_port.map(|p| p.to_string()) } else { Some(fields.ssh_port.trim().to_string()) };
-            let key = Some(fields.identity.trim().to_string()).filter(|k| !k.is_empty()).or(parsed.identity_file.clone());
+            let port = if fields.ssh_port.trim().is_empty() {
+                parsed.ssh_port.map(|p| p.to_string())
+            } else {
+                Some(fields.ssh_port.trim().to_string())
+            };
+            let key =
+                Some(fields.identity.trim().to_string()).filter(|k| !k.is_empty()).or(parsed.identity_file.clone());
             let mut parts = vec![format!("대상 {}", parsed.target)];
             if let Some(p) = port {
                 parts.push(format!("포트 {p}"));
@@ -647,13 +670,15 @@ impl GraphEditor {
                 let path = k.display().to_string();
                 let name = k.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
                 let on = chosen_key == path;
-                chip(SharedString::from(format!("md-key-{i}")), name, None, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(d) = &this.machine_dialog {
-                        let v = if on { String::new() } else { path.clone() };
-                        d.identity.update(cx, |t, cx| t.set_text(v, cx));
-                    }
-                    this.refresh_key_check(cx);
-                }))
+                chip(SharedString::from(format!("md-key-{i}")), name, None, on).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        if let Some(d) = &this.machine_dialog {
+                            let v = if on { String::new() } else { path.clone() };
+                            d.identity.update(cx, |t, cx| t.set_text(v, cx));
+                        }
+                        this.refresh_key_check(cx);
+                    },
+                ))
             }))
             .child(
                 chip("md-key-browse".into(), "찾아보기…".into(), None, false)
@@ -665,10 +690,27 @@ impl GraphEditor {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().flex().gap_2().child(div().w(px(120.)).child(field("SSH 포트", &d.ssh_port))).child(div().flex_1().child(field("원격 명령", &d.remote_cmd))))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().w(px(120.)).child(field("SSH 포트", &d.ssh_port)))
+                        .child(div().flex_1().child(field("원격 명령", &d.remote_cmd))),
+                )
                 .child(field("경유 서버 (ProxyJump)", &d.proxy_jump))
-                .child(div().text_xs().text_color(rgb(FAINT)).child("수동 연결 — 원격 데몬의 포트와 토큰을 직접 아는 경우에만 (자동 설정 대신)"))
-                .child(div().flex().gap_2().child(div().w(px(120.)).child(field("포트", &d.manual_port))).child(div().flex_1().child(field("토큰", &d.manual_token))))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child("수동 연결 — 원격 데몬의 포트와 토큰을 직접 아는 경우에만 (자동 설정 대신)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().w(px(120.)).child(field("포트", &d.manual_port)))
+                        .child(div().flex_1().child(field("토큰", &d.manual_token))),
+                )
         });
 
         // Live state: the test, or the edited machine's connection.
@@ -679,7 +721,9 @@ impl GraphEditor {
             }
             TestState::Passed(msg) => Some((GREEN, format!("✓ {msg}"))),
             _ => d.editing.as_ref().and_then(|id| self.machine(id)).and_then(|m| match &m.state {
-                ConnState::Connecting => Some((AMBER, format!("◐ {}", m.step.as_ref().map_or("연결 중…", |s| s.label())))),
+                ConnState::Connecting => {
+                    Some((AMBER, format!("◐ {}", m.step.as_ref().map_or("연결 중…", |s| s.label()))))
+                }
                 ConnState::Installing => Some((ACCENT, "◐ ai-graph 설치 중…".to_string())),
                 ConnState::Connected { remote_os, .. } => Some((GREEN, format!("● 연결됨 · {remote_os}"))),
                 _ => None,
@@ -691,10 +735,11 @@ impl GraphEditor {
             let mut actions = div().flex().flex_wrap().gap_1p5();
             match diag.kind {
                 DiagnosisKind::Auth => {
-                    actions = actions.child(
-                        button("md-fix-key", "터미널에서 SSH 키 등록 (비밀번호 1회)", ACCENT)
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.setup_key_from_dialog(w, cx))),
-                    );
+                    actions =
+                        actions
+                            .child(button("md-fix-key", "터미널에서 SSH 키 등록 (비밀번호 1회)", ACCENT).on_click(
+                                cx.listener(|this, _: &ClickEvent, w, cx| this.setup_key_from_dialog(w, cx)),
+                            ));
                 }
                 DiagnosisKind::HostKeyChanged => {
                     actions = actions.child(
@@ -711,7 +756,8 @@ impl GraphEditor {
                 DiagnosisKind::Unreachable | DiagnosisKind::Other => {}
             }
             actions = actions.child(
-                button("md-fix-retry", "다시 시도", MUTED).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_machine_dialog(cx))),
+                button("md-fix-retry", "다시 시도", MUTED)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_machine_dialog(cx))),
             );
             let copied = self.copied_key.as_deref() == Some("md-raw");
             div()
@@ -747,9 +793,11 @@ impl GraphEditor {
                                 })),
                         )
                         .child(div().flex_1())
-                        .child(copy_button("md-raw-copy", copied).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.copy_text("md-raw".into(), raw.clone(), cx);
-                        }))),
+                        .child(copy_button("md-raw-copy", copied).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.copy_text("md-raw".into(), raw.clone(), cx);
+                            },
+                        ))),
                 )
                 .when(d.show_raw, |el| {
                     el.child(
@@ -794,7 +842,12 @@ impl GraphEditor {
                     .border_color(rgb(BORDER))
                     .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(title))
                     .child(div().flex_1())
-                    .child(ghost("md-close").px_2().child("×").on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_machine_dialog(w, cx)))),
+                    .child(
+                        ghost("md-close")
+                            .px_2()
+                            .child("×")
+                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_machine_dialog(w, cx))),
+                    ),
             )
             .child(
                 div()
@@ -815,7 +868,14 @@ impl GraphEditor {
                             .child(field("SSH 대상 — 별칭, user@host:port, ssh:// 주소, ssh 명령 무엇이든", &d.target))
                             .children(preview),
                     )
-                    .children(host_chips.map(|c| div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(FAINT)).child("~/.ssh/config")).child(c)))
+                    .children(host_chips.map(|c| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(FAINT)).child("~/.ssh/config"))
+                            .child(c)
+                    }))
                     .child(field("이름", &d.label))
                     .child(
                         div()
@@ -863,15 +923,16 @@ impl GraphEditor {
                             .border_color(rgb(BORDER))
                             .child(if testing { "테스트 중지" } else { "연결 테스트" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if testing {
-                                    this.stop_dialog_test(cx)
-                                } else {
-                                    this.test_machine_dialog(cx)
-                                }
+                                if testing { this.stop_dialog_test(cx) } else { this.test_machine_dialog(cx) }
                             })),
                     )
                     .child(div().flex_1())
-                    .child(ghost("md-cancel").text_xs().child("취소").on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_machine_dialog(w, cx))))
+                    .child(
+                        ghost("md-cancel")
+                            .text_xs()
+                            .child("취소")
+                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_machine_dialog(w, cx))),
+                    )
                     .child(
                         ghost("md-save")
                             .text_xs()
@@ -926,7 +987,9 @@ mod tests {
 
     #[test]
     fn opening_and_saving_keeps_every_setting_including_an_ipv6_port() {
-        for cfg in [saved("user@[2001:db8::1]", Some(2222)), saved("user@2001:db8::2", Some(2200)), saved("workbox", None)] {
+        for cfg in
+            [saved("user@[2001:db8::1]", Some(2222)), saved("user@2001:db8::2", Some(2200)), saved("workbox", None)]
+        {
             let back = cfg_from_fields(&cfg, &fields_from_cfg(&cfg)).unwrap();
             assert_eq!(back, cfg);
         }
@@ -957,7 +1020,12 @@ mod tests {
     fn rejects_empty_targets_bad_ports_and_half_manual_endpoints() {
         let base = MachineCfg::default();
         assert!(cfg_from_fields(&base, &Fields::default()).is_err());
-        assert!(cfg_from_fields(&base, &Fields { target: "h".into(), ssh_port: "0".into(), ..Default::default() }).is_err());
-        assert!(cfg_from_fields(&base, &Fields { target: "h".into(), manual_port: "9".into(), ..Default::default() }).is_err());
+        assert!(
+            cfg_from_fields(&base, &Fields { target: "h".into(), ssh_port: "0".into(), ..Default::default() }).is_err()
+        );
+        assert!(
+            cfg_from_fields(&base, &Fields { target: "h".into(), manual_port: "9".into(), ..Default::default() })
+                .is_err()
+        );
     }
 }

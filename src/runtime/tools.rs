@@ -39,12 +39,17 @@ impl AgentRuntime {
             .filter(|p| include_archived || !p.archived)
             .map(|p| {
                 let state = s.nodes.get(&p.id);
-                let status = state.map(|n| n.status.label())
-                    .unwrap_or(if p.archived { "archived" } else { "idle" });
-                let last_tool = state.and_then(|n| n.log.iter().rev()
-                    .find(|entry| entry.kind == LogKind::Tool)
-                    .map(|entry| summarize(&entry.text, 100)));
-                let mut open_requests_from_me: Vec<ReqId> = s.requests.values()
+                let status = state.map(|n| n.status.label()).unwrap_or(if p.archived { "archived" } else { "idle" });
+                let last_tool = state.and_then(|n| {
+                    n.log
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.kind == LogKind::Tool)
+                        .map(|entry| summarize(&entry.text, 100))
+                });
+                let mut open_requests_from_me: Vec<ReqId> = s
+                    .requests
+                    .values()
                     .filter(|r| r.open && r.from == Party::Node(node) && r.to == p.id)
                     .map(|r| r.id)
                     .collect();
@@ -77,8 +82,7 @@ impl AgentRuntime {
 
     pub fn tool_send(&self, node: u64, target: &str, content: &str) -> Result<Value, String> {
         let mut s = self.lock();
-        let target_node =
-            s.graph.resolve(target).cloned().ok_or_else(|| format!("unknown agent: {target}"))?;
+        let target_node = s.graph.resolve(target).cloned().ok_or_else(|| format!("unknown agent: {target}"))?;
         let to = target_node.id;
         if target_node.archived {
             return Err(format!("cannot send to {}: agent is archived", target_node.name));
@@ -185,12 +189,16 @@ impl AgentRuntime {
         let mut s = self.lock();
         require_spawn_privileges(&s.graph, caller)?;
         let target = target.trim();
-        let group = target.parse::<u64>().ok().and_then(|id| s.graph.group(id))
+        let group = target
+            .parse::<u64>()
+            .ok()
+            .and_then(|id| s.graph.group(id))
             .or_else(|| s.graph.groups.iter().find(|g| g.name == target))
-            .cloned().ok_or_else(|| format!("unknown group: {target}"))?;
-        if group.members.is_empty() || !group.members.iter().all(|id| {
-            s.graph.node(*id).is_some_and(|n| n.spawned_by == Some(caller))
-        }) {
+            .cloned()
+            .ok_or_else(|| format!("unknown group: {target}"))?;
+        if group.members.is_empty()
+            || !group.members.iter().all(|id| s.graph.node(*id).is_some_and(|n| n.spawned_by == Some(caller)))
+        {
             return Err("you can only archive groups whose members were all spawned by you".into());
         }
 
@@ -209,10 +217,8 @@ impl AgentRuntime {
         }
         // A running member may have queued requests beyond its active turn. Stopping the
         // process clears that queue, so close every remaining request before losing it.
-        let pending: Vec<ReqId> = s.requests.values()
-            .filter(|r| r.open && group.members.contains(&r.to))
-            .map(|r| r.id)
-            .collect();
+        let pending: Vec<ReqId> =
+            s.requests.values().filter(|r| r.open && group.members.contains(&r.to)).map(|r| r.id).collect();
         for request in pending {
             s.deliver_reply(request, "[system_error] group was archived".into(), true);
         }
@@ -234,20 +240,29 @@ impl AgentRuntime {
         require_spawn_privileges(&s.graph, caller)?;
         let child = s.graph.resolve(target).ok_or_else(|| format!("unknown agent: {target}"))?;
         if child.spawned_by != Some(caller) {
-            return Err(format!("you can only inspect logs of agents you spawned ({} was not spawned by you)", child.name));
+            return Err(format!(
+                "you can only inspect logs of agents you spawned ({} was not spawned by you)",
+                child.name
+            ));
         }
         let state = s.nodes.get(&child.id);
-        let status = state.map(|n| n.status.label())
-            .unwrap_or(if child.archived { "archived" } else { "idle" });
+        let status = state.map(|n| n.status.label()).unwrap_or(if child.archived { "archived" } else { "idle" });
         let limit = limit.unwrap_or(10).min(50);
-        let entries: Vec<Value> = state.map(|n| n.log.iter()
-            .skip(n.log.len().saturating_sub(limit))
-            .map(|entry| json!({
-                "time": entry.time,
-                "kind": entry.kind,
-                "text": summarize(&entry.text, 300),
-            }))
-            .collect()).unwrap_or_default();
+        let entries: Vec<Value> = state
+            .map(|n| {
+                n.log
+                    .iter()
+                    .skip(n.log.len().saturating_sub(limit))
+                    .map(|entry| {
+                        json!({
+                            "time": entry.time,
+                            "kind": entry.kind,
+                            "text": summarize(&entry.text, 300),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(json!({ "target": child.name, "status": status, "entries": entries }))
     }
 
@@ -282,8 +297,7 @@ impl AgentRuntime {
         let targets = select_group_targets(&s.graph, &g, caller, mentions);
         if targets.is_empty() {
             return Err(
-                "no group member matched; use names from list_peers or leave mentions empty for everyone"
-                    .into(),
+                "no group member matched; use names from list_peers or leave mentions empty for everyone".into()
             );
         }
         let parent = s.nodes.get(&caller).and_then(|n| n.active);
@@ -307,10 +321,7 @@ impl AgentRuntime {
             let s = self.lock();
             let node = s.graph.resolve(target).ok_or_else(|| format!("unknown agent: {target}"))?;
             if node.spawned_by != Some(caller) {
-                return Err(format!(
-                    "you can only archive agents you spawned ({} was not spawned by you)",
-                    node.name
-                ));
+                return Err(format!("you can only archive agents you spawned ({} was not spawned by you)", node.name));
             }
             (node.id, node.name.clone())
         };
@@ -351,19 +362,25 @@ fn new_group_spec(args: &Value) -> Result<NewGroup, String> {
     };
     let members = match args.get("members") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(members)) => members.iter().map(|member| {
-            if !member.is_object() {
-                return Err("each group member must be an agent specification object".into());
-            }
-            new_agent_spec(member)
-        }).collect::<Result<Vec<_>, String>>()?,
+        Some(Value::Array(members)) => members
+            .iter()
+            .map(|member| {
+                if !member.is_object() {
+                    return Err("each group member must be an agent specification object".into());
+                }
+                new_agent_spec(member)
+            })
+            .collect::<Result<Vec<_>, String>>()?,
         Some(_) => return Err("`members` must be an array of agent specifications".into()),
     };
     let cap = |key: &str| -> Result<Option<u32>, String> {
         match args.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n > 0).map(Some)
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .map(Some)
                 .ok_or_else(|| format!("`{key}` must be a positive 32-bit integer")),
         }
     };
@@ -378,8 +395,7 @@ fn new_group_spec(args: &Value) -> Result<NewGroup, String> {
 }
 
 fn select_group_targets(graph: &Graph, group: &Group, caller: u64, mentions: &[String]) -> Vec<u64> {
-    let broadcast =
-        mentions.is_empty() || mentions.iter().any(|x| x.trim().trim_start_matches('@') == "all");
+    let broadcast = mentions.is_empty() || mentions.iter().any(|x| x.trim().trim_start_matches('@') == "all");
     group
         .members
         .iter()
@@ -405,10 +421,9 @@ fn select_group_targets(graph: &Graph, group: &Group, caller: u64, mentions: &[S
 fn new_agent_spec(args: &Value) -> Result<NewAgent, String> {
     let text = |k: &str| args[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let runtime = match text("runtime") {
-        Some(r) => Some(
-            Rt::parse(&r)
-                .ok_or_else(|| format!("unknown runtime `{r}` (expected claude, codex, or agy)"))?,
-        ),
+        Some(r) => {
+            Some(Rt::parse(&r).ok_or_else(|| format!("unknown runtime `{r}` (expected claude, codex, or agy)"))?)
+        }
         None => None,
     };
     Ok(NewAgent {

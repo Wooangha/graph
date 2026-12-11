@@ -4,8 +4,8 @@
 //! mirror never stops the backend's agents.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -300,18 +300,15 @@ impl AgentRuntime {
         });
         let poller = rt.clone();
         std::thread::spawn(move || {
-            let long = poller.remote.as_ref().unwrap().client.clone().with_timeout(Duration::from_secs(MIRROR_WAIT_S + 6));
+            let long =
+                poller.remote.as_ref().unwrap().client.clone().with_timeout(Duration::from_secs(MIRROR_WAIT_S + 6));
             loop {
                 let b = poller.remote.as_ref().unwrap();
                 if b.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let logs: serde_json::Map<String, Value> = poller
-                    .lock()
-                    .nodes
-                    .iter()
-                    .map(|(id, n)| (id.to_string(), json!(n.log_next_seq())))
-                    .collect();
+                let logs: serde_json::Map<String, Value> =
+                    poller.lock().nodes.iter().map(|(id, n)| (id.to_string(), json!(n.log_next_seq()))).collect();
                 let body = json!({ "version": backend_version, "wait_ms": MIRROR_WAIT_S * 1000, "logs": logs });
                 match long.call("POST", &b.path("/mirror"), Some(&body)) {
                     Ok(v) => {
@@ -394,7 +391,8 @@ impl AgentRuntime {
         match b.client.call("PUT", &b.path("/graph"), Some(&body)) {
             Ok(v) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let (Ok(merged), Some(rev)) = (serde_json::from_value::<Graph>(v["graph"].clone()), v["graph_rev"].as_u64())
+                let (Ok(merged), Some(rev)) =
+                    (serde_json::from_value::<Graph>(v["graph"].clone()), v["graph_rev"].as_u64())
                 else {
                     return false;
                 };
@@ -457,7 +455,9 @@ impl AgentRuntime {
             st.session_id = n["session_id"].as_str().map(String::from);
             st.mirror_queued = n["queued"].as_u64().unwrap_or(0) as usize;
             st.inbox = serde_json::from_value(n["inbox"].clone()).unwrap_or_default();
-            if n["inbox"].is_array() { st.mirror_queued = 0; }
+            if n["inbox"].is_array() {
+                st.mirror_queued = 0;
+            }
             st.current = serde_json::from_value(n["current"].clone()).unwrap_or_default();
             st.dropped_entries = n["dropped_entries"].as_u64().unwrap_or(0);
             st.resumed = n["resumed"].as_bool().unwrap_or(false);
@@ -572,7 +572,8 @@ mod tests {
         let mut g = Graph::default();
         let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
         g.node_mut(node).unwrap().max_turns = 0; // never launches a CLI
-        let meta = store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
+        let meta =
+            store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
         let hub = crate::daemon::Hub::open(store).unwrap();
         let backend_rt = hub.graph(&meta.id).unwrap().rt.clone();
         let first = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
@@ -632,7 +633,8 @@ mod tests {
 
     #[test]
     fn transport_failures_are_retried_but_backend_refusals_are_not() {
-        let io = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")).context("메시지");
+        let io =
+            anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")).context("메시지");
         assert!(is_transport_error(&io));
         let cut_off = anyhow::anyhow!("PUT /graph: invalid JSON response").context("메시지");
         assert!(is_transport_error(&cut_off), "a reply cut off by a dying server was never answered");

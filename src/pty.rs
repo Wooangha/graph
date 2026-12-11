@@ -95,12 +95,9 @@ impl PtyTerminal {
         let mut cmd = CommandBuilder::new("ssh");
         cmd.arg("-t");
         // A dropped network ends the session within ~45 s instead of leaving a frozen shell.
-        for opt in [
-            "ServerAliveInterval=15",
-            "ServerAliveCountMax=3",
-            "ConnectTimeout=10",
-            "StrictHostKeyChecking=accept-new",
-        ] {
+        for opt in
+            ["ServerAliveInterval=15", "ServerAliveCountMax=3", "ConnectTimeout=10", "StrictHostKeyChecking=accept-new"]
+        {
             cmd.arg("-o");
             cmd.arg(opt);
         }
@@ -377,17 +374,23 @@ mod tests {
         // Search cells directly: byte offsets and text rows differ from grid coordinates
         // when diagnostics contain Unicode or have already scrolled into history.
         use alacritty_terminal::index::{Column, Line};
-        let output_start = t.with_term(|term| {
-            let grid = term.grid();
-            for row in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
-                for col in 0..grid.columns().saturating_sub(6) {
-                    if "[ptyok]".chars().enumerate().all(|(offset, ch)| grid[Line(row)][Column(col + offset)].c == ch) {
-                        return Some(Point::new(Line(row), Column(col)));
+        let output_start = t
+            .with_term(|term| {
+                let grid = term.grid();
+                for row in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+                    for col in 0..grid.columns().saturating_sub(6) {
+                        if "[ptyok]"
+                            .chars()
+                            .enumerate()
+                            .all(|(offset, ch)| grid[Line(row)][Column(col + offset)].c == ch)
+                        {
+                            return Some(Point::new(Line(row), Column(col)));
+                        }
                     }
                 }
-            }
-            None
-        }).unwrap_or_else(|| panic!("output line missing; screen was:\n{}", t.text()));
+                None
+            })
+            .unwrap_or_else(|| panic!("output line missing; screen was:\n{}", t.text()));
         let output_end = Point::new(output_start.line, Column(output_start.column.0 + 6));
         t.select_start(SelectionType::Simple, output_start, Side::Left);
         t.select_update(output_end, Side::Right);

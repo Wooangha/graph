@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Subscription, Window, div, prelude::*, px, relative, rgb};
+use gpui::{
+    AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
+    Subscription, Window, div, prelude::*, px, relative, rgb,
+};
 
 use crate::machines::{AskpassKind, AskpassRequest};
 use crate::text_input::{Submit, TextInput};
@@ -83,7 +86,8 @@ impl GraphEditor {
             let t = TextInput::new(cx, "", if secret { "입력해도 화면에 보이지 않아요" } else { "" });
             if secret { t.masked() } else { t }
         });
-        let sub = cx.subscribe_in(&input, window, |this: &mut Self, _, _: &Submit, w, cx| this.answer_askpass(true, w, cx));
+        let sub =
+            cx.subscribe_in(&input, window, |this: &mut Self, _, _: &Submit, w, cx| this.answer_askpass(true, w, cx));
         let focus = cx.focus_handle();
         if request.prompt.kind == AskpassKind::HostKeyConfirm {
             window.focus(&focus);
@@ -111,7 +115,12 @@ impl GraphEditor {
                 cx.stop_propagation();
                 self.answer_askpass(false, window, cx);
             }
-            "enter" if self.askpass_dialog.as_ref().is_some_and(|d| d.request.prompt.kind == AskpassKind::HostKeyConfirm) => {
+            "enter"
+                if self
+                    .askpass_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.request.prompt.kind == AskpassKind::HostKeyConfirm) =>
+            {
                 cx.stop_propagation();
                 self.answer_askpass(true, window, cx);
             }
@@ -152,10 +161,28 @@ impl GraphEditor {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_color(rgb(if host_key { AMBER } else { ACCENT })).child(if host_key { "🔑" } else { "🔒" }))
-                    .child(div().flex_1().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(p.title.clone()))
+                    .child(div().text_color(rgb(if host_key { AMBER } else { ACCENT })).child(if host_key {
+                        "🔑"
+                    } else {
+                        "🔒"
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(p.title.clone()),
+                    )
                     .children(p.machine.clone().map(|m| {
-                        div().flex_none().px_1p5().rounded_sm().bg(alpha(ACCENT, 0x22)).text_xs().text_color(rgb(ACCENT)).child(m)
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(alpha(ACCENT, 0x22))
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .child(m)
                     })),
             )
             .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(MUTED)).child(hint))
@@ -197,7 +224,9 @@ impl GraphEditor {
                                     .py_0p5()
                                     .text_xs()
                                     .child(if d.revealed { "숨기기" } else { "보기" })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_askpass_reveal(cx))),
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_askpass_reveal(cx)),
+                                    ),
                             )
                         }),
                 )
@@ -207,7 +236,12 @@ impl GraphEditor {
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .child(ghost("askpass-cancel").text_xs().child("취소").on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.answer_askpass(false, w, cx))))
+                    .child(
+                        ghost("askpass-cancel")
+                            .text_xs()
+                            .child("취소")
+                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.answer_askpass(false, w, cx))),
+                    )
                     .child(
                         ghost("askpass-ok")
                             .text_xs()

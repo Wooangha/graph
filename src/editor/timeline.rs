@@ -7,13 +7,12 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelu
 
 use crate::runtime::{Party, Request, RequestStatus, build_request_tree, format_duration_ms};
 
+use super::GraphEditor;
 use super::components::{chip, copy_button, dot, ghost};
 use super::markdown::render_markdown;
 use super::theme::{
-    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PURPLE, RED, SURFACE, TEXT,
-    alpha, preview,
+    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PURPLE, RED, SURFACE, TEXT, alpha, preview,
 };
-use super::GraphEditor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TimelineFilter {
@@ -121,12 +120,24 @@ impl GraphEditor {
                 let rep_copied = self.copied_key.as_deref() == Some(rep_copy_key.as_str());
 
                 let expanded_content = expanded.then(|| {
-                    let req_md = render_markdown(&format!("tl-req-{rid}"), &full_content, self.copied_key.as_deref(), &self.log_views, cx);
+                    let req_md = render_markdown(
+                        &format!("tl-req-{rid}"),
+                        &full_content,
+                        self.copied_key.as_deref(),
+                        &self.log_views,
+                        cx,
+                    );
                     let req_raw = full_content.clone();
                     let req_key = req_copy_key.clone();
 
                     let reply_block = full_reply.map(|r| {
-                        let rep_md = render_markdown(&format!("tl-rep-{rid}"), &r, self.copied_key.as_deref(), &self.log_views, cx);
+                        let rep_md = render_markdown(
+                            &format!("tl-rep-{rid}"),
+                            &r,
+                            self.copied_key.as_deref(),
+                            &self.log_views,
+                            cx,
+                        );
                         let rep_raw = r;
                         let rep_key = rep_copy_key.clone();
                         div()
@@ -216,14 +227,12 @@ impl GraphEditor {
                                     )
                                 })
                                 .when_some(to_node, |d, tid| {
-                                    d.child(
-                                        chip(("tl-to", rid), format!("→ {to_label} 활동 보기"), false).on_click(
-                                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.jump_to_log_request(tid, rid, cx);
-                                            }),
-                                        ),
-                                    )
+                                    d.child(chip(("tl-to", rid), format!("→ {to_label} 활동 보기"), false).on_click(
+                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.jump_to_log_request(tid, rid, cx);
+                                        }),
+                                    ))
                                 }),
                         )
                 });
@@ -331,12 +340,11 @@ impl GraphEditor {
                                         })),
                                 )
                             })
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(FAINT))
-                                    .child(if expanded { "접기 ▾" } else { "자세히 ▸" }),
-                            ),
+                            .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(if expanded {
+                                "접기 ▾"
+                            } else {
+                                "자세히 ▸"
+                            })),
                     )
                     // Collapsed preview
                     .when(!expanded, |d| {
@@ -372,13 +380,11 @@ impl GraphEditor {
                         .pl(px(indent))
                         .flex()
                         .when(depth > 0, |d| {
-                            d.child(
-                                div()
-                                    .w(px(2.))
-                                    .mr_2p5()
-                                    .rounded_full()
-                                    .bg(if req.open { alpha(st_color, 0x99) } else { rgb(BORDER_STRONG) }),
-                            )
+                            d.child(div().w(px(2.)).mr_2p5().rounded_full().bg(if req.open {
+                                alpha(st_color, 0x99)
+                            } else {
+                                rgb(BORDER_STRONG)
+                            }))
                         })
                         .child(card_body)
                         .into_any_element(),
@@ -421,41 +427,28 @@ impl GraphEditor {
                             })),
                     )
                     .child(
-                        chip(
-                            "tl-open",
-                            format!("진행 중 {open_count}"),
-                            self.timeline_filter == TimelineFilter::Open,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.timeline_filter = TimelineFilter::Open;
-                            cx.notify();
-                        })),
+                        chip("tl-open", format!("진행 중 {open_count}"), self.timeline_filter == TimelineFilter::Open)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.timeline_filter = TimelineFilter::Open;
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        chip(
-                            "tl-err",
-                            format!("오류 {error_count}"),
-                            self.timeline_filter == TimelineFilter::Errors,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.timeline_filter = TimelineFilter::Errors;
-                            cx.notify();
-                        })),
+                        chip("tl-err", format!("오류 {error_count}"), self.timeline_filter == TimelineFilter::Errors)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.timeline_filter = TimelineFilter::Errors;
+                                cx.notify();
+                            })),
                     )
                     .child(div().flex_1())
                     .when(finished_count > 0, |d| {
-                        d.child(
-                            ghost("tl-clear")
-                                .px_2()
-                                .py_0p5()
-                                .text_xs()
-                                .child("끝난 요청 정리")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.runtime.clear_completed_requests();
-                                    this.expanded_requests.clear();
-                                    cx.notify();
-                                })),
-                        )
+                        d.child(ghost("tl-clear").px_2().py_0p5().text_xs().child("끝난 요청 정리").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.runtime.clear_completed_requests();
+                                this.expanded_requests.clear();
+                                cx.notify();
+                            }),
+                        ))
                     }),
             )
             // Search row and agent chips.
@@ -488,7 +481,11 @@ impl GraphEditor {
                             )
                             .when(!self.act.tl_search.query.is_empty(), |d| {
                                 d.child(
-                                    div().flex_none().text_xs().text_color(rgb(FAINT)).child(format!("{}건", shown_count)),
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(FAINT))
+                                        .child(format!("{}건", shown_count)),
                                 )
                             }),
                     )

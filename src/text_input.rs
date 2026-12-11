@@ -9,23 +9,45 @@ use std::{
 };
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
-    DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight,
+    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     text_input,
     [
-        Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectAll, Home, End, SelectHome, SelectEnd, WordLeft, WordRight, SelectWordLeft,
-        SelectWordRight, DeleteWordLeft, DeleteWordRight, Newline, ShiftNewline, Paste, Cut, Copy,
-        Undo, Redo,
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectAll,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordLeft,
+        DeleteWordRight,
+        Newline,
+        ShiftNewline,
+        Paste,
+        Cut,
+        Copy,
+        Undo,
+        Redo,
     ]
 );
 
@@ -168,9 +190,7 @@ impl EditHistory {
                 && match kind {
                     EditKind::Insert => replaced_range.is_empty() && replaced_range.start == g.cursor,
                     EditKind::DeleteBack => !replaced_range.is_empty() && replaced_range.end == g.cursor,
-                    EditKind::DeleteForward => {
-                        !replaced_range.is_empty() && replaced_range.start == g.cursor
-                    }
+                    EditKind::DeleteForward => !replaced_range.is_empty() && replaced_range.start == g.cursor,
                     EditKind::Atomic => false,
                 }
         });
@@ -216,11 +236,8 @@ fn apply_history_edit(
                 return true;
             }
             let eff_range = before.selected_range.clone();
-            let eff_kind = if kind == EditKind::Insert && eff_range.is_empty() {
-                EditKind::Insert
-            } else {
-                EditKind::Atomic
-            };
+            let eff_kind =
+                if kind == EditKind::Insert && eff_range.is_empty() { EditKind::Insert } else { EditKind::Atomic };
             (before, eff_range, eff_kind)
         }
         None => {
@@ -362,23 +379,14 @@ impl TextInput {
     }
 
     /// Selectable rich text. Keep the resulting entity alive across renders to retain selection.
-    pub fn read_only_styled(
-        cx: &mut Context<Self>,
-        text: impl Into<String>,
-        spans: Vec<TextStyleSpan>,
-    ) -> Self {
+    pub fn read_only_styled(cx: &mut Context<Self>, text: impl Into<String>, spans: Vec<TextStyleSpan>) -> Self {
         let mut input = Self::new(cx, text, "").read_only();
         input.style_spans = spans;
         input
     }
 
     /// Updates a cached rich text view without clearing its selection on each render.
-    pub fn set_read_only_styled(
-        &mut self,
-        text: impl Into<String>,
-        spans: Vec<TextStyleSpan>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_read_only_styled(&mut self, text: impl Into<String>, spans: Vec<TextStyleSpan>, cx: &mut Context<Self>) {
         let text = text.into();
         if self.content == text && self.style_spans == spans {
             return;
@@ -597,22 +605,14 @@ impl TextInput {
     fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         let before_sel = self.selected_range.clone();
         let before_rev = self.selection_reversed;
-        let range = if before_sel.is_empty() {
-            self.prev_word()..self.cursor_offset()
-        } else {
-            before_sel.clone()
-        };
+        let range = if before_sel.is_empty() { self.prev_word()..self.cursor_offset() } else { before_sel.clone() };
         self.apply_edit(range, "", EditKind::Atomic, before_sel, before_rev, cx);
     }
 
     fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let before_sel = self.selected_range.clone();
         let before_rev = self.selection_reversed;
-        let range = if before_sel.is_empty() {
-            self.cursor_offset()..self.next_word()
-        } else {
-            before_sel.clone()
-        };
+        let range = if before_sel.is_empty() { self.cursor_offset()..self.next_word() } else { before_sel.clone() };
         self.apply_edit(range, "", EditKind::Atomic, before_sel, before_rev, cx);
     }
 
@@ -689,17 +689,13 @@ impl TextInput {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && !self.masked {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && !self.masked {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             let range = self.selected_range.clone();
             let before_rev = self.selection_reversed;
             self.apply_edit(range.clone(), "", EditKind::Atomic, range, before_rev, cx);
@@ -741,11 +737,7 @@ impl TextInput {
     }
 
     fn cursor_offset(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_range.start
-        } else {
-            self.selected_range.end
-        }
+        if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -765,11 +757,7 @@ impl TextInput {
     /// Position of a byte offset relative to the top-left of the text.
     fn position_for_index(&self, ix: usize) -> Option<Point<Pixels>> {
         let layout = self.layout.as_ref()?;
-        let (start, y, line) = layout
-            .paragraphs
-            .iter()
-            .rev()
-            .find(|(start, _, _)| *start <= ix)?;
+        let (start, y, line) = layout.paragraphs.iter().rev().find(|(start, _, _)| *start <= ix)?;
         let local = (ix - start).min(line.len());
         let p = line.position_for_index(local, layout.line_height)?;
         Some(point(p.x, p.y + *y))
@@ -801,8 +789,7 @@ impl TextInput {
 
     /// Offset one visual row above (-1) or below (+1) the cursor.
     fn vertical_offset(&self, dir: f32) -> usize {
-        let (Some(layout), Some(p)) = (self.layout.as_ref(), self.position_for_index(self.cursor_offset()))
-        else {
+        let (Some(layout), Some(p)) = (self.layout.as_ref(), self.position_for_index(self.cursor_offset())) else {
             return self.cursor_offset();
         };
         let lh = layout.line_height;
@@ -839,11 +826,7 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+        self.content.grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
@@ -882,11 +865,7 @@ enum ClipboardPaste {
 
 /// A chat paste prefers images so alternate text from the same clipboard item is not inserted.
 /// Other inputs retain GPUI's ordinary concatenation of string entries and ignore image entries.
-fn clipboard_paste_content(
-    entries: &[ClipboardEntry],
-    read_only: bool,
-    chat: bool,
-) -> Option<ClipboardPaste> {
+fn clipboard_paste_content(entries: &[ClipboardEntry], read_only: bool, chat: bool) -> Option<ClipboardPaste> {
     if read_only {
         return None;
     }
@@ -1011,16 +990,8 @@ impl EntityInputHandler for TextInput {
         Some(self.content[range].to_string())
     }
 
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: self.range_to_utf16(&self.selected_range),
-            reversed: self.selection_reversed,
-        })
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: self.range_to_utf16(&self.selected_range), reversed: self.selection_reversed })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
@@ -1056,11 +1027,12 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
         let before_sel = self.selected_range.clone();
         let before_rev = self.selection_reversed;
-        let kind = if !new_text.is_empty() && !new_text.contains('\n') && (range.is_empty() || self.marked_range.is_some()) {
-            EditKind::Insert
-        } else {
-            EditKind::Atomic
-        };
+        let kind =
+            if !new_text.is_empty() && !new_text.contains('\n') && (range.is_empty() || self.marked_range.is_some()) {
+                EditKind::Insert
+            } else {
+                EditKind::Atomic
+            };
         self.apply_edit(range, new_text, kind, before_sel, before_rev, cx);
     }
 
@@ -1124,10 +1096,7 @@ impl EntityInputHandler for TextInput {
         let a = self.position_for_index(range.start)?;
         let b = self.position_for_index(range.end)?;
         let origin = layout.origin;
-        Some(Bounds::from_corners(
-            origin + a,
-            origin + point(b.x.max(a.x), a.y + layout.line_height),
-        ))
+        Some(Bounds::from_corners(origin + a, origin + point(b.x.max(a.x), a.y + layout.line_height)))
     }
 
     fn character_index_for_point(
@@ -1180,12 +1149,7 @@ fn clamped_style_range(text: &str, range: &Range<usize>) -> Option<Range<usize>>
 
 /// Resolves overlaps additively and emits sorted, complete UTF-8 runs. Later sorted spans
 /// override color/background; boolean flags retain inherited styling and combine across spans.
-fn styled_text_runs(
-    text: &str,
-    spans: &[TextStyleSpan],
-    marked: Option<&Range<usize>>,
-    base: TextRun,
-) -> Vec<TextRun> {
+fn styled_text_runs(text: &str, spans: &[TextStyleSpan], marked: Option<&Range<usize>>, base: TextRun) -> Vec<TextRun> {
     let mut spans: Vec<_> = spans
         .iter()
         .filter_map(|span| {
@@ -1370,10 +1334,7 @@ impl Element for TextElement {
         let (runs, font_size) = text_runs(input, &text, window);
         let line_height = window.line_height();
         let wrap = input.multiline.then_some(bounds.size.width);
-        let lines = window
-            .text_system()
-            .shape_text(text.clone(), font_size, &runs, wrap, None)
-            .unwrap_or_default();
+        let lines = window.text_system().shape_text(text.clone(), font_size, &runs, wrap, None).unwrap_or_default();
 
         let mut paragraphs = Vec::new();
         let mut start = 0;
@@ -1393,9 +1354,7 @@ impl Element for TextElement {
         // A single-line field scrolls horizontally so the cursor stays inside the box.
         let scroll_x = match paragraphs.first() {
             Some((_, _, line)) if !input.multiline && !is_empty => {
-                let caret = line
-                    .position_for_index(cursor_ix.min(line.len()), line_height)
-                    .map_or(px(0.), |p| p.x);
+                let caret = line.position_for_index(cursor_ix.min(line.len()), line_height).map_or(px(0.), |p| p.x);
                 let text_w = line.size(line_height).width;
                 single_line_scroll(input.scroll_x, caret, text_w, bounds.size.width)
             }
@@ -1416,10 +1375,7 @@ impl Element for TextElement {
         if selected.is_empty() {
             let p = if is_empty { Some(point(px(0.), px(0.))) } else { input.position_for_index(cursor_ix) };
             if let Some(p) = p {
-                cursor = Some(fill(
-                    Bounds::new(origin + p, size(px(2.), line_height)),
-                    rgb(0xe38464),
-                ));
+                cursor = Some(fill(Bounds::new(origin + p, size(px(2.), line_height)), rgb(0xe38464)));
             }
         } else if let (Some(a), Some(b)) =
             (input.position_for_index(selected.start), input.position_for_index(selected.end))
@@ -1427,10 +1383,7 @@ impl Element for TextElement {
             let color = rgba(0xe3846455);
             let row = |x0: Pixels, x1: Pixels, y: Pixels| {
                 fill(
-                    Bounds::from_corners(
-                        origin + point(x0, y),
-                        origin + point(x1.max(x0 + px(4.)), y + line_height),
-                    ),
+                    Bounds::from_corners(origin + point(x0, y), origin + point(x1.max(x0 + px(4.)), y + line_height)),
                     color,
                 )
             };
@@ -1491,8 +1444,15 @@ impl Element for TextElement {
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
             let line_height = window.line_height();
             for (_, y, line) in &prepaint.paragraphs {
-                line.paint_background(origin + point(px(0.), *y), line_height, TextAlign::Left, Some(bounds), window, cx)
-                    .ok();
+                line.paint_background(
+                    origin + point(px(0.), *y),
+                    line_height,
+                    TextAlign::Left,
+                    Some(bounds),
+                    window,
+                    cx,
+                )
+                .ok();
             }
             // A read-only text keeps its selection only while it has focus.
             if focused || !read_only {
@@ -1501,8 +1461,7 @@ impl Element for TextElement {
                 }
             }
             for (_, y, line) in &prepaint.paragraphs {
-                line.paint(origin + point(px(0.), *y), line_height, TextAlign::Left, Some(bounds), window, cx)
-                    .ok();
+                line.paint(origin + point(px(0.), *y), line_height, TextAlign::Left, Some(bounds), window, cx).ok();
             }
             if focused
                 && !read_only
@@ -1560,12 +1519,11 @@ impl Render for TextInput {
             .overflow_hidden()
             .when(!self.read_only, |d| d.line_height(relative(1.45)))
             .when(!self.bare, |d| {
-                d.px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(0x1b1a18))
-                    .border_1()
-                    .border_color(if focused { rgb(0xe38464) } else { rgb(0x464440) })
+                d.px_3().py_2().rounded_lg().bg(rgb(0x1b1a18)).border_1().border_color(if focused {
+                    rgb(0xe38464)
+                } else {
+                    rgb(0x464440)
+                })
             })
             .when(!self.bare, |d| d.text_sm().text_color(rgb(0xf4f1eb)))
             .child(TextElement { input: cx.entity() })
@@ -1609,14 +1567,13 @@ fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot,
-        MAX_UNDO_HISTORY, TextStyleSpan, apply_history_edit, char_class, clipboard_paste_content,
-        next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history,
-        single_line_scroll, styled_text_runs, undo_history,
+        COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot, MAX_UNDO_HISTORY,
+        TextStyleSpan, apply_history_edit, char_class, clipboard_paste_content, next_word_boundary,
+        offset_from_utf16_str, prev_word_boundary, redo_history, single_line_scroll, styled_text_runs, undo_history,
     };
+    use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
     use std::ops::Range;
     use std::time::{Duration, Instant};
-    use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
 
     #[test]
     fn clipboard_chat_paste_prefers_all_images_over_mixed_text() {
@@ -1643,25 +1600,16 @@ mod tests {
 
     #[test]
     fn clipboard_paste_retains_plain_text_and_blocks_read_only_inputs() {
-        let entries = vec![
-            ClipboardEntry::from("한글\r\n".to_string()),
-            ClipboardEntry::from("second".to_string()),
-        ];
+        let entries = vec![ClipboardEntry::from("한글\r\n".to_string()), ClipboardEntry::from("second".to_string())];
         for chat in [false, true] {
             assert_eq!(
                 clipboard_paste_content(&entries, false, chat),
                 Some(ClipboardPaste::Text("한글\r\nsecond".to_string())),
             );
             assert_eq!(clipboard_paste_content(&entries, true, chat), None);
-            assert_eq!(
-                clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], true, chat),
-                None,
-            );
+            assert_eq!(clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], true, chat), None,);
         }
-        assert_eq!(
-            clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], false, false),
-            None,
-        );
+        assert_eq!(clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], false, false), None,);
         assert_eq!(clipboard_paste_content(&[], false, true), None);
     }
 
@@ -1702,6 +1650,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)] // A backwards span is part of what is being tested.
     fn rich_text_clamps_korean_and_emoji_ranges_to_utf8_boundaries() {
         let text = "한글🙂ab";
         let spans = vec![
@@ -1943,23 +1892,11 @@ mod tests {
         }
 
         fn undo(&mut self) -> bool {
-            undo_history(
-                &mut self.content,
-                &mut self.sel,
-                &mut self.rev,
-                &mut self.marked,
-                &mut self.history,
-            )
+            undo_history(&mut self.content, &mut self.sel, &mut self.rev, &mut self.marked, &mut self.history)
         }
 
         fn redo(&mut self) -> bool {
-            redo_history(
-                &mut self.content,
-                &mut self.sel,
-                &mut self.rev,
-                &mut self.marked,
-                &mut self.history,
-            )
+            redo_history(&mut self.content, &mut self.sel, &mut self.rev, &mut self.marked, &mut self.history)
         }
     }
 

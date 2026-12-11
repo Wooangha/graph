@@ -3,8 +3,8 @@
 
 mod activity;
 mod askpass_ui;
-mod canvas;
 mod budget_ui;
+mod canvas;
 mod components;
 mod health_ui;
 mod machine_dialog;
@@ -17,10 +17,10 @@ mod remote_fs_modal;
 mod remote_images;
 mod remote_panel;
 mod sidebar;
+mod templates;
 mod term_view;
 mod terminal_panel;
 mod theme;
-mod templates;
 mod timeline;
 mod toast;
 mod undo;
@@ -32,24 +32,23 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollHandle, Subscription,
-    Window, actions, div, point, prelude::*, px, rgb,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, ScrollHandle, Subscription, Window, actions, div, point, prelude::*, px, rgb,
 };
 
-use crate::model::{Graph, GroupKind, NODE_H, NODE_W, Project, Runtime};
-use crate::runtime::AgentRuntime;
 use crate::client::{Backend, StoreClient};
 use crate::machines::MachineId;
+use crate::model::{Graph, GroupKind, NODE_H, NODE_W, Project, Runtime};
+use crate::runtime::AgentRuntime;
 use crate::store::StoreIndex;
-use term_view::TerminalView;
 use crate::text_input::{Changed, PasteImage, Submit, TextInput};
+use term_view::TerminalView;
 
 use activity::ActivityFilter;
 use terminal_panel::{TERMINAL_DEFAULT_H, clamp_terminal_height};
 use theme::{
-    BG, GROUP_HEAD, GROUP_PAD, NAV_W, SIDEBAR_DEFAULT_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, TEXT,
-    load_app_defaults, save_app_defaults,
+    BG, GROUP_HEAD, GROUP_PAD, NAV_W, SIDEBAR_DEFAULT_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, TEXT, load_app_defaults,
+    save_app_defaults,
 };
 use timeline::TimelineFilter;
 
@@ -131,19 +130,40 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
     None,
-    Pan { start: Point<Pixels>, pan0: Point<Pixels> },
+    Pan {
+        start: Point<Pixels>,
+        pan0: Point<Pixels>,
+    },
     /// Rubber-band selection from `start` (window coords) to the mouse.
-    Marquee { start: Point<Pixels> },
+    Marquee {
+        start: Point<Pixels>,
+    },
     /// Moving everything in `multi` by the mouse delta since `last` (graph coords).
-    Multi { last: Point<Pixels> },
-    Node { id: u64, grab: Point<Pixels> },
+    Multi {
+        last: Point<Pixels>,
+    },
+    Node {
+        id: u64,
+        grab: Point<Pixels>,
+    },
     /// Moving a whole group: members shift by the mouse delta since `last` (graph coords).
-    Group { id: u64, last: Point<Pixels> },
-    Connect { from: u64 },
+    Group {
+        id: u64,
+        last: Point<Pixels>,
+    },
+    Connect {
+        from: u64,
+    },
     /// Dragging the left edge of the sidebar to adjust its width.
-    ResizeSidebar { start_x: Pixels, start_width: f32 },
+    ResizeSidebar {
+        start_x: Pixels,
+        start_width: f32,
+    },
     /// Dragging the top edge of the bottom terminal drawer to adjust its height.
-    ResizeTerminal { start_y: Pixels, start_h: f32 },
+    ResizeTerminal {
+        start_y: Pixels,
+        start_h: f32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -351,7 +371,12 @@ pub struct RemoteStart {
 
 impl GraphEditor {
     /// `local` is this PC's backend; `remote`, if given, is the machine to show first.
-    pub fn new(local: Backend, remote: Option<RemoteStart>, open_workspace: Option<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        local: Backend,
+        remote: Option<RemoteStart>,
+        open_workspace: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store_root = crate::store::Store::open_default().root().to_path_buf();
         let mut machines = vec![machines_ui::MachineConn::local(local.clone())];
         machines.extend(crate::machines::load_machines(&store_root).into_iter().map(machines_ui::MachineConn::remote));
@@ -360,17 +385,22 @@ impl GraphEditor {
         let backend = match remote {
             None => local,
             Some(r) => {
-                let id = match machines.iter().position(|m| !m.is_local() && m.cfg.id == r.cfg.id && !r.cfg.id.is_empty()) {
-                    Some(i) => i,
-                    None => {
-                        // `--remote` to a machine not saved yet: remember it.
-                        let existing: Vec<_> = machines.iter().filter(|m| !m.is_local()).map(|m| m.cfg.clone()).collect();
-                        let cfg = crate::machines::MachineCfg { id: crate::machines::slug_for(&r.cfg.label, &existing), ..r.cfg };
-                        machines.push(machines_ui::MachineConn::remote(cfg));
-                        save_machines = true;
-                        machines.len() - 1
-                    }
-                };
+                let id =
+                    match machines.iter().position(|m| !m.is_local() && m.cfg.id == r.cfg.id && !r.cfg.id.is_empty()) {
+                        Some(i) => i,
+                        None => {
+                            // `--remote` to a machine not saved yet: remember it.
+                            let existing: Vec<_> =
+                                machines.iter().filter(|m| !m.is_local()).map(|m| m.cfg.clone()).collect();
+                            let cfg = crate::machines::MachineCfg {
+                                id: crate::machines::slug_for(&r.cfg.label, &existing),
+                                ..r.cfg
+                            };
+                            machines.push(machines_ui::MachineConn::remote(cfg));
+                            save_machines = true;
+                            machines.len() - 1
+                        }
+                    };
                 let m = &mut machines[id];
                 m.accept(r.backend.clone(), r.tunnel, &r.info);
                 active_machine = m.id.clone();
@@ -571,8 +601,7 @@ impl GraphEditor {
             self.watch_budget();
             {
                 let s = self.runtime.lock();
-                self.unread
-                    .observe_active(&self.active_graph_id, self.selected, &self.graph, &s);
+                self.unread.observe_active(&self.active_graph_id, self.selected, &self.graph, &s);
             }
             changed = true;
         }
@@ -583,7 +612,7 @@ impl GraphEditor {
             changed = true;
         }
 
-        if !changed && ticks % 12 == 0 {
+        if !changed && ticks.is_multiple_of(12) {
             let s = self.runtime.lock();
             let timeline_tick = self.selected.is_none()
                 && self.multi.is_empty()
@@ -595,7 +624,7 @@ impl GraphEditor {
             }
         }
 
-        if ticks == 1 || (ticks % 25 == 0 && self.health_due(std::time::Instant::now())) {
+        if ticks == 1 || (ticks.is_multiple_of(25) && self.health_due(std::time::Instant::now())) {
             self.refresh_health(cx);
         }
 
@@ -616,7 +645,8 @@ impl GraphEditor {
         // monotonic one where it keeps counting (Windows). Either way: reconnect right away.
         let (wall, mono) = (std::time::SystemTime::now(), std::time::Instant::now());
         let gap = Duration::from_secs(10);
-        let slept = wall.duration_since(self.last_wall).is_ok_and(|d| d > gap) || mono.duration_since(self.last_mono) > gap;
+        let slept =
+            wall.duration_since(self.last_wall).is_ok_and(|d| d > gap) || mono.duration_since(self.last_mono) > gap;
         self.last_wall = wall;
         self.last_mono = mono;
         if slept {
@@ -624,10 +654,12 @@ impl GraphEditor {
             changed = true;
         }
         // The disconnect banner counts down to the next retry.
-        if ticks % 12 == 0 && self.machine(&self.active_machine).is_some_and(|m| m.reconnect.retry_at.is_some()) {
+        if ticks.is_multiple_of(12)
+            && self.machine(&self.active_machine).is_some_and(|m| m.reconnect.retry_at.is_some())
+        {
             changed = true;
         }
-        if ticks % 25 == 0 {
+        if ticks.is_multiple_of(25) {
             self.poll_machines(cx);
         }
 
@@ -687,10 +719,7 @@ impl GraphEditor {
     }
 
     pub(super) fn active_graph_name(&self) -> String {
-        self.store_index
-            .graph(&self.active_graph_id)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| "그래프".to_string())
+        self.store_index.graph(&self.active_graph_id).map(|m| m.name.clone()).unwrap_or_else(|| "그래프".to_string())
     }
 
     pub(super) fn toggle_nav(&mut self, _: &ToggleNav, _: &mut Window, cx: &mut Context<Self>) {
@@ -784,7 +813,12 @@ impl GraphEditor {
 
     /// Makes a new graph in `workspace` on the machine on screen, filled from `template` (an
     /// index into `TEMPLATES`) if given.
-    pub(super) fn create_graph_in_workspace(&mut self, workspace: String, template: Option<usize>, cx: &mut Context<Self>) {
+    pub(super) fn create_graph_in_workspace(
+        &mut self,
+        workspace: String,
+        template: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         self.create_graph_with(self.active_machine.clone(), workspace, template, cx);
     }
 
@@ -793,7 +827,13 @@ impl GraphEditor {
         self.create_graph_with(machine, workspace, None, cx);
     }
 
-    fn create_graph_with(&mut self, machine: MachineId, workspace: String, template: Option<usize>, cx: &mut Context<Self>) {
+    fn create_graph_with(
+        &mut self,
+        machine: MachineId,
+        workspace: String,
+        template: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let tpl = template.and_then(|i| templates::TEMPLATES.get(i));
         let mut graph = Graph { default_models: load_app_defaults(), ..Default::default() };
         if let Some(t) = tpl {
@@ -837,12 +877,8 @@ impl GraphEditor {
             cx.notify();
             return;
         }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
+        let rx =
+            cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -1123,10 +1159,7 @@ impl GraphEditor {
             if self.graph.nodes.len() > before {
                 self.notice("에이전트가 새 에이전트를 만들었어요");
             }
-            if self
-                .selected
-                .is_some_and(|id| self.graph.node(id).is_none() && self.graph.group(id).is_none())
-            {
+            if self.selected.is_some_and(|id| self.graph.node(id).is_none() && self.graph.group(id).is_none()) {
                 self.select(None, cx);
             }
         }
@@ -1164,9 +1197,30 @@ impl GraphEditor {
         self._field_subs.clear();
         if let Some(g) = self.selected.and_then(|id| self.graph.group(id)).cloned() {
             let mut specs: Vec<(Field, &'static str, &'static str, String, bool, &'static str)> = vec![
-                (Field::GroupName, "그룹 이름", "밖에서 이 이름으로 보내면 리더가 받아요", g.name.clone(), false, "team"),
-                (Field::GroupDescription, "역할", "연결된 에이전트에게 보여지는 설명", g.description.clone(), true, "이 그룹이 하는 일"),
-                (Field::GroupMaxTurns, "그룹 턴 상한", "멤버 전체가 사용자 메시지 하나당 쓸 수 있는 턴", g.max_turns.to_string(), false, "60"),
+                (
+                    Field::GroupName,
+                    "그룹 이름",
+                    "밖에서 이 이름으로 보내면 리더가 받아요",
+                    g.name.clone(),
+                    false,
+                    "team",
+                ),
+                (
+                    Field::GroupDescription,
+                    "역할",
+                    "연결된 에이전트에게 보여지는 설명",
+                    g.description.clone(),
+                    true,
+                    "이 그룹이 하는 일",
+                ),
+                (
+                    Field::GroupMaxTurns,
+                    "그룹 턴 상한",
+                    "멤버 전체가 사용자 메시지 하나당 쓸 수 있는 턴",
+                    g.max_turns.to_string(),
+                    false,
+                    "60",
+                ),
             ];
             if g.kind == GroupKind::Vector {
                 specs.push((
@@ -1184,10 +1238,24 @@ impl GraphEditor {
         let Some(node) = self.selected.and_then(|id| self.graph.node(id)).cloned() else { return };
         let specs: Vec<(Field, &'static str, &'static str, String, bool, &'static str)> = vec![
             (Field::Name, "이름", "다른 에이전트가 이 이름으로 불러요", node.name.clone(), false, "agent"),
-            (Field::Description, "역할", "연결된 에이전트에게 보여지는 설명", node.description.clone(), true, "이 에이전트가 하는 일"),
+            (
+                Field::Description,
+                "역할",
+                "연결된 에이전트에게 보여지는 설명",
+                node.description.clone(),
+                true,
+                "이 에이전트가 하는 일",
+            ),
             (Field::System, "지시사항", "시스템 프롬프트에 덧붙여요", node.system_prompt.clone(), true, "(선택)"),
             (Field::MaxTurns, "턴 상한", "사용자 메시지 하나당 최대 턴", node.max_turns.to_string(), false, "30"),
-            (Field::Timeout, "무응답 시간 초과 (분)", "출력이 없으면 중지해요", node.timeout_min.to_string(), false, "30"),
+            (
+                Field::Timeout,
+                "무응답 시간 초과 (분)",
+                "출력이 없으면 중지해요",
+                node.timeout_min.to_string(),
+                false,
+                "30",
+            ),
         ];
         self.add_field_editors(node.id, specs, cx);
     }
@@ -1256,7 +1324,9 @@ impl GraphEditor {
             Field::MaxTurns | Field::Timeout | Field::GroupMaxTurns | Field::GroupMaxMembers => {
                 let (min, max) = match field {
                     Field::Timeout => (1, 1440),
-                    Field::GroupMaxMembers => (self.graph.group(owner).map_or(1, |g| g.members.len() as u32).max(1), 64),
+                    Field::GroupMaxMembers => {
+                        (self.graph.group(owner).map_or(1, |g| g.members.len() as u32).max(1), 64)
+                    }
                     _ => (1, 1000),
                 };
                 match parse_limit(&v, min, max) {
@@ -1526,13 +1596,7 @@ impl GraphEditor {
     /// Label of the model a runtime falls back to, for "기본값" chips.
     pub(super) fn default_label(&self, rt: Runtime) -> Option<String> {
         let m = self.graph.default_models.get(&rt).filter(|m| !m.is_empty())?;
-        Some(
-            rt.model_options()
-                .into_iter()
-                .find(|(v, _)| v == m)
-                .map(|(_, l)| l)
-                .unwrap_or_else(|| m.clone()),
-        )
+        Some(rt.model_options().into_iter().find(|(v, _)| v == m).map(|(_, l)| l).unwrap_or_else(|| m.clone()))
     }
 
     pub(super) fn set_runtime(&mut self, id: u64, rt: Runtime, cx: &mut Context<Self>) {
@@ -1563,12 +1627,8 @@ impl GraphEditor {
             return;
         }
         let expected_graph_id = self.active_graph_id.clone();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
+        let rx =
+            cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -1679,12 +1739,8 @@ impl GraphEditor {
     }
 
     pub(super) fn open(&mut self, _: &OpenProject, _: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
+        let rx =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -1779,7 +1835,8 @@ fn upload_images(backend: &Backend, images: &[PathBuf]) -> anyhow::Result<Vec<Pa
     images
         .iter()
         .map(|p| {
-            let bytes = std::fs::read(p).map_err(|e| anyhow::anyhow!("이미지를 읽지 못했어요 ({}): {e}", p.display()))?;
+            let bytes =
+                std::fs::read(p).map_err(|e| anyhow::anyhow!("이미지를 읽지 못했어요 ({}): {e}", p.display()))?;
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png");
             backend
                 .upload_attachment(ext, &bytes)
@@ -1806,17 +1863,13 @@ const MIN_CANVAS_W: f32 = 260.0;
 /// The graph's workspace folder, or the app's working directory when none is set.
 fn workspace_dir(graph: &Graph) -> PathBuf {
     let ws = graph.workspace.trim();
-    if ws.is_empty() {
-        std::env::current_dir().unwrap_or_default()
-    } else {
-        PathBuf::from(ws)
-    }
+    if ws.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(ws) }
 }
 
 fn clamp_sidebar_width(desired: f32, viewport_w: f32, nav_open: bool) -> f32 {
     let nav_w = if nav_open { NAV_W } else { 0.0 };
     let max_w = if viewport_w > 0.0 {
-        (viewport_w - nav_w - MIN_CANVAS_W).min(SIDEBAR_MAX_W).max(SIDEBAR_MIN_W)
+        (viewport_w - nav_w - MIN_CANVAS_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
     } else {
         SIDEBAR_MAX_W
     };

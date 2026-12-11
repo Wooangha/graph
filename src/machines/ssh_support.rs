@@ -51,30 +51,93 @@ pub fn diagnose_ssh_error(state: &ConnState) -> Option<SshDiagnosis> {
         _ => return None,
     };
     let error = raw.to_ascii_lowercase();
-    let (kind, title, hint) = if ["host key verification failed", "remote host identification has changed"].iter().any(|needle| error.contains(needle)) {
-        (DiagnosisKind::HostKeyChanged, "호스트 키가 변경되었어요", "서버가 재설치되었거나 IP가 바뀌었을 수 있어요. known_hosts에서 기존 키를 초기화한 뒤 다시 연결하세요.")
-    } else if ["unprotected private key file", "bad permissions", "bad owner or permissions"].iter().any(|needle| error.contains(needle)) {
-        (DiagnosisKind::Auth, "SSH 키 파일 권한이 너무 열려 있어요", "개인키 파일은 본인만 읽을 수 있어야 해요. Windows에서는 키 파일 속성 → 보안(또는 icacls)에서 다른 사용자 권한을 제거하세요.")
+    let (kind, title, hint) = if ["host key verification failed", "remote host identification has changed"]
+        .iter()
+        .any(|needle| error.contains(needle))
+    {
+        (
+            DiagnosisKind::HostKeyChanged,
+            "호스트 키가 변경되었어요",
+            "서버가 재설치되었거나 IP가 바뀌었을 수 있어요. known_hosts에서 기존 키를 초기화한 뒤 다시 연결하세요.",
+        )
+    } else if ["unprotected private key file", "bad permissions", "bad owner or permissions"]
+        .iter()
+        .any(|needle| error.contains(needle))
+    {
+        (
+            DiagnosisKind::Auth,
+            "SSH 키 파일 권한이 너무 열려 있어요",
+            "개인키 파일은 본인만 읽을 수 있어야 해요. Windows에서는 키 파일 속성 → 보안(또는 icacls)에서 다른 사용자 권한을 제거하세요.",
+        )
     } else if error.contains("too many authentication failures") {
-        (DiagnosisKind::Auth, "인증 시도 횟수가 초과되었어요", "기본 키가 너무 많이 시도됐어요. 머신 설정에서 이 서버용 키 파일을 직접 지정해 주세요.")
-    } else if error.contains("could not open a connection to your authentication agent") || error.contains("agent refused operation") {
-        (DiagnosisKind::Auth, "SSH 에이전트에 연결하지 못했어요", "Windows ssh-agent 서비스가 실행 중인지 확인하고 `ssh-add`로 키를 등록해 주세요.")
-    } else if ["permission denied", "authentication failed", "no more authentication methods"].iter().any(|needle| error.contains(needle)) || matches!(state, ConnState::AuthErr(_)) {
-        (DiagnosisKind::Auth, "SSH 인증이 필요해요", "비밀번호 1회 입력으로 SSH 키를 등록하거나, 올바른 키 파일을 선택하세요.")
+        (
+            DiagnosisKind::Auth,
+            "인증 시도 횟수가 초과되었어요",
+            "기본 키가 너무 많이 시도됐어요. 머신 설정에서 이 서버용 키 파일을 직접 지정해 주세요.",
+        )
+    } else if error.contains("could not open a connection to your authentication agent")
+        || error.contains("agent refused operation")
+    {
+        (
+            DiagnosisKind::Auth,
+            "SSH 에이전트에 연결하지 못했어요",
+            "Windows ssh-agent 서비스가 실행 중인지 확인하고 `ssh-add`로 키를 등록해 주세요.",
+        )
+    } else if ["permission denied", "authentication failed", "no more authentication methods"]
+        .iter()
+        .any(|needle| error.contains(needle))
+        || matches!(state, ConnState::AuthErr(_))
+    {
+        (
+            DiagnosisKind::Auth,
+            "SSH 인증이 필요해요",
+            "비밀번호 1회 입력으로 SSH 키를 등록하거나, 올바른 키 파일을 선택하세요.",
+        )
     } else if error.contains("could not resolve hostname") || error.contains("name or service not known") {
-        (DiagnosisKind::Unreachable, "서버 주소를 찾지 못했어요", "서버 주소나 SSH 별칭이 맞는지 확인하세요. 사내 서버라면 VPN에 연결한 뒤 다시 시도하세요.")
+        (
+            DiagnosisKind::Unreachable,
+            "서버 주소를 찾지 못했어요",
+            "서버 주소나 SSH 별칭이 맞는지 확인하세요. 사내 서버라면 VPN에 연결한 뒤 다시 시도하세요.",
+        )
     } else if error.contains("connection refused") {
-        (DiagnosisKind::Unreachable, "SSH 포트에 연결할 수 없어요", "서버에서 SSH 서비스가 실행 중인지, SSH 포트 번호와 방화벽 설정이 맞는지 확인하세요.")
-    } else if ["kex_exchange_identification", "connection reset by peer", "connection closed by remote host"].iter().any(|needle| error.contains(needle)) {
-        (DiagnosisKind::Unreachable, "서버가 SSH 연결을 즉시 끊었어요", "방화벽, Fail2ban 차단 또는 잘못된 포트(비-SSH 서비스)일 수 있어요. 서버 설정과 포트를 확인하세요.")
+        (
+            DiagnosisKind::Unreachable,
+            "SSH 포트에 연결할 수 없어요",
+            "서버에서 SSH 서비스가 실행 중인지, SSH 포트 번호와 방화벽 설정이 맞는지 확인하세요.",
+        )
+    } else if ["kex_exchange_identification", "connection reset by peer", "connection closed by remote host"]
+        .iter()
+        .any(|needle| error.contains(needle))
+    {
+        (
+            DiagnosisKind::Unreachable,
+            "서버가 SSH 연결을 즉시 끊었어요",
+            "방화벽, Fail2ban 차단 또는 잘못된 포트(비-SSH 서비스)일 수 있어요. 서버 설정과 포트를 확인하세요.",
+        )
     } else if error.contains("no route to host") || error.contains("network is unreachable") {
-        (DiagnosisKind::Unreachable, "서버로 가는 네트워크 경로가 없어요", "인터넷·VPN 연결과 서버의 네트워크 상태를 확인한 뒤 다시 연결하세요.")
+        (
+            DiagnosisKind::Unreachable,
+            "서버로 가는 네트워크 경로가 없어요",
+            "인터넷·VPN 연결과 서버의 네트워크 상태를 확인한 뒤 다시 연결하세요.",
+        )
     } else if error.contains("connection timed out") || error.contains("operation timed out") {
-        (DiagnosisKind::Unreachable, "SSH 접속 시간이 초과되었어요", "서버가 켜져 있는지, 주소·포트가 맞는지 확인하세요. 방화벽이나 VPN이 SSH 접속을 막고 있을 수 있어요.")
+        (
+            DiagnosisKind::Unreachable,
+            "SSH 접속 시간이 초과되었어요",
+            "서버가 켜져 있는지, 주소·포트가 맞는지 확인하세요. 방화벽이나 VPN이 SSH 접속을 막고 있을 수 있어요.",
+        )
     } else if matches!(state, ConnState::NotInstalled(_)) {
-        (DiagnosisKind::NotInstalled, "원격 서버에 ai-graph가 설치되어 있지 않아요", "'원격에 자동 설치'를 누르면 서버 OS에 맞는 바이너리를 자동으로 설치하고 연결해요.")
+        (
+            DiagnosisKind::NotInstalled,
+            "원격 서버에 ai-graph가 설치되어 있지 않아요",
+            "'원격에 자동 설치'를 누르면 서버 OS에 맞는 바이너리를 자동으로 설치하고 연결해요.",
+        )
     } else {
-        (DiagnosisKind::Other, "SSH 연결에 실패했어요", "연결 대상과 SSH 설정을 확인하세요. 아래의 원본 오류 메시지에서 자세한 원인을 확인할 수 있어요.")
+        (
+            DiagnosisKind::Other,
+            "SSH 연결에 실패했어요",
+            "연결 대상과 SSH 설정을 확인하세요. 아래의 원본 오류 메시지에서 자세한 원인을 확인할 수 있어요.",
+        )
     };
     Some(SshDiagnosis { kind, title: title.into(), hint: hint.into(), raw: raw.clone() })
 }
@@ -84,7 +147,8 @@ fn ssh_directory() -> Result<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     #[cfg(not(windows))]
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    Ok(PathBuf::from(home.filter(|value| !value.is_empty()).context("사용자 홈 디렉터리를 찾지 못했어요")?).join(".ssh"))
+    Ok(PathBuf::from(home.filter(|value| !value.is_empty()).context("사용자 홈 디렉터리를 찾지 못했어요")?)
+        .join(".ssh"))
 }
 
 fn quiet_command(program: &str) -> Command {
@@ -106,8 +170,17 @@ fn public_key_line(raw: &str) -> Result<String> {
     let mut fields = key.split_whitespace();
     let kind = fields.next().unwrap_or_default();
     let data = fields.next().unwrap_or_default();
-    if !matches!(kind, "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" | "sk-ssh-ed25519@openssh.com" | "sk-ecdsa-sha2-nistp256@openssh.com")
-        || data.is_empty() || !data.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
+    if !matches!(
+        kind,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    ) || data.is_empty()
+        || !data.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
     {
         bail!("올바른 SSH 공개키를 읽지 못했어요");
     }
@@ -140,10 +213,17 @@ fn ensure_ssh_key_in(directory: &Path) -> Result<(PathBuf, String)> {
     let public = directory.join("id_ed25519.pub");
     if private.exists() {
         // Recover an unencrypted key's missing public half, never replace a private key.
-        let output = quiet_command("ssh-keygen").args(["-y", "-P", "", "-f"]).arg(&private).output()
+        let output = quiet_command("ssh-keygen")
+            .args(["-y", "-P", "", "-f"])
+            .arg(&private)
+            .output()
             .context("기존 SSH 개인키의 공개키를 읽지 못했어요")?;
         if !output.status.success() {
-            bail!("기존 {} 키를 덮어쓰지 않았어요. 암호가 필요한 키라면 SSH 터미널에서 `ssh-keygen -y -f`로 공개키를 복구하거나 다른 키를 선택하세요. {}", private.display(), String::from_utf8_lossy(&output.stderr).trim());
+            bail!(
+                "기존 {} 키를 덮어쓰지 않았어요. 암호가 필요한 키라면 SSH 터미널에서 `ssh-keygen -y -f`로 공개키를 복구하거나 다른 키를 선택하세요. {}",
+                private.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
         let key = public_key_line(&String::from_utf8_lossy(&output.stdout))?;
         // A concurrently created public half wins; do not overwrite it.
@@ -153,14 +233,20 @@ fn ensure_ssh_key_in(directory: &Path) -> Result<(PathBuf, String)> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing = public_key_line(&std::fs::read_to_string(&public)?)?;
                 if existing.split_whitespace().take(2).ne(key.split_whitespace().take(2)) {
-                    bail!("기존 개인키와 {}의 공개키가 달라요. 기존 파일을 확인한 뒤 다시 시도하세요", public.display());
+                    bail!(
+                        "기존 개인키와 {}의 공개키가 달라요. 기존 파일을 확인한 뒤 다시 시도하세요",
+                        public.display()
+                    );
                 }
             }
             Err(error) => return Err(error.into()),
         }
         return Ok((private, key));
     }
-    let output = quiet_command("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f"]).arg(&private).output()
+    let output = quiet_command("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&private)
+        .output()
         .context("SSH 키를 생성하지 못했어요. OpenSSH의 ssh-keygen 설치를 확인하세요")?;
     if !output.status.success() {
         bail!("SSH 키 생성에 실패했어요: {}", String::from_utf8_lossy(&output.stderr).trim());
@@ -206,7 +292,10 @@ pub fn key_setup_remote_command(pubkey_line: &str) -> String {
 END { exit !found }"#;
     let script = format!(
         "set -eu\numask 077\nmkdir -p \"$HOME/.ssh\"\nchmod 700 \"$HOME/.ssh\"\nauthorized=\"$HOME/.ssh/authorized_keys\"\ntouch \"$authorized\"\nchmod 600 \"$authorized\"\nkey={}\nmatch_status=0\nawk -v key_type={} -v key_data={} {} \"$authorized\" || match_status=$?\nif [ \"$match_status\" -gt 1 ]; then exit \"$match_status\"; fi\nif [ \"$match_status\" -eq 1 ]; then\n  printf '\\n%s\\n' \"$key\" >> \"$authorized\"\nfi\nprintf '%s\\n' \"SSH 키 등록 완료! 이제 창에서 '다시 연결'을 눌러주세요.\"\n",
-        posix_shell_quote(&key), posix_shell_quote(kind), posix_shell_quote(data), posix_shell_quote(matches_key)
+        posix_shell_quote(&key),
+        posix_shell_quote(kind),
+        posix_shell_quote(data),
+        posix_shell_quote(matches_key)
     );
     format!("sh -c {}", posix_shell_quote(&script))
 }
@@ -232,14 +321,23 @@ fn known_host_names(cfg: &MachineCfg, entries: &[SshConfigEntry]) -> Result<Vec<
     let parsed = parse_ssh_input(&cfg.target);
     let port = cfg.ssh_port.or(parsed.ssh_port);
     super::validate_target(&parsed.target, port)?;
-    let host = parsed.target.rsplit_once('@').map_or(parsed.target.as_str(), |(_, host)| host).trim_start_matches('[').trim_end_matches(']');
+    let host = parsed
+        .target
+        .rsplit_once('@')
+        .map_or(parsed.target.as_str(), |(_, host)| host)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let mut names = Vec::new();
     push_known_host_entries(&mut names, host, port, entries);
     if let Some(jumps) = cfg.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         for hop in jumps.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let (hop_target, hop_port) = super::parse_ssh_target(hop);
             if super::validate_target(&hop_target, hop_port).is_ok() {
-                let hop_host = hop_target.rsplit_once('@').map_or(hop_target.as_str(), |(_, h)| h).trim_start_matches('[').trim_end_matches(']');
+                let hop_host = hop_target
+                    .rsplit_once('@')
+                    .map_or(hop_target.as_str(), |(_, h)| h)
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
                 push_known_host_entries(&mut names, hop_host, hop_port, entries);
             }
         }
@@ -306,10 +404,7 @@ fn is_encrypted_ssh_key_content(raw: &str) -> bool {
     if lines.next().is_none() {
         return false;
     }
-    let b64: String = lines
-        .take_while(|l| !l.contains("END OPENSSH PRIVATE KEY"))
-        .map(str::trim)
-        .collect();
+    let b64: String = lines.take_while(|l| !l.contains("END OPENSSH PRIVATE KEY")).map(str::trim).collect();
     if b64.is_empty() {
         return false;
     }
@@ -370,7 +465,10 @@ pub fn remove_known_host(cfg: &MachineCfg) -> Result<()> {
         return Ok(());
     }
     for name in names {
-        let output = quiet_command("ssh-keygen").arg("-R").arg(&name).output()
+        let output = quiet_command("ssh-keygen")
+            .arg("-R")
+            .arg(&name)
+            .output()
             .context("저장된 SSH 호스트 키를 초기화하지 못했어요")?;
         if !output.status.success() {
             bail!("{name}의 SSH 호스트 키 초기화에 실패했어요: {}", String::from_utf8_lossy(&output.stderr).trim());
@@ -420,9 +518,20 @@ mod tests {
             assert_eq!(diagnosis.raw, raw);
             assert!(!diagnosis.title.is_empty() && !diagnosis.hint.is_empty());
         }
-        assert_eq!(diagnose_ssh_error(&ConnState::NotInstalled("command not found".into())).unwrap().kind, DiagnosisKind::NotInstalled);
-        assert_eq!(diagnose_ssh_error(&ConnState::AuthErr("Host key verification failed".into())).unwrap().kind, DiagnosisKind::HostKeyChanged);
-        for state in [ConnState::Off, ConnState::Connecting, ConnState::Installing, ConnState::Connected { proto_mismatch: false, remote_os: "linux".into() }] {
+        assert_eq!(
+            diagnose_ssh_error(&ConnState::NotInstalled("command not found".into())).unwrap().kind,
+            DiagnosisKind::NotInstalled
+        );
+        assert_eq!(
+            diagnose_ssh_error(&ConnState::AuthErr("Host key verification failed".into())).unwrap().kind,
+            DiagnosisKind::HostKeyChanged
+        );
+        for state in [
+            ConnState::Off,
+            ConnState::Connecting,
+            ConnState::Installing,
+            ConnState::Connected { proto_mismatch: false, remote_os: "linux".into() },
+        ] {
             assert!(diagnose_ssh_error(&state).is_none());
         }
         for step in [ConnectStep::SshProbe, ConnectStep::RemoteDaemon, ConnectStep::Tunnel, ConnectStep::Verify] {
@@ -438,7 +547,10 @@ mod tests {
         assert_eq!(ensure_ssh_key_in(&dir.0).unwrap().0, dir.0.join("id_rsa"));
         std::fs::write(dir.0.join("id_ed25519"), "keep this private key").unwrap();
         std::fs::write(dir.0.join("id_ed25519.pub"), "ssh-ed25519 AAAACCCC ed-comment\n").unwrap();
-        assert_eq!(ensure_ssh_key_in(&dir.0).unwrap(), (dir.0.join("id_ed25519"), "ssh-ed25519 AAAACCCC ed-comment".into()));
+        assert_eq!(
+            ensure_ssh_key_in(&dir.0).unwrap(),
+            (dir.0.join("id_ed25519"), "ssh-ed25519 AAAACCCC ed-comment".into())
+        );
         assert_eq!(std::fs::read_to_string(dir.0.join("id_ed25519")).unwrap(), "keep this private key");
         assert!(public_key_line("ssh-ed25519 AAAA\nssh-rsa BBBB").is_err());
         assert!(public_key_line("not a key").is_err());
@@ -449,8 +561,18 @@ mod tests {
         let cfg = MachineCfg { target: "user@[::1]:2222".into(), ..Default::default() };
         assert_eq!(known_host_names(&cfg, &[]).unwrap(), vec!["::1", "[::1]:2222"]);
         let cfg = MachineCfg { target: "workbox".into(), ..Default::default() };
-        let entries = vec![SshConfigEntry { alias: "workbox".into(), hostname: Some("server.example".into()), port: Some(2200), user: None, identity_file: None, proxy_jump: None }];
-        assert_eq!(known_host_names(&cfg, &entries).unwrap(), vec!["workbox", "[workbox]:2200", "server.example", "[server.example]:2200"]);
+        let entries = vec![SshConfigEntry {
+            alias: "workbox".into(),
+            hostname: Some("server.example".into()),
+            port: Some(2200),
+            user: None,
+            identity_file: None,
+            proxy_jump: None,
+        }];
+        assert_eq!(
+            known_host_names(&cfg, &entries).unwrap(),
+            vec!["workbox", "[workbox]:2200", "server.example", "[server.example]:2200"]
+        );
         assert!(known_host_names(&MachineCfg { target: "bad target".into(), ..cfg }, &[]).is_err());
     }
 
@@ -499,7 +621,8 @@ mod tests {
         let prior = "# ssh-ed25519 AAAABBBB disabled key\nssh-rsa CCCCDDDD a comment mentions ssh-ed25519 AAAABBBB";
         std::fs::write(&authorized, prior).unwrap();
         for _ in 0..2 {
-            let output = Command::new("sh").arg("-c").arg(&command).current_dir(&dir.0).env("HOME", &dir.0).output().unwrap();
+            let output =
+                Command::new("sh").arg("-c").arg(&command).current_dir(&dir.0).env("HOME", &dir.0).output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         }
         assert_eq!(std::fs::read_to_string(&authorized).unwrap(), format!("{prior}\n{key}\n"));

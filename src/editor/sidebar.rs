@@ -1,9 +1,8 @@
 //! Top toolbar, resizable right sidebar, overview, node/group settings, and multi-select panel.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent,
-    anchored, deferred, point,
-    SharedString, div, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent, SharedString,
+    anchored, deferred, div, point, prelude::*, px, relative, rgb,
 };
 
 use crate::model::{GroupKind, Runtime};
@@ -13,16 +12,16 @@ use crate::quota::{self, QuotaInfo};
 use crate::runtime::{Status, Usage};
 
 use super::components::{
-    card, chip, dot, ghost, icon_button, limit_meter, meter_color, section_label, setting,
-    status_pill, tab_button, toggle_row,
+    card, chip, dot, ghost, icon_button, limit_meter, meter_color, section_label, setting, status_pill, tab_button,
+    toggle_row,
 };
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
-    SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name, status_color,
+    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED, SIDEBAR_DEFAULT_W, TEXT, alpha,
+    fmt_tokens, folder_name, status_color,
 };
 use super::{
-    DeleteSelected, Drag, GraphEditor, NewProject, OpenProject, OverviewTab, SaveProject, StopAll,
-    OpenPalette, ShowShortcuts, Tab, ToggleNav, ToggleTerminal, ToolbarMenu,
+    DeleteSelected, Drag, GraphEditor, NewProject, OpenPalette, OpenProject, OverviewTab, SaveProject, ShowShortcuts,
+    StopAll, Tab, ToggleNav, ToggleTerminal, ToolbarMenu,
 };
 
 impl GraphEditor {
@@ -49,12 +48,12 @@ impl GraphEditor {
             let (id_retry, id_edit, id_off) = (id.clone(), id.clone(), id.clone());
             let popup = (menu == Some(ToolbarMenu::Remote)).then(|| {
                 let items = toolbar_menu_panel("remote-menu", cx)
-                    .child(menu_item("rm-reconnect").child(div().flex_1().child("지금 다시 연결")).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
+                    .child(menu_item("rm-reconnect").child(div().flex_1().child("지금 다시 연결")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toolbar_menu = None;
                             this.reconnect_now(id_retry.clone(), cx);
-                        },
-                    )))
+                        }),
+                    ))
                     .child(menu_item("rm-edit").child(div().flex_1().child("머신 설정…")).on_click(cx.listener(
                         move |this, _: &ClickEvent, w, cx| {
                             this.toolbar_menu = None;
@@ -68,39 +67,51 @@ impl GraphEditor {
                             this.open_graph(crate::machines::MachineId::Local, None, cx);
                         },
                     )))
-                    .child(menu_item("rm-off").child(div().flex_1().text_color(rgb(RED)).child("연결 끊기")).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
+                    .child(menu_item("rm-off").child(div().flex_1().text_color(rgb(RED)).child("연결 끊기")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toolbar_menu = None;
                             this.disconnect_machine(id_off.clone(), cx);
-                        },
-                    )));
-                deferred(anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(26.))).snap_to_window().child(items))
+                        }),
+                    ));
+                deferred(
+                    anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(26.))).snap_to_window().child(items),
+                )
             });
-            div().flex_none().relative().child(
-                div()
-                    .id("remote-badge")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py(px(1.))
-                    .rounded_full()
-                    .bg(alpha(color, 0x22))
-                    .border_1()
-                    .border_color(alpha(color, 0x88))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(color))
-                    .cursor_pointer()
-                    .child(format!("⇄ SSH · {}", m.label()))
-                    .when(!ok, |d| d.child("· 끊김"))
-                    .children(m.rtt_ms.filter(|_| ok).map(|ms| {
-                        div().font_weight(FontWeight::NORMAL).text_color(rgb(super::machines_ui::rtt_color(ms))).child(format!("{ms}ms"))
-                    }))
-                    .child("▾")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::Remote, cx))),
-            )
-            .child(div().absolute().top_0().left_0().children(popup))
+            div()
+                .flex_none()
+                .relative()
+                .child(
+                    div()
+                        .id("remote-badge")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(alpha(color, 0x22))
+                        .border_1()
+                        .border_color(alpha(color, 0x88))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(color))
+                        .cursor_pointer()
+                        .child(format!("⇄ SSH · {}", m.label()))
+                        .when(!ok, |d| d.child("· 끊김"))
+                        .children(m.rtt_ms.filter(|_| ok).map(|ms| {
+                            div()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(super::machines_ui::rtt_color(ms)))
+                                .child(format!("{ms}ms"))
+                        }))
+                        .child("▾")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_toolbar_menu(ToolbarMenu::Remote, cx)
+                            }),
+                        ),
+                )
+                .child(div().absolute().top_0().left_0().children(popup))
         });
         let sep = || div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(BORDER));
 
@@ -151,14 +162,18 @@ impl GraphEditor {
                     this.toolbar_menu = None;
                     this.new_project(&NewProject, w, cx)
                 })))
-                .child(entry("m-open", "파일에서 열기…", "Ctrl+O").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                    this.toolbar_menu = None;
-                    this.open(&OpenProject, w, cx)
-                })))
-                .child(entry("m-save", "파일로 내보내기…", "Ctrl+S").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                    this.toolbar_menu = None;
-                    this.save(&SaveProject, w, cx)
-                })))
+                .child(entry("m-open", "파일에서 열기…", "Ctrl+O").on_click(cx.listener(
+                    |this, _: &ClickEvent, w, cx| {
+                        this.toolbar_menu = None;
+                        this.open(&OpenProject, w, cx)
+                    },
+                )))
+                .child(entry("m-save", "파일로 내보내기…", "Ctrl+S").on_click(cx.listener(
+                    |this, _: &ClickEvent, w, cx| {
+                        this.toolbar_menu = None;
+                        this.save(&SaveProject, w, cx)
+                    },
+                )))
                 .child(menu_sep())
                 .child(entry("m-timeline", "타임라인", "").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toolbar_menu = None;
@@ -231,7 +246,9 @@ impl GraphEditor {
                             .text_color(rgb(TEXT))
                             .child("+ 추가")
                             .child(div().text_xs().text_color(rgb(FAINT)).child("▾"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::Add, cx))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_toolbar_menu(ToolbarMenu::Add, cx)
+                            })),
                     )
                     .children(add_menu),
             );
@@ -296,7 +313,9 @@ impl GraphEditor {
                             .px_2()
                             .when(menu == Some(ToolbarMenu::More), |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                             .child("⋯")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::More, cx))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_toolbar_menu(ToolbarMenu::More, cx)
+                            })),
                     )
                     .child(div().absolute().top_0().right_0().children(more_menu)),
             )
@@ -459,10 +478,7 @@ impl GraphEditor {
                         this.sidebar_width = SIDEBAR_DEFAULT_W;
                         this.drag = Drag::None;
                     } else {
-                        this.drag = Drag::ResizeSidebar {
-                            start_x: e.position.x,
-                            start_width: this.sidebar_width,
-                        };
+                        this.drag = Drag::ResizeSidebar { start_x: e.position.x, start_width: this.sidebar_width };
                     }
                     cx.notify();
                 }),
@@ -480,16 +496,7 @@ impl GraphEditor {
             .h_full()
             .flex()
             .child(resize_handle)
-            .child(
-                div()
-                    .w(px(self.sidebar_width))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(PANEL))
-                    .children(body),
-            )
+            .child(div().w(px(self.sidebar_width)).flex_none().h_full().flex().flex_col().bg(rgb(PANEL)).children(body))
     }
 
     // ---- root panel (overview + timeline) ----
@@ -506,22 +513,14 @@ impl GraphEditor {
             (OverviewTab::Usage, "root-usage", "사용량".into()),
             (OverviewTab::Settings, "root-settings", "설정".into()),
         ];
-        let mut header = div()
-            .flex_none()
-            .px_4()
-            .pt_3()
-            .flex()
-            .gap_4()
-            .border_b_1()
-            .border_color(rgb(BORDER));
+        let mut header = div().flex_none().px_4().pt_3().flex().gap_4().border_b_1().border_color(rgb(BORDER));
         for (tab, id, label) in tabs {
-            header = header.child(
-                tab_button(id, label, self.overview_tab == tab)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.overview_tab = tab;
-                        cx.notify();
-                    })),
-            );
+            header = header.child(tab_button(id, label, self.overview_tab == tab).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.overview_tab = tab;
+                    cx.notify();
+                },
+            )));
         }
         let body = match self.overview_tab {
             OverviewTab::Timeline => self.render_timeline(cx).into_any_element(),
@@ -552,12 +551,11 @@ impl GraphEditor {
                     .hover(|s| s.bg(rgb(RAISED)))
                     .child(div().text_color(rgb(PURPLE)).child(if g.kind == GroupKind::Array { "▦" } else { "▤" }))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(g.name.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(FAINT))
-                            .child(format!("{} · {}명", g.kind.label(), g.members.len())),
-                    )
+                    .child(div().text_xs().text_color(rgb(FAINT)).child(format!(
+                        "{} · {}명",
+                        g.kind.label(),
+                        g.members.len()
+                    )))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(gid), cx)))
             })
             .collect();
@@ -568,51 +566,54 @@ impl GraphEditor {
             ("생성 깊이", "자식의 자식… 몇 단계까지", l.max_depth, 2),
             ("전체 턴", "사용자 메시지 하나당 그래프 전체 턴", l.max_total_turns, 3),
         ];
-        let limit_rows: Vec<_> = limit_specs.into_iter().map(|(label, hint, value, idx)| {
-            let step = if idx == 3 { 10 } else { 1 };
-            let bump = move |this: &mut Self, delta: i64, cx: &mut Context<Self>| {
-                let l = &mut this.graph.limits;
-                let f = match idx {
-                    0 => &mut l.max_nodes,
-                    1 => &mut l.max_children,
-                    2 => &mut l.max_depth,
-                    _ => &mut l.max_total_turns,
+        let limit_rows: Vec<_> = limit_specs
+            .into_iter()
+            .map(|(label, hint, value, idx)| {
+                let step = if idx == 3 { 10 } else { 1 };
+                let bump = move |this: &mut Self, delta: i64, cx: &mut Context<Self>| {
+                    let l = &mut this.graph.limits;
+                    let f = match idx {
+                        0 => &mut l.max_nodes,
+                        1 => &mut l.max_children,
+                        2 => &mut l.max_depth,
+                        _ => &mut l.max_total_turns,
+                    };
+                    *f = (i64::from(*f) + delta).clamp(if idx == 2 { 0 } else { 1 }, 10_000) as u32;
+                    this.sync();
+                    cx.notify();
                 };
-                *f = (i64::from(*f) + delta).clamp(if idx == 2 { 0 } else { 1 }, 10_000) as u32;
-                this.sync();
-                cx.notify();
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_sm().text_color(rgb(TEXT)).child(label))
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(hint)),
-                )
-                .child(
-                    chip(("lim-dec", idx), "−", false)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, -step, cx))),
-                )
-                .child(
-                    div()
-                        .w(px(36.))
-                        .flex()
-                        .justify_center()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .child(value.to_string()),
-                )
-                .child(
-                    chip(("lim-inc", idx), "+", false)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, step, cx))),
-                )
-        }).collect();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().text_color(rgb(TEXT)).child(label))
+                            .child(div().text_xs().text_color(rgb(FAINT)).child(hint)),
+                    )
+                    .child(
+                        chip(("lim-dec", idx), "−", false)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, -step, cx))),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .flex()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(value.to_string()),
+                    )
+                    .child(
+                        chip(("lim-inc", idx), "+", false)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, step, cx))),
+                    )
+            })
+            .collect();
         let mut default_rows = div().flex().flex_col().gap_2();
         for rt in Runtime::ALL {
             let current = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
@@ -634,7 +635,15 @@ impl GraphEditor {
                     .items_center()
                     .gap_2()
                     .child(dot(rt.color(), 7.5))
-                    .child(div().w(px(84.)).flex_none().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(rt.label()))
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .flex_none()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(rt.label()),
+                    )
                     .child(div().flex_1().min_w_0().child(model))
                     .child(div().w(px(118.)).flex_none().child(effort)),
             );
@@ -645,23 +654,18 @@ impl GraphEditor {
             OverviewTab::Usage => scroll.child(self.render_usage_card()).child(quota_card),
             OverviewTab::Settings => scroll
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section_label("기본 모델"))
-                        .child(
-                            card()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .line_height(relative(1.45))
-                                        .text_color(rgb(MUTED))
-                                        .child("에이전트 설정에서 모델을 '기본값'으로 두면 여기서 고른 모델을 써요."),
-                                )
-                                .child(default_rows),
-                        ),
+                    div().flex().flex_col().gap_2().child(section_label("기본 모델")).child(
+                        card()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(rgb(MUTED))
+                                    .child("에이전트 설정에서 모델을 '기본값'으로 두면 여기서 고른 모델을 써요."),
+                            )
+                            .child(default_rows),
+                    ),
                 )
                 .child(
                     div()
@@ -679,44 +683,38 @@ impl GraphEditor {
                 .child(templates_card)
                 .children(self.render_confirm(Confirm::ResetAllSessions, cx))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section_label("정리"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    ghost("reset-all")
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .child("모든 세션 초기화")
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.confirm = Some(Confirm::ResetAllSessions);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    ghost("clear-reqs")
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .child("끝난 요청 정리")
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.runtime.clear_completed_requests();
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                    div().flex().flex_col().gap_2().child(section_label("정리")).child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                ghost("reset-all")
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .child("모든 세션 초기화")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.confirm = Some(Confirm::ResetAllSessions);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ghost("clear-reqs")
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .child("끝난 요청 정리")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.runtime.clear_completed_requests();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
                 ),
             _ => {
                 let empty = self.graph.nodes.is_empty();
                 let help_open = self.help_open || empty;
                 let glance = self.render_glance(cx);
-                let groups = (!group_rows.is_empty()).then(|| {
-                    div().flex().flex_col().gap_1().child(section_label("그룹")).children(group_rows)
-                });
+                let groups = (!group_rows.is_empty())
+                    .then(|| div().flex().flex_col().gap_1().child(section_label("그룹")).children(group_rows));
                 scroll
                     // An empty graph: start from a template, or add agents from the toolbar.
                     .when(empty, |d| d.child(templates_card))
@@ -776,7 +774,11 @@ impl GraphEditor {
                             .child(dot(if connected { GREEN } else { RED }, 7.))
                             .child(div().text_sm().text_color(rgb(TEXT)).child(where_))
                             .child(div().flex_1())
-                            .child(div().text_xs().text_color(rgb(FAINT)).child(if connected { "연결됨" } else { "다시 연결 중…" })),
+                            .child(div().text_xs().text_color(rgb(FAINT)).child(if connected {
+                                "연결됨"
+                            } else {
+                                "다시 연결 중…"
+                            })),
                     )
                     .child(
                         div()
@@ -819,7 +821,11 @@ impl GraphEditor {
                                     .border_1()
                                     .border_color(alpha(RED, 0x66))
                                     .text_color(rgb(RED))
-                                    .child(if is_remote { "원격 백엔드 종료" } else { "백엔드 종료 (에이전트도 멈춤)" })
+                                    .child(if is_remote {
+                                        "원격 백엔드 종료"
+                                    } else {
+                                        "백엔드 종료 (에이전트도 멈춤)"
+                                    })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.confirm = Some(Confirm::ShutdownBackend);
                                         cx.notify();
@@ -899,9 +905,18 @@ impl GraphEditor {
                     .items_center()
                     .gap_2()
                     .child(dot(rt.color(), 7.))
-                    .child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(rt.label()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(rt.label()),
+                    )
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("턴 {turns} · {}", usage_line(&total)))),
+                    .child(
+                        div().text_xs().text_color(rgb(MUTED)).child(format!("턴 {turns} · {}", usage_line(&total))),
+                    ),
             );
         }
         let agent_rows = rows.iter().filter(|r| r.turns > 0 || r.usage.has_usage).map(|r| {
@@ -920,13 +935,12 @@ impl GraphEditor {
                         .child(r.name.clone()),
                 )
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child(format!("턴 {}/{} · {}", r.turns, r.max_turns, usage_line(&r.usage))),
-                )
+                .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child(format!(
+                    "턴 {}/{} · {}",
+                    r.turns,
+                    r.max_turns,
+                    usage_line(&r.usage)
+                )))
         });
         let any_agent = rows.iter().any(|r| r.turns > 0 || r.usage.has_usage);
 
@@ -950,7 +964,13 @@ impl GraphEditor {
                         .flex()
                         .items_baseline()
                         .gap_1()
-                        .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(value.to_string()))
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .child(value.to_string()),
+                        )
                         .when_some(max, |d, m| d.child(div().text_xs().text_color(rgb(FAINT)).child(format!("/ {m}")))),
                 )
                 .when(max.is_some(), |d| {
@@ -965,32 +985,44 @@ impl GraphEditor {
                 })
                 .child(div().text_xs().text_color(rgb(FAINT)).whitespace_nowrap().child(sub))
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_label("이 그래프"))
-            .child(
-                card()
-                    .gap_3()
-                    .child(
+        div().flex().flex_col().gap_2().child(section_label("이 그래프")).child(
+            card()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(stat(
+                            "턴",
+                            u64::from(total_turns),
+                            Some(u64::from(max_turns)),
+                            "메시지마다 새로 세요".into(),
+                        ))
+                        .child(stat("에이전트", live, Some(max_nodes), "살아있는 수".into()))
+                        .child(stat("요청", open_reqs as u64, None, format!("진행 중 · 전체 {total_reqs}"))),
+                )
+                .when(any_rt, |d| {
+                    d.child(div().h(px(1.)).bg(rgb(BORDER)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(MUTED))
+                                .child("런타임별 누적"),
+                        )
+                        .child(per_runtime)
+                })
+                .when(any_agent, |d| {
+                    d.child(
                         div()
-                            .flex()
-                            .gap_2()
-                            .child(stat("턴", u64::from(total_turns), Some(u64::from(max_turns)), "메시지마다 새로 세요".into()))
-                            .child(stat("에이전트", live, Some(max_nodes), "살아있는 수".into()))
-                            .child(stat("요청", open_reqs as u64, None, format!("진행 중 · 전체 {total_reqs}"))),
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("에이전트별 누적"),
                     )
-                    .when(any_rt, |d| {
-                        d.child(div().h(px(1.)).bg(rgb(BORDER)))
-                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("런타임별 누적"))
-                            .child(per_runtime)
-                    })
-                    .when(any_agent, |d| {
-                        d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("에이전트별 누적"))
-                            .child(div().flex().flex_col().gap_1().children(agent_rows))
-                    }),
-            )
+                    .child(div().flex().flex_col().gap_1().children(agent_rows))
+                }),
+        )
     }
 
     /// Account rate-limit windows reported by the CLIs themselves (see `crate::quota`).
@@ -1006,11 +1038,15 @@ impl GraphEditor {
         // One window ("5시간", "주간") as a row: label and reset time, the bar, what is left.
         let tile = |label: String, used: f64, reset: Option<String>| {
             let left = (100. - used).clamp(0., 100.);
-            let color = if left <= 10. { RED } else if left <= 30. { AMBER } else { GREEN };
+            let color = if left <= 10. {
+                RED
+            } else if left <= 30. {
+                AMBER
+            } else {
+                GREEN
+            };
             let unused = used <= 0. && reset.is_none();
-            let label = label
-                .replace("Claude and GPT models", "Claude·GPT")
-                .replace("Gemini Models", "Gemini");
+            let label = label.replace("Claude and GPT models", "Claude·GPT").replace("Gemini Models", "Gemini");
             div()
                 .flex()
                 .items_center()
@@ -1023,28 +1059,17 @@ impl GraphEditor {
                         .flex()
                         .flex_col()
                         .child(div().text_sm().text_color(rgb(TEXT)).whitespace_nowrap().overflow_hidden().child(label))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(FAINT))
-                                .whitespace_nowrap()
-                                .child(reset.unwrap_or_else(|| if unused { "아직 안 씀".to_string() } else { format!("{used:.0}% 사용") })),
-                        ),
+                        .child(div().text_xs().text_color(rgb(FAINT)).whitespace_nowrap().child(reset.unwrap_or_else(
+                            || if unused { "아직 안 씀".to_string() } else { format!("{used:.0}% 사용") },
+                        ))),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(rgb(RAISED))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative((left / 100.) as f32))
-                                .rounded_full()
-                                .bg(if unused { alpha(color, 0x66) } else { rgb(color) }),
-                        ),
-                )
+                .child(div().flex_1().h(px(6.)).rounded_full().bg(rgb(RAISED)).child(
+                    div().h_full().w(relative((left / 100.) as f32)).rounded_full().bg(if unused {
+                        alpha(color, 0x66)
+                    } else {
+                        rgb(color)
+                    }),
+                ))
                 .child(
                     div()
                         .w(px(44.))
@@ -1053,66 +1078,65 @@ impl GraphEditor {
                         .justify_end()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if unused { rgb(FAINT) } else if left <= 30. { rgb(color) } else { rgb(TEXT) })
+                        .text_color(if unused {
+                            rgb(FAINT)
+                        } else if left <= 30. {
+                            rgb(color)
+                        } else {
+                            rgb(TEXT)
+                        })
                         .child(format!("{left:.0}%")),
                 )
         };
 
-        let section = |rt: Runtime, info: QuotaInfo| {
-            let head = div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(dot(rt.color(), 7.))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(rt.label()));
-            match info {
-                QuotaInfo::Available(q) => {
-                    let plan = q.plan.clone();
-                    let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
-                    let tiles: Vec<_> = q
-                        .windows
-                        .into_iter()
-                        .map(|w| {
-                            let reset = w.resets_at.map(|r| quota::reset_text(r, now));
-                            tile(w.label, w.used_percent, reset)
-                        })
-                        .collect();
-                    div()
+        let section =
+            |rt: Runtime, info: QuotaInfo| {
+                let head =
+                    div().flex().items_center().gap_1p5().child(dot(rt.color(), 7.)).child(
+                        div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(rt.label()),
+                    );
+                match info {
+                    QuotaInfo::Available(q) => {
+                        let plan = q.plan.clone();
+                        let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
+                        let tiles: Vec<_> = q
+                            .windows
+                            .into_iter()
+                            .map(|w| {
+                                let reset = w.resets_at.map(|r| quota::reset_text(r, now));
+                                tile(w.label, w.used_percent, reset)
+                            })
+                            .collect();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                head.when_some(plan, |d, p| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded_sm()
+                                            .bg(rgb(RAISED))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(p),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
+                            )
+                            .child(div().flex().flex_col().children(tiles))
+                            .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
+                    }
+                    QuotaInfo::Missing(why) => div()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child(
-                            head.when_some(plan, |d, p| {
-                                d.child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(rgb(RAISED))
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .child(p),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
-                        )
-                        .child(div().flex().flex_col().children(tiles))
-                        .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
+                        .gap_1p5()
+                        .child(head)
+                        .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(FAINT)).child(why)),
                 }
-                QuotaInfo::Missing(why) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(head)
-                    .child(
-                        div()
-                            .text_xs()
-                            .line_height(relative(1.45))
-                            .text_color(rgb(FAINT))
-                            .child(why),
-                    ),
-            }
-        };
+            };
         let divider = || div().h(px(1.)).bg(rgb(BORDER));
         div()
             .flex()
@@ -1125,7 +1149,9 @@ impl GraphEditor {
                     .gap_2()
                     .child(section_label("계정 한도"))
                     .child(div().flex_1())
-                    .when_some(checked, |d, c| d.child(div().text_xs().text_color(rgb(FAINT)).child(format!("{c} 확인"))))
+                    .when_some(checked, |d, c| {
+                        d.child(div().text_xs().text_color(rgb(FAINT)).child(format!("{c} 확인")))
+                    })
                     .child(
                         ghost("quota-refresh")
                             .text_xs()
@@ -1158,13 +1184,11 @@ impl GraphEditor {
         let Some(node) = self.graph.node(id).cloned() else { return Vec::new() };
         let (status, usage, turns) = {
             let s = self.runtime.lock();
-            s.nodes
-                .get(&id)
-                .map(|st| (st.status, st.usage, st.turns))
-                .unwrap_or((Status::Idle, Default::default(), 0))
+            s.nodes.get(&id).map(|st| (st.status, st.usage, st.turns)).unwrap_or((Status::Idle, Default::default(), 0))
         };
         let usage_text = usage.has_usage.then(|| {
-            let mut t = format!("토큰 {} 입력 · {} 출력", fmt_tokens(usage.input_tokens), fmt_tokens(usage.output_tokens));
+            let mut t =
+                format!("토큰 {} 입력 · {} 출력", fmt_tokens(usage.input_tokens), fmt_tokens(usage.output_tokens));
             if usage.has_cost {
                 t.push_str(&format!(" · ${:.3}", usage.cost_usd));
             }
@@ -1238,22 +1262,18 @@ impl GraphEditor {
                 div()
                     .flex()
                     .gap_4()
-                    .child(
-                        tab_button("tab-activity", "활동", self.tab == Tab::Activity).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Activity;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        tab_button("tab-settings", "설정", self.tab == Tab::Settings).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Settings;
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .child(tab_button("tab-activity", "활동", self.tab == Tab::Activity).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.tab = Tab::Activity;
+                            cx.notify();
+                        },
+                    )))
+                    .child(tab_button("tab-settings", "설정", self.tab == Tab::Settings).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.tab = Tab::Settings;
+                            cx.notify();
+                        },
+                    ))),
             );
 
         let body = match self.tab {
@@ -1277,14 +1297,7 @@ impl GraphEditor {
         let new_session_runtime = matches!(node.runtime, Runtime::CodexCli | Runtime::Agy);
 
         // Runtime: segmented control.
-        let mut seg = div()
-            .flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded_lg()
-            .bg(rgb(BG))
-            .border_1()
-            .border_color(rgb(BORDER));
+        let mut seg = div().flex().p_0p5().gap_0p5().rounded_lg().bg(rgb(BG)).border_1().border_color(rgb(BORDER));
         for rt in Runtime::ALL {
             let on = node.runtime == rt;
             seg = seg.child(
@@ -1302,7 +1315,9 @@ impl GraphEditor {
                     .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
                     .child(dot(rt.color(), 7.5))
                     .child(rt.label())
-                    .when(self.unavailable_runtime(rt).is_some(), |d| d.child(div().text_xs().text_color(rgb(RED)).child("⚠")))
+                    .when(self.unavailable_runtime(rt).is_some(), |d| {
+                        d.child(div().text_xs().text_color(rgb(RED)).child("⚠"))
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.request_runtime_change(id, rt, cx))),
             );
         }
@@ -1365,7 +1380,13 @@ impl GraphEditor {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(folder_name(&effective)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(folder_name(&effective)),
+                    )
                     .child(div().text_xs().text_color(rgb(MUTED)).child(effective.clone())),
             )
             .child(
@@ -1466,28 +1487,27 @@ impl GraphEditor {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT))
-                                .child(format!("{} · {}", g.name, if leader { "리더" } else { "멤버" })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(if leader { "밖과 주고받는 유일한 멤버" } else { "그룹 안에서만 대화해요" }),
-                        ),
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(format!(
+                            "{} · {}",
+                            g.name,
+                            if leader { "리더" } else { "멤버" }
+                        )))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(if leader {
+                            "밖과 주고받는 유일한 멤버"
+                        } else {
+                            "그룹 안에서만 대화해요"
+                        })),
                 )
                 .when(!leader, |d| {
-                    d.child(chip("to-leader", "리더로", false).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.make_leader(gid, id, cx),
-                    )))
+                    d.child(
+                        chip("to-leader", "리더로", false)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.make_leader(gid, id, cx))),
+                    )
                 })
-                .child(chip("open-group", "그룹 열기", false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| this.select(Some(gid), cx),
-                )))
+                .child(
+                    chip("open-group", "그룹 열기", false)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(gid), cx))),
+                )
         });
         let origin = node.spawned_by.and_then(|p| self.graph.node(p)).map(|p| {
             div()
@@ -1497,64 +1517,92 @@ impl GraphEditor {
         });
 
         let last_prompt = self.fields.iter().rposition(|f| f.in_prompt);
-        let (identity, limits): (Vec<_>, Vec<_>) = self.fields.iter().enumerate().map(|(fi, f)| (f.in_prompt, {
-            let note = f.in_prompt && Some(fi) == last_prompt;
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
+        let (identity, limits): (Vec<_>, Vec<_>) = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                (f.in_prompt, {
+                    let note = f.in_prompt && Some(fi) == last_prompt;
                     div()
+                        .min_w_0()
                         .flex()
-                        .items_baseline()
-                        .gap_2()
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(f.label))
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
-                )
-                .child(f.input.clone())
-                .when(note && new_session_runtime && has_session, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgb(AMBER))
-                            .child("이름·역할·지시사항은 다음 새 세션부터 적용돼요")
-                            .child(
-                                chip(SharedString::from(format!("fresh-session-{}", f.label)), "지금 새 세션", false).on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        this.runtime.reset_session(id);
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child(f.label),
+                                )
+                                .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
+                        )
+                        .child(f.input.clone())
+                        .when(note && new_session_runtime && has_session, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(rgb(AMBER))
+                                    .child("이름·역할·지시사항은 다음 새 세션부터 적용돼요")
+                                    .child(
+                                        chip(
+                                            SharedString::from(format!("fresh-session-{}", f.label)),
+                                            "지금 새 세션",
+                                            false,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.runtime.reset_session(id);
+                                                cx.notify();
+                                            },
+                                        )),
+                                    ),
+                            )
+                        })
+                        .when(note && !new_session_runtime && running, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(AMBER))
+                                    .child("이름·역할·지시사항은 다음 턴부터 적용돼요"),
+                            )
+                        })
+                        .children(f.error.clone().map(|e| {
+                            div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))
+                        }))
                 })
-                .when(note && !new_session_runtime && running, |d| {
-                    d.child(div().text_xs().text_color(rgb(AMBER)).child("이름·역할·지시사항은 다음 턴부터 적용돼요"))
-                })
-                .children(f.error.clone().map(|e| div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))))
-        }))
-        .partition(|(in_prompt, _)| *in_prompt);
+            })
+            .partition(|(in_prompt, _)| *in_prompt);
         let identity = identity.into_iter().map(|(_, e)| e);
         let limits = limits.into_iter().map(|(_, e)| e);
 
-        let runtime_hint = self.unavailable_runtime(node.runtime).and_then(super::health_ui::unavailable_hint).map(|t| {
-            div().text_xs().line_height(relative(1.45)).text_color(rgb(RED)).child(format!("⚠ {} 사용 불가: {t}", node.runtime.label()))
-        });
+        let runtime_hint =
+            self.unavailable_runtime(node.runtime).and_then(super::health_ui::unavailable_hint).map(|t| {
+                div()
+                    .text_xs()
+                    .line_height(relative(1.45))
+                    .text_color(rgb(RED))
+                    .child(format!("⚠ {} 사용 불가: {t}", node.runtime.label()))
+            });
         let runtime_confirm = match self.confirm {
             Some(c @ Confirm::ChangeRuntime(target, _)) if target == id => self.render_confirm(c, cx),
             _ => None,
         };
-        let running_note = running.then(|| {
-            div()
-                .text_xs()
-                .line_height(relative(1.45))
-                .text_color(rgb(AMBER))
-                .child("실행 중이에요 · 모델·생각 강도·권한을 바꾸면 진행 중인 턴은 그대로 두고 다음 턴부터 적용돼요")
-        });
+        let running_note =
+            running.then(|| {
+                div().text_xs().line_height(relative(1.45)).text_color(rgb(AMBER)).child(
+                    "실행 중이에요 · 모델·생각 강도·권한을 바꾸면 진행 중인 턴은 그대로 두고 다음 턴부터 적용돼요",
+                )
+            });
 
         div()
             .id("settings")
@@ -1570,10 +1618,7 @@ impl GraphEditor {
             .children(running_note)
             .children(runtime_confirm)
             .children(identity)
-            .child(setting(
-                "실행 환경",
-                div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint),
-            ))
+            .child(setting("실행 환경", div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint)))
             .child(setting("모델 · 생각 강도", effort_box))
             .child(setting("작업 폴더", workspace))
             .child(setting("권한", div().flex().flex_col().gap_2().child(permission).child(spawn).child(archive)))
@@ -1596,9 +1641,9 @@ impl GraphEditor {
                             .border_color(alpha(RED, 0x66))
                             .text_color(rgb(RED))
                             .child("이 에이전트 삭제")
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                                this.delete_selected(&DeleteSelected, w, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, w, cx| this.delete_selected(&DeleteSelected, w, cx)),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1667,30 +1712,24 @@ impl GraphEditor {
                 div()
                     .flex()
                     .gap_4()
-                    .child(
-                        tab_button("tab-activity", "리더 활동", self.tab == Tab::Activity).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Activity;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        tab_button("tab-team", "팀", self.tab == Tab::Team).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Team;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        tab_button("tab-settings", "그룹 설정", self.tab == Tab::Settings).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Settings;
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .child(tab_button("tab-activity", "리더 활동", self.tab == Tab::Activity).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.tab = Tab::Activity;
+                            cx.notify();
+                        },
+                    )))
+                    .child(tab_button("tab-team", "팀", self.tab == Tab::Team).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.tab = Tab::Team;
+                            cx.notify();
+                        },
+                    )))
+                    .child(tab_button("tab-settings", "그룹 설정", self.tab == Tab::Settings).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.tab = Tab::Settings;
+                            cx.notify();
+                        },
+                    ))),
             );
         let body = match (self.tab, leader) {
             (Tab::Activity, Some(l)) => self.render_activity(l, cx),
@@ -1722,7 +1761,9 @@ impl GraphEditor {
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(RAISED)))
                         .child(dot(n.runtime.color(), 7.5))
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(n.name.clone()))
+                        .child(
+                            div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(n.name.clone()),
+                        )
                         .child(div().text_xs().text_color(rgb(FAINT)).child(n.runtime.label()))
                         .when(i == 0, |d| d.child(div().text_xs().text_color(rgb(PURPLE)).child("★ 리더")))
                         .child(div().flex_1())
@@ -1750,26 +1791,33 @@ impl GraphEditor {
             );
         }
         let explain = match g.kind {
-            GroupKind::Array => "고정 크기 그룹이에요. 밖에서 오는 요청은 리더가 받고, 밖으로 보내는 것도 리더만 해요. 멤버끼리는 자유롭게 대화하고 post_group으로 전체에게 보낼 수 있어요.",
-            GroupKind::Vector => "크기가 변하는 그룹이에요. 리더 규칙은 Array와 같고, 멤버가 add_member로 새 멤버를 최대 인원까지 추가할 수 있어요.",
+            GroupKind::Array => {
+                "고정 크기 그룹이에요. 밖에서 오는 요청은 리더가 받고, 밖으로 보내는 것도 리더만 해요. 멤버끼리는 자유롭게 대화하고 post_group으로 전체에게 보낼 수 있어요."
+            }
+            GroupKind::Vector => {
+                "크기가 변하는 그룹이에요. 리더 규칙은 Array와 같고, 멤버가 add_member로 새 멤버를 최대 인원까지 추가할 수 있어요."
+            }
         };
-        let fields = self.fields.iter().map(|f| {
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap_2()
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(f.label))
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
-                )
-                .child(f.input.clone())
-                .children(f.error.clone().map(|e| div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))))
-        });
+        let fields =
+            self.fields.iter().map(|f| {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(f.label))
+                            .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
+                    )
+                    .child(f.input.clone())
+                    .children(f.error.clone().map(|e| {
+                        div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))
+                    }))
+            });
         div()
             .id("group-settings")
             .flex_1()
@@ -1780,15 +1828,7 @@ impl GraphEditor {
             .flex_col()
             .gap_5()
             .child(div().text_sm().line_height(relative(1.55)).text_color(rgb(MUTED)).child(explain))
-            .child(setting(
-                "멤버",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(rows)
-                    .child(div().pt_1p5().child(adds)),
-            ))
+            .child(setting("멤버", div().flex().flex_col().gap_1().children(rows).child(div().pt_1p5().child(adds))))
             .children(fields)
             .child(
                 div().pt_2().child(
@@ -1797,9 +1837,9 @@ impl GraphEditor {
                         .border_color(alpha(RED, 0x66))
                         .text_color(rgb(RED))
                         .child("그룹과 멤버 모두 삭제")
-                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                            this.delete_selected(&DeleteSelected, w, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, w, cx| this.delete_selected(&DeleteSelected, w, cx)),
+                        ),
                 ),
             )
             .into_any_element()
@@ -1829,7 +1869,9 @@ impl GraphEditor {
             let running = s.nodes.values().filter(|n| n.status == Status::Running).count();
             match which {
                 Confirm::ResetAllSessions => {
-                    let mut t = "모든 에이전트의 세션을 초기화할까요? 이전 대화 맥락이 사라지고 다음 메시지부터 새로 시작해요.".to_string();
+                    let mut t =
+                        "모든 에이전트의 세션을 초기화할까요? 이전 대화 맥락이 사라지고 다음 메시지부터 새로 시작해요."
+                            .to_string();
                     if running > 0 {
                         t.push_str(&format!(" 지금 실행 중인 에이전트 {running}개도 포함돼요."));
                     }
@@ -1837,7 +1879,10 @@ impl GraphEditor {
                 }
                 Confirm::ChangeRuntime(id, rt) => {
                     let name = self.graph.node(id).map_or_else(|| format!("#{id}"), |n| n.name.clone());
-                    let mut t = format!("'{name}'의 실행 환경을 {}(으)로 바꾸면 지금 세션(이전 대화 맥락)이 사라지고 모델도 기본값으로 돌아가요.", rt.label());
+                    let mut t = format!(
+                        "'{name}'의 실행 환경을 {}(으)로 바꾸면 지금 세션(이전 대화 맥락)이 사라지고 모델도 기본값으로 돌아가요.",
+                        rt.label()
+                    );
                     if s.nodes.get(&id).is_some_and(|n| n.status == Status::Running) {
                         t.push_str(" 실행 중인 작업은 중단돼요.");
                     }
@@ -1861,7 +1906,9 @@ impl GraphEditor {
                         "이 PC의 백엔드를 종료할까요? 모든 그래프의 에이전트가 멈추고 창도 닫혀요.".to_string()
                     };
                     if running > 0 {
-                        t.push_str(&format!(" 지금 실행 중인 에이전트 {running}개도 멈춰요(작업은 저장돼 다음에 이어 할 수 있어요)."));
+                        t.push_str(&format!(
+                            " 지금 실행 중인 에이전트 {running}개도 멈춰요(작업은 저장돼 다음에 이어 할 수 있어요)."
+                        ));
                     }
                     (t, "종료")
                 }
@@ -1895,17 +1942,12 @@ impl GraphEditor {
                         .child(ok_label)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.run_confirm(which, cx))),
                 )
-                .child(
-                    ghost("confirm-cancel")
-                        .flex_none()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .child("취소")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.confirm = None;
-                            cx.notify();
-                        })),
-                )
+                .child(ghost("confirm-cancel").flex_none().border_1().border_color(rgb(BORDER)).child("취소").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.confirm = None;
+                        cx.notify();
+                    }),
+                ))
                 .into_any_element(),
         )
     }
@@ -2025,10 +2067,9 @@ impl GraphEditor {
                         has_cost |= st.usage.has_cost;
                     }
                     let (line, line_color) = match (status, st) {
-                        (Status::Running, Some(st)) => (
-                            super::canvas::latest_turn_activity(&st.log).unwrap_or_else(|| "작업 중".into()),
-                            ACCENT,
-                        ),
+                        (Status::Running, Some(st)) => {
+                            (super::canvas::latest_turn_activity(&st.log).unwrap_or_else(|| "작업 중".into()), ACCENT)
+                        }
                         (Status::Waiting, _) => {
                             let pending: usize = s
                                 .requests
@@ -2164,10 +2205,7 @@ type Pick = Rc<dyn Fn(&mut GraphEditor, String, &mut Context<GraphEditor>)>;
 
 impl GraphEditor {
     fn just_dismissed(&mut self, key: &str) -> bool {
-        match self.popup_dismissed.take() {
-            Some((k, at)) if k == key && at.elapsed() < std::time::Duration::from_millis(400) => true,
-            _ => false,
-        }
+        matches!(self.popup_dismissed.take(), Some((k, at)) if k == key && at.elapsed() < std::time::Duration::from_millis(400))
     }
 
     /// A compact select box: shows the current choice; the list opens below it.
@@ -2260,7 +2298,8 @@ impl GraphEditor {
                         if this.just_dismissed(&key) {
                             return;
                         }
-                        this.open_select = if this.open_select.as_deref() == Some(key.as_str()) { None } else { Some(key.clone()) };
+                        this.open_select =
+                            if this.open_select.as_deref() == Some(key.as_str()) { None } else { Some(key.clone()) };
                         cx.notify();
                     })),
             )
@@ -2287,41 +2326,42 @@ impl GraphEditor {
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let default = (String::new(), default_model_label);
-        let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) = if rt == Runtime::Agy {
-            let families = crate::capabilities::agy_families(&rt.model_options());
-            let (base, suffix) = crate::capabilities::agy_split(model);
-            if let Some(s) = suffix {
-                default_effort_label = format!("기본 · {s}");
-            }
-            let efforts = if model.is_empty() {
-                crate::capabilities::effort_options(rt).to_vec()
-            } else {
-                families.iter().find(|f| f.base == base).map(|f| f.efforts.clone()).unwrap_or_default()
-            };
-            let opts = std::iter::once(default)
-                .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
-                .collect::<Vec<_>>();
-            let pick: Pick = Rc::new(move |this, base: String, cx| {
-                let id = match families.iter().find(|f| f.base == base) {
-                    Some(f) if !f.efforts.is_empty() => {
-                        let e = suffix
-                            .filter(|s| f.efforts.contains(s))
-                            .or_else(|| f.efforts.iter().copied().find(|e| *e == "medium"))
-                            .unwrap_or(f.efforts[0]);
-                        format!("{base}-{e}")
-                    }
-                    _ => base,
+        let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) =
+            if rt == Runtime::Agy {
+                let families = crate::capabilities::agy_families(&rt.model_options());
+                let (base, suffix) = crate::capabilities::agy_split(model);
+                if let Some(s) = suffix {
+                    default_effort_label = format!("기본 · {s}");
+                }
+                let efforts = if model.is_empty() {
+                    crate::capabilities::effort_options(rt).to_vec()
+                } else {
+                    families.iter().find(|f| f.base == base).map(|f| f.efforts.clone()).unwrap_or_default()
                 };
-                set_model(this, id, cx)
-            });
-            (opts, base.to_string(), efforts, pick)
-        } else {
-            let mut opts = rt.model_options();
-            if let Some(first) = opts.iter_mut().find(|(v, _)| v.is_empty()) {
-                first.1 = default.1;
-            }
-            (opts, model.to_string(), crate::capabilities::effort_options(rt).to_vec(), set_model)
-        };
+                let opts = std::iter::once(default)
+                    .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
+                    .collect::<Vec<_>>();
+                let pick: Pick = Rc::new(move |this, base: String, cx| {
+                    let id = match families.iter().find(|f| f.base == base) {
+                        Some(f) if !f.efforts.is_empty() => {
+                            let e = suffix
+                                .filter(|s| f.efforts.contains(s))
+                                .or_else(|| f.efforts.iter().copied().find(|e| *e == "medium"))
+                                .unwrap_or(f.efforts[0]);
+                            format!("{base}-{e}")
+                        }
+                        _ => base,
+                    };
+                    set_model(this, id, cx)
+                });
+                (opts, base.to_string(), efforts, pick)
+            } else {
+                let mut opts = rt.model_options();
+                if let Some(first) = opts.iter_mut().find(|(v, _)| v.is_empty()) {
+                    first.1 = default.1;
+                }
+                (opts, model.to_string(), crate::capabilities::effort_options(rt).to_vec(), set_model)
+            };
         let effort_opts: Vec<(String, String)> = std::iter::once((String::new(), default_effort_label))
             .chain(efforts.into_iter().map(|e| (e.to_string(), e.to_string())))
             .collect();

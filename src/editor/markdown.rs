@@ -9,8 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, img, prelude::*,
-    px, relative, rgb,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, img, prelude::*, px, relative, rgb,
 };
 
 use crate::text_input::{TextInput, TextStyleSpan};
@@ -18,8 +17,8 @@ use crate::text_input::{TextInput, TextStyleSpan};
 use super::GraphEditor;
 use super::components::copy_button;
 use super::theme::{
-    ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, INLINE_CODE_BG,
-    MUTED, RAISED, TEXT, alpha,
+    ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, INLINE_CODE_BG, MUTED, RAISED, TEXT,
+    alpha,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,11 +215,7 @@ pub fn shorten_file_ref(raw: &str) -> String {
         None => (without_scheme, None),
     };
     let clean_path = path_part.trim_end_matches(['/', '\\']);
-    let basename = clean_path
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(clean_path);
+    let basename = clean_path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(clean_path);
     let decoded = basename.replace("%20", " ");
     match fragment.filter(|f| !f.is_empty()) {
         Some(frag) => format!("{decoded}:{frag}"),
@@ -267,11 +262,12 @@ pub fn parse_inline(input: &str) -> RichText {
             if let Some(rel_end) = input[after_open..].find(delim) {
                 let code_raw = &input[after_open..after_open + rel_end];
                 if !code_raw.contains('\n') {
-                    let content = if ticks >= 2 && code_raw.starts_with(' ') && code_raw.ends_with(' ') && code_raw.len() >= 2 {
-                        &code_raw[1..code_raw.len() - 1]
-                    } else {
-                        code_raw
-                    };
+                    let content =
+                        if ticks >= 2 && code_raw.starts_with(' ') && code_raw.ends_with(' ') && code_raw.len() >= 2 {
+                            &code_raw[1..code_raw.len() - 1]
+                        } else {
+                            code_raw
+                        };
                     let start = plain.len();
                     plain.push(' ');
                     plain.push_str(content);
@@ -366,30 +362,33 @@ pub fn parse_inline(input: &str) -> RichText {
         }
 
         // Strikethrough: ~~text~~
-        if rest.starts_with("~~") && rest.len() > 4 {
-            if let Some(rel_end) = find_inline_closing(&rest[2..], "~~") {
-                let inner = &rest[2..2 + rel_end];
-                if !inner.is_empty() {
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Strikethrough });
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
+        if rest.starts_with("~~")
+            && rest.len() > 4
+            && let Some(rel_end) = find_inline_closing(&rest[2..], "~~")
+        {
+            let inner = &rest[2..2 + rel_end];
+            if !inner.is_empty() {
+                let start = plain.len();
+                plain.push_str(inner);
+                spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Strikethrough });
+                i += 2 + rel_end + 2;
+                continue;
             }
         }
 
         // Italic: *text* (single asterisk, not followed by space)
-        if bytes[i] == b'*' && !rest.starts_with("**") && rest.len() > 2 {
-            if let Some(rel_end) = find_inline_closing(&rest[1..], "*") {
-                let inner = &rest[1..1 + rel_end];
-                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Italic });
-                    i += 1 + rel_end + 1;
-                    continue;
-                }
+        if bytes[i] == b'*'
+            && !rest.starts_with("**")
+            && rest.len() > 2
+            && let Some(rel_end) = find_inline_closing(&rest[1..], "*")
+        {
+            let inner = &rest[1..1 + rel_end];
+            if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                let start = plain.len();
+                plain.push_str(inner);
+                spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Italic });
+                i += 1 + rel_end + 1;
+                continue;
             }
         }
 
@@ -495,8 +494,7 @@ fn parse_image(line: &str) -> Option<(&str, &str)> {
     let destination = image[cursor + 1..].strip_prefix('(')?.trim_start();
     if destination.starts_with('<') {
         let end = destination.find('>')?;
-        return (end > 1 && destination[end + 1..].trim() == ")")
-            .then_some((alt, &destination[..end + 1]));
+        return (end > 1 && destination[end + 1..].trim() == ")").then_some((alt, &destination[..end + 1]));
     }
     let mut parentheses = 0usize;
     for (index, ch) in destination.char_indices() {
@@ -504,8 +502,7 @@ fn parse_image(line: &str) -> Option<(&str, &str)> {
             '(' => parentheses += 1,
             ')' if parentheses == 0 => {
                 let target = destination[..index].trim();
-                return (!target.is_empty() && destination[index + 1..].trim().is_empty())
-                    .then_some((alt, target));
+                return (!target.is_empty() && destination[index + 1..].trim().is_empty()).then_some((alt, target));
             }
             ')' => parentheses -= 1,
             _ => {}
@@ -543,7 +540,8 @@ fn decode_path(raw: &str) -> Option<PathBuf> {
     let bytes = path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
         {
             decoded.push((hi * 16 + lo) as u8);
@@ -555,8 +553,12 @@ fn decode_path(raw: &str) -> Option<PathBuf> {
     }
     let decoded = String::from_utf8(decoded).ok()?;
     let bytes = decoded.as_bytes();
-    let path = if is_file_url && bytes.len() >= 4 && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' && matches!(bytes[3], b'/' | b'\\')
+    let path = if is_file_url
+        && bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
     {
         &decoded[1..]
     } else {
@@ -652,12 +654,12 @@ fn is_fence_close(line: &str, ch: char, min_count: usize) -> bool {
 }
 
 fn parse_bullet(line: &str) -> Option<(usize, &'static str, &str)> {
-    let spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').fold(0usize, |acc, b| acc + if b == b'\t' { 2 } else { 1 });
+    let spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .fold(0usize, |acc, b| acc + if b == b'\t' { 2 } else { 1 });
     let rest = line.trim_start();
-    let body = rest
-        .strip_prefix("- ")
-        .or_else(|| rest.strip_prefix("* "))
-        .or_else(|| rest.strip_prefix("+ "))?;
+    let body = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")).or_else(|| rest.strip_prefix("+ "))?;
     let indent = (spaces / 2).min(4);
     if let Some(task) = body.strip_prefix("[x] ").or_else(|| body.strip_prefix("[X] ")) {
         return Some((indent, "☑", task));
@@ -670,7 +672,10 @@ fn parse_bullet(line: &str) -> Option<(usize, &'static str, &str)> {
 }
 
 fn parse_numbered(line: &str) -> Option<(usize, String, &str)> {
-    let spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').fold(0usize, |acc, b| acc + if b == b'\t' { 2 } else { 1 });
+    let spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .fold(0usize, |acc, b| acc + if b == b'\t' { 2 } else { 1 });
     let rest = line.trim_start();
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 || digits > 4 {
@@ -779,8 +784,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
                 if row_trim.is_empty() || !row_trim.contains('|') {
                     break;
                 }
-                let mut cells: Vec<RichText> =
-                    split_table_cells(row_trim).into_iter().map(parse_inline).collect();
+                let mut cells: Vec<RichText> = split_table_cells(row_trim).into_iter().map(parse_inline).collect();
                 cells.truncate(col_count);
                 while cells.len() < col_count {
                     cells.push(RichText { plain: String::new(), spans: Vec::new() });
@@ -846,11 +850,7 @@ fn rich_text_element(
         .iter()
         .map(|s| {
             let style = match s.style {
-                InlineStyle::Bold => TextStyleSpan {
-                    bold: true,
-                    color: Some(rgb(TEXT).into()),
-                    ..Default::default()
-                },
+                InlineStyle::Bold => TextStyleSpan { bold: true, color: Some(rgb(TEXT).into()), ..Default::default() },
                 InlineStyle::BoldCode => TextStyleSpan {
                     bold: true,
                     monospace: true,
@@ -858,33 +858,27 @@ fn rich_text_element(
                     bg: Some(rgb(INLINE_CODE_BG).into()),
                     ..Default::default()
                 },
-                InlineStyle::Italic => TextStyleSpan {
-                    italic: true,
-                    color: Some(rgb(MUTED).into()),
-                    ..Default::default()
-                },
+                InlineStyle::Italic => {
+                    TextStyleSpan { italic: true, color: Some(rgb(MUTED).into()), ..Default::default() }
+                }
                 InlineStyle::Code => TextStyleSpan {
                     monospace: true,
                     color: Some(rgb(AMBER).into()),
                     bg: Some(rgb(INLINE_CODE_BG).into()),
                     ..Default::default()
                 },
-                InlineStyle::Link => TextStyleSpan {
-                    color: Some(rgb(BLUE).into()),
-                    underline: true,
-                    ..Default::default()
-                },
+                InlineStyle::Link => {
+                    TextStyleSpan { color: Some(rgb(BLUE).into()), underline: true, ..Default::default() }
+                }
                 InlineStyle::FileLink => TextStyleSpan {
                     color: Some(rgb(BLUE).into()),
                     bg: Some(alpha(BLUE, 0x22).into()),
                     weight: Some(FontWeight::MEDIUM),
                     ..Default::default()
                 },
-                InlineStyle::Strikethrough => TextStyleSpan {
-                    color: Some(rgb(FAINT).into()),
-                    strikethrough: true,
-                    ..Default::default()
-                },
+                InlineStyle::Strikethrough => {
+                    TextStyleSpan { color: Some(rgb(FAINT).into()), strikethrough: true, ..Default::default() }
+                }
             };
             TextStyleSpan { range: s.range.clone(), ..style }
         })
@@ -921,23 +915,11 @@ pub fn render_markdown(
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(TEXT)),
-                    2 => h
-                        .pt_1p5()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT)),
-                    3 => h
-                        .pt_1()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT_SOFT)),
-                    _ => h
-                        .pt_0p5()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(MUTED)),
+                    2 => h.pt_1p5().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)),
+                    3 => h.pt_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ACCENT_SOFT)),
+                    _ => h.pt_0p5().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)),
                 };
-                h.child(rich_text_element(&key, &text, cache, cx)).into_any_element()
+                h.child(rich_text_element(&key, text, cache, cx)).into_any_element()
             }
             MdBlock::Paragraph(rt) => div()
                 .w_full()
@@ -945,7 +927,7 @@ pub fn render_markdown(
                 .text_sm()
                 .line_height(relative(1.6))
                 .text_color(rgb(TEXT))
-                .child(rich_text_element(&key, &rt, cache, cx))
+                .child(rich_text_element(&key, rt, cache, cx))
                 .into_any_element(),
             MdBlock::CodeBlock { lang, code } => {
                 let copy_id = format!("{id_prefix}-code-{idx}");
@@ -981,14 +963,12 @@ pub fn render_markdown(
                                     .text_color(rgb(MUTED))
                                     .child(header_label),
                             )
-                            .child(
-                                copy_button(SharedString::from(copy_id), is_copied).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text(key_for_copy.clone(), code_for_copy.clone(), cx);
-                                    }),
-                                ),
-                            ),
+                            .child(copy_button(SharedString::from(copy_id), is_copied).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_text(key_for_copy.clone(), code_for_copy.clone(), cx);
+                                },
+                            ))),
                     )
                     .child(
                         div()
@@ -1000,21 +980,18 @@ pub fn render_markdown(
                             .text_size(px(12.5))
                             .line_height(relative(1.5))
                             .text_color(rgb(TEXT))
-                            .child(cache.plain(&key, &code, cx)),
+                            .child(cache.plain(&key, code, cx)),
                     )
                     .into_any_element()
             }
             MdBlock::Image { alt, target } => {
-                let filename = decode_path(&target)
+                let filename = decode_path(target)
                     .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| target.clone());
-                let caption = if alt.trim().is_empty() || *alt == filename {
-                    filename
-                } else {
-                    format!("{alt} · {filename}")
-                };
+                let caption =
+                    if alt.trim().is_empty() || *alt == filename { filename } else { format!("{alt} · {filename}") };
                 let missing = format!("🖼 이미지 없음: {caption}");
-                if let Some(path) = local_image_path(&target) {
+                if let Some(path) = local_image_path(target) {
                     div()
                         .w_full()
                         .min_w_0()
@@ -1031,17 +1008,31 @@ pub fn render_markdown(
                                 .border_1()
                                 .border_color(rgb(BORDER))
                                 .with_fallback(move || {
-                                    div().p_2().text_xs().text_color(rgb(MUTED)).child(missing.clone()).into_any_element()
+                                    div()
+                                        .p_2()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(missing.clone())
+                                        .into_any_element()
                                 }),
                         )
-                        .child(
-                            div().text_xs().text_color(rgb(MUTED))
-                                .child(cache.plain(&format!("{key}-caption"), &caption, cx)),
-                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(cache.plain(
+                            &format!("{key}-caption"),
+                            &caption,
+                            cx,
+                        )))
                         .into_any_element()
                 } else {
-                    div().p_2().rounded_md().bg(rgb(CODE_BG)).border_1().border_color(rgb(BORDER))
-                        .text_xs().text_color(rgb(MUTED)).child(cache.plain(&key, &missing, cx)).into_any_element()
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(CODE_BG))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(cache.plain(&key, &missing, cx))
+                        .into_any_element()
                 }
             }
             MdBlock::BulletItem { indent, marker, text } => {
@@ -1074,7 +1065,7 @@ pub fn render_markdown(
                             .text_sm()
                             .line_height(relative(1.55))
                             .text_color(rgb(TEXT))
-                            .child(rich_text_element(&key, &text, cache, cx)),
+                            .child(rich_text_element(&key, text, cache, cx)),
                     )
                     .into_any_element()
             }
@@ -1104,7 +1095,7 @@ pub fn render_markdown(
                             .text_sm()
                             .line_height(relative(1.55))
                             .text_color(rgb(TEXT))
-                            .child(rich_text_element(&key, &text, cache, cx)),
+                            .child(rich_text_element(&key, text, cache, cx)),
                     )
                     .into_any_element()
             }
@@ -1121,27 +1112,24 @@ pub fn render_markdown(
                 .text_sm()
                 .line_height(relative(1.55))
                 .text_color(rgb(MUTED))
-                .child(rich_text_element(&key, &rt, cache, cx))
+                .child(rich_text_element(&key, rt, cache, cx))
                 .into_any_element(),
             MdBlock::Rule => div().my_1().h(px(1.)).w_full().bg(rgb(BORDER)).into_any_element(),
             MdBlock::Table { headers, rows } => {
-                let header_row = div()
-                    .w_full()
-                    .flex()
-                    .bg(rgb(CODE_HEADER_BG))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .children(headers.iter().enumerate().map(|(col, h)| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2p5()
-                            .py_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child(rich_text_element(&format!("{key}-header-{col}"), h, cache, cx))
-                    }));
+                let header_row =
+                    div().w_full().flex().bg(rgb(CODE_HEADER_BG)).border_b_1().border_color(rgb(BORDER)).children(
+                        headers.iter().enumerate().map(|(col, h)| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(rich_text_element(&format!("{key}-header-{col}"), h, cache, cx))
+                        }),
+                    );
                 // `parse_markdown` already pads/truncates every row to the header's width.
                 let body_rows = rows.iter().enumerate().map(|(r_idx, row)| {
                     div()
@@ -1189,18 +1177,24 @@ mod tests {
 
     #[test]
     fn parses_windows_path_and_file_url_image_blocks() {
-        let blocks = parse_markdown("앞 문단\n![화면](C:\\path\\to\\shot.png)\n![alt](file:///C:/path/shot.png)\n뒤 문단");
-        assert_eq!(blocks, vec![
-            MdBlock::Paragraph(parse_inline("앞 문단")),
-            MdBlock::Image { alt: "화면".into(), target: r"C:\path\to\shot.png".into() },
-            MdBlock::Image { alt: "alt".into(), target: "file:///C:/path/shot.png".into() },
-            MdBlock::Paragraph(parse_inline("뒤 문단")),
-        ]);
+        let blocks =
+            parse_markdown("앞 문단\n![화면](C:\\path\\to\\shot.png)\n![alt](file:///C:/path/shot.png)\n뒤 문단");
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Paragraph(parse_inline("앞 문단")),
+                MdBlock::Image { alt: "화면".into(), target: r"C:\path\to\shot.png".into() },
+                MdBlock::Image { alt: "alt".into(), target: "file:///C:/path/shot.png".into() },
+                MdBlock::Paragraph(parse_inline("뒤 문단")),
+            ]
+        );
     }
 
     #[test]
     fn image_blocks_preserve_spaces_parentheses_and_code() {
-        let blocks = parse_markdown("  ![shot](<C:/my folder/shot (1).PNG>)  \n\n![unix](/tmp/shot.png)\n\n```md\n![code](C:\\shot.png)\n```");
+        let blocks = parse_markdown(
+            "  ![shot](<C:/my folder/shot (1).PNG>)  \n\n![unix](/tmp/shot.png)\n\n```md\n![code](C:\\shot.png)\n```",
+        );
         assert_eq!(blocks[0], MdBlock::Image { alt: "shot".into(), target: "<C:/my folder/shot (1).PNG>".into() });
         assert_eq!(blocks[1], MdBlock::Image { alt: "unix".into(), target: "/tmp/shot.png".into() });
         assert!(matches!(&blocks[2], MdBlock::CodeBlock { code, .. } if code == r"![code](C:\shot.png)"));
@@ -1215,14 +1209,17 @@ mod tests {
 ![nested [label]](C:/shot.png)
 ![literal \\ and \] bracket](<C:/shot (1.png>)",
         );
-        assert_eq!(blocks, vec![
-            MdBlock::Image {
-                alt: "사진 [붙여넣기] (1).PNG".into(),
-                target: "<file:///C:/shot%20%281%29.PNG>".into(),
-            },
-            MdBlock::Image { alt: "nested [label]".into(), target: "C:/shot.png".into() },
-            MdBlock::Image { alt: r"literal \ and ] bracket".into(), target: "<C:/shot (1.png>".into() },
-        ]);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Image {
+                    alt: "사진 [붙여넣기] (1).PNG".into(),
+                    target: "<file:///C:/shot%20%281%29.PNG>".into(),
+                },
+                MdBlock::Image { alt: "nested [label]".into(), target: "C:/shot.png".into() },
+                MdBlock::Image { alt: r"literal \ and ] bracket".into(), target: "<C:/shot (1.png>".into() },
+            ]
+        );
         assert!(parse_image(r"![unclosed \]](C:/shot.png").is_none());
         assert!(parse_image("![alt](<C:/shot.png>) trailing").is_none());
     }
@@ -1241,10 +1238,13 @@ mod tests {
             std::slice::from_ref(&path),
         );
         let blocks = parse_markdown(&message);
-        let images: Vec<_> = blocks.iter().filter_map(|block| match block {
-            MdBlock::Image { alt, target } => Some((alt.clone(), local_image_path(target))),
-            _ => None,
-        }).collect();
+        let images: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                MdBlock::Image { alt, target } => Some((alt.clone(), local_image_path(target))),
+                _ => None,
+            })
+            .collect();
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(blocks.len(), 2);
@@ -1257,7 +1257,10 @@ mod tests {
 
     #[test]
     fn decodes_local_image_paths_without_changing_absolute_roots() {
-        assert_eq!(decode_path("file:///C:/my%20folder/%ED%95%9C%EA%B8%80.png"), Some(PathBuf::from("C:/my folder/한글.png")));
+        assert_eq!(
+            decode_path("file:///C:/my%20folder/%ED%95%9C%EA%B8%80.png"),
+            Some(PathBuf::from("C:/my folder/한글.png"))
+        );
         assert_eq!(decode_path("FILE:///C:/shot%20(1).png#preview"), Some(PathBuf::from("C:/shot (1).png")));
         assert_eq!(decode_path("file:///tmp/shot%20one.png"), Some(PathBuf::from("/tmp/shot one.png")));
         assert_eq!(decode_path(r"C:\my folder\shot.png"), Some(PathBuf::from(r"C:\my folder\shot.png")));
@@ -1310,7 +1313,9 @@ fn hello() {
         assert!(matches!(blocks[4], MdBlock::BulletItem { indent: 0, marker: "☑", .. }));
         assert!(matches!(blocks[5], MdBlock::NumberedItem { indent: 0, ref number, .. } if number == "1."));
         assert!(matches!(blocks[6], MdBlock::Quote(_)));
-        assert!(matches!(blocks[7], MdBlock::CodeBlock { ref lang, ref code } if lang == "rust" && code.contains("fn hello")));
+        assert!(
+            matches!(blocks[7], MdBlock::CodeBlock { ref lang, ref code } if lang == "rust" && code.contains("fn hello"))
+        );
         assert_eq!(blocks[8], MdBlock::Rule);
     }
 

@@ -95,22 +95,25 @@ impl GraphEditor {
 
     /// The two budget inputs plus a usage bar when a limit is set and usage is reported.
     pub(super) fn render_budget_rows(&self) -> AnyElement {
-        let field = |label: &'static str, hint: &'static str, input: Entity<TextInput>, error: Option<String>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap_2()
-                        .child(div().text_sm().text_color(rgb(TEXT)).child(label))
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(hint)),
-                )
-                .child(input)
-                .children(error.map(|e| div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))))
-        };
+        let field =
+            |label: &'static str, hint: &'static str, input: Entity<TextInput>, error: Option<String>| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().text_sm().text_color(rgb(TEXT)).child(label))
+                            .child(div().text_xs().text_color(rgb(FAINT)).child(hint)),
+                    )
+                    .child(input)
+                    .children(error.map(|e| {
+                        div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))
+                    }))
+            };
         let (fraction, used) = {
             let s = self.runtime.lock();
             (s.budget_fraction(), s.total_usage)
@@ -119,7 +122,11 @@ impl GraphEditor {
         let usage = fraction.map(|f| {
             let mut detail = Vec::new();
             if l.max_tokens > 0 && used.has_usage {
-                detail.push(format!("{} / {}", fmt_tokens(used.input_tokens + used.output_tokens), fmt_tokens(l.max_tokens)));
+                detail.push(format!(
+                    "{} / {}",
+                    fmt_tokens(used.input_tokens + used.output_tokens),
+                    fmt_tokens(l.max_tokens)
+                ));
             }
             if l.max_cost_usd > 0.0 && used.has_cost {
                 detail.push(format!("${:.2} / ${:.2}", used.cost_usd, l.max_cost_usd));
@@ -197,7 +204,9 @@ impl GraphEditor {
     pub(super) fn watch_budget(&mut self) {
         let now = self.budget_level();
         match budget_crossed(self.budget_seen, now) {
-            Some(BudgetLevel::Spent) => self.notice_error("예산을 다 썼어요 · 새 턴이 시작되지 않아요. 개요의 예산을 올리거나 새 작업으로 시작하세요."),
+            Some(BudgetLevel::Spent) => self.notice_error(
+                "예산을 다 썼어요 · 새 턴이 시작되지 않아요. 개요의 예산을 올리거나 새 작업으로 시작하세요.",
+            ),
             Some(BudgetLevel::Warning) => self.notice("예산의 80%를 넘었어요. 이대로 가면 곧 새 턴이 멈춰요."),
             _ => {}
         }

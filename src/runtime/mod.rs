@@ -29,7 +29,9 @@ pub use state::State;
 pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
-pub use types::{InboxItem, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus, SavedQueue, Status};
+pub use types::{
+    InboxItem, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus, SavedQueue, Status,
+};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,17 +39,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::model::{Graph, Project};
 
-
 /// Graph MCP tool names exposed to agents.
-const OUR_TOOLS: [&str; 7] = [
-    "list_peers",
-    "send_message",
-    "reply_message",
-    "post_group",
-    "add_member",
-    "spawn_node",
-    "archive_node",
-];
+const OUR_TOOLS: [&str; 7] =
+    ["list_peers", "send_message", "reply_message", "post_group", "add_member", "spawn_node", "archive_node"];
 
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -111,7 +105,10 @@ impl AgentRuntime {
 
     /// Stops all running agents and terminates this runtime's background scheduler and MCP server.
     pub fn shutdown(&self) {
-        if self.remote.is_some() { self.detach(); return; }
+        if self.remote.is_some() {
+            self.detach();
+            return;
+        }
         self.stop_all();
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(srv) = &self.server {
@@ -133,7 +130,12 @@ impl AgentRuntime {
 
     /// Mirrors the editor's graph into the runtime. Session ids stay runtime-owned.
     pub fn sync_graph(&self, graph: &Graph) {
-        if let Some(b) = &self.remote { let mut g = graph.clone(); let mut rev = self.lock().graph_rev; self.push_graph(b, &mut g, &mut rev); return; }
+        if let Some(b) = &self.remote {
+            let mut g = graph.clone();
+            let mut rev = self.lock().graph_rev;
+            self.push_graph(b, &mut g, &mut rev);
+            return;
+        }
         let mut s = self.lock();
         sync_graph_locked(&mut s, graph);
     }
@@ -143,7 +145,10 @@ impl AgentRuntime {
     /// Runs under a single lock so no runtime mutation can race between absorb and sync.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn sync_editor(&self, graph: &mut Graph, seen_rev: &mut u64) {
-        if let Some(b) = &self.remote { self.push_graph(b, graph, seen_rev); return; }
+        if let Some(b) = &self.remote {
+            self.push_graph(b, graph, seen_rev);
+            return;
+        }
         let mut s = self.lock();
         if s.graph_rev != *seen_rev {
             graph.absorb(&s.graph);
@@ -156,19 +161,27 @@ impl AgentRuntime {
     pub(crate) fn apply_editor_graph(&self, graph: &mut Graph, seen_rev: u64) -> anyhow::Result<u64> {
         anyhow::ensure!(self.remote.is_none(), "editor graph updates must be handled by the backend");
         let mut s = self.lock();
-        if s.graph_rev != seen_rev { graph.absorb(&s.graph); }
+        if s.graph_rev != seen_rev {
+            graph.absorb(&s.graph);
+        }
         if graph.validate_names().is_err() {
-            let names = graph.nodes.iter().map(|n| (n.id, n.name.as_str()))
+            let names = graph
+                .nodes
+                .iter()
+                .map(|n| (n.id, n.name.as_str()))
                 .chain(graph.groups.iter().map(|g| (g.id, g.name.as_str())));
             for (id, name) in names {
-                let previous = s.graph.node(id).map(|n| n.name.as_str())
-                    .or_else(|| s.graph.group(id).map(|g| g.name.as_str()));
+                let previous =
+                    s.graph.node(id).map(|n| n.name.as_str()).or_else(|| s.graph.group(id).map(|g| g.name.as_str()));
                 if previous.map(str::trim) != Some(name.trim()) {
                     graph.validate_name(name, Some(id)).map_err(anyhow::Error::msg)?;
                 }
             }
         }
-        anyhow::ensure!(graph.limits.max_cost_usd.is_finite() && graph.limits.max_cost_usd >= 0.0, "비용 예산은 0 이상의 숫자여야 해요");
+        anyhow::ensure!(
+            graph.limits.max_cost_usd.is_finite() && graph.limits.max_cost_usd >= 0.0,
+            "비용 예산은 0 이상의 숫자여야 해요"
+        );
         sync_graph_locked(&mut s, graph);
         s.graph_rev += 1;
         let rev = s.graph_rev;
@@ -218,7 +231,10 @@ impl AgentRuntime {
 
     /// Runs the restored work.
     pub fn continue_paused(&self) {
-        if let Some(b) = &self.remote { b.post("/continue", serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post("/continue", serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         if !s.paused {
             return;
@@ -236,7 +252,10 @@ impl AgentRuntime {
 
     /// Drops the restored work: queues are cleared and open requests closed as interrupted.
     pub fn discard_paused(&self) {
-        if let Some(b) = &self.remote { b.post("/discard", serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post("/discard", serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         if !s.paused {
             return;
@@ -456,7 +475,10 @@ impl AgentRuntime {
         let (to, content) = {
             let s = self.lock();
             let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
-            anyhow::ensure!(!req.open && matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted), "실패하거나 중단된 요청만 다시 보낼 수 있어요");
+            anyhow::ensure!(
+                !req.open && matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted),
+                "실패하거나 중단된 요청만 다시 보낼 수 있어요"
+            );
             (req.to, req.content.clone())
         };
         self.user_message(to, content)
@@ -474,8 +496,14 @@ impl AgentRuntime {
         anyhow::ensure!(req.pending == 0, "자식 요청의 답장을 기다리는 요청은 취소할 수 없어요");
         let (to, parent) = (req.to, req.parent);
         let st = s.nodes.get_mut(&to).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요"))?;
-        anyhow::ensure!(st.current != Some(InboxItem::Request(request_id)), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
-        let pos = st.inbox.iter().position(|i| *i == InboxItem::Request(request_id))
+        anyhow::ensure!(
+            st.current != Some(InboxItem::Request(request_id)),
+            "이미 시작한 요청은 중지 버튼을 사용해 주세요"
+        );
+        let pos = st
+            .inbox
+            .iter()
+            .position(|i| *i == InboxItem::Request(request_id))
             .ok_or_else(|| anyhow::anyhow!("대기열에 없는 요청이에요"))?;
         anyhow::ensure!(!(st.resumed && pos == 0), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
         st.inbox.remove(pos);
@@ -497,7 +525,10 @@ impl AgentRuntime {
 
     /// Stops `node` and cascades to all dynamically spawned descendants (SPEC §5).
     pub fn stop_node(&self, node: u64) {
-        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/stop"), serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post(&format!("/node/{node}/stop"), serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         stop_node_locked(&mut s, node);
         drop(s);
@@ -506,7 +537,10 @@ impl AgentRuntime {
 
     /// Wakes a quota-waiting (or quota-errored) node immediately instead of waiting for `quota_retry_at_ms`.
     pub fn retry_quota_now(&self, node: u64) {
-        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/retry_now"), serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post(&format!("/node/{node}/retry_now"), serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         let mut need_retry_req = None;
         if let Some(n) = s.nodes.get_mut(&node) {
@@ -535,7 +569,10 @@ impl AgentRuntime {
 
     /// Kill all processes, drop all queued messages, close every open request.
     pub fn stop_all(&self) {
-        if let Some(b) = &self.remote { b.post("/stop_all", serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post("/stop_all", serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         let now_ms = chrono::Local::now().timestamp_millis();
         for n in s.nodes.values_mut() {
@@ -570,7 +607,10 @@ impl AgentRuntime {
     }
 
     pub fn reset_session(&self, node: u64) {
-        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/reset"), serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post(&format!("/node/{node}/reset"), serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
             n.session_epoch = n.session_epoch.wrapping_add(1);
@@ -583,7 +623,10 @@ impl AgentRuntime {
     }
 
     pub fn reset_all_sessions(&self) {
-        if let Some(b) = &self.remote { b.post("/reset_all_sessions", serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post("/reset_all_sessions", serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         for n in s.nodes.values_mut() {
             n.session_epoch = n.session_epoch.wrapping_add(1);
@@ -596,7 +639,10 @@ impl AgentRuntime {
     }
 
     pub fn clear_log(&self, node: u64) {
-        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/clear_log"), serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post(&format!("/node/{node}/clear_log"), serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
             n.clear_log();
@@ -606,7 +652,10 @@ impl AgentRuntime {
     }
 
     pub fn clear_completed_requests(&self) {
-        if let Some(b) = &self.remote { b.post("/clear_completed_requests", serde_json::json!({})); return; }
+        if let Some(b) = &self.remote {
+            b.post("/clear_completed_requests", serde_json::json!({}));
+            return;
+        }
         let mut s = self.lock();
         s.requests.retain(|_, r| r.open);
         drop(s);
@@ -614,7 +663,10 @@ impl AgentRuntime {
     }
 
     pub fn set_archived(&self, node: u64, archived: bool) {
-        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/archive"), serde_json::json!({ "archived": archived })); return; }
+        if let Some(b) = &self.remote {
+            b.post(&format!("/node/{node}/archive"), serde_json::json!({ "archived": archived }));
+            return;
+        }
         let mut s = self.lock();
         if let Some(cfg) = s.graph.node_mut(node) {
             cfg.archived = archived;
@@ -629,7 +681,11 @@ impl AgentRuntime {
             }
             st.push_log(
                 LogKind::System,
-                if archived { "에이전트를 보관(archived)했어요." } else { "에이전트를 복원했어요." },
+                if archived {
+                    "에이전트를 보관(archived)했어요."
+                } else {
+                    "에이전트를 복원했어요."
+                },
             );
         }
         drop(s);
@@ -671,8 +727,7 @@ fn sync_graph_locked(s: &mut State, graph: &Graph) {
 
 fn remove_deleted_node(s: &mut State, id: u64) {
     // Fail open requests targeting the deleted node so senders don't stay stuck Waiting.
-    let open_to_gone: Vec<ReqId> =
-        s.requests.values().filter(|r| r.open && r.to == id).map(|r| r.id).collect();
+    let open_to_gone: Vec<ReqId> = s.requests.values().filter(|r| r.open && r.to == id).map(|r| r.id).collect();
     for rid in open_to_gone {
         s.deliver_reply(rid, "[system_error] 대상 에이전트가 삭제됐어요".into(), true);
     }
@@ -721,8 +776,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
             }
         }
         // Fail all open requests immediately so callers wake up and stopped parents stay closed.
-        let open_reqs: Vec<ReqId> =
-            s.requests.values().filter(|r| r.open && r.to == target).map(|r| r.id).collect();
+        let open_reqs: Vec<ReqId> = s.requests.values().filter(|r| r.open && r.to == target).map(|r| r.id).collect();
         for rid in open_reqs {
             s.deliver_reply(rid, "[system_error] 사용자가 중지했어요".into(), true);
         }
@@ -741,12 +795,7 @@ fn new_token() -> String {
     let mut out = String::new();
     for _ in 0..2 {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        );
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         out.push_str(&format!("{:016x}", h.finish()));
     }
     out
@@ -754,18 +803,18 @@ fn new_token() -> String {
 
 fn short(s: &str, max: usize) -> String {
     let s = s.trim();
-    if s.chars().count() > max {
-        s.chars().take(max).collect::<String>() + "…"
-    } else {
-        s.to_string()
-    }
+    if s.chars().count() > max { s.chars().take(max).collect::<String>() + "…" } else { s.to_string() }
 }
 
 /// Keeps a bounded UTF-8 payload without cutting a character in half.
 fn retained(s: &str, bytes: usize) -> String {
-    if s.len() <= bytes { return s.to_string(); }
+    if s.len() <= bytes {
+        return s.to_string();
+    }
     let mut end = bytes;
-    while !s.is_char_boundary(end) { end -= 1; }
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
     format!("{}…", &s[..end])
 }
 

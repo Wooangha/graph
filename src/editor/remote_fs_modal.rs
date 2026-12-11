@@ -134,10 +134,8 @@ impl GraphEditor {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let got = cx
-                .background_executor()
-                .spawn(async move { backend.list_dir(path.as_deref(), include_hidden) })
-                .await;
+            let got =
+                cx.background_executor().spawn(async move { backend.list_dir(path.as_deref(), include_hidden) }).await;
             this.update(cx, |this, cx| {
                 let Some(picker) = this.remote_folder_picker.as_mut().filter(|p| p.request_gen == request_gen) else {
                     return;
@@ -169,12 +167,7 @@ impl GraphEditor {
         if picker.loading || picker.error.is_some() || picker.listing.is_none() {
             return;
         }
-        let path = picker
-            .listing
-            .as_ref()
-            .map(|l| l.path.clone())
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or_default();
+        let path = picker.listing.as_ref().map(|l| l.path.clone()).filter(|p| !p.trim().is_empty()).unwrap_or_default();
         if path.is_empty() {
             return;
         }
@@ -190,10 +183,8 @@ impl GraphEditor {
             cx.stop_propagation();
             return;
         }
-        let input_focused = self
-            .remote_folder_picker
-            .as_ref()
-            .is_some_and(|p| p.path_input.focus_handle(cx).is_focused(window));
+        let input_focused =
+            self.remote_folder_picker.as_ref().is_some_and(|p| p.path_input.focus_handle(cx).is_focused(window));
         if input_focused {
             return;
         }
@@ -243,10 +234,8 @@ impl GraphEditor {
     /// Fullscreen translucent backdrop + centered remote directory picker modal (~520×480).
     pub(super) fn render_remote_folder_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.remote_folder_picker.as_ref()?;
-        let machine_label = self
-            .machine(&self.active_machine)
-            .map(|m| m.label().to_string())
-            .unwrap_or_else(|| "원격".to_string());
+        let machine_label =
+            self.machine(&self.active_machine).map(|m| m.label().to_string()).unwrap_or_else(|| "원격".to_string());
         let parent = picker.listing.as_ref().and_then(|l| l.parent.clone());
         let dirs: Vec<DirEntry> = picker
             .listing
@@ -260,7 +249,8 @@ impl GraphEditor {
             .map(|l| l.path.clone())
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| picker.current_path.trim().to_string());
-        let can_confirm = !effective_path.is_empty() && !picker.loading && picker.error.is_none() && picker.listing.is_some();
+        let can_confirm =
+            !effective_path.is_empty() && !picker.loading && picker.error.is_none() && picker.listing.is_some();
         let retry_path = (!picker.current_path.trim().is_empty()).then(|| picker.current_path.trim().to_string());
         let show_hidden = picker.show_hidden;
 
@@ -294,14 +284,11 @@ impl GraphEditor {
                     .child(machine_label),
             )
             .child(div().flex_1())
-            .child(
-                ghost("remote-fs-close")
-                    .px_2()
-                    .child("×")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_remote_folder_picker(window, cx);
-                    })),
-            );
+            .child(ghost("remote-fs-close").px_2().child("×").on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| {
+                    this.close_remote_folder_picker(window, cx);
+                },
+            )));
 
         let path_bar = div()
             .flex_none()
@@ -313,7 +300,7 @@ impl GraphEditor {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child({
-                let btn = div()
+                div()
                     .id("remote-fs-up")
                     .flex_none()
                     .px_2()
@@ -325,14 +312,13 @@ impl GraphEditor {
                     .text_color(if parent.is_some() { rgb(MUTED) } else { rgb(FAINT) })
                     .when(parent.is_none(), |d| d.opacity(0.45))
                     .when_some(parent, |d, parent_path| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT))).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
                                 this.load_remote_folder(Some(parent_path.clone()), cx);
-                            }))
+                            },
+                        ))
                     })
-                    .child("↑ 상위");
-                btn
+                    .child("↑ 상위")
             })
             .child(
                 div()
@@ -589,11 +575,11 @@ impl GraphEditor {
                     .text_color(rgb(ACCENT))
                     .when(!can_confirm, |d| d.opacity(0.45))
                     .when(can_confirm, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(alpha(ACCENT, 0x38)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        d.cursor_pointer().hover(|s| s.bg(alpha(ACCENT, 0x38))).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
                                 this.confirm_remote_folder_picker(window, cx);
-                            }))
+                            },
+                        ))
                     })
                     .child("이 폴더 사용"),
             );

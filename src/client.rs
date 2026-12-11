@@ -66,11 +66,8 @@ impl Backend {
         if include_hidden {
             params.push("hidden=1".to_string());
         }
-        let endpoint = if params.is_empty() {
-            "/api/fs/list".to_string()
-        } else {
-            format!("/api/fs/list?{}", params.join("&"))
-        };
+        let endpoint =
+            if params.is_empty() { "/api/fs/list".to_string() } else { format!("/api/fs/list?{}", params.join("&")) };
         Ok(serde_json::from_value(self.client.call("GET", &endpoint, None)?)?)
     }
 
@@ -99,11 +96,11 @@ impl Backend {
             bail!("첨부 이미지 크기가 허용 범위(최대 3 MiB)를 벗어났어요");
         }
         let encoded = crate::remote::encode_base64(bytes);
-        let v = self
-            .client
-            .clone()
-            .with_timeout(Duration::from_secs(15))
-            .call("POST", "/api/attachments", Some(&json!({ "ext": ext, "data_base64": encoded })))?;
+        let v = self.client.clone().with_timeout(Duration::from_secs(15)).call(
+            "POST",
+            "/api/attachments",
+            Some(&json!({ "ext": ext, "data_base64": encoded })),
+        )?;
         let path = v["path"].as_str().ok_or_else(|| anyhow!("no attachment path returned"))?;
         Ok(PathBuf::from(path))
     }
@@ -112,7 +109,8 @@ impl Backend {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn fetch_file(&self, path: &str) -> Result<Vec<u8>> {
         let endpoint = format!("/api/attachments/raw?path={}", encode_query_component(path));
-        let (code, bytes) = self.client.clone().with_timeout(Duration::from_secs(15)).request_raw_bytes("GET", &endpoint, None)?;
+        let (code, bytes) =
+            self.client.clone().with_timeout(Duration::from_secs(15)).request_raw_bytes("GET", &endpoint, None)?;
         if !(200..300).contains(&code) {
             let text = String::from_utf8_lossy(&bytes);
             let msg = serde_json::from_str::<Value>(&text)
@@ -176,7 +174,8 @@ pub fn ensure_local_daemon() -> Result<DaemonInfo> {
         }
         if Instant::now() > deadline {
             let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
-            let tail: String = log.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            let tail: String =
+                log.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             bail!("백엔드가 20초 안에 응답하지 않았어요.\n{tail}");
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -190,11 +189,8 @@ pub fn build_id() -> String {
         return rest.to_string();
     }
     let Ok(meta) = std::fs::metadata(&me) else { return String::new() };
-    let stamp = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
+    let stamp =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     format!("{}-{stamp}", meta.len())
 }
 
@@ -272,7 +268,10 @@ fn spawn_daemon(root: &Path) -> Result<()> {
             Ok(_) => return Ok(()),
             Err(error) => {
                 use std::io::Write as _;
-                let _ = writeln!(&log, "warning: could not start daemon with job breakaway; retrying without CREATE_BREAKAWAY_FROM_JOB: {error}");
+                let _ = writeln!(
+                    &log,
+                    "warning: could not start daemon with job breakaway; retrying without CREATE_BREAKAWAY_FROM_JOB: {error}"
+                );
             }
         }
         // Some job objects forbid breakaway.
@@ -286,11 +285,8 @@ fn spawn_daemon(root: &Path) -> Result<()> {
 fn daemon_exe(root: &Path) -> Result<PathBuf> {
     let me = std::env::current_exe()?;
     let meta = std::fs::metadata(&me)?;
-    let stamp = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
+    let stamp =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let ext = me.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let dir = root.join("bin");
     std::fs::create_dir_all(&dir)?;
@@ -304,10 +300,8 @@ fn daemon_exe(root: &Path) -> Result<PathBuf> {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                let is_old_copy = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("ai-graph-daemon-"));
+                let is_old_copy =
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ai-graph-daemon-"));
                 if is_old_copy && p != target {
                     std::fs::remove_file(p).ok();
                 }
@@ -350,7 +344,13 @@ impl StoreClient {
         v["graph"].as_str().map(String::from).ok_or_else(|| anyhow!("no graph returned"))
     }
 
-    pub fn create_graph(&self, index: &mut StoreIndex, workspace: &str, name: &str, project: &Project) -> Result<GraphMeta> {
+    pub fn create_graph(
+        &self,
+        index: &mut StoreIndex,
+        workspace: &str,
+        name: &str,
+        project: &Project,
+    ) -> Result<GraphMeta> {
         let v = self.op(index, "create_graph", json!({ "workspace": workspace, "name": name, "project": project }))?;
         let id = v["graph"].as_str().unwrap_or_default();
         index.graph(id).cloned().ok_or_else(|| anyhow!("created graph missing from index"))
@@ -387,8 +387,14 @@ mod tests {
 
     #[test]
     fn directory_query_encodes_utf8_reserved_characters_and_windows_paths() {
-        assert_eq!(encode_query_component("한글 &=#?+%/\\:~_-.A0"), "%ED%95%9C%EA%B8%80%20%26%3D%23%3F%2B%25%2F%5C%3A~_-.A0");
-        assert_eq!(encode_query_component(r"C:\Users\A B\work&draft#1?+100%"), "C%3A%5CUsers%5CA%20B%5Cwork%26draft%231%3F%2B100%25");
+        assert_eq!(
+            encode_query_component("한글 &=#?+%/\\:~_-.A0"),
+            "%ED%95%9C%EA%B8%80%20%26%3D%23%3F%2B%25%2F%5C%3A~_-.A0"
+        );
+        assert_eq!(
+            encode_query_component(r"C:\Users\A B\work&draft#1?+100%"),
+            "C%3A%5CUsers%5CA%20B%5Cwork%26draft%231%3F%2B100%25"
+        );
         assert_eq!(encode_query_component(""), "");
     }
 }

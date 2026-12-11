@@ -162,14 +162,8 @@ impl AskpassServer {
         let cache: AnswerCache = Arc::new(Mutex::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (server, pending, inflight, cache, shutdown, nonce) = (
-                server.clone(),
-                pending.clone(),
-                inflight.clone(),
-                cache.clone(),
-                shutdown.clone(),
-                nonce.clone(),
-            );
+            let (server, pending, inflight, cache, shutdown, nonce) =
+                (server.clone(), pending.clone(), inflight.clone(), cache.clone(), shutdown.clone(), nonce.clone());
             std::thread::spawn(move || serve_askpass(server, pending, inflight, cache, shutdown, nonce))
         };
         Ok(Self {
@@ -282,11 +276,7 @@ fn handle_askpass_http(
     let _ = req.as_reader().take(16 * 1024).read_to_string(&mut body);
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let raw_prompt = parsed["prompt"].as_str().unwrap_or_default();
-    let machine = parsed["machine"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let machine = parsed["machine"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let mut prompt = classify_askpass_prompt(raw_prompt);
     prompt.machine = machine.clone();
 
@@ -370,10 +360,7 @@ pub fn run_askpass_if_invoked(args: &[String]) -> Option<i32> {
     if port == 0 || nonce.trim().is_empty() {
         return None;
     }
-    let machine = std::env::var(ENV_ASKPASS_MACHINE)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let machine = std::env::var(ENV_ASKPASS_MACHINE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let prompt = args.join(" ");
     match query_parent_askpass(port, nonce.trim(), &prompt, machine.as_deref()) {
         Ok(Some(answer)) => {
@@ -410,11 +397,7 @@ fn query_parent_askpass(port: u16, nonce: &str, prompt: &str, machine: Option<&s
         return Ok(None);
     }
     let v: Value = serde_json::from_str(body)?;
-    if v["ok"].as_bool() == Some(true) {
-        Ok(v["answer"].as_str().map(String::from))
-    } else {
-        Ok(None)
-    }
+    if v["ok"].as_bool() == Some(true) { Ok(v["answer"].as_str().map(String::from)) } else { Ok(None) }
 }
 
 #[cfg(test)]
@@ -464,7 +447,8 @@ mod tests {
         assert_eq!(handle.join().unwrap().unwrap(), Some("s3cr3t".into()));
 
         // Same machine+kind+prompt is auto-answered once from the 60 s memory cache, then evicted.
-        let cached = query_parent_askpass(env.port, &env.nonce, "user@host's password:", env.machine.as_deref()).unwrap();
+        let cached =
+            query_parent_askpass(env.port, &env.nonce, "user@host's password:", env.machine.as_deref()).unwrap();
         assert_eq!(cached, Some("s3cr3t".into()));
         assert!(srv.next_request().is_none());
 

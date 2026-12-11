@@ -29,7 +29,7 @@ const TOOLBAR_H: f32 = 48.0;
 /// On very short windows the minimum height wins.
 pub(super) fn clamp_terminal_height(desired: f32, viewport_h: f32) -> f32 {
     let max_h = if viewport_h > 0.0 {
-        (viewport_h - TOOLBAR_H - MIN_CANVAS_H).min(TERMINAL_MAX_H).max(TERMINAL_MIN_H)
+        (viewport_h - TOOLBAR_H - MIN_CANVAS_H).clamp(TERMINAL_MIN_H, TERMINAL_MAX_H)
     } else {
         TERMINAL_MAX_H
     };
@@ -146,159 +146,175 @@ impl GraphEditor {
                     .hover(|s| s.h(px(2.)).bg(rgb(ACCENT))),
             );
 
-        let (header, body): (AnyElement, AnyElement) = if let Some((setup_title, setup_view)) = self.setup_terminal.clone() {
-            let setup_view_copy = setup_view.clone();
-            let header = div()
-                .flex_none()
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .bg(rgb(PANEL))
-                .child(
-                    div()
-                        .flex_none()
-                        .px_1p5()
-                        .py(px(1.))
-                        .rounded_sm()
-                        .bg(alpha(ACCENT, 0x24))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT))
-                        .child("SSH 설정"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .child(setup_title),
-                )
-                .when(self.setup_connect.is_some(), |d| {
-                    d.child(div().flex_none().text_size(px(10.5)).text_color(rgb(MUTED)).child("비밀번호를 입력하고 끝나면 →")).child(
+        let (header, body): (AnyElement, AnyElement) =
+            if let Some((setup_title, setup_view)) = self.setup_terminal.clone() {
+                let setup_view_copy = setup_view.clone();
+                let header = div()
+                    .flex_none()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .bg(rgb(PANEL))
+                    .child(
                         div()
-                            .id("term-setup-connect")
                             .flex_none()
-                            .px_2()
+                            .px_1p5()
                             .py(px(1.))
                             .rounded_sm()
-                            .border_1()
-                            .border_color(alpha(ACCENT, 0x99))
-                            .text_size(px(11.))
+                            .bg(alpha(ACCENT, 0x24))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ACCENT))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(alpha(ACCENT, 0x18)))
-                            .child("연결")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.finish_key_setup(window, cx))),
+                            .child("SSH 설정"),
                     )
-                })
-                .child(copy_button("term-setup-copy", copied).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let text = setup_view_copy.read(cx).copy_text();
-                    this.copy_text("terminal-output".into(), text, cx);
-                })))
-                .child(icon_button("term-setup-close", "×", "닫기").on_click(cx.listener(
-                    |this, _: &ClickEvent, window, cx| {
-                        this.setup_terminal = None;
-                        window.focus(&this.focus);
-                        cx.notify();
-                    },
-                )))
-                .into_any_element();
-            (header, setup_view.into_any_element())
-        } else {
-            let term_entity = self.terminal(cx);
-            let view = term_entity.read(cx);
-            let cwd = view.cwd().to_path_buf();
-            let ssh_info = view.ssh().cloned();
-            // A program's own title wins, but not the shell announcing its exe path.
-            let title = view.title().filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"));
-            let label = match view.ssh_label() {
-                Some(machine) => match title {
-                    Some(t) => format!("{machine} (ssh) · {t}"),
-                    None => format!("{machine} (ssh)"),
-                },
-                None => title.unwrap_or_else(|| short_path(&cwd.display().to_string())),
-            };
-            let cd_cmd = ssh_info.as_ref().and_then(|ssh| ssh_cd_line(&self.graph.workspace, &ssh.remote_os));
-
-            let header = div()
-                .flex_none()
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_3()
-                .bg(rgb(PANEL))
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child("터미널"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .ml_2()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child(label),
-                )
-                .when_some(cd_cmd, |d, cmd| {
-                    d.child(icon_button("term-ssh-cd", "📁", "cd").on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            let term = this.terminal(cx);
-                            term.read(cx).send_text(&cmd);
-                            window.focus(&term.focus_handle(cx));
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(setup_title),
+                    )
+                    .when(self.setup_connect.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .text_color(rgb(MUTED))
+                                .child("비밀번호를 입력하고 끝나면 →"),
+                        )
+                        .child(
+                            div()
+                                .id("term-setup-connect")
+                                .flex_none()
+                                .px_2()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(alpha(ACCENT, 0x99))
+                                .text_size(px(11.))
+                                .text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(alpha(ACCENT, 0x18)))
+                                .child("연결")
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| this.finish_key_setup(window, cx)),
+                                ),
+                        )
+                    })
+                    .child(copy_button("term-setup-copy", copied).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            let text = setup_view_copy.read(cx).copy_text();
+                            this.copy_text("terminal-output".into(), text, cx);
                         },
                     )))
-                })
-                .child(copy_button("term-copy", copied).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let text = this.terminal(cx).read(cx).copy_text();
-                    this.copy_text("terminal-output".into(), text, cx);
-                })))
-                .child(icon_button("term-clear", "⌫", "지우기").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.terminal(cx).update(cx, |t, cx| t.clear(cx));
-                })))
-                .child(icon_button("term-restart", "↻", "새 셸").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                    this.terminal(cx).update(cx, |t, cx| t.restart(cx));
-                    w.focus(&this.terminal(cx).focus_handle(cx));
-                })))
-                .child(icon_button("term-external", "↗", "외부 창").on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let term = this.terminal(cx);
-                        let ssh = term.read(cx).ssh().cloned();
-                        if let Some(mut ssh) = ssh {
-                            if ssh.initial_dir.as_deref().is_none_or(|d| d.trim().is_empty())
-                                && !this.graph.workspace.trim().is_empty()
-                            {
-                                ssh.initial_dir = Some(this.graph.workspace.trim().to_string());
-                            }
-                            this.open_external_ssh_terminal_for(&ssh, cx);
-                        } else {
-                            let cwd = term.read(cx).cwd().to_path_buf();
-                            this.open_external_terminal_at(&cwd, cx);
-                        }
+                    .child(icon_button("term-setup-close", "×", "닫기").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.setup_terminal = None;
+                            window.focus(&this.focus);
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element();
+                (header, setup_view.into_any_element())
+            } else {
+                let term_entity = self.terminal(cx);
+                let view = term_entity.read(cx);
+                let cwd = view.cwd().to_path_buf();
+                let ssh_info = view.ssh().cloned();
+                // A program's own title wins, but not the shell announcing its exe path.
+                let title = view.title().filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"));
+                let label = match view.ssh_label() {
+                    Some(machine) => match title {
+                        Some(t) => format!("{machine} (ssh) · {t}"),
+                        None => format!("{machine} (ssh)"),
                     },
-                )))
-                .child(icon_button("term-close", "×", "").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                    this.toggle_terminal(&ToggleTerminal, w, cx)
-                })))
-                .into_any_element();
-            (header, term_entity.into_any_element())
-        };
+                    None => title.unwrap_or_else(|| short_path(&cwd.display().to_string())),
+                };
+                let cd_cmd = ssh_info.as_ref().and_then(|ssh| ssh_cd_line(&self.graph.workspace, &ssh.remote_os));
+
+                let header = div()
+                    .flex_none()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .bg(rgb(PANEL))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("터미널"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ml_2()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(label),
+                    )
+                    .when_some(cd_cmd, |d, cmd| {
+                        d.child(icon_button("term-ssh-cd", "📁", "cd").on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                let term = this.terminal(cx);
+                                term.read(cx).send_text(&cmd);
+                                window.focus(&term.focus_handle(cx));
+                            },
+                        )))
+                    })
+                    .child(copy_button("term-copy", copied).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let text = this.terminal(cx).read(cx).copy_text();
+                        this.copy_text("terminal-output".into(), text, cx);
+                    })))
+                    .child(icon_button("term-clear", "⌫", "지우기").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.terminal(cx).update(cx, |t, cx| t.clear(cx));
+                        },
+                    )))
+                    .child(icon_button("term-restart", "↻", "새 셸").on_click(cx.listener(
+                        |this, _: &ClickEvent, w, cx| {
+                            this.terminal(cx).update(cx, |t, cx| t.restart(cx));
+                            w.focus(&this.terminal(cx).focus_handle(cx));
+                        },
+                    )))
+                    .child(icon_button("term-external", "↗", "외부 창").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            let term = this.terminal(cx);
+                            let ssh = term.read(cx).ssh().cloned();
+                            if let Some(mut ssh) = ssh {
+                                if ssh.initial_dir.as_deref().is_none_or(|d| d.trim().is_empty())
+                                    && !this.graph.workspace.trim().is_empty()
+                                {
+                                    ssh.initial_dir = Some(this.graph.workspace.trim().to_string());
+                                }
+                                this.open_external_ssh_terminal_for(&ssh, cx);
+                            } else {
+                                let cwd = term.read(cx).cwd().to_path_buf();
+                                this.open_external_terminal_at(&cwd, cx);
+                            }
+                        },
+                    )))
+                    .child(icon_button("term-close", "×", "").on_click(
+                        cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_terminal(&ToggleTerminal, w, cx)),
+                    ))
+                    .into_any_element();
+                (header, term_entity.into_any_element())
+            };
 
         div()
             .flex_none()

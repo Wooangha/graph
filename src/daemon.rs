@@ -107,7 +107,9 @@ impl Hub {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         if index.graphs.is_empty() {
-            let ws = std::env::current_dir().map(|d| store::normalize_workspace(&d.display().to_string())).unwrap_or_default();
+            let ws = std::env::current_dir()
+                .map(|d| store::normalize_workspace(&d.display().to_string()))
+                .unwrap_or_default();
             let project = Project { graph: Graph { workspace: ws.clone(), ..Graph::example() }, ..Default::default() };
             let meta = store.create_graph(&mut index, &ws, "기본 그래프", &project)?;
             store.set_active(&mut index, Some(meta.id))?;
@@ -125,10 +127,8 @@ impl Hub {
         });
         let ids: Vec<String> = hub.index().graphs.iter().map(|g| g.id.clone()).collect();
         for id in ids {
-            let unfinished = hub
-                .store
-                .load_graph(&id)
-                .is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
+            let unfinished =
+                hub.store.load_graph(&id).is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
             if unfinished && let Err(e) = hub.graph(&id) {
                 eprintln!("그래프 {id} 를 불러오지 못했어요: {e:#}");
             }
@@ -147,7 +147,10 @@ impl Hub {
             for node in &s.graph.nodes {
                 let path = s.graph.workdir_for(node);
                 report.workdirs.push(crate::runtime::health::WorkdirHealth {
-                    graph_id: loaded.id.clone(), node_id: node.id, path: path.display().to_string(), exists: path.is_dir(),
+                    graph_id: loaded.id.clone(),
+                    node_id: node.id,
+                    path: path.display().to_string(),
+                    exists: path.is_dir(),
                 });
             }
         }
@@ -186,7 +189,11 @@ impl Hub {
         let project = self.store.load_graph(id)?;
         let rt = AgentRuntime::start()?;
         rt.resume_project(&project, self.settings().auto_resume);
-        let loaded = Arc::new(Loaded { id: id.to_string(), saved: AtomicU64::new(u64::MAX) /* first save also writes the workspace copy */, rt });
+        let loaded = Arc::new(Loaded {
+            id: id.to_string(),
+            saved: AtomicU64::new(u64::MAX), /* first save also writes the workspace copy */
+            rt,
+        });
         graphs.insert(id.to_string(), loaded.clone());
         Ok(loaded)
     }
@@ -344,7 +351,9 @@ impl Hub {
                         g.rt.shutdown();
                     }
                 }
-                "toggle_workspace_collapsed" => self.store.toggle_workspace_collapsed(&mut index, &text("workspace"))?,
+                "toggle_workspace_collapsed" => {
+                    self.store.toggle_workspace_collapsed(&mut index, &text("workspace"))?
+                }
                 "remove_workspace" => self.store.remove_workspace(&mut index, &text("workspace"))?,
                 "set_active" => {
                     let id = body["id"].as_str().map(String::from);
@@ -400,11 +409,10 @@ pub fn run(args: &[String]) {
     let bind = bind
         .map(|b| if b.parse::<std::net::SocketAddr>().is_err() && !b.contains(':') { format!("{b}:7878") } else { b })
         .unwrap_or_else(|| crate::remote::DEFAULT_BIND.to_string());
-    let server = crate::remote::RemoteServer::start(&bind, Some(token.clone()), hub.clone())
-        .or_else(|e| {
-            eprintln!("{bind} 을(를) 쓸 수 없어 다른 포트로 열어요 ({e:#})");
-            crate::remote::RemoteServer::start("127.0.0.1:0", Some(token.clone()), hub.clone())
-        });
+    let server = crate::remote::RemoteServer::start(&bind, Some(token.clone()), hub.clone()).or_else(|e| {
+        eprintln!("{bind} 을(를) 쓸 수 없어 다른 포트로 열어요 ({e:#})");
+        crate::remote::RemoteServer::start("127.0.0.1:0", Some(token.clone()), hub.clone())
+    });
     let server = match server {
         Ok(s) => s,
         Err(e) => {

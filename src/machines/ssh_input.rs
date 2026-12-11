@@ -39,8 +39,8 @@ pub fn parse_ssh_input(raw: &str) -> ParsedSshInput {
         }
         if options && token.starts_with('-') && token != "-" {
             let flags = &token[1..];
-            let mut flags = flags.char_indices().peekable();
-            while let Some((offset, flag)) = flags.next() {
+            let flags = flags.char_indices().peekable();
+            for (offset, flag) in flags {
                 if !"BbcDEeFIiJLlmOopPQRSWw".contains(flag) {
                     invalid |= !"46AaCfGgKkMNnqsTtVvXxYy".contains(flag);
                     continue;
@@ -201,10 +201,10 @@ pub(super) fn parse_ssh_config_hosts(contents: &str) -> Vec<String> {
 
 pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-        if let Some(home) = home_directory() {
-            return if trimmed == "~" { home } else { home.join(&trimmed[2..]) };
-        }
+    if (trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\"))
+        && let Some(home) = home_directory()
+    {
+        return if trimmed == "~" { home } else { home.join(&trimmed[2..]) };
     }
     PathBuf::from(trimmed)
 }
@@ -250,7 +250,9 @@ fn expand_include_paths(pattern: &str, base_dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| wildcard_matches(file_pat, n)))
+        .filter(|p| {
+            p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| wildcard_matches(file_pat, n))
+        })
         .collect();
     matches.sort();
     matches
@@ -336,39 +338,44 @@ fn parse_ssh_config_from_dir(contents: &str, base_dir: Option<&Path>, depth: usi
     let mut aliases = Vec::new();
     let mut seen = HashSet::new();
     parse_ssh_config_into(contents, base_dir, depth, &mut blocks, &mut aliases, &mut seen);
-    aliases.into_iter().map(|alias| {
-        let mut entry = SshConfigEntry { alias, ..Default::default() };
-        let mut identity_candidates: Vec<String> = Vec::new();
-        let mut proxy_jump: Option<Option<String>> = None;
-        for block in &blocks {
-            if host_patterns_match(&block.patterns, &entry.alias) {
-                let properties = &block.values;
-                entry.hostname = entry.hostname.or_else(|| properties.hostname.clone());
-                entry.user = entry.user.or_else(|| properties.user.clone());
-                entry.port = entry.port.or(properties.port);
-                for id in &properties.identity_files {
-                    if !identity_candidates.contains(id) {
-                        identity_candidates.push(id.clone());
+    aliases
+        .into_iter()
+        .map(|alias| {
+            let mut entry = SshConfigEntry { alias, ..Default::default() };
+            let mut identity_candidates: Vec<String> = Vec::new();
+            let mut proxy_jump: Option<Option<String>> = None;
+            for block in &blocks {
+                if host_patterns_match(&block.patterns, &entry.alias) {
+                    let properties = &block.values;
+                    entry.hostname = entry.hostname.or_else(|| properties.hostname.clone());
+                    entry.user = entry.user.or_else(|| properties.user.clone());
+                    entry.port = entry.port.or(properties.port);
+                    for id in &properties.identity_files {
+                        if !identity_candidates.contains(id) {
+                            identity_candidates.push(id.clone());
+                        }
+                    }
+                    if proxy_jump.is_none() {
+                        proxy_jump = properties.proxy_jump.clone();
                     }
                 }
-                if proxy_jump.is_none() {
-                    proxy_jump = properties.proxy_jump.clone();
-                }
             }
-        }
-        // Prefer the first IdentityFile that actually exists on disk, falling back to the first declared.
-        entry.identity_file = identity_candidates
-            .iter()
-            .find(|p| expand_tilde(p).is_file())
-            .cloned()
-            .or_else(|| identity_candidates.into_iter().next());
-        entry.proxy_jump = proxy_jump.flatten();
-        entry
-    }).collect()
+            // Prefer the first IdentityFile that actually exists on disk, falling back to the first declared.
+            entry.identity_file = identity_candidates
+                .iter()
+                .find(|p| expand_tilde(p).is_file())
+                .cloned()
+                .or_else(|| identity_candidates.into_iter().next());
+            entry.proxy_jump = proxy_jump.flatten();
+            entry
+        })
+        .collect()
 }
 
 fn concrete_alias(alias: &str) -> bool {
-    !alias.is_empty() && !alias.starts_with('-') && !alias.contains(['*', '?', '!'])
+    !alias.is_empty()
+        && !alias.starts_with('-')
+        && !alias.contains(['*', '?', '!'])
         && !alias.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
@@ -427,20 +434,32 @@ pub fn local_ssh_keys() -> Vec<PathBuf> {
 }
 
 fn keys_in_directory(directory: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<_> = std::fs::read_dir(directory).into_iter().flatten().flatten().map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.file_name().and_then(|name| name.to_str()).is_some_and(key_candidate)).collect();
+    let mut files: Vec<_> = std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.file_name().and_then(|name| name.to_str()).is_some_and(key_candidate))
+        .collect();
     files.sort_by(|left, right| {
         let left = left.file_name().unwrap().to_string_lossy();
         let right = right.file_name().unwrap().to_string_lossy();
-        key_priority(&left).cmp(&key_priority(&right)).then_with(|| left.to_lowercase().cmp(&right.to_lowercase())).then_with(|| left.cmp(&right))
+        key_priority(&left)
+            .cmp(&key_priority(&right))
+            .then_with(|| left.to_lowercase().cmp(&right.to_lowercase()))
+            .then_with(|| left.cmp(&right))
     });
     files
 }
 
 fn key_candidate(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !name.starts_with('.') && !lower.ends_with(".pub") && !lower.starts_with("known_hosts")
-        && lower != "config" && !lower.starts_with("authorized_keys") && !lower.starts_with("agent")
+    !name.starts_with('.')
+        && !lower.ends_with(".pub")
+        && !lower.starts_with("known_hosts")
+        && lower != "config"
+        && !lower.starts_with("authorized_keys")
+        && !lower.starts_with("agent")
 }
 
 fn key_priority(name: &str) -> usize {
@@ -465,7 +484,11 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("aig-ssh-input-{}-{}", std::process::id(), NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)));
+            let path = std::env::temp_dir().join(format!(
+                "aig-ssh-input-{}-{}",
+                std::process::id(),
+                NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -478,7 +501,12 @@ mod tests {
     }
 
     fn parsed(target: &str, port: Option<u16>, identity: Option<&str>) -> ParsedSshInput {
-        ParsedSshInput { target: target.into(), ssh_port: port, identity_file: identity.map(String::from), proxy_jump: None }
+        ParsedSshInput {
+            target: target.into(),
+            ssh_port: port,
+            identity_file: identity.map(String::from),
+            proxy_jump: None,
+        }
     }
 
     #[test]
@@ -504,7 +532,8 @@ mod tests {
 
     #[test]
     fn full_commands_preserve_quoted_windows_and_unc_key_paths() {
-        let input = r#""C:\Windows\System32\OpenSSH\ssh.exe" -vC -p2222 -lalice -i "C:\Users\A B\.ssh\id_ed25519" prod"#;
+        let input =
+            r#""C:\Windows\System32\OpenSSH\ssh.exe" -vC -p2222 -lalice -i "C:\Users\A B\.ssh\id_ed25519" prod"#;
         assert_eq!(parse_ssh_input(input), parsed("alice@prod", Some(2222), Some(r"C:\Users\A B\.ssh\id_ed25519")));
         let input = r#"SSH.EXE prod -p 2200 -i "\\server\keys\private key" -l bob"#;
         assert_eq!(parse_ssh_input(input), parsed("bob@prod", Some(2200), Some(r"\\server\keys\private key")));
@@ -515,11 +544,23 @@ mod tests {
     #[test]
     fn ignored_options_consume_operands_without_mistaking_them_for_destinations() {
         let input = r#"ssh -N -T -C -vv -o 'ProxyCommand=ssh -W %h:%p jump' -L8080:db:5432 -R 80:localhost:80 -J jump -F "C:\SSH config" workbox"#;
-        assert_eq!(parse_ssh_input(input), ParsedSshInput { proxy_jump: Some("jump".into()), ..parsed("workbox", None, None) });
-        for flag in ["-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-L", "-m", "-O", "-o", "-P", "-Q", "-R", "-S", "-W", "-w"] {
-            assert_eq!(parse_ssh_input(&format!("ssh {flag} ignored workbox")), parsed("workbox", None, None), "{flag}");
+        assert_eq!(
+            parse_ssh_input(input),
+            ParsedSshInput { proxy_jump: Some("jump".into()), ..parsed("workbox", None, None) }
+        );
+        for flag in
+            ["-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-L", "-m", "-O", "-o", "-P", "-Q", "-R", "-S", "-W", "-w"]
+        {
+            assert_eq!(
+                parse_ssh_input(&format!("ssh {flag} ignored workbox")),
+                parsed("workbox", None, None),
+                "{flag}"
+            );
         }
-        assert_eq!(parse_ssh_input("ssh -J bastion workbox"), ParsedSshInput { proxy_jump: Some("bastion".into()), ..parsed("workbox", None, None) });
+        assert_eq!(
+            parse_ssh_input("ssh -J bastion workbox"),
+            ParsedSshInput { proxy_jump: Some("bastion".into()), ..parsed("workbox", None, None) }
+        );
         assert_eq!(parse_ssh_input("ssh -vp2222 workbox"), parsed("workbox", Some(2222), None));
         assert_eq!(parse_ssh_input("ssh workbox -o BatchMode=yes -p2200"), parsed("workbox", Some(2200), None));
     }
@@ -531,23 +572,49 @@ mod tests {
         assert_eq!(parse_ssh_input("ssh -p2200 -- alice@host"), parsed("alice@host", Some(2200), None));
         assert_eq!(parse_ssh_input("ssh host echo $(touch /tmp/not-executed)"), parsed("host", None, None));
         for input in ["bad target", "alice@host extra", "workbox -p2200", "ssh://host:2222/ extra"] {
-            assert_eq!(parse_ssh_input(input), parsed(input, None, None), "plain destinations must not silently ignore words: {input}");
+            assert_eq!(
+                parse_ssh_input(input),
+                parsed(input, None, None),
+                "plain destinations must not silently ignore words: {input}"
+            );
         }
     }
 
     #[test]
     fn first_obtained_user_port_and_identity_are_preserved() {
-        assert_eq!(parse_ssh_input("ssh -p2200 -l bob alice@host:2222 -p2300 -lcharlie"), parsed("bob@host", Some(2200), None));
+        assert_eq!(
+            parse_ssh_input("ssh -p2200 -l bob alice@host:2222 -p2300 -lcharlie"),
+            parsed("bob@host", Some(2200), None)
+        );
         assert_eq!(parse_ssh_input("ssh alice@host:2222 -p2300 -lbob"), parsed("alice@host", Some(2222), None));
-        assert_eq!(parse_ssh_input("ssh host -p2222 -p0 -i first -i second"), parsed("host", Some(2222), Some("first")));
+        assert_eq!(
+            parse_ssh_input("ssh host -p2222 -p0 -i first -i second"),
+            parsed("host", Some(2222), Some("first"))
+        );
         assert_eq!(parse_ssh_input("ssh -p2200 ssh://alice@host:2222/"), parsed("alice@host", Some(2200), None));
     }
 
     #[test]
     fn malformed_inputs_cannot_silently_connect_with_default_options() {
-        for input in ["ssh -p0 host", "ssh -p65536 host", "ssh -pwrong host", "ssh -p", "ssh -i", "ssh -L", "ssh -z host", "ssh -l '' host", "ssh -i \"unterminated host", "\"unterminated"] {
+        for input in [
+            "ssh -p0 host",
+            "ssh -p65536 host",
+            "ssh -pwrong host",
+            "ssh -p",
+            "ssh -i",
+            "ssh -L",
+            "ssh -z host",
+            "ssh -l '' host",
+            "ssh -i \"unterminated host",
+            "\"unterminated",
+        ] {
             let result = parse_ssh_input(input);
-            assert!(result.target.is_empty() || result.target.starts_with('-') || result.target.chars().any(char::is_whitespace), "{input}: {result:?}");
+            assert!(
+                result.target.is_empty()
+                    || result.target.starts_with('-')
+                    || result.target.chars().any(char::is_whitespace),
+                "{input}: {result:?}"
+            );
             assert_eq!(result.ssh_port, None);
             assert_eq!(result.identity_file, None);
         }
@@ -570,8 +637,21 @@ Host="quoted" 'another'
   IdentityFile ~/.ssh/id_ed25519
 "#;
         let entries = parse_ssh_config(config);
-        assert_eq!(entries.iter().map(|entry| entry.alias.as_str()).collect::<Vec<_>>(), ["Work", "home", "backup", "quoted", "another"]);
-        assert_eq!(entries[0], SshConfigEntry { alias: "Work".into(), hostname: Some("real.example".into()), user: Some("alice".into()), port: Some(2222), identity_file: Some(r"C:\keys with spaces\my # key".into()), proxy_jump: None });
+        assert_eq!(
+            entries.iter().map(|entry| entry.alias.as_str()).collect::<Vec<_>>(),
+            ["Work", "home", "backup", "quoted", "another"]
+        );
+        assert_eq!(
+            entries[0],
+            SshConfigEntry {
+                alias: "Work".into(),
+                hostname: Some("real.example".into()),
+                user: Some("alice".into()),
+                port: Some(2222),
+                identity_file: Some(r"C:\keys with spaces\my # key".into()),
+                proxy_jump: None
+            }
+        );
         assert_eq!(entries[1].hostname.as_deref(), Some("real.example"));
         assert_eq!(entries[2].hostname.as_deref(), Some("backup.example"));
         assert_eq!(entries[3].identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
@@ -614,12 +694,37 @@ Host="quoted" 'another'
     #[test]
     fn key_candidates_exclude_metadata_and_prefer_standard_names_then_custom_names() {
         let dir = TestDir::new();
-        for name in ["z_custom.key", "a_custom.pem", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "identity", "known_hosts", "known_hosts.old", "config", "authorized_keys", "authorized_keys2", "agent.sock", "AGENT-other", "foo.pub", "OTHER.PUB", ".hidden", "README"] {
+        for name in [
+            "z_custom.key",
+            "a_custom.pem",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "identity",
+            "known_hosts",
+            "known_hosts.old",
+            "config",
+            "authorized_keys",
+            "authorized_keys2",
+            "agent.sock",
+            "AGENT-other",
+            "foo.pub",
+            "OTHER.PUB",
+            ".hidden",
+            "README",
+        ] {
             std::fs::write(dir.0.join(name), b"").unwrap();
         }
         std::fs::create_dir(dir.0.join("directory-key")).unwrap();
-        let names: Vec<_> = keys_in_directory(&dir.0).into_iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["id_ed25519", "id_rsa", "id_ecdsa", "id_dsa", "identity", "a_custom.pem", "README", "z_custom.key"]);
+        let names: Vec<_> = keys_in_directory(&dir.0)
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["id_ed25519", "id_rsa", "id_ecdsa", "id_dsa", "identity", "a_custom.pem", "README", "z_custom.key"]
+        );
         assert!(keys_in_directory(&dir.0.join("missing")).is_empty());
     }
 

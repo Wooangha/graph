@@ -2,9 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb,
-};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
 
 use crate::machines::{ConnState, MachineId};
 use crate::model::Graph;
@@ -15,8 +13,7 @@ use super::canvas::PendingDelete;
 use super::components::dot;
 use super::machines_ui::{MachineConn, rtt_color, state_badge, state_hint};
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, NAV_W, PANEL, RAISED, RED, TEXT, alpha,
-    folder_name,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, NAV_W, PANEL, RAISED, RED, TEXT, alpha, folder_name,
 };
 use super::{CancelRename, GraphEditor};
 
@@ -96,9 +93,7 @@ impl UnreadTracker {
         }
         let is_open = |node_id: u64| -> bool {
             selected == Some(node_id)
-                || selected
-                    .and_then(|sel| graph.group(sel))
-                    .is_some_and(|g| g.leader() == Some(node_id))
+                || selected.and_then(|sel| graph.group(sel)).is_some_and(|g| g.leader() == Some(node_id))
         };
         for &(rid, node_id) in completed_user_reqs {
             if self.seen_user_replies.insert(rid) && !is_open(node_id) {
@@ -117,11 +112,7 @@ impl UnreadTracker {
         self.unread_nodes.retain(|(g, nid)| g != graph_id || graph.node(*nid).is_some());
     }
 
-    pub(crate) fn observe_background(
-        &mut self,
-        active_graph_id: &str,
-        statuses: &HashMap<String, serde_json::Value>,
-    ) {
+    pub(crate) fn observe_background(&mut self, active_graph_id: &str, statuses: &HashMap<String, serde_json::Value>) {
         for (gid, val) in statuses {
             let cur = BgStatusSnapshot {
                 errors: val["errors"].as_u64().unwrap_or(0) as usize,
@@ -151,7 +142,6 @@ impl UnreadTracker {
         self.seed_active(new_active_id, state);
     }
 
-
     pub(crate) fn remove_graph(&mut self, graph_id: &str) {
         self.unread_graphs.remove(graph_id);
         self.bg_snapshots.remove(graph_id);
@@ -166,8 +156,7 @@ impl UnreadTracker {
         if graph_id == active_graph_id {
             return false;
         }
-        self.unread_graphs.contains(graph_id)
-            || self.unread_nodes.iter().any(|(g, _)| g == graph_id)
+        self.unread_graphs.contains(graph_id) || self.unread_nodes.iter().any(|(g, _)| g == graph_id)
     }
 }
 
@@ -176,9 +165,7 @@ fn completed_user_requests(state: &RuntimeState) -> Vec<(ReqId, u64)> {
         .requests
         .values()
         .filter(|r| {
-            r.from == Party::User
-                && !r.open
-                && matches!(r.status, RequestStatus::Answered | RequestStatus::Error)
+            r.from == Party::User && !r.open && matches!(r.status, RequestStatus::Answered | RequestStatus::Error)
         })
         .map(|r| (r.id, r.to))
         .collect()
@@ -188,13 +175,7 @@ fn latest_error_seqs(state: &RuntimeState) -> Vec<(u64, u64)> {
     state
         .nodes
         .iter()
-        .filter_map(|(&id, st)| {
-            st.log
-                .iter()
-                .rev()
-                .find(|e| e.kind == LogKind::Error)
-                .map(|e| (id, e.seq))
-        })
+        .filter_map(|(&id, st)| st.log.iter().rev().find(|e| e.kind == LogKind::Error).map(|e| (id, e.seq)))
         .collect()
 }
 
@@ -365,11 +346,8 @@ impl GraphEditor {
             let ws_path = ws.path.clone();
             let collapsed = ws.collapsed;
             let is_empty_ws = graphs.is_empty();
-            let ws_title = if ws_path.is_empty() {
-                "워크스페이스 없음".to_string()
-            } else {
-                folder_name(&ws_path)
-            };
+            let ws_title =
+                if ws_path.is_empty() { "워크스페이스 없음".to_string() } else { folder_name(&ws_path) };
             let ws_hint = self.short_path_on(machine, &ws_path);
 
             let ws_path_toggle = ws_path.clone();
@@ -401,14 +379,11 @@ impl GraphEditor {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toggle_workspace_collapsed(m_toggle.clone(), ws_path_toggle.clone(), cx);
                         }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .pt(px(1.))
-                                .text_xs()
-                                .text_color(rgb(FAINT))
-                                .child(if collapsed { "▸" } else { "▾" }),
-                        )
+                        .child(div().flex_none().pt(px(1.)).text_xs().text_color(rgb(FAINT)).child(if collapsed {
+                            "▸"
+                        } else {
+                            "▾"
+                        }))
                         .child(
                             div()
                                 .flex_1()
@@ -506,23 +481,15 @@ impl GraphEditor {
 
             if !collapsed {
                 if graphs.is_empty() {
-                    group_el = group_el.child(
-                        div()
-                            .pl_5()
-                            .py_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(FAINT))
-                            .child("그래프 없음"),
-                    );
+                    group_el = group_el
+                        .child(div().pl_5().py_1().text_size(px(11.)).text_color(rgb(FAINT)).child("그래프 없음"));
                 } else {
                     let mut rows = div().flex().flex_col().gap_0p5().pl_1p5();
                     for meta in graphs {
                         let gid = meta.id.clone();
                         let is_active = active_m && gid == self.active_graph_id;
-                        let is_renaming = self
-                            .renaming_graph
-                            .as_ref()
-                            .is_some_and(|(rid, _, _)| rid == &gid) && self.renaming_machine == *machine;
+                        let is_renaming = self.renaming_graph.as_ref().is_some_and(|(rid, _, _)| rid == &gid)
+                            && self.renaming_machine == *machine;
 
                         if is_renaming {
                             let input = self.renaming_graph.as_ref().unwrap().1.clone();
@@ -539,11 +506,7 @@ impl GraphEditor {
                                 .py_1()
                                 .rounded_md()
                                 .border_l_2()
-                                .border_color(if is_active {
-                                    rgb(ACCENT)
-                                } else {
-                                    rgb(BORDER_STRONG)
-                                })
+                                .border_color(if is_active { rgb(ACCENT) } else { rgb(BORDER_STRONG) })
                                 .bg(rgb(RAISED))
                                 .child(
                                     div()
@@ -601,7 +564,11 @@ impl GraphEditor {
                             continue;
                         }
 
-                        let summary = if active_m { self.graph_live_status(&gid, meta.node_count) } else { summary_from_status(status.get(&gid), meta.node_count) };
+                        let summary = if active_m {
+                            self.graph_live_status(&gid, meta.node_count)
+                        } else {
+                            summary_from_status(status.get(&gid), meta.node_count)
+                        };
                         let is_confirming_delete = matches!(
                             &self.pending_delete,
                             Some(PendingDelete::Graph(m, id)) if m == machine && id == &gid
@@ -613,21 +580,13 @@ impl GraphEditor {
                                 self.graph
                                     .nodes
                                     .iter()
-                                    .filter(|n| {
-                                        s.nodes
-                                            .get(&n.id)
-                                            .is_some_and(|st| st.status == Status::Running)
-                                    })
+                                    .filter(|n| s.nodes.get(&n.id).is_some_and(|st| st.status == Status::Running))
                                     .map(|n| n.name.clone())
                                     .collect()
                             } else {
                                 Vec::new()
                             };
-                            let msg = graph_delete_confirm_text(
-                                &meta.name,
-                                &running_names,
-                                summary.running,
-                            );
+                            let msg = graph_delete_confirm_text(&meta.name, &running_names, summary.running);
                             let gid_confirm = gid.clone();
                             let m_confirm = machine.clone();
                             let confirm_row = div()
@@ -640,13 +599,7 @@ impl GraphEditor {
                                 .border_l_2()
                                 .border_color(rgb(RED))
                                 .bg(rgb(RAISED))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(TEXT))
-                                        .child(msg),
-                                )
+                                .child(div().min_w_0().text_size(px(11.)).text_color(rgb(TEXT)).child(msg))
                                 .child(
                                     div()
                                         .flex()
@@ -668,15 +621,10 @@ impl GraphEditor {
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(alpha(RED, 0x44)))
                                                 .child("삭제")
-                                                .on_click(cx.listener(
-                                                    move |this, _: &ClickEvent, _, cx| {
-                                                        this.pending_delete = None;
-                                                        this.delete_graph_on(m_confirm.clone(),
-                                                            gid_confirm.clone(),
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
+                                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                    this.pending_delete = None;
+                                                    this.delete_graph_on(m_confirm.clone(), gid_confirm.clone(), cx);
+                                                })),
                                         )
                                         .child(
                                             div()
@@ -691,12 +639,10 @@ impl GraphEditor {
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(rgb(BG)).text_color(rgb(TEXT)))
                                                 .child("취소")
-                                                .on_click(cx.listener(
-                                                    |this, _: &ClickEvent, _, cx| {
-                                                        this.pending_delete = None;
-                                                        cx.notify();
-                                                    },
-                                                )),
+                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    this.pending_delete = None;
+                                                    cx.notify();
+                                                })),
                                         ),
                                 );
                             rows = rows.child(confirm_row);
@@ -739,7 +685,8 @@ impl GraphEditor {
                         let m_delete = machine.clone();
                         let gid_rename = gid.clone();
                         let gid_delete = gid.clone();
-                        let has_unread = unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
+                        let has_unread =
+                            unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
 
                         let row = div()
                             .flex()
@@ -752,8 +699,7 @@ impl GraphEditor {
                             .border_l_2()
                             .when(is_active, |d| d.border_color(rgb(ACCENT)).bg(rgb(RAISED)))
                             .when(!is_active, |d| {
-                                d.border_color(gpui::transparent_black())
-                                    .hover(|s| s.bg(alpha(RAISED, 0x80)))
+                                d.border_color(gpui::transparent_black()).hover(|s| s.bg(alpha(RAISED, 0x80)))
                             })
                             .child(
                                 div()
@@ -784,16 +730,18 @@ impl GraphEditor {
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(if is_active || has_unread {
-                                                rgb(TEXT)
-                                            } else {
-                                                rgb(MUTED)
-                                            })
+                                            .text_color(if is_active || has_unread { rgb(TEXT) } else { rgb(MUTED) })
                                             .child(meta.name.clone()),
                                     )
                                     .when(has_unread, |d| d.child(dot(ACCENT, 6.)))
                                     .when(active_m && self.graph_save_error(&gid).is_some(), |d| {
-                                        d.child(div().flex_none().text_size(px(10.)).text_color(rgb(RED)).child("⚠ 저장 실패"))
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(10.))
+                                                .text_color(rgb(RED))
+                                                .child("⚠ 저장 실패"),
+                                        )
                                     })
                                     .child(badge_el),
                             )
@@ -930,42 +878,35 @@ impl GraphEditor {
         if !m.is_local() {
             row = row
                 .when(!installing && !connecting, |d| {
-                    d.child(
-                        self.machine_action(SharedString::from(format!("nav-m-retry-{mi}")), "↻", false)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.connect_machine(id_retry.clone(), cx);
-                            })),
-                    )
+                    d.child(self.machine_action(SharedString::from(format!("nav-m-retry-{mi}")), "↻", false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.connect_machine(id_retry.clone(), cx);
+                        }),
+                    ))
                 })
                 .when(connecting || installing, |d| {
                     let id_stop = id_off.clone();
-                    d.child(
-                        self.machine_action(SharedString::from(format!("nav-m-stop-{mi}")), "✕", false).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_connecting(id_stop.clone(), cx)),
-                        ),
-                    )
+                    d.child(self.machine_action(SharedString::from(format!("nav-m-stop-{mi}")), "✕", false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_connecting(id_stop.clone(), cx)),
+                    ))
                 })
                 .when(m.connected(), |d| {
                     let id_off = id_off.clone();
-                    d.child(
-                        self.machine_action(SharedString::from(format!("nav-m-off-{mi}")), "⏻", false).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.disconnect_machine(id_off.clone(), cx)),
-                        ),
-                    )
+                    d.child(self.machine_action(SharedString::from(format!("nav-m-off-{mi}")), "⏻", false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.disconnect_machine(id_off.clone(), cx)),
+                    ))
                 })
-                .child(
-                    self.machine_action(SharedString::from(format!("nav-m-edit-{mi}")), "✎", false).on_click(
-                        cx.listener(move |this, _: &ClickEvent, w, cx| this.open_machine_dialog(Some(id_edit.clone()), w, cx)),
-                    ),
-                )
-                .child(
-                    self.machine_action(SharedString::from(format!("nav-m-del-{mi}")), "×", true).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.machine_confirm_delete = Some(id_del.clone());
-                            cx.notify();
-                        }),
-                    ),
-                );
+                .child(self.machine_action(SharedString::from(format!("nav-m-edit-{mi}")), "✎", false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, w, cx| {
+                        this.open_machine_dialog(Some(id_edit.clone()), w, cx)
+                    }),
+                ))
+                .child(self.machine_action(SharedString::from(format!("nav-m-del-{mi}")), "×", true).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.machine_confirm_delete = Some(id_del.clone());
+                        cx.notify();
+                    }),
+                ));
         }
         let mut el = div().flex().flex_col().gap_0p5().child(row);
         if confirming {
@@ -990,14 +931,18 @@ impl GraphEditor {
                     .child(
                         self.machine_action(SharedString::from(format!("nav-m-del-ok-{mi}")), "삭제", true)
                             .text_color(rgb(RED))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_machine(id_del_ok.clone(), cx))),
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.remove_machine(id_del_ok.clone(), cx)
+                            })),
                     )
-                    .child(self.machine_action(SharedString::from(format!("nav-m-del-no-{mi}")), "취소", false).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.machine_confirm_delete = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        self.machine_action(SharedString::from(format!("nav-m-del-no-{mi}")), "취소", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.machine_confirm_delete = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             );
         }
         if let Some(hint) = state_hint(&m.state) {
@@ -1049,7 +994,8 @@ impl GraphEditor {
                 if on_screen || m.connected() {
                     let ws = self.render_workspaces(mi, &m.id, index, status, unread, on_screen, cx);
                     if ws.is_empty() {
-                        block = block.child(div().pl_5().py_1().text_size(px(11.)).text_color(rgb(FAINT)).child("그래프 없음"));
+                        block = block
+                            .child(div().pl_5().py_1().text_size(px(11.)).text_color(rgb(FAINT)).child("그래프 없음"));
                     }
                     block = block.child(div().pl_2().flex().flex_col().gap_2().children(ws));
                 }
@@ -1066,53 +1012,43 @@ impl GraphEditor {
             .py_2p5()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
-                    .child("머신"),
-            )
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("머신"))
             .child(
                 div()
                     .flex()
                     .gap_1()
                     .child(
-                            div()
-                                .id("nav-add-machine")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT)))
-                                .child("+ 머신")
-                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_machine_dialog(None, w, cx))),
-                        )
+                        div()
+                            .id("nav-add-machine")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT)))
+                            .child("+ 머신")
+                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_machine_dialog(None, w, cx))),
+                    )
                     .child(
-                div()
-                    .id("nav-add-folder")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(rgb(RAISED))
-                            .border_color(rgb(BORDER_STRONG))
-                            .text_color(rgb(TEXT))
-                    })
-                    .child("+ 폴더")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        // On a remote machine this browses that machine.s folders.
-                        this.add_workspace_folder(cx);
-                    })),
+                        div()
+                            .id("nav-add-folder")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT)))
+                            .child("+ 폴더")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                // On a remote machine this browses that machine.s folders.
+                                this.add_workspace_folder(cx);
+                            })),
                     ),
             );
 
@@ -1165,19 +1101,13 @@ mod tests {
         );
         assert_eq!(short_path_with_home(r"C:\Users\hyeon", Some(r"C:\Users\hyeon\")), "~");
         // Does not match partial sibling directory names.
-        assert_eq!(
-            short_path_with_home(r"C:\Users\hyeon2\work", Some(r"C:\Users\hyeon")),
-            r"C:\Users\hyeon2\work"
-        );
+        assert_eq!(short_path_with_home(r"C:\Users\hyeon2\work", Some(r"C:\Users\hyeon")), r"C:\Users\hyeon2\work");
         assert_eq!(short_path_with_home(r"D:\work\repo", Some(r"C:\Users\hyeon")), r"D:\work\repo");
     }
 
     #[test]
     fn badges_show_running_waiting_and_error_counts_together() {
-        let b = badges_for(
-            GraphStatusSummary { running: 2, waiting: 1, error: 1, node_count: 4 },
-            false,
-        );
+        let b = badges_for(GraphStatusSummary { running: 2, waiting: 1, error: 1, node_count: 4 }, false);
         assert_eq!(b.dot_color, ACCENT);
         assert_eq!(
             b.pills,
@@ -1190,10 +1120,7 @@ mod tests {
         assert_eq!(b.idle_label, None);
 
         // Background graph with one running and one failed agent shows both states.
-        let b = badges_for(
-            GraphStatusSummary { running: 1, waiting: 0, error: 1, node_count: 2 },
-            false,
-        );
+        let b = badges_for(GraphStatusSummary { running: 1, waiting: 0, error: 1, node_count: 2 }, false);
         assert_eq!(b.dot_color, ACCENT);
         assert_eq!(
             b.pills,
@@ -1203,38 +1130,23 @@ mod tests {
             ]
         );
 
-        let b = badges_for(
-            GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3 },
-            false,
-        );
+        let b = badges_for(GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3 }, false);
         assert_eq!(b.dot_color, BLUE);
         assert_eq!(
             b.pills,
-            vec![
-                StatusPill { label: "1 대기".into(), color: BLUE },
-                StatusPill { label: "2 오류".into(), color: RED },
-            ]
+            vec![StatusPill { label: "1 대기".into(), color: BLUE }, StatusPill { label: "2 오류".into(), color: RED },]
         );
 
-        let b = badges_for(
-            GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3 },
-            false,
-        );
+        let b = badges_for(GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3 }, false);
         assert_eq!(b.dot_color, RED);
         assert_eq!(b.pills, vec![StatusPill { label: "1 오류".into(), color: RED }]);
 
-        let b = badges_for(
-            GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5 },
-            false,
-        );
+        let b = badges_for(GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5 }, false);
         assert_eq!(b.dot_color, BORDER_STRONG);
         assert!(b.pills.is_empty());
         assert_eq!(b.idle_label.as_deref(), Some("5명"));
 
-        let b_active = badges_for(
-            GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5 },
-            true,
-        );
+        let b_active = badges_for(GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5 }, true);
         assert_eq!(b_active.dot_color, MUTED);
     }
 
@@ -1244,8 +1156,7 @@ mod tests {
         assert!(msg.contains("'리뷰' 그래프를 정말 삭제할까요?"));
         assert!(msg.contains("세션·로그"));
 
-        let msg_active =
-            graph_delete_confirm_text("리뷰", &["codex".into(), "claude".into()], 2);
+        let msg_active = graph_delete_confirm_text("리뷰", &["codex".into(), "claude".into()], 2);
         assert!(msg_active.contains("실행 중(codex, claude)"));
 
         let msg_bg = graph_delete_confirm_text("백그라운드", &[], 2);

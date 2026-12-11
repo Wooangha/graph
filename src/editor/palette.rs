@@ -10,9 +10,7 @@ use crate::model::Runtime;
 use crate::text_input::{Changed, Submit, TextInput};
 
 use super::components::{dot, ghost};
-use super::theme::{
-    ACCENT_SOFT, BG, BORDER, BORDER_STRONG, FAINT, PANEL, RAISED, TEXT, alpha,
-};
+use super::theme::{ACCENT_SOFT, BG, BORDER, BORDER_STRONG, FAINT, PANEL, RAISED, TEXT, alpha};
 use super::{
     ClosePalette, FitView, GraphEditor, OpenPalette, PaletteDown, PaletteUp, RenameSelected, SaveProject,
     ShowShortcuts, StopAll, Tab, ToggleTerminal,
@@ -428,12 +426,8 @@ impl GraphEditor {
 
     fn render_shortcut_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows = SHORTCUTS.iter().map(|(keys, desc)| {
-            let keys_text = keys
-                .iter()
-                .filter(|k| !k.starts_with("cmd-"))
-                .map(|k| pretty_key(k))
-                .collect::<Vec<_>>()
-                .join(" / ");
+            let keys_text =
+                keys.iter().filter(|k| !k.starts_with("cmd-")).map(|k| pretty_key(k)).collect::<Vec<_>>().join(" / ");
             div()
                 .flex()
                 .items_baseline()
@@ -562,10 +556,7 @@ mod tests {
             let Some(rest) = line.trim().strip_prefix("KeyBinding::new(\"") else { continue };
             let key = rest.split('"').next().unwrap();
             found += 1;
-            assert!(
-                SHORTCUTS.iter().any(|(keys, _)| keys.contains(&key)),
-                "binding {key:?} is missing from SHORTCUTS"
-            );
+            assert!(SHORTCUTS.iter().any(|(keys, _)| keys.contains(&key)), "binding {key:?} is missing from SHORTCUTS");
         }
         assert!(found >= 15, "only found {found} bindings");
     }

@@ -43,22 +43,12 @@ fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         Ok(())
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         Ok(())
     }
 }
@@ -92,9 +82,8 @@ impl GraphEditor {
         } else {
             format!("http://127.0.0.1:{}/?token={}", backend.info.port, mask_token(&token))
         };
-        let label = |text: &'static str| {
-            div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(text)
-        };
+        let label =
+            |text: &'static str| div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(text);
 
         div()
             .flex()

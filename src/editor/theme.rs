@@ -56,18 +56,12 @@ pub fn alpha(color: u32, a: u32) -> gpui::Rgba {
 
 pub fn preview(s: &str, max: usize) -> String {
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > max {
-        flat.chars().take(max).collect::<String>() + "…"
-    } else {
-        flat
-    }
+    if flat.chars().count() > max { flat.chars().take(max).collect::<String>() + "…" } else { flat }
 }
 
 pub fn folder_name(path: &str) -> String {
     let p = std::path::Path::new(path.trim());
-    p.file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.trim().to_string())
+    p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.trim().to_string())
 }
 
 pub fn status_color(s: Status) -> u32 {

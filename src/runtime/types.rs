@@ -18,16 +18,11 @@ pub struct MessageReceipt {
 const MAX_LOG_ENTRIES: usize = 2000;
 const LOG_TRIM_BATCH: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Party {
+    #[default]
     User,
     Node(u64),
-}
-
-impl Default for Party {
-    fn default() -> Self {
-        Party::User
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +130,12 @@ pub struct Request {
 pub enum InboxItem {
     Request(ReqId),
     /// An answer (or failure) for a request this node sent.
-    Reply { child: ReqId, from: u64, content: String, error: bool },
+    Reply {
+        child: ReqId,
+        from: u64,
+        content: String,
+        error: bool,
+    },
 }
 
 /// A node's unfinished work, saved so a restarted backend can continue it.
@@ -252,7 +252,9 @@ impl NodeState {
             text: text.into(),
             seq,
         });
-        if let Some(draft) = &mut self.draft { draft.seq = self.next_seq; }
+        if let Some(draft) = &mut self.draft {
+            draft.seq = self.next_seq;
+        }
         if self.log.len() > MAX_LOG_ENTRIES {
             self.log.drain(..LOG_TRIM_BATCH);
             self.dropped_entries += LOG_TRIM_BATCH as u64;

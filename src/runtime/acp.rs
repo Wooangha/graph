@@ -30,11 +30,7 @@ impl AgentRuntime {
         }
 
         let mut cmd = Command::new(crate::model::agy_path());
-        cmd.arg("acp")
-            .current_dir(&job.workdir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.arg("acp").current_dir(&job.workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         configure_no_window(&mut cmd);
         super::proc::tree_command(&mut cmd);
 
@@ -170,19 +166,11 @@ impl Acp {
         let sid = self.sid.clone();
         match step {
             ACP_OPEN if !self.model.is_empty() => {
-                vec![Self::req(
-                    ACP_MODEL,
-                    "session/set_model",
-                    json!({ "sessionId": sid, "modelId": self.model }),
-                )]
+                vec![Self::req(ACP_MODEL, "session/set_model", json!({ "sessionId": sid, "modelId": self.model }))]
             }
             ACP_OPEN | ACP_MODEL => {
                 let mode = if self.allow_shell { "auto" } else { "default" };
-                vec![Self::req(
-                    ACP_MODE,
-                    "session/set_mode",
-                    json!({ "sessionId": sid, "modeId": mode }),
-                )]
+                vec![Self::req(ACP_MODE, "session/set_mode", json!({ "sessionId": sid, "modeId": mode }))]
             }
             _ => vec![Self::req(
                 ACP_PROMPT,
@@ -205,11 +193,7 @@ impl Acp {
         if matches!(kind, "execute" | "edit" | "delete" | "move") {
             return false;
         }
-        if ["title", "name", "toolName"]
-            .iter()
-            .filter_map(|k| tool[*k].as_str())
-            .any(is_our_graph_tool)
-        {
+        if ["title", "name", "toolName"].iter().filter_map(|k| tool[*k].as_str()).any(is_our_graph_tool) {
             return true;
         }
         is_lazy_graph_mcp_call(tool)
@@ -236,14 +220,7 @@ impl Acp {
         (ev, send, done)
     }
 
-    fn handle_agent_request(
-        &self,
-        method: &str,
-        rid: &Value,
-        v: &Value,
-        ev: &mut Vec<Ev>,
-        send: &mut Vec<Value>,
-    ) {
+    fn handle_agent_request(&self, method: &str, rid: &Value, v: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
         if method == "session/request_permission" {
             self.handle_permission_request(rid, &v["params"], ev, send);
         } else {
@@ -255,16 +232,9 @@ impl Acp {
         }
     }
 
-    fn handle_permission_request(
-        &self,
-        rid: &Value,
-        params: &Value,
-        ev: &mut Vec<Ev>,
-        send: &mut Vec<Value>,
-    ) {
+    fn handle_permission_request(&self, rid: &Value, params: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
         let allow = self.approve(&params["toolCall"]);
-        let want: &[&str] =
-            if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
+        let want: &[&str] = if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
         let options = params["options"].as_array().cloned().unwrap_or_default();
         let pick = options
             .iter()
@@ -314,11 +284,7 @@ impl Acp {
                     Some("execute") => "Bash",
                     _ => input["ToolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or(title),
                 };
-                let line = if input.is_null() {
-                    title.to_string()
-                } else {
-                    tool_brief(tool, input)
-                };
+                let line = if input.is_null() { title.to_string() } else { tool_brief(tool, input) };
                 ev.push(Ev::Log(LogKind::Tool, line));
             }
             Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
@@ -383,10 +349,7 @@ impl Acp {
     ) -> bool {
         if let Some(e) = err {
             if id == ACP_OPEN && self.session.is_some() {
-                ev.push(Ev::Log(
-                    LogKind::System,
-                    "이전 세션을 이어갈 수 없어서 새 세션으로 시작해요".into(),
-                ));
+                ev.push(Ev::Log(LogKind::System, "이전 세션을 이어갈 수 없어서 새 세션으로 시작해요".into()));
                 self.session = None;
                 if !self.has_system {
                     self.prompt = format!("{}\n\n===\n\n{}", self.system, self.prompt);
@@ -398,11 +361,8 @@ impl Acp {
             ev.push(Ev::Failed(format!("agy 세션 열기 실패: {}", short(&e.to_string(), 300))));
             return true;
         }
-        self.sid = v["result"]["sessionId"]
-            .as_str()
-            .map(String::from)
-            .or_else(|| self.session.clone())
-            .unwrap_or_default();
+        self.sid =
+            v["result"]["sessionId"].as_str().map(String::from).or_else(|| self.session.clone()).unwrap_or_default();
         ev.push(Ev::Session(self.sid.clone()));
         send.extend(self.after_open(ACP_OPEN));
         false
@@ -436,8 +396,11 @@ fn tool_result_text(value: &Value) -> String {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts.iter().map(tool_result_text).collect::<Vec<_>>().join("\n"),
-        value => value["content"]["text"].as_str().or_else(|| value["text"].as_str())
-            .map(String::from).unwrap_or_else(|| value.to_string()),
+        value => value["content"]["text"]
+            .as_str()
+            .or_else(|| value["text"].as_str())
+            .map(String::from)
+            .unwrap_or_else(|| value.to_string()),
     }
 }
 
@@ -475,20 +438,30 @@ mod tests {
     #[test]
     fn streams_a_throttled_draft_and_keeps_complete_tool_output() {
         let job = TurnJob {
-            node: AgentNode::default(), workdir: ".".into(), session: None, first_turn: true,
-            mcp_url: String::new(), system: String::new(), prompt: String::new(), program: None, turn_seq: 0,
+            node: AgentNode::default(),
+            workdir: ".".into(),
+            session: None,
+            first_turn: true,
+            mcp_url: String::new(),
+            system: String::new(),
+            prompt: String::new(),
+            program: None,
+            turn_seq: 0,
         };
         let mut acp = Acp::new(&job);
-        let chunk = |text| json!({"method": "session/update", "params": {"update": {
-            "sessionUpdate": "agent_message_chunk", "content": {"text": text}
-        }}});
+        let chunk = |text| {
+            json!({"method": "session/update", "params": {"update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"text": text}
+            }}})
+        };
         let (first, _, _) = acp.on_message(&chunk("one"));
         assert!(matches!(first.as_slice(), [super::Ev::Draft(t)] if t == "one"));
         assert!(acp.on_message(&chunk(" two")).0.is_empty());
         acp.last_draft = Some(std::time::Instant::now() - std::time::Duration::from_millis(301));
         let (next, _, _) = acp.on_message(&chunk(" three"));
         assert!(matches!(next.as_slice(), [super::Ev::Draft(t)] if t == "one two three"));
-        let (final_events, _, done) = acp.on_message(&json!({"id": super::ACP_PROMPT, "result": {"stopReason": "end_turn"}}));
+        let (final_events, _, done) =
+            acp.on_message(&json!({"id": super::ACP_PROMPT, "result": {"stopReason": "end_turn"}}));
         assert!(done);
         assert_eq!(final_events.iter().filter(|e| matches!(e, super::Ev::Text(_))).count(), 1);
         let output = "result".repeat(400);
@@ -509,7 +482,8 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: String::new(),
             prompt: String::new(),
-            program: None, turn_seq: 0,
+            program: None,
+            turn_seq: 0,
         };
         let acp = Acp::new(&job);
         for tool in ["spawn_group", "archive_group", "peek_log"] {
