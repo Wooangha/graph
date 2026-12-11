@@ -53,12 +53,20 @@ pub fn diagnose_ssh_error(state: &ConnState) -> Option<SshDiagnosis> {
     let error = raw.to_ascii_lowercase();
     let (kind, title, hint) = if ["host key verification failed", "remote host identification has changed"].iter().any(|needle| error.contains(needle)) {
         (DiagnosisKind::HostKeyChanged, "호스트 키가 변경되었어요", "서버가 재설치되었거나 IP가 바뀌었을 수 있어요. known_hosts에서 기존 키를 초기화한 뒤 다시 연결하세요.")
+    } else if ["unprotected private key file", "bad permissions", "bad owner or permissions"].iter().any(|needle| error.contains(needle)) {
+        (DiagnosisKind::Auth, "SSH 키 파일 권한이 너무 열려 있어요", "개인키 파일은 본인만 읽을 수 있어야 해요. Windows에서는 키 파일 속성 → 보안(또는 icacls)에서 다른 사용자 권한을 제거하세요.")
+    } else if error.contains("too many authentication failures") {
+        (DiagnosisKind::Auth, "인증 시도 횟수가 초과되었어요", "기본 키가 너무 많이 시도됐어요. 머신 설정에서 이 서버용 키 파일을 직접 지정해 주세요.")
+    } else if error.contains("could not open a connection to your authentication agent") || error.contains("agent refused operation") {
+        (DiagnosisKind::Auth, "SSH 에이전트에 연결하지 못했어요", "Windows ssh-agent 서비스가 실행 중인지 확인하고 `ssh-add`로 키를 등록해 주세요.")
     } else if ["permission denied", "authentication failed", "no more authentication methods"].iter().any(|needle| error.contains(needle)) || matches!(state, ConnState::AuthErr(_)) {
         (DiagnosisKind::Auth, "SSH 인증이 필요해요", "비밀번호 1회 입력으로 SSH 키를 등록하거나, 올바른 키 파일을 선택하세요.")
     } else if error.contains("could not resolve hostname") || error.contains("name or service not known") {
         (DiagnosisKind::Unreachable, "서버 주소를 찾지 못했어요", "서버 주소나 SSH 별칭이 맞는지 확인하세요. 사내 서버라면 VPN에 연결한 뒤 다시 시도하세요.")
     } else if error.contains("connection refused") {
         (DiagnosisKind::Unreachable, "SSH 포트에 연결할 수 없어요", "서버에서 SSH 서비스가 실행 중인지, SSH 포트 번호와 방화벽 설정이 맞는지 확인하세요.")
+    } else if ["kex_exchange_identification", "connection reset by peer", "connection closed by remote host"].iter().any(|needle| error.contains(needle)) {
+        (DiagnosisKind::Unreachable, "서버가 SSH 연결을 즉시 끊었어요", "방화벽, Fail2ban 차단 또는 잘못된 포트(비-SSH 서비스)일 수 있어요. 서버 설정과 포트를 확인하세요.")
     } else if error.contains("no route to host") || error.contains("network is unreachable") {
         (DiagnosisKind::Unreachable, "서버로 가는 네트워크 경로가 없어요", "인터넷·VPN 연결과 서버의 네트워크 상태를 확인한 뒤 다시 연결하세요.")
     } else if error.contains("connection timed out") || error.contains("operation timed out") {
@@ -203,23 +211,36 @@ END { exit !found }"#;
     format!("sh -c {}", posix_shell_quote(&script))
 }
 
-fn known_host_names(cfg: &MachineCfg, entries: &[SshConfigEntry]) -> Result<Vec<String>> {
-    let parsed = parse_ssh_input(&cfg.target);
-    let port = cfg.ssh_port.or(parsed.ssh_port);
-    super::validate_target(&parsed.target, port)?;
-    let host = parsed.target.rsplit_once('@').map_or(parsed.target.as_str(), |(_, host)| host).trim_start_matches('[').trim_end_matches(']');
+fn push_known_host_entries(names: &mut Vec<String>, host: &str, port: Option<u16>, entries: &[SshConfigEntry]) {
     let entry = entries.iter().find(|entry| entry.alias.eq_ignore_ascii_case(host));
     let hostname = entry.and_then(|entry| entry.hostname.as_deref()).unwrap_or(host);
     let port = port.or(entry.and_then(|entry| entry.port)).unwrap_or(22);
-    let mut names = Vec::new();
     for name in [host, hostname] {
         if !names.iter().any(|existing| existing == name) {
             names.push(name.to_string());
         }
         if port != 22 {
-            let name = format!("[{name}]:{port}");
-            if !names.contains(&name) {
-                names.push(name);
+            let bracketed = format!("[{name}]:{port}");
+            if !names.contains(&bracketed) {
+                names.push(bracketed);
+            }
+        }
+    }
+}
+
+fn known_host_names(cfg: &MachineCfg, entries: &[SshConfigEntry]) -> Result<Vec<String>> {
+    let parsed = parse_ssh_input(&cfg.target);
+    let port = cfg.ssh_port.or(parsed.ssh_port);
+    super::validate_target(&parsed.target, port)?;
+    let host = parsed.target.rsplit_once('@').map_or(parsed.target.as_str(), |(_, host)| host).trim_start_matches('[').trim_end_matches(']');
+    let mut names = Vec::new();
+    push_known_host_entries(&mut names, host, port, entries);
+    if let Some(jumps) = cfg.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for hop in jumps.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (hop_target, hop_port) = super::parse_ssh_target(hop);
+            if super::validate_target(&hop_target, hop_port).is_ok() {
+                let hop_host = hop_target.rsplit_once('@').map_or(hop_target.as_str(), |(_, h)| h).trim_start_matches('[').trim_end_matches(']');
+                push_known_host_entries(&mut names, hop_host, hop_port, entries);
             }
         }
     }
@@ -268,7 +289,8 @@ fn classify_ssh_agent_output(code: Option<i32>, stdout: &str, stderr: &str) -> S
 /// Returns true if an SSH private key file appears to be protected by a passphrase.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn is_encrypted_ssh_key(path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else { return false };
+    let expanded = path.to_str().map(super::ssh_input::expand_tilde).unwrap_or_else(|| path.to_path_buf());
+    let Ok(raw) = std::fs::read_to_string(&expanded) else { return false };
     is_encrypted_ssh_key_content(&raw)
 }
 
@@ -440,6 +462,29 @@ mod tests {
         assert!(command.contains("awk -v"));
         assert!(command.contains("chmod 600"));
         assert!(key_setup_remote_command("ssh-ed25519 AAAA\nssh-rsa BBBB").contains("exit 1"));
+    }
+
+    #[test]
+    fn diagnoses_extra_openssh_errors_and_known_hosts_includes_proxy_jump() {
+        for (raw, kind) in [
+            ("WARNING: UNPROTECTED PRIVATE KEY FILE!", DiagnosisKind::Auth),
+            ("Received disconnect: Too many authentication failures", DiagnosisKind::Auth),
+            ("Could not open a connection to your authentication agent.", DiagnosisKind::Auth),
+            ("kex_exchange_identification: read: Connection reset by peer", DiagnosisKind::Unreachable),
+        ] {
+            let d = diagnose_ssh_error(&ConnState::Error(raw.into())).unwrap();
+            assert_eq!(d.kind, kind, "{raw}");
+        }
+        let cfg = MachineCfg {
+            target: "alice@internal".into(),
+            proxy_jump: Some("bob@bastion:2222,hop2".into()),
+            ..Default::default()
+        };
+        let names = known_host_names(&cfg, &[]).unwrap();
+        assert!(names.contains(&"internal".to_string()));
+        assert!(names.contains(&"bastion".to_string()));
+        assert!(names.contains(&"[bastion]:2222".to_string()));
+        assert!(names.contains(&"hop2".to_string()));
     }
 
     #[cfg(unix)]

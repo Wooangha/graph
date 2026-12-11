@@ -14,6 +14,7 @@ mod nav;
 mod palette;
 mod remote_backend_card;
 mod remote_fs_modal;
+mod remote_images;
 mod remote_panel;
 mod sidebar;
 mod term_view;
@@ -40,7 +41,7 @@ use crate::model::{Graph, GroupKind, NODE_H, NODE_W, Project, Runtime};
 use crate::runtime::AgentRuntime;
 use crate::client::{Backend, StoreClient};
 use crate::machines::MachineId;
-use crate::store::{StoreIndex, normalize_workspace};
+use crate::store::StoreIndex;
 use term_view::TerminalView;
 use crate::text_input::{Changed, PasteImage, Submit, TextInput};
 
@@ -164,6 +165,8 @@ pub(super) enum OverviewTab {
 /// A dropdown opened from the toolbar.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ToolbarMenu {
+    /// The remote-machine badge.
+    Remote,
     Add,
     More,
 }
@@ -231,8 +234,13 @@ pub struct GraphEditor {
     pub(super) confirm_remote_update: Option<MachineId>,
     /// Wall clock at the last tick: a big jump means the PC slept.
     last_wall: std::time::SystemTime,
+    last_mono: std::time::Instant,
+    /// `remote_images::version` at the last redraw.
+    seen_images: u64,
     /// A one-off SSH session in the drawer (key setup), shown instead of the machine's shell.
     pub(super) setup_terminal: Option<(String, Entity<TerminalView>)>,
+    /// The machine to connect once the key setup in `setup_terminal` is done.
+    pub(super) setup_connect: Option<crate::machines::MachineCfg>,
     /// A saved machine waiting for its second delete click.
     pub(super) machine_confirm_delete: Option<MachineId>,
     pub(super) store: StoreClient,
@@ -408,41 +416,22 @@ impl GraphEditor {
 
         let store = backend.store();
         let mut notices: Vec<String> = Vec::new();
-        let mut store_index = store.load_index().unwrap_or_else(|e| {
-            notices.push(format!("그래프 목록을 읽지 못했어요: {e:#}"));
-            StoreIndex::default()
-        });
-        let mut target = store_index.active_graph.clone().or_else(|| store_index.graphs.first().map(|g| g.id.clone()));
-        if let Some(ws) = open_workspace.as_deref() {
-            match store.open_workspace(&mut store_index, ws) {
-                Ok(id) => {
-                    target = Some(id);
-                    notices.push(format!("워크스페이스를 열었어요: {ws}"));
-                }
-                Err(e) => notices.push(format!("워크스페이스를 열지 못했어요: {e:#}")),
-            }
-        }
-        if target.is_none() && is_local {
-            let ws = std::env::current_dir().map(|p| normalize_workspace(&p.display().to_string())).unwrap_or_default();
-            let project = Project { graph: Graph { workspace: ws.clone(), ..Graph::example() }, ..Default::default() };
-            match store.create_graph(&mut store_index, &ws, "기본 그래프", &project) {
-                Ok(meta) => target = Some(meta.id),
-                Err(e) => notices.push(format!("기본 그래프를 만들지 못했어요: {e:#}")),
-            }
-        }
-        // The graph opens in the background like any other; until then nothing runs here.
+        // Nothing waits on the backend here (a remote one may be slow): the graph list, an
+        // opened folder, a first graph and the settings all come in the background, then the
+        // graph opens like any other. Until then nothing runs in this window.
+        let store_index = StoreIndex::default();
         let runtime = AgentRuntime::inert();
         {
             let machine = active_machine.clone();
             cx.spawn(async move |this, cx| {
-                this.update(cx, |this, cx| this.open_graph(machine, target, cx)).ok();
+                this.update(cx, |this, cx| this.start_up(machine, open_workspace, is_local, cx)).ok();
             })
             .detach();
         }
         let active_graph_id = String::new();
         let (graph, graph_rev, unread) = (Graph::default(), 0, nav::UnreadTracker::default());
         let active_seen_version = runtime.version();
-        let backend_settings = backend.settings().unwrap_or_default();
+        let backend_settings = crate::daemon::Settings::default();
 
         let askpass = match crate::machines::AskpassServer::start() {
             Ok(s) => Some(std::sync::Arc::new(s)),
@@ -478,7 +467,10 @@ impl GraphEditor {
             remote_log: None,
             confirm_remote_update: None,
             last_wall: std::time::SystemTime::now(),
+            last_mono: std::time::Instant::now(),
+            seen_images: 0,
             setup_terminal: None,
+            setup_connect: None,
             machine_confirm_delete: None,
             store,
             store_index,
@@ -609,10 +601,20 @@ impl GraphEditor {
         if self.sync_connect_steps() || self.poll_askpass() {
             changed = true;
         }
-        // A jump of the wall clock between ticks means the PC slept: reconnect right away.
-        let wall = std::time::SystemTime::now();
-        let slept = wall.duration_since(self.last_wall).is_ok_and(|d| d > Duration::from_secs(10));
+        // A remote chat image finished downloading.
+        let images = remote_images::version();
+        if images != self.seen_images {
+            self.seen_images = images;
+            changed = true;
+        }
+        // Ticks come every 80 ms; a gap of 10 s means the PC slept (or the window was frozen).
+        // The wall clock catches sleep where the monotonic clock pauses (Linux, macOS), the
+        // monotonic one where it keeps counting (Windows). Either way: reconnect right away.
+        let (wall, mono) = (std::time::SystemTime::now(), std::time::Instant::now());
+        let gap = Duration::from_secs(10);
+        let slept = wall.duration_since(self.last_wall).is_ok_and(|d| d > gap) || mono.duration_since(self.last_mono) > gap;
         self.last_wall = wall;
+        self.last_mono = mono;
         if slept {
             self.on_wake(cx);
             changed = true;
@@ -1829,6 +1831,7 @@ impl Render for GraphEditor {
         if let Some(purpose) = self.folder_picker_request.take() {
             self.open_remote_folder_picker(purpose, window, cx);
         }
+        self.drop_expired_askpass(window, cx);
         if self.askpass_next.is_some() {
             self.open_askpass_dialog(window, cx);
         }

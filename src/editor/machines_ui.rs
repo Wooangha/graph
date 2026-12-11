@@ -72,6 +72,10 @@ pub(super) struct MachineConn {
     pub(super) info: Option<ConnectInfo>,
     /// Set to stop the running connection attempt (its `ssh` is killed).
     cancel: Option<Arc<AtomicBool>>,
+    /// Round trip of the last `/api/graphs` poll.
+    pub(super) rtt_ms: Option<u32>,
+    /// Connecting asked the user something (password, code): no automatic retries.
+    pub(super) interactive_auth: bool,
     pub(super) index: StoreIndex,
     pub(super) status: HashMap<String, serde_json::Value>,
     pub(super) unread: UnreadTracker,
@@ -111,6 +115,8 @@ impl MachineConn {
             tunnel: None,
             info: None,
             cancel: None,
+            rtt_ms: None,
+            interactive_auth: false,
             index: StoreIndex::default(),
             status: HashMap::new(),
             unread: UnreadTracker::default(),
@@ -210,6 +216,20 @@ impl MachineConn {
         }
     }
 
+    /// How to open an SSH shell on this machine, starting in `initial_dir`.
+    pub(super) fn ssh_shell(&self, initial_dir: Option<String>) -> SshShell {
+        let (target, parsed) = machines::parse_ssh_target(&self.cfg.target);
+        SshShell {
+            label: self.label().to_string(),
+            target,
+            port: self.cfg.ssh_port.or(parsed),
+            identity_file: self.cfg.identity_file.clone(),
+            initial_dir,
+            remote_os: self.remote_os().to_string(),
+            proxy_jump: self.cfg.proxy_jump.clone(),
+        }
+    }
+
     /// Seconds until the next automatic retry.
     pub(super) fn retry_in(&self) -> Option<u64> {
         self.retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs() + 1)
@@ -226,6 +246,25 @@ pub(super) fn state_badge(state: &ConnState) -> (&'static str, u32, &'static str
         ConnState::NotInstalled(_) => ("!", RED, "미설치"),
         ConnState::Error(_) => ("!", RED, "오류"),
         ConnState::Off => ("○", FAINT, "꺼짐"),
+    }
+}
+
+/// Whether two configs reach the machine the same way (only the name or fold state differ).
+fn same_connection(a: &MachineCfg, b: &MachineCfg) -> bool {
+    a.target == b.target
+        && a.ssh_port == b.ssh_port
+        && a.identity_file == b.identity_file
+        && a.proxy_jump == b.proxy_jump
+        && a.remote_cmd == b.remote_cmd
+        && a.manual == b.manual
+}
+
+/// Round trip as a color: fine, sluggish, painful.
+pub(super) fn rtt_color(ms: u32) -> u32 {
+    match ms {
+        0..300 => FAINT,
+        300..1000 => AMBER,
+        _ => RED,
     }
 }
 
@@ -286,16 +325,7 @@ impl GraphEditor {
         let ws = self.graph.workspace.trim().to_string();
         let view = match self.machine(&self.active_machine).filter(|m| !m.is_local()) {
             Some(m) => {
-                let (target, parsed) = machines::parse_ssh_target(&m.cfg.target);
-                let shell = SshShell {
-                    label: m.label().to_string(),
-                    target,
-                    port: m.cfg.ssh_port.or(parsed),
-                    identity_file: m.cfg.identity_file.clone(),
-                    initial_dir: (!ws.is_empty()).then_some(ws),
-                    remote_os: m.remote_os().to_string(),
-                    proxy_jump: m.cfg.proxy_jump.clone(),
-                };
+                let shell = m.ssh_shell((!ws.is_empty()).then_some(ws));
                 cx.new(|cx| TerminalView::new_ssh(shell, cx))
             }
             None => {
@@ -305,6 +335,23 @@ impl GraphEditor {
         };
         self.terminals.insert(self.active_machine.clone(), view.clone());
         view
+    }
+
+    /// A console window in `dir` of the machine on screen: a local one here, an SSH session
+    /// that starts in `dir` for a remote machine (never a local shell for a remote path).
+    pub(super) fn open_terminal_at(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.open_terminal_on(self.active_machine.clone(), dir, cx);
+    }
+
+    /// Like [`Self::open_terminal_at`], for any machine.
+    pub(super) fn open_terminal_on(&mut self, machine: MachineId, dir: String, cx: &mut Context<Self>) {
+        match self.machine(&machine).filter(|m| !m.is_local()) {
+            Some(m) => {
+                let shell = m.ssh_shell(Some(dir).filter(|d| !d.trim().is_empty()));
+                self.open_external_ssh_terminal_for(&shell, cx);
+            }
+            None => self.open_external_terminal_at(std::path::Path::new(&dir), cx),
+        }
     }
 
     // ---- store changes ----
@@ -383,7 +430,9 @@ impl GraphEditor {
     /// Does nothing while an attempt is already running.
     pub(super) fn connect_machine(&mut self, id: MachineId, cx: &mut Context<Self>) {
         let Some((epoch, cfg, step, cancel)) = self.machine_mut(&id).and_then(MachineConn::begin_connect) else { return };
-        let askpass = self.askpass.as_ref().map(|a| a.env());
+        // Questions from this attempt name the machine, so the dialog can say who is asking.
+        let label = if cfg.label.trim().is_empty() { cfg.target.clone() } else { cfg.label.clone() };
+        let askpass = self.askpass.as_ref().map(|a| a.env().with_machine(label));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let got = cx
@@ -425,9 +474,13 @@ impl GraphEditor {
         let Some((epoch, cfg)) = self.machine_mut(id).and_then(MachineConn::begin_install) else { return };
         let id = id.clone();
         let root = self.store_root.clone();
+        let (askpass, cancel) = self.install_auth(&id, &cfg);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let got = cx.background_executor().spawn(async move { machines::install_remote(&cfg, &root, None) }).await;
+            let got = cx
+                .background_executor()
+                .spawn(async move { machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel)) })
+                .await;
             this.update(cx, |this, cx| {
                 let Some(m) = this.machine_mut(&id).filter(|m| m.epoch == epoch && m.state == ConnState::Installing) else { return };
                 let label = m.label().to_string();
@@ -488,6 +541,12 @@ impl GraphEditor {
                 if info.proto_mismatch() {
                     self.notice(format!("{label}: 원격 ai-graph 버전이 달라요. 일부 기능이 맞지 않을 수 있어요."));
                 }
+                // Its SSH shell died with the old connection: the drawer gets a fresh one.
+                if let Some(t) = self.terminals.get(&id).cloned()
+                    && t.read(cx).exited()
+                {
+                    t.update(cx, |t, cx| t.restart(cx));
+                }
                 let pending = self.pending_open.take();
                 match pending {
                     Some(p) if p.machine == id && p.nav_gen == self.nav_gen => self.open_graph(p.machine, p.graph, cx),
@@ -502,7 +561,7 @@ impl GraphEditor {
                 }
             }
             Err(state) => {
-                let retry = matches!(state, ConnState::Error(_)) && m.cfg.auto_connect;
+                let retry = matches!(state, ConnState::Error(_)) && m.cfg.auto_connect && !m.interactive_auth;
                 m.state = state;
                 m.step = None;
                 if retry {
@@ -522,13 +581,37 @@ impl GraphEditor {
         m.epoch = next_machine_epoch();
         m.stop_tunnel();
         m.status_in_flight = None;
+        m.rtt_ms = None;
         m.state = ConnState::Error(why.to_string());
-        m.schedule_retry();
+        // A machine that needs a typed password would pop the question on every retry; it waits
+        // for "다시 연결" instead.
+        if !m.interactive_auth {
+            m.schedule_retry();
+        }
+        // The graph on screen is mirrored over that tunnel: stop sending into it right away.
+        if *id == self.active_machine
+            && let Some(b) = self.runtime.binding()
+        {
+            b.mark_disconnected(why);
+        }
     }
 
-    /// "취소" while connecting: kills the attempt's `ssh` and leaves the machine off.
+    /// What an install over SSH needs to log in like a connection does (password questions
+    /// naming the machine) and to be stopped by "취소" or a disconnect.
+    fn install_auth(&mut self, id: &MachineId, cfg: &MachineCfg) -> (Option<machines::AskpassEnv>, Arc<AtomicBool>) {
+        let label = if cfg.label.trim().is_empty() { cfg.target.clone() } else { cfg.label.clone() };
+        let askpass = self.askpass.as_ref().map(|a| a.env().with_machine(label));
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(m) = self.machine_mut(id) {
+            m.cancel_connect();
+            m.cancel = Some(cancel.clone());
+        }
+        (askpass, cancel)
+    }
+
+    /// "취소" while connecting or installing: kills its `ssh` and leaves the machine off.
     pub(super) fn stop_connecting(&mut self, id: MachineId, cx: &mut Context<Self>) {
-        let Some(m) = self.machine_mut(&id).filter(|m| m.state == ConnState::Connecting) else { return };
+        let Some(m) = self.machine_mut(&id).filter(|m| matches!(m.state, ConnState::Connecting | ConnState::Installing)) else { return };
         m.cancel_connect();
         m.epoch = next_machine_epoch();
         m.state = ConnState::Off;
@@ -548,7 +631,7 @@ impl GraphEditor {
             if m.is_local() || !m.cfg.auto_connect {
                 continue;
             }
-            if matches!(m.state, ConnState::Error(_)) {
+            if matches!(m.state, ConnState::Error(_)) && !m.interactive_auth {
                 m.backoff_s = RETRY_MIN_S;
                 m.retry_at = Some(now);
             }
@@ -567,13 +650,14 @@ impl GraphEditor {
         m.status_in_flight = None;
         let (epoch, cfg, label) = (m.epoch, m.cfg.clone(), m.label().to_string());
         let root = self.store_root.clone();
+        let (askpass, cancel) = self.install_auth(&id, &cfg);
         self.notice(format!("{label}의 ai-graph를 업데이트하는 중이에요…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
                 .spawn(async move {
-                    let path = machines::install_remote(&cfg, &root, None)?;
+                    let path = machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel))?;
                     if let Some(b) = backend {
                         b.shutdown().ok();
                     }
@@ -649,7 +733,9 @@ impl GraphEditor {
         let (epoch, seq) = (m.epoch, m.store_seq);
         m.status_in_flight = Some(epoch);
         cx.spawn(async move |this, cx| {
+            let sent = Instant::now();
             let got = cx.background_executor().spawn(async move { backend.graphs_status() }).await;
+            let took = sent.elapsed();
             this.update(cx, |this, cx| {
                 let active = id == this.active_machine;
                 let Some(m) = this.machine_mut(&id).filter(|m| m.epoch == epoch) else { return };
@@ -657,6 +743,7 @@ impl GraphEditor {
                 let v = match got {
                     Ok(v) => {
                         m.fails = 0;
+                        m.rtt_ms = Some(took.as_millis().min(u32::MAX as u128) as u32);
                         v
                     }
                     Err(_) => {
@@ -739,6 +826,9 @@ impl GraphEditor {
     pub(super) fn remove_machine(&mut self, id: MachineId, cx: &mut Context<Self>) {
         self.disconnect_machine(id.clone(), cx);
         self.machines.retain(|m| m.id != id || m.is_local());
+        // A machine added later under the same name starts clean.
+        self.pans.retain(|(m, _), _| *m != id);
+        self.chat_drafts.retain(|(m, _, _), _| *m != id);
         self.machine_confirm_delete = None;
         self.save_machine_cfgs();
         cx.notify();
@@ -768,7 +858,14 @@ impl GraphEditor {
         let id = match existing {
             Some(i) => {
                 let id = self.machines[i].id.clone();
-                self.disconnect_machine(id.clone(), cx);
+                // A new name or fold state needs no new connection (nor another password).
+                if !same_connection(&self.machines[i].cfg, &cfg) {
+                    self.disconnect_machine(id.clone(), cx);
+                } else if self.machines[i].connected() {
+                    self.machines[i].cfg = cfg;
+                    self.save_machine_cfgs();
+                    return id;
+                }
                 if let Some(m) = self.machine_mut(&id) {
                     m.cfg = cfg;
                 }
@@ -885,6 +982,60 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// The window's first moments, off the UI thread: read the graph list, open the folder given
+    /// on the command line, make a first graph on an empty PC, then show a graph.
+    pub(super) fn start_up(&mut self, machine: MachineId, open_workspace: Option<String>, make_first: bool, cx: &mut Context<Self>) {
+        self.refresh_backend_settings(cx);
+        let target = machine.clone();
+        self.store_op(
+            machine,
+            move |s, i| {
+                *i = s.load_index()?;
+                let mut notes = Vec::new();
+                let mut graph = None;
+                if let Some(ws) = open_workspace.as_deref() {
+                    match s.open_workspace(i, ws) {
+                        Ok(id) => {
+                            graph = Some(id);
+                            notes.push(format!("워크스페이스를 열었어요: {ws}"));
+                        }
+                        Err(e) => notes.push(format!("워크스페이스를 열지 못했어요: {e:#}")),
+                    }
+                }
+                if graph.is_none() && i.graphs.is_empty() && make_first {
+                    let ws = std::env::current_dir()
+                        .map(|p| crate::store::normalize_workspace(&p.display().to_string()))
+                        .unwrap_or_default();
+                    let project = crate::model::Project {
+                        graph: crate::model::Graph { workspace: ws.clone(), ..crate::model::Graph::example() },
+                        ..Default::default()
+                    };
+                    match s.create_graph(i, &ws, "기본 그래프", &project) {
+                        Ok(meta) => graph = Some(meta.id),
+                        Err(e) => notes.push(format!("기본 그래프를 만들지 못했어요: {e:#}")),
+                    }
+                }
+                Ok((graph, notes))
+            },
+            move |this, got, cx| {
+                let graph = match got {
+                    Ok((graph, notes)) => {
+                        for n in notes {
+                            this.notice(n);
+                        }
+                        graph
+                    }
+                    Err(e) => {
+                        this.notice_error(format!("그래프 목록을 읽지 못했어요: {e:#}"));
+                        None
+                    }
+                };
+                this.open_graph(target, graph, cx);
+            },
+            cx,
+        );
+    }
+
     /// "다시 시도" on an unavailable view.
     pub(super) fn retry_view(&mut self, cx: &mut Context<Self>) {
         let graph = Some(self.active_graph_id.clone()).filter(|g| !g.is_empty());
@@ -942,6 +1093,12 @@ impl GraphEditor {
             let id = target.clone();
             self.store_op(machine.clone(), move |s, i| s.set_active(i, Some(id)), |_, _, _| {}, cx);
         }
+        // Images in this machine's chat come through its backend (a new tunnel after a reconnect too).
+        let remote = match (&self.active_machine, &backend) {
+            (MachineId::Remote(id), Some(b)) => Some((id.clone(), b.clone())),
+            _ => None,
+        };
+        super::remote_images::set_machine(remote, &self.store_root);
         if !same_machine {
             self.confirm_remote_update = None;
             self.remote_log = None;
@@ -1003,7 +1160,11 @@ impl GraphEditor {
             ConnState::NotInstalled(_) => ("!", RED, format!("{label}에 ai-graph가 없어요")),
             ConnState::Off => ("○", MUTED, format!("{label} 연결이 꺼져 있어요")),
             ConnState::Error(e) => {
-                let when = m.retry_in().map_or(String::new(), |s| format!(" · {s}초 후 다시 시도"));
+                let when = match m.retry_in() {
+                    Some(s) => format!(" · {s}초 후 다시 시도"),
+                    None if m.interactive_auth => " · [지금 다시 연결]을 누르면 비밀번호를 물어요".to_string(),
+                    None => String::new(),
+                };
                 ("⚠", RED, format!("{label} 연결 끊김{when} — {}", e.lines().next().unwrap_or("")))
             }
             ConnState::Connected { .. } => return None,
@@ -1193,6 +1354,22 @@ mod tests {
         }
         assert_eq!(waits, vec![4, 8, 16, 32, 60, 60, 60]);
         assert!(m.retry_at.is_some());
+    }
+
+    #[test]
+    fn renaming_or_folding_a_machine_keeps_its_connection() {
+        let a = MachineCfg { id: "w".into(), label: "Work".into(), target: "me@box".into(), ssh_port: Some(22), ..Default::default() };
+        assert!(same_connection(&a, &MachineCfg { label: "Renamed".into(), collapsed: true, ..a.clone() }));
+        assert!(!same_connection(&a, &MachineCfg { ssh_port: Some(2222), ..a.clone() }));
+        assert!(!same_connection(&a, &MachineCfg { proxy_jump: Some("bastion".into()), ..a.clone() }));
+        assert!(!same_connection(&a, &MachineCfg { identity_file: Some("k".into()), ..a.clone() }));
+    }
+
+    #[test]
+    fn round_trips_get_a_color_by_how_much_they_hurt() {
+        assert_eq!(rtt_color(40), FAINT);
+        assert_eq!(rtt_color(450), AMBER);
+        assert_eq!(rtt_color(1500), RED);
     }
 
     #[test]

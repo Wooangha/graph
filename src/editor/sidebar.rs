@@ -40,33 +40,68 @@ impl GraphEditor {
             folder_name(&self.graph.workspace)
         };
         let active_name = self.active_graph_name();
-        // Which machine this is, impossible to miss: clicking it goes back to this PC.
+        let menu = self.toolbar_menu;
+        // Which machine this is, impossible to miss. Clicking it offers reconnect, edit, leave.
         let remote_badge = self.machine(&self.active_machine).filter(|m| !m.is_local()).map(|m| {
             let ok = m.connected();
             let color = if ok { BLUE } else { RED };
-            div()
-                .id("remote-badge")
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(1.))
-                .rounded_full()
-                .bg(alpha(color, 0x22))
-                .border_1()
-                .border_color(alpha(color, 0x88))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(color))
-                .cursor_pointer()
-                .child(format!("⇄ SSH · {}", m.label()))
-                .when(!ok, |d| d.child("· 끊김"))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.open_graph(crate::machines::MachineId::Local, None, cx);
-                }))
+            let id = m.id.clone();
+            let (id_retry, id_edit, id_off) = (id.clone(), id.clone(), id.clone());
+            let popup = (menu == Some(ToolbarMenu::Remote)).then(|| {
+                let items = toolbar_menu_panel("remote-menu", cx)
+                    .child(menu_item("rm-reconnect").child(div().flex_1().child("지금 다시 연결")).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.reconnect_now(id_retry.clone(), cx);
+                        },
+                    )))
+                    .child(menu_item("rm-edit").child(div().flex_1().child("머신 설정…")).on_click(cx.listener(
+                        move |this, _: &ClickEvent, w, cx| {
+                            this.toolbar_menu = None;
+                            this.open_machine_dialog(Some(id_edit.clone()), w, cx);
+                        },
+                    )))
+                    .child(menu_sep())
+                    .child(menu_item("rm-home").child(div().flex_1().child("이 PC로 돌아가기")).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.open_graph(crate::machines::MachineId::Local, None, cx);
+                        },
+                    )))
+                    .child(menu_item("rm-off").child(div().flex_1().text_color(rgb(RED)).child("연결 끊기")).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.disconnect_machine(id_off.clone(), cx);
+                        },
+                    )));
+                deferred(anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(26.))).snap_to_window().child(items))
+            });
+            div().flex_none().relative().child(
+                div()
+                    .id("remote-badge")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(alpha(color, 0x22))
+                    .border_1()
+                    .border_color(alpha(color, 0x88))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(color))
+                    .cursor_pointer()
+                    .child(format!("⇄ SSH · {}", m.label()))
+                    .when(!ok, |d| d.child("· 끊김"))
+                    .children(m.rtt_ms.filter(|_| ok).map(|ms| {
+                        div().font_weight(FontWeight::NORMAL).text_color(rgb(super::machines_ui::rtt_color(ms))).child(format!("{ms}ms"))
+                    }))
+                    .child("▾")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::Remote, cx))),
+            )
+            .child(div().absolute().top_0().left_0().children(popup))
         });
-        let menu = self.toolbar_menu;
         let sep = || div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(BORDER));
 
         // "+ 추가" dropdown: one entry per runtime, then the two group kinds.
@@ -296,6 +331,7 @@ impl GraphEditor {
         let key = match which {
             ToolbarMenu::Add => "add-menu",
             ToolbarMenu::More => "more-menu",
+            ToolbarMenu::Remote => "remote-menu",
         };
         if self.just_dismissed(key) {
             return;
@@ -636,6 +672,7 @@ impl GraphEditor {
                         .child(card().gap_3().children(limit_rows).child(self.render_budget_rows())),
                 )
                 .child(self.render_backend_card(cx))
+                .children(self.render_confirm(Confirm::ShutdownBackend, cx))
                 .children(self.render_remote_backend_card(cx))
                 .child(self.render_local_remote_access_card(cx))
                 .child(health_card)
@@ -783,7 +820,10 @@ impl GraphEditor {
                                     .border_color(alpha(RED, 0x66))
                                     .text_color(rgb(RED))
                                     .child(if is_remote { "원격 백엔드 종료" } else { "백엔드 종료 (에이전트도 멈춤)" })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.shutdown_backend(cx))),
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.confirm = Some(Confirm::ShutdownBackend);
+                                        cx.notify();
+                                    })),
                             ),
                     ),
             )
@@ -1347,7 +1387,7 @@ impl GraphEditor {
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_folder(Some(id), cx))),
                     )
                     .child(chip("ws-terminal", ">_ 터미널 열기", false).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.open_external_terminal_at(&workdir, cx),
+                        move |this, _: &ClickEvent, _, cx| this.open_terminal_at(workdir.display().to_string(), cx),
                     ))),
             );
 
@@ -1773,6 +1813,8 @@ pub(crate) enum Confirm {
     ClearLog(u64),
     /// Switching runtime drops the agent's session.
     ChangeRuntime(u64, Runtime),
+    /// Stopping the backend stops every agent of every graph on that machine.
+    ShutdownBackend,
 }
 
 impl GraphEditor {
@@ -1809,6 +1851,19 @@ impl GraphEditor {
                         t.push_str(" 실행 중이에요.");
                     }
                     (t, "지우기")
+                }
+                Confirm::ShutdownBackend => {
+                    let running: u64 = self.graph_status.values().filter_map(|v| v["running"].as_u64()).sum();
+                    let remote = self.active_machine != crate::machines::MachineId::Local;
+                    let mut t = if remote {
+                        "원격 백엔드를 종료할까요? 그 PC의 모든 그래프에서 에이전트가 멈추고, 이 창은 이 PC로 돌아와요. 다시 연결하면 새로 켜져요.".to_string()
+                    } else {
+                        "이 PC의 백엔드를 종료할까요? 모든 그래프의 에이전트가 멈추고 창도 닫혀요.".to_string()
+                    };
+                    if running > 0 {
+                        t.push_str(&format!(" 지금 실행 중인 에이전트 {running}개도 멈춰요(작업은 저장돼 다음에 이어 할 수 있어요)."));
+                    }
+                    (t, "종료")
                 }
             }
         };
@@ -1875,6 +1930,7 @@ impl GraphEditor {
                 self.expanded_log_items.clear();
                 self.expanded_tool_groups.clear();
             }
+            Confirm::ShutdownBackend => self.shutdown_backend(cx),
         }
         cx.notify();
     }

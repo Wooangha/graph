@@ -25,8 +25,14 @@ use crate::terminal::{TermLineKind, TerminalRunner};
 
 /// Default bind address: loopback only, so the API is reached through an SSH tunnel.
 pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
-/// Maximum request body size (4 MiB), as in `mcp.rs`.
-const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum request body size (5 MiB so a 3 MiB base64 image + JSON wrapper fits cleanly).
+const MAX_BODY_BYTES: u64 = 5 * 1024 * 1024;
+/// Maximum HTTP response size accepted by `RemoteClient` (16 MiB).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum file size served by `GET /api/attachments/raw` (8 MiB).
+const MAX_RAW_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum bytes read from the tail of `daemon.log`.
+const MAX_DAEMON_LOG_TAIL_BYTES: u64 = 128 * 1024;
 /// Requests returned by `/api/state` (most recent).
 const MAX_STATE_REQUESTS: usize = 200;
 /// Terminal lines returned by `/api/terminal`.
@@ -98,6 +104,7 @@ impl RemoteServer {
     }
 
     /// The console URL as seen through the tunnel (or locally).
+    #[allow(dead_code)]
     pub fn web_url(&self) -> String {
         format!("http://127.0.0.1:{}/?token={}", self.port(), self.token)
     }
@@ -162,6 +169,13 @@ fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
     }
     if !authorized(&req, &query, &ctx.token) {
         respond_json(req, 401, &json!({ "error": "unauthorized" }));
+        return;
+    }
+    if method == tiny_http::Method::Get && path == "/api/attachments/raw" {
+        match read_allowed_attachment_bytes(&ctx.hub, &query) {
+            Ok((bytes, content_type)) => respond_bytes(req, 200, bytes, Some(content_type)),
+            Err((code, msg)) => respond_json(req, code, &json!({ "error": msg })),
+        }
         return;
     }
     let body = match method {
@@ -298,6 +312,20 @@ fn directory_error(error: std::io::Error, path: &Path) -> (u16, String) {
     api_err(code, format!("cannot list directory {}: {error}", path.display()))
 }
 
+fn strip_windows_verbatim(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s.into_owned()
+}
+
 fn list_directory(query: &[(String, String)]) -> ApiResult {
     let requested = match query_get(query, "path").filter(|path| !path.is_empty()) {
         Some(path) => PathBuf::from(path),
@@ -327,15 +355,15 @@ fn list_directory(query: &[(String, String)]) -> ApiResult {
             dirs.push(DirEntry {
                 name,
                 has_ai_graph: child.join(".ai-graph").is_dir(),
-                path: child.to_string_lossy().into_owned(),
+                path: strip_windows_verbatim(&child),
             });
         }
     }
     dirs.sort_by(|left, right| left.name.cmp(&right.name));
     dirs.truncate(MAX_FS_DIRS);
     let listing = DirListing {
-        parent: path.parent().map(|parent| parent.to_string_lossy().into_owned()),
-        path: path.to_string_lossy().into_owned(),
+        parent: path.parent().map(strip_windows_verbatim),
+        path: strip_windows_verbatim(&path),
         dirs,
     };
     serde_json::to_value(listing).map_err(|error| api_err(500, format!("serializing directory listing: {error}")))
@@ -655,15 +683,127 @@ fn terminal_json(terminal: &TerminalRunner, since: u64) -> Value {
     })
 }
 
+/// Redacts bearer tokens and `?token=...` query parameters from log text before returning it.
+fn redact_log_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let matched = if rest.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("token=")) {
+            Some((6, "token=***"))
+        } else if rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) {
+            Some((7, "Bearer ***"))
+        } else {
+            None
+        };
+        if let Some((prefix_len, replacement)) = matched {
+            out.push_str(replacement);
+            i += prefix_len;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'&' | b'"' | b'\'' | b')' | b'>' | b',')
+            {
+                i += 1;
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn read_tail_string(path: &Path, max_bytes: u64) -> String {
+    use std::io::Seek as _;
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = file.seek(std::io::SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    // If we seeked mid-line, drop the partial first line unless it was the only line.
+    if len > max_bytes
+        && let Some((_, rest)) = text.split_once('\n')
+        && !rest.is_empty()
+    {
+        return rest.to_string();
+    }
+    text
+}
+
 fn read_daemon_log(hub: &Hub, query: &[(String, String)]) -> ApiResult {
     let limit = query_get(query, "lines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(100).clamp(1, 500);
     let path = hub.store.root().join("daemon.log");
-    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let raw = read_tail_string(&path, MAX_DAEMON_LOG_TAIL_BYTES);
     let tail: Vec<&str> = raw.lines().rev().take(limit).collect::<Vec<_>>().into_iter().rev().collect();
+    let redacted = redact_log_secrets(&tail.join("\n"));
     Ok(json!({
         "path": path.display().to_string(),
-        "lines": tail.join("\n"),
+        "lines": redacted,
     }))
+}
+
+fn allowed_attachment_roots(hub: &Hub) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(att) = crate::attachments::attachments_dir().canonicalize() {
+        roots.push(att);
+    }
+    let index = hub.index();
+    for ws in &index.workspaces {
+        if !ws.path.trim().is_empty()
+            && let Ok(canon) = PathBuf::from(&ws.path).canonicalize()
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    }
+    for g in &index.graphs {
+        if !g.workspace.trim().is_empty()
+            && let Ok(canon) = PathBuf::from(&g.workspace).canonicalize()
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn read_allowed_attachment_bytes(hub: &Hub, query: &[(String, String)]) -> Result<(Vec<u8>, &'static str), (u16, String)> {
+    let raw_path = query_get(query, "path").map(str::trim).filter(|p| !p.is_empty())
+        .ok_or_else(|| api_err(400, "`path` query parameter is required"))?;
+    if raw_path.chars().any(char::is_control) {
+        return Err(api_err(400, "invalid attachment path"));
+    }
+    let canonical = PathBuf::from(raw_path).canonicalize()
+        .map_err(|e| api_err(404, format!("attachment not found: {e}")))?;
+    if !canonical.is_file() {
+        return Err(api_err(400, "attachment path is not a file"));
+    }
+    let roots = allowed_attachment_roots(hub);
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(api_err(403, "attachment path is outside allowed workspaces and attachments directory"));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| api_err(500, format!("reading attachment metadata: {e}")))?;
+    if meta.len() > MAX_RAW_ATTACHMENT_BYTES {
+        return Err(api_err(413, "attachment exceeds maximum allowed size"));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| api_err(500, format!("reading attachment: {e}")))?;
+    Ok((bytes, content_type_for_path(&canonical)))
 }
 
 fn upload_attachment(body: &Value) -> ApiResult {
@@ -1045,6 +1185,8 @@ fn ssh_args(
         args.push(p.to_string());
     }
     if let Some(i) = identity {
+        args.push("-o".into());
+        args.push("IdentitiesOnly=yes".into());
         args.push("-i".into());
         args.push(i.to_string());
     }
@@ -1214,10 +1356,21 @@ impl RemoteClient {
 
     /// Sends one request (`Connection: close`) and returns the status code and body text.
     pub fn request_raw(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, String)> {
+        let (code, bytes) = self.request_raw_bytes(method, path, body)?;
+        Ok((code, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Sends one request with a single overall deadline and 16 MiB response cap, returning raw bytes.
+    pub fn request_raw_bytes(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, Vec<u8>)> {
+        let deadline = Instant::now() + self.timeout;
+        let remaining = || -> anyhow::Result<Duration> {
+            deadline.checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| anyhow::anyhow!("{method} {path}: request timed out after {:?}", self.timeout))
+        };
         let addr: SocketAddr = format!("{}:{}", self.host, self.port).parse().context("invalid remote address")?;
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout).with_context(|| format!("connecting to {addr}"))?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let mut stream = TcpStream::connect_timeout(&addr, remaining()?).with_context(|| format!("connecting to {addr}"))?;
+        stream.set_write_timeout(Some(remaining()?))?;
         let payload = body.map(Value::to_string).unwrap_or_default();
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",
@@ -1233,9 +1386,24 @@ impl RemoteClient {
         stream.write_all(head.as_bytes())?;
         stream.write_all(payload.as_bytes())?;
         stream.flush()?;
+
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).with_context(|| format!("reading the response to {method} {path}"))?;
-        parse_http_response(&raw)
+        let mut buf = [0u8; 8192];
+        loop {
+            stream.set_read_timeout(Some(remaining()?))?;
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len() + n > MAX_RESPONSE_BYTES {
+                        bail!("{method} {path}: response exceeded {MAX_RESPONSE_BYTES} bytes");
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).with_context(|| format!("reading the response to {method} {path}")),
+            }
+        }
+        parse_http_response_bytes(&raw)
     }
 }
 
@@ -1243,7 +1411,13 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+#[cfg(test)]
 fn parse_http_response(raw: &[u8]) -> anyhow::Result<(u16, String)> {
+    let (code, bytes) = parse_http_response_bytes(raw)?;
+    Ok((code, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn parse_http_response_bytes(raw: &[u8]) -> anyhow::Result<(u16, Vec<u8>)> {
     let split = find(raw, b"\r\n\r\n").context("malformed HTTP response (no header end)")?;
     let head = std::str::from_utf8(&raw[..split]).context("non-UTF-8 HTTP headers")?;
     let mut lines = head.split("\r\n");
@@ -1259,15 +1433,14 @@ fn parse_http_response(raw: &[u8]) -> anyhow::Result<(u16, String)> {
             length = v.parse::<usize>().ok();
         }
     }
-    let mut body = &raw[split + 4..];
-    let decoded;
+    let body = &raw[split + 4..];
     if chunked {
-        decoded = decode_chunked(body)?;
-        body = &decoded;
+        Ok((code, decode_chunked(body)?))
     } else if let Some(n) = length {
-        body = &body[..n.min(body.len())];
+        Ok((code, body[..n.min(body.len())].to_vec()))
+    } else {
+        Ok((code, body.to_vec()))
     }
-    Ok((code, String::from_utf8_lossy(body).into_owned()))
 }
 
 fn decode_chunked(mut b: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -1626,11 +1799,11 @@ mod tests {
 
         let listing: DirListing = serde_json::from_value(client(&f).call("GET", &fs_endpoint(&browse.join(".")), None).unwrap()).unwrap();
         let resolved = browse.canonicalize().unwrap();
-        assert_eq!(listing.path, resolved.to_string_lossy());
-        assert_eq!(listing.parent.as_deref(), resolved.parent().and_then(Path::to_str));
+        assert_eq!(listing.path, strip_windows_verbatim(&resolved));
+        assert_eq!(listing.parent, resolved.parent().map(strip_windows_verbatim));
         assert_eq!(listing.dirs.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["Bravo", "alpha", "marker-file", "project", "z-last"]);
         for entry in &listing.dirs {
-            assert_eq!(entry.path, resolved.join(&entry.name).to_string_lossy());
+            assert_eq!(entry.path, strip_windows_verbatim(&resolved.join(&entry.name)));
             assert!(Path::new(&entry.path).is_absolute());
             assert_eq!(entry.has_ai_graph, entry.name == "project");
         }
@@ -1695,21 +1868,22 @@ mod tests {
         std::fs::create_dir_all(child.join(".ai-graph")).unwrap();
         let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
         let input = browse.join(".").to_string_lossy().into_owned();
-        let listing = backend.list_dir(Some(&input)).unwrap();
+        let listing = backend.list_dir(Some(&input), false).unwrap();
         assert_eq!(listing, DirListing {
-            path: browse.canonicalize().unwrap().to_string_lossy().into_owned(),
-            parent: browse.canonicalize().unwrap().parent().map(|path| path.to_string_lossy().into_owned()),
+            path: strip_windows_verbatim(&browse.canonicalize().unwrap()),
+            parent: browse.canonicalize().unwrap().parent().map(strip_windows_verbatim),
             dirs: vec![DirEntry {
                 name: "sub & = # + % 한글".into(),
-                path: child.canonicalize().unwrap().to_string_lossy().into_owned(),
+                path: strip_windows_verbatim(&child.canonicalize().unwrap()),
                 has_ai_graph: true,
             }],
         });
-        // Canonical Windows paths contain the reserved query character in `\\?\`.
-        assert_eq!(backend.list_dir(Some(&listing.path)).unwrap(), listing);
-        let entered = backend.list_dir(Some(&listing.dirs[0].path)).unwrap();
+        assert_eq!(backend.list_dir(Some(&listing.path), false).unwrap(), listing);
+        let entered = backend.list_dir(Some(&listing.dirs[0].path), false).unwrap();
         assert_eq!(entered.parent.as_deref(), Some(listing.path.as_str()));
         assert!(entered.dirs.is_empty(), "the .ai-graph marker remains hidden by default");
+        let entered_hidden = backend.list_dir(Some(&listing.dirs[0].path), true).unwrap();
+        assert!(entered_hidden.dirs.iter().any(|d| d.name == ".ai-graph"));
     }
 
     #[test]
@@ -1725,12 +1899,13 @@ mod tests {
             let requested = PathBuf::from(home);
             match requested.canonicalize().and_then(|path| std::fs::read_dir(&path).map(|_| path)) {
                 Ok(home) => {
-                    assert_eq!(backend.list_dir(None).unwrap().path, home.to_string_lossy());
-                    assert_eq!(backend.list_dir(Some("")).unwrap().path, home.to_string_lossy());
+                    let expected = strip_windows_verbatim(&home);
+                    assert_eq!(backend.list_dir(None, false).unwrap().path, expected);
+                    assert_eq!(backend.list_dir(Some(""), false).unwrap().path, expected);
                 }
                 Err(_) => {
-                    assert!(backend.list_dir(None).is_err());
-                    assert!(backend.list_dir(Some("")).is_err());
+                    assert!(backend.list_dir(None, false).is_err());
+                    assert!(backend.list_dir(Some(""), false).is_err());
                 }
             }
         } else {
@@ -1739,7 +1914,7 @@ mod tests {
         }
         let resolved = f.dir.canonicalize().unwrap();
         let root = resolved.ancestors().last().unwrap().to_string_lossy().into_owned();
-        let listing = backend.list_dir(Some(&root)).unwrap();
+        let listing = backend.list_dir(Some(&root), false).unwrap();
         assert!(listing.parent.is_none());
         assert!(Path::new(&listing.path).is_absolute());
     }
@@ -2045,7 +2220,7 @@ mod tests {
         let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"), Some("bastion"), true);
         let joined = args.join(" ");
         assert!(joined.starts_with("-N -T -C -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o BatchMode=yes"));
-        assert!(joined.contains("-J bastion") && joined.contains("-p 2222") && joined.contains("-i C:\\keys\\id"));
+        assert!(joined.contains("-J bastion") && joined.contains("-p 2222") && joined.contains("-o IdentitiesOnly=yes -i C:\\keys\\id"));
         assert!(joined.ends_with("-L 127.0.0.1:5000:127.0.0.1:7878 -- me@box"));
         let askpass_args = ssh_args("me@box", 7878, 5000, None, None, None, false);
         assert!(!askpass_args.iter().any(|a| a.contains("BatchMode")));
@@ -2055,6 +2230,42 @@ mod tests {
         assert!(SshTunnel::start("", 7878, None, None, None).is_err());
         assert!(free_local_port().unwrap() > 0);
         assert_eq!(decode_base64(&encode_base64(b"hello world")).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn daemon_log_redacts_tokens_and_reads_tail() {
+        let redacted = redact_log_secrets("url: http://127.0.0.1:7878/?token=abcdef0123456789&x=1\nAuth: Bearer secret123");
+        assert!(!redacted.contains("abcdef0123456789"));
+        assert!(!redacted.contains("secret123"));
+        assert!(redacted.contains("token=***&x=1"));
+        assert!(redacted.contains("Bearer ***"));
+
+        let f = fixture();
+        let log_path = f.dir.join("big.log");
+        let content = format!("{}final-line\n", "log-entry-line\n".repeat(15_000));
+        std::fs::write(&log_path, content).unwrap();
+        let tail = read_tail_string(&log_path, 4096);
+        assert!(tail.ends_with("final-line\n"));
+        assert!(tail.len() <= 4096);
+    }
+
+    #[test]
+    fn raw_attachment_endpoint_allows_uploaded_and_blocks_outside_paths() {
+        let f = fixture();
+        let backend = crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "att".into()).unwrap();
+        let saved = backend.upload_attachment("png", b"\x89PNG\r\n\x1a\ntest").unwrap();
+        let fetched = backend.fetch_file(&saved.to_string_lossy()).unwrap();
+        assert_eq!(fetched, b"\x89PNG\r\n\x1a\ntest");
+        let _ = std::fs::remove_file(&saved);
+
+        // Outside file (in fixture dir, not a registered workspace or attachments_dir) is rejected with 403.
+        let secret = f.dir.join("outside.txt");
+        std::fs::write(&secret, b"nope").unwrap();
+        assert!(backend.fetch_file(&secret.to_string_lossy()).is_err());
+        let (code, _) = RemoteClient::new(f.server.port(), "wrong-token".into())
+            .request_raw("GET", "/api/attachments/raw?path=/etc/passwd", None)
+            .unwrap();
+        assert_eq!(code, 401);
     }
 }
 

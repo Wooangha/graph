@@ -20,6 +20,18 @@ use super::{AgentRuntime, State};
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 const MAX_MIRROR_LOG: usize = 4000;
 
+/// How long one mirror long-poll waits for news. Short enough that a tunnel that stopped
+/// answering (without closing) is noticed within seconds, not half a minute.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+const MIRROR_WAIT_S: u64 = 8;
+
+/// The request never got an answer from the backend (connection refused or reset, timeout),
+/// as opposed to the backend answering with an error.
+fn is_transport_error(error: &anyhow::Error) -> bool {
+    error.chain().all(|c| c.downcast_ref::<RemoteApiError>().is_none())
+        && error.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some())
+}
+
 pub(super) fn action_error(error: &anyhow::Error) -> String {
     if let Some(api) = error.downcast_ref::<RemoteApiError>() {
         return api.message.clone();
@@ -97,6 +109,20 @@ impl Binding {
         }
     }
 
+    /// Puts a job that could not be delivered back at the head of the queue. A graph is restored
+    /// only if no newer one was queued meanwhile.
+    fn requeue_front(&self, job: Job, graph: Option<(Graph, u64)>) {
+        let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = graph
+            && out.graph.is_none()
+        {
+            out.graph = Some(g);
+        }
+        if !(matches!(job, Job::PushGraph) && out.jobs.iter().any(|j| matches!(j, Job::PushGraph))) {
+            out.jobs.push_front(job);
+        }
+    }
+
     /// Whether a newer graph is already waiting to be sent.
     fn graph_waiting(&self) -> bool {
         self.outbox.lock().unwrap_or_else(|e| e.into_inner()).graph.is_some()
@@ -131,7 +157,8 @@ impl Binding {
             Err(e) => {
                 let message = action_error(&e);
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
-                Err(anyhow::anyhow!(message))
+                // The message for the user on top; the cause stays below for `is_transport_error`.
+                Err(e.context(message))
             }
         }
     }
@@ -139,6 +166,15 @@ impl Binding {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The connection under this mirror is known to be gone (its SSH tunnel died): stop sending
+    /// and say so now instead of waiting for the next request to time out.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn mark_disconnected(&self, why: &str) {
+        if self.connected.swap(false, Ordering::Relaxed) {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_string());
+        }
     }
 
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -227,20 +263,29 @@ impl AgentRuntime {
                     continue;
                 }
                 let Some((job, graph)) = b.next_job() else { break };
-                match job {
-                    Job::Post(rest, body) => drop(b.post_result(&rest, body)),
-                    Job::PushGraph => {
-                        if let Some((graph, seen_rev)) = graph {
-                            sender.send_graph(&b, graph, seen_rev);
-                        }
-                    }
+                // A send that never reached the backend (the tunnel just died) is kept and
+                // retried, or handed to the next connection; a refusal by the backend is final.
+                let lost = match job {
+                    Job::Post(rest, body) => match b.post_result(&rest, body.clone()) {
+                        Err(e) if is_transport_error(&e) => Some((Job::Post(rest, body), None)),
+                        _ => None,
+                    },
+                    Job::PushGraph => graph.and_then(|(graph, seen_rev)| {
+                        sender
+                            .send_graph(&b, graph.clone(), seen_rev)
+                            .then_some((Job::PushGraph, Some((graph, seen_rev))))
+                    }),
+                };
+                if let Some((job, graph)) = lost {
+                    b.requeue_front(job, graph);
+                    std::thread::sleep(Duration::from_millis(500));
                 }
                 b.sending.store(false, Ordering::Relaxed);
             }
         });
         let poller = rt.clone();
         std::thread::spawn(move || {
-            let long = poller.remote.as_ref().unwrap().client.clone().with_timeout(Duration::from_secs(35));
+            let long = poller.remote.as_ref().unwrap().client.clone().with_timeout(Duration::from_secs(MIRROR_WAIT_S + 6));
             loop {
                 let b = poller.remote.as_ref().unwrap();
                 if b.stop.load(Ordering::Relaxed) {
@@ -252,7 +297,7 @@ impl AgentRuntime {
                     .iter()
                     .map(|(id, n)| (id.to_string(), json!(n.log_next_seq())))
                     .collect();
-                let body = json!({ "version": backend_version, "wait_ms": 20_000, "logs": logs });
+                let body = json!({ "version": backend_version, "wait_ms": MIRROR_WAIT_S * 1000, "logs": logs });
                 match long.call("POST", &b.path("/mirror"), Some(&body)) {
                     Ok(v) => {
                         if b.stop.load(Ordering::Relaxed) {
@@ -327,18 +372,19 @@ impl AgentRuntime {
     }
 
     /// Sends one graph (on the sender thread) and adopts the merged result, unless a newer edit
-    /// is already queued (that one's answer will be the truth).
-    fn send_graph(&self, b: &Binding, graph: Graph, seen_rev: u64) {
+    /// is already queued (that one's answer will be the truth). Returns `true` when the graph
+    /// never reached the backend and should be sent again.
+    fn send_graph(&self, b: &Binding, graph: Graph, seen_rev: u64) -> bool {
         let body = json!({ "graph": graph, "seen_rev": seen_rev });
         match b.client.call("PUT", &b.path("/graph"), Some(&body)) {
             Ok(v) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let (Ok(merged), Some(rev)) = (serde_json::from_value::<Graph>(v["graph"].clone()), v["graph_rev"].as_u64())
                 else {
-                    return;
+                    return false;
                 };
                 if b.graph_waiting() {
-                    return;
+                    return false;
                 }
                 let mut s = self.lock();
                 if rev >= s.graph_rev {
@@ -347,10 +393,12 @@ impl AgentRuntime {
                 }
                 drop(s);
                 self.bump();
+                false
             }
             Err(e) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {e:#}"));
                 self.bump();
+                is_transport_error(&e)
             }
         }
     }
@@ -476,6 +524,30 @@ mod tests {
         assert_eq!(g.unwrap().0.workspace, "edit");
         let (third, _) = new.next_job().unwrap();
         assert!(matches!(third, Job::Post(ref p, _) if p == "/node/2/reset"));
+    }
+
+    #[test]
+    fn an_undelivered_job_goes_back_first_without_beating_a_newer_graph() {
+        let b = binding("g");
+        b.post("/node/2/reset", json!({}));
+        b.enqueue(Job::PushGraph, Some((graph("newer"), 4)));
+        // The stop and an older graph push failed on a dead tunnel.
+        b.requeue_front(Job::Post("/node/1/stop".into(), json!({})), None);
+        b.requeue_front(Job::PushGraph, Some((graph("older"), 3)));
+        let (first, _) = b.next_job().unwrap();
+        assert!(matches!(first, Job::Post(ref p, _) if p == "/node/1/stop"));
+        let (_, _) = b.next_job().unwrap();
+        let (push, g) = b.next_job().unwrap();
+        assert!(matches!(push, Job::PushGraph));
+        assert_eq!(g.unwrap().0.workspace, "newer", "a retried push must not replace a newer edit");
+    }
+
+    #[test]
+    fn transport_failures_are_retried_but_backend_refusals_are_not() {
+        let io = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")).context("메시지");
+        assert!(is_transport_error(&io));
+        let refused = anyhow::anyhow!("보관한 에이전트예요").context("메시지");
+        assert!(!is_transport_error(&refused));
     }
 
     #[test]

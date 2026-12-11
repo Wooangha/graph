@@ -95,7 +95,12 @@ impl PtyTerminal {
         let mut cmd = CommandBuilder::new("ssh");
         cmd.arg("-t");
         // A dropped network ends the session within ~45 s instead of leaving a frozen shell.
-        for opt in ["ServerAliveInterval=15", "ServerAliveCountMax=3", "ConnectTimeout=10"] {
+        for opt in [
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=3",
+            "ConnectTimeout=10",
+            "StrictHostKeyChecking=accept-new",
+        ] {
             cmd.arg("-o");
             cmd.arg(opt);
         }
@@ -107,7 +112,9 @@ impl PtyTerminal {
             cmd.arg("-p");
             cmd.arg(port.to_string());
         }
-        if let Some(identity) = identity_file {
+        if let Some(identity) = identity_file.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("-o");
+            cmd.arg("IdentitiesOnly=yes");
             cmd.arg("-i");
             cmd.arg(identity);
         }

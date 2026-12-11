@@ -180,6 +180,24 @@ impl GraphEditor {
                         .text_color(rgb(TEXT))
                         .child(setup_title),
                 )
+                .when(self.setup_connect.is_some(), |d| {
+                    d.child(div().flex_none().text_size(px(10.5)).text_color(rgb(MUTED)).child("비밀번호를 입력하고 끝나면 →")).child(
+                        div()
+                            .id("term-setup-connect")
+                            .flex_none()
+                            .px_2()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(alpha(ACCENT, 0x99))
+                            .text_size(px(11.))
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(ACCENT, 0x18)))
+                            .child("연결")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.finish_key_setup(window, cx))),
+                    )
+                })
                 .child(copy_button("term-setup-copy", copied).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let text = setup_view_copy.read(cx).copy_text();
                     this.copy_text("terminal-output".into(), text, cx);

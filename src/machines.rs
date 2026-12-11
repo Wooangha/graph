@@ -166,6 +166,8 @@ pub struct ConnectInfo {
     #[serde(default)]
     pub store_root: String,
     #[serde(default)]
+    pub home: String,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -255,10 +257,25 @@ pub fn save_machines(root: &Path, list: &[MachineCfg]) -> Result<()> {
     result
 }
 
+/// Prefix emitted by newer `connect-info --json` so rc/MOTD JSON lines cannot confuse parsing.
+pub const CONNECT_INFO_PREFIX: &str = "__AIG_INFO__=";
+
 /// Login banners may precede the single-line JSON result from `connect-info --json`.
 pub fn parse_connect_info_stdout(stdout: &str) -> Result<ConnectInfo> {
-    let line = stdout.lines().rev().map(|line| line.trim().trim_start_matches('\u{feff}'))
-        .find(|line| line.starts_with('{')).context("SSH did not return a connect-info JSON line")?;
+    if let Some(marked) = stdout
+        .lines()
+        .rev()
+        .map(|line| line.trim().trim_start_matches('\u{feff}'))
+        .find_map(|line| line.strip_prefix(CONNECT_INFO_PREFIX))
+    {
+        return serde_json::from_str(marked).context("invalid marked connect-info JSON from SSH");
+    }
+    let line = stdout
+        .lines()
+        .rev()
+        .map(|line| line.trim().trim_start_matches('\u{feff}'))
+        .find(|line| line.starts_with('{'))
+        .context("SSH did not return a connect-info JSON line")?;
     serde_json::from_str(line).context("invalid connect-info JSON from SSH")
 }
 
@@ -269,17 +286,30 @@ pub fn classify_ssh_error(exit_code: Option<i32>, stderr: &str) -> ConnState {
         stderr.trim().to_string()
     };
     let lowercase = message.to_ascii_lowercase();
-    if ["permission denied", "host key verification failed", "remote host identification has changed", "authentication failed", "no more authentication methods"].iter().any(|needle| lowercase.contains(needle)) {
+    if [
+        "permission denied",
+        "host key verification failed",
+        "remote host identification has changed",
+        "authentication failed",
+        "no more authentication methods",
+        "too many authentication failures",
+        "unprotected private key file",
+        "bad permissions",
+        "bad owner or permissions",
+        "could not open a connection to your authentication agent",
+        "agent refused operation",
+    ]
+    .iter()
+    .any(|needle| lowercase.contains(needle))
+    {
         ConnState::AuthErr(message)
-    } else if exit_code == Some(127) || ["not recognized", "command not found"].iter().any(|needle| lowercase.contains(needle)) {
+    } else if exit_code == Some(127)
+        || ["not recognized", "command not found", "실행할 수 있는 프로그램"].iter().any(|needle| lowercase.contains(needle))
+    {
         ConnState::NotInstalled(message)
     } else {
         ConnState::Error(message)
     }
-}
-
-fn ssh_args(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>) -> Vec<String> {
-    ssh_args_with_options(cfg, target, ssh_port, true)
 }
 
 fn ssh_args_with_options(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>, batch_mode: bool) -> Vec<String> {
@@ -301,7 +331,7 @@ fn ssh_args_with_options(cfg: &MachineCfg, target: &str, ssh_port: Option<u16>, 
         args.extend(["-p".to_string(), port.to_string()]);
     }
     if let Some(identity) = cfg.identity_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["-i".to_string(), identity.to_string()]);
+        args.extend(["-o".to_string(), "IdentitiesOnly=yes".to_string(), "-i".to_string(), identity.to_string()]);
     }
     args.extend(["--".to_string(), target.to_string()]);
     args
@@ -367,12 +397,20 @@ fn validate_target(target: &str, ssh_port: Option<u16>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn ssh_command(cfg: &MachineCfg, command: &str) -> Result<Command> {
+    ssh_command_with_options(cfg, command, None)
+}
+
+fn ssh_command_with_options(cfg: &MachineCfg, command: &str, askpass: Option<&AskpassEnv>) -> Result<Command> {
     let (target, parsed_port) = parse_ssh_target(&cfg.target);
     let ssh_port = cfg.ssh_port.or(parsed_port);
     validate_target(&target, ssh_port)?;
     let mut ssh = Command::new("ssh");
-    ssh.args(ssh_args(cfg, &target, ssh_port)).arg(command).stdin(Stdio::null());
+    ssh.args(ssh_args_with_options(cfg, &target, ssh_port, askpass.is_none())).arg(command).stdin(Stdio::null());
+    if let Some(env) = askpass {
+        apply_askpass_env(&mut ssh, env);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -392,8 +430,24 @@ fn output_diagnostics(output: &std::process::Output) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn detect_remote_platform(cfg: &MachineCfg) -> Result<RemotePlatform> {
-    let first = ssh_command(cfg, "uname -sm")?.output().context("운영체제 확인을 위한 SSH를 실행하지 못했어요")?;
+    detect_remote_platform_with_options(cfg, None, None)
+}
+
+pub fn detect_remote_platform_with_options(
+    cfg: &MachineCfg,
+    askpass: Option<&AskpassEnv>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<RemotePlatform> {
+    let first_cmd = ssh_command_with_options(cfg, "uname -sm", askpass)?;
+    let first = run_cancellable_command(first_cmd, cancel).map_err(|state| match state {
+        ConnState::Off => anyhow::anyhow!("원격 플랫폼 확인이 취소되었어요"),
+        ConnState::Error(msg) | ConnState::AuthErr(msg) | ConnState::NotInstalled(msg) => {
+            anyhow::anyhow!("운영체제 확인을 위한 SSH를 실행하지 못했어요: {msg}")
+        }
+        _ => anyhow::anyhow!("운영체제 확인을 위한 SSH를 실행하지 못했어요"),
+    })?;
     if first.status.success()
         && let Ok(platform) = parse_uname_sm(&String::from_utf8_lossy(&first.stdout))
     {
@@ -402,8 +456,14 @@ pub fn detect_remote_platform(cfg: &MachineCfg) -> Result<RemotePlatform> {
     if matches!(classify_ssh_error(first.status.code(), &String::from_utf8_lossy(&first.stderr)), ConnState::AuthErr(_)) {
         bail!("SSH 인증에 실패했어요: {}", output_diagnostics(&first));
     }
-    let fallback = ssh_command(cfg, "cmd /c echo %OS% %PROCESSOR_ARCHITECTURE%")?.output()
-        .context("Windows 운영체제 확인을 위한 SSH를 실행하지 못했어요")?;
+    let fallback_cmd = ssh_command_with_options(cfg, "cmd /c echo %OS% %PROCESSOR_ARCHITECTURE%", askpass)?;
+    let fallback = run_cancellable_command(fallback_cmd, cancel).map_err(|state| match state {
+        ConnState::Off => anyhow::anyhow!("원격 플랫폼 확인이 취소되었어요"),
+        ConnState::Error(msg) | ConnState::AuthErr(msg) | ConnState::NotInstalled(msg) => {
+            anyhow::anyhow!("Windows 운영체제 확인을 위한 SSH를 실행하지 못했어요: {msg}")
+        }
+        _ => anyhow::anyhow!("Windows 운영체제 확인을 위한 SSH를 실행하지 못했어요"),
+    })?;
     if fallback.status.success()
         && let Ok(platform) = parse_uname_sm(&String::from_utf8_lossy(&fallback.stdout))
     {
@@ -532,8 +592,75 @@ fn parse_installed_path(stdout: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
+/// Downloads `url` into `<store_root>/remote-bins/<artifact>` using the local `curl` binary
+/// so air-gapped or firewalled remotes can receive the binary streamed over SSH stdin.
+fn download_url_locally(url: &str, dest: &Path, cancel: Option<&Arc<AtomicBool>>) -> Result<PathBuf> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = dest.with_extension(format!("download-{}.tmp", std::process::id()));
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--connect-timeout", "10", "--max-time", "180", "-o"]).arg(&tmp).arg("--").arg(url).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = run_cancellable_command(cmd, cancel).map_err(|state| {
+        let _ = std::fs::remove_file(&tmp);
+        match state {
+            ConnState::Off => anyhow::anyhow!("설치 파일 다운로드가 취소되었어요"),
+            ConnState::Error(msg) => anyhow::anyhow!("로컬 다운로드에 실패했어요: {msg}"),
+            _ => anyhow::anyhow!("로컬 다운로드에 실패했어요"),
+        }
+    })?;
+    if !output.status.success() || !tmp.is_file() || std::fs::metadata(&tmp).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("로컬 다운로드에 실패했어요: {}", output_diagnostics(&output));
+    }
+    if let Err(error) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("saving downloaded binary to {}", dest.display()));
+    }
+    Ok(dest.to_path_buf())
+}
+
+fn run_install_source(
+    cfg: &MachineCfg,
+    source: &InstallSource,
+    askpass: Option<&AskpassEnv>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<std::process::Output> {
+    let script = remote_install_script(source);
+    let mut command = ssh_command_with_options(cfg, &format!("sh -c {}", posix_shell_quote(&script)), askpass)?;
+    if let InstallSource::File(path) = source {
+        let file = std::fs::File::open(path).with_context(|| format!("설치 파일을 열지 못했어요: {}", path.display()))?;
+        // Let SSH stream directly from the file while `run_cancellable_command` drains stdout/stderr.
+        command.stdin(Stdio::from(file));
+    }
+    run_cancellable_command(command, cancel).map_err(|state| match state {
+        ConnState::Off => anyhow::anyhow!("원격 설치가 취소되었어요"),
+        ConnState::Error(msg) | ConnState::AuthErr(msg) | ConnState::NotInstalled(msg) => {
+            anyhow::anyhow!("원격 설치를 위한 SSH를 실행하지 못했어요: {msg}")
+        }
+        _ => anyhow::anyhow!("원격 설치를 위한 SSH를 실행하지 못했어요"),
+    })
+}
+
 /// Installs a matching prebuilt executable without SCP, returning its absolute remote path.
 pub fn install_remote(cfg: &MachineCfg, store_root: &Path, source_override: Option<&str>) -> Result<String> {
+    install_remote_with_options(cfg, store_root, source_override, None, None)
+}
+
+/// Installs a matching prebuilt executable over SSH with optional `askpass`, cancellation, and
+/// automatic local-download → SSH-stdin fallback for air-gapped or curl-less remotes.
+pub fn install_remote_with_options(
+    cfg: &MachineCfg,
+    store_root: &Path,
+    source_override: Option<&str>,
+    askpass: Option<&AskpassEnv>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String> {
     // Reject invalid explicit sources before contacting the remote machine.
     if let Some(source) = source_override {
         if source.starts_with("https://") || source.starts_with("http://") || source.contains("://") {
@@ -542,7 +669,7 @@ pub fn install_remote(cfg: &MachineCfg, store_root: &Path, source_override: Opti
             bail!("설치 파일을 찾지 못했어요: {source}");
         }
     }
-    let platform = detect_remote_platform(cfg)?;
+    let platform = detect_remote_platform_with_options(cfg, askpass, cancel)?;
     if !platform.is_posix() {
         bail!(
             "Windows 원격 자동 설치는 아직 지원하지 않아요. {} 파일을 원격 PC에 복사하고 머신의 --cmd 옵션에 ai-graph.exe의 전체 경로를 지정해주세요.",
@@ -552,18 +679,27 @@ pub fn install_remote(cfg: &MachineCfg, store_root: &Path, source_override: Opti
     let prebuilt = find_local_prebuilt(&platform, store_root);
     let release_base = release_base_url(store_root);
     let source = select_install_source(&platform, store_root, source_override, prebuilt, release_base.as_deref())?;
-    let script = remote_install_script(&source);
-    let mut command = ssh_command(cfg, &format!("sh -c {}", posix_shell_quote(&script)))?;
-    if let InstallSource::File(path) = &source {
-        let file = std::fs::File::open(path).with_context(|| format!("설치 파일을 열지 못했어요: {}", path.display()))?;
-        // Let SSH stream directly from the file while `output` drains stdout and stderr.
-        command.stdin(Stdio::from(file));
+    let output = run_install_source(cfg, &source, askpass, cancel)?;
+    if output.status.success() {
+        return parse_installed_path(&String::from_utf8_lossy(&output.stdout));
     }
-    let output = command.output().context("원격 설치를 위한 SSH를 실행하지 못했어요")?;
-    if !output.status.success() {
-        bail!("원격 설치에 실패했어요: {}", output_diagnostics(&output));
+    let first_err = output_diagnostics(&output);
+    let is_auth_err = matches!(classify_ssh_error(output.status.code(), &first_err), ConnState::AuthErr(_));
+    // Air-gapped / curl-less remote fallback: download on this PC, cache it, and stream via SSH stdin.
+    if let InstallSource::Url(url) = &source
+        && !is_auth_err
+        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        let cached_dest = store_root.join("remote-bins").join(platform.artifact_name());
+        if let Ok(local_file) = download_url_locally(url, &cached_dest, cancel) {
+            let fallback_out = run_install_source(cfg, &InstallSource::File(local_file), askpass, cancel)?;
+            if fallback_out.status.success() {
+                return parse_installed_path(&String::from_utf8_lossy(&fallback_out.stdout));
+            }
+            bail!("원격 설치에 실패했어요 (로컬 다운로드 전송 포함): {}", output_diagnostics(&fallback_out));
+        }
     }
-    parse_installed_path(&String::from_utf8_lossy(&output.stdout))
+    bail!("원격 설치에 실패했어요: {first_err}")
 }
 
 fn parse_bootstrap_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> std::result::Result<ConnectInfo, ConnState> {
@@ -672,7 +808,7 @@ pub fn bootstrap_with_options<F: FnMut(ConnectStep)>(
         }
         ConnectInfo {
             ok: true, port: endpoint.port, token: endpoint.token.clone(), pid: 0, build_id: String::new(),
-            app_version: String::new(), proto: 0, os: String::new(), store_root: String::new(), error: None,
+            app_version: String::new(), proto: 0, os: String::new(), store_root: String::new(), home: String::new(), error: None,
         }
     } else {
         on_step(ConnectStep::RemoteDaemon);
@@ -727,15 +863,22 @@ pub fn bootstrap_with_options<F: FnMut(ConnectStep)>(
     } else {
         Duration::from_secs(12)
     };
-    let deadline = Instant::now() + tunnel_timeout;
+    // Pause the tunnel timeout while an askpass prompt is waiting on user input (#2).
+    let mut elapsed = Duration::ZERO;
+    let mut last_tick = Instant::now();
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             tunnel.stop();
             return Err(ConnState::Off);
         }
+        let dt = last_tick.elapsed();
+        last_tick = Instant::now();
+        if !askpass::has_inflight_askpass() {
+            elapsed += dt;
+        }
         match tunnel.wait_ready(Duration::from_millis(250)) {
             Ok(()) => break,
-            Err(_) if tunnel.is_alive() && Instant::now() < deadline => continue,
+            Err(_) if tunnel.is_alive() && (elapsed < tunnel_timeout || askpass::has_inflight_askpass()) => continue,
             Err(e) => {
                 tunnel.stop();
                 return Err(classify_ssh_error(None, &format!("{e:#}")));
@@ -993,6 +1136,17 @@ mod tests {
         assert_eq!(parse_bootstrap_output(Some(1), success, "").unwrap_err(), ConnState::Error("SSH exited with status 1".into()));
         assert!(parse_bootstrap_output(Some(0), r#"{"ok":true,"port":0,"token":"secret"}"#, "").is_err());
         assert!(parse_bootstrap_output(Some(0), r#"{"ok":true,"port":7878,"token":" "}"#, "").is_err());
+        // Marked connect-info survives unrelated rc/MOTD JSON lines.
+        let noisy = format!(
+            "{CONNECT_INFO_PREFIX}{{\"ok\":true,\"port\":7878,\"token\":\"tok\",\"home\":\"/home/me\"}}\n{{\"unrelated\":true}}\n"
+        );
+        let parsed = parse_connect_info_stdout(&noisy).unwrap();
+        assert_eq!(parsed.port, 7878);
+        assert_eq!(parsed.home, "/home/me");
+        // Extra OpenSSH and Korean Windows errors classify accurately.
+        assert!(matches!(classify_ssh_error(Some(255), "Too many authentication failures"), ConnState::AuthErr(_)));
+        assert!(matches!(classify_ssh_error(Some(255), "WARNING: UNPROTECTED PRIVATE KEY FILE!"), ConnState::AuthErr(_)));
+        assert!(matches!(classify_ssh_error(Some(1), "'ai-graph'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램이 아닙니다."), ConnState::NotInstalled(_)));
     }
 
     #[test]
@@ -1002,12 +1156,12 @@ mod tests {
         };
         assert_eq!(bootstrap_args(&cfg, "me@box", Some(2222)), vec![
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
-            "-p", "2222", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
+            "-p", "2222", "-o", "IdentitiesOnly=yes", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
         ]);
         let jumped = MachineCfg { proxy_jump: Some("bastion".into()), ..cfg };
         assert_eq!(bootstrap_args(&jumped, "me@box", Some(2222)), vec![
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
-            "-J", "bastion", "-p", "2222", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
+            "-J", "bastion", "-p", "2222", "-o", "IdentitiesOnly=yes", "-i", "C:\\my keys\\id", "--", "me@box", "custom-ai-graph", "connect-info", "--json",
         ]);
         assert_eq!(&bootstrap_args(&MachineCfg::default(), "box", None)[6..], ["--", "box", "ai-graph", "connect-info", "--json"]);
         assert_eq!(remote_command(Some("/opt/my apps/ai-graph")), "'/opt/my apps/ai-graph'");
@@ -1206,7 +1360,7 @@ mod tests {
         let cfg = MachineCfg { target: "me@box:2222".into(), identity_file: Some("C:\\keys with spaces\\id".into()), ..Default::default() };
         let command = ssh_command(&cfg, "uname -sm").unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new", "-p", "2222", "-i", "C:\\keys with spaces\\id", "--", "me@box", "uname -sm"]);
+        assert_eq!(args, vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new", "-p", "2222", "-o", "IdentitiesOnly=yes", "-i", "C:\\keys with spaces\\id", "--", "me@box", "uname -sm"]);
         let cfg = MachineCfg { ssh_port: Some(2200), ..cfg };
         assert!(ssh_command(&cfg, "uname -sm").unwrap().get_args().any(|arg| arg == "2200"));
     }

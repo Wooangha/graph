@@ -568,8 +568,11 @@ fn decode_path(raw: &str) -> Option<PathBuf> {
 fn local_image_path(target: &str) -> Option<PathBuf> {
     let path = decode_path(target)?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    (matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") && path.is_file())
-        .then_some(path)
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+        return None;
+    }
+    // A remote machine's file is shown from its local cached copy.
+    if path.is_file() { Some(path) } else { super::remote_images::resolve(&path) }
 }
 
 fn find_bare_url_end(s: &str) -> Option<usize> {

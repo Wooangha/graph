@@ -176,6 +176,10 @@ fn connect_info_command(args: &[String]) {
     let result = (|| -> anyhow::Result<machines::ConnectInfo> {
         anyhow::ensure!(args.iter().all(|arg| arg == "--json"), "usage: ai-graph connect-info [--json]");
         let info = client::ensure_local_daemon()?;
+        #[cfg(windows)]
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        #[cfg(not(windows))]
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
         Ok(machines::ConnectInfo {
             ok: true,
             port: info.port,
@@ -186,13 +190,22 @@ fn connect_info_command(args: &[String]) {
             proto: info.proto,
             os: std::env::consts::OS.to_string(),
             store_root: store::Store::open_default().root().display().to_string(),
+            home,
             error: None,
         })
     })();
     match result {
-        Ok(info) => println!("{}", serde_json::to_string(&info).expect("serializing connection info")),
+        Ok(info) => println!(
+            "{}{}",
+            machines::CONNECT_INFO_PREFIX,
+            serde_json::to_string(&info).expect("serializing connection info")
+        ),
         Err(error) => {
-            println!("{}", serde_json::json!({ "ok": false, "error": format!("{error:#}") }));
+            println!(
+                "{}{}",
+                machines::CONNECT_INFO_PREFIX,
+                serde_json::json!({ "ok": false, "error": format!("{error:#}") })
+            );
             std::process::exit(1);
         }
     }

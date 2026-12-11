@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::machines::{self, ConnState, ConnectStep, DiagnosisKind, MachineCfg, MachineId, ManualEndpoint, SshAgentStatus, SshConfigEntry};
-use crate::text_input::{Submit, TextInput};
+use crate::text_input::{Changed, Submit, TextInput};
 
 use super::GraphEditor;
 use super::components::{copy_button, ghost};
@@ -33,6 +33,16 @@ struct Fields {
     manual_port: String,
     manual_token: String,
 }
+
+/// How to start ssh-agent here, and where to type it.
+#[cfg(windows)]
+const AGENT_START: &str = "Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent";
+#[cfg(windows)]
+const AGENT_WHERE: &str = "(관리자 PowerShell에서 한 번)";
+#[cfg(not(windows))]
+const AGENT_START: &str = "eval \"$(ssh-agent -s)\"";
+#[cfg(not(windows))]
+const AGENT_WHERE: &str = "(터미널에서; 로그인 셸 설정에 넣으면 매번 켜져요)";
 
 /// `~/x` as a path under the home folder (key paths are often written that way).
 fn expand_home(path: &str) -> PathBuf {
@@ -135,8 +145,7 @@ pub(super) struct MachineDialog {
     show_raw: bool,
     /// Whether the chosen key is locked and whether ssh-agent can hold it.
     key_check: Option<KeyCheck>,
-    /// The key setup terminal was opened; offer "다시 연결".
-    key_setup_started: bool,
+    key_check_gen: u64,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -186,10 +195,12 @@ impl GraphEditor {
         let remote_cmd = input(&f.remote_cmd, "ai-graph (PATH에 없으면 전체 경로)", cx);
         let manual_port = input(&f.manual_port, "원격 데몬 포트", cx);
         let manual_token = input(&f.manual_token, "접속 토큰", cx);
-        let subs = [&target, &label, &ssh_port, &identity, &proxy_jump, &remote_cmd, &manual_port, &manual_token]
+        let mut subs: Vec<Subscription> = [&target, &label, &ssh_port, &identity, &proxy_jump, &remote_cmd, &manual_port, &manual_token]
             .into_iter()
             .map(|i| cx.subscribe_in(i, window, |this: &mut Self, _, _: &Submit, w, cx| this.submit_machine_dialog(w, cx)))
             .collect();
+        // A key path typed by hand is checked too (once typing pauses).
+        subs.push(cx.subscribe(&identity, |this: &mut Self, _, _: &Changed, cx| this.refresh_key_check(cx)));
         let advanced = !f.ssh_port.is_empty() || !f.proxy_jump.is_empty() || !f.remote_cmd.is_empty() || !f.manual_port.is_empty();
         window.focus(&target.focus_handle(cx));
         self.machine_dialog = Some(MachineDialog {
@@ -210,13 +221,18 @@ impl GraphEditor {
             test: TestState::Idle,
             test_gen: 0,
             show_raw: false,
-            key_setup_started: false,
             key_check: None,
+            key_check_gen: 0,
             focus: cx.focus_handle(),
             _subs: subs,
         });
         self.refresh_key_check(cx);
         cx.notify();
+    }
+
+    /// Where focus belongs while the dialog is open (its SSH field).
+    pub(super) fn machine_dialog_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        self.machine_dialog.as_ref().map(|d| d.target.focus_handle(cx))
     }
 
     pub(super) fn close_machine_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,7 +280,8 @@ impl GraphEditor {
         let cancel = Arc::new(AtomicBool::new(false));
         d.stop_test();
         d.test = TestState::Running { step: step.clone(), cancel: cancel.clone() };
-        let askpass = self.askpass.as_ref().map(|a| a.env());
+        let label = if cfg.label.trim().is_empty() { cfg.target.clone() } else { cfg.label.clone() };
+        let askpass = self.askpass.as_ref().map(|a| a.env().with_machine(label));
         d.show_raw = false;
         cx.notify();
         // Redraw while it runs so the steps show up.
@@ -334,9 +351,20 @@ impl GraphEditor {
 
     /// Looks at the chosen key (locked with a passphrase?) and ssh-agent, off the UI thread.
     fn refresh_key_check(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.machine_dialog.as_ref() else { return };
-        let key = d.identity.read(cx).text().trim().to_string();
+        let Some(d) = self.machine_dialog.as_mut() else { return };
+        d.key_check_gen += 1;
+        let check = d.key_check_gen;
         cx.spawn(async move |this, cx| {
+            // Typing settles first; then only the latest request runs (it starts `ssh-add`).
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let Ok(Some(key)) = this.update(cx, |this, cx| {
+                this.machine_dialog
+                    .as_ref()
+                    .filter(|d| d.key_check_gen == check)
+                    .map(|d| d.identity.read(cx).text().trim().to_string())
+            }) else {
+                return;
+            };
             let k = key.clone();
             let (encrypted, agent) = cx
                 .background_executor()
@@ -346,7 +374,7 @@ impl GraphEditor {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(d) = this.machine_dialog.as_mut() {
+                if let Some(d) = this.machine_dialog.as_mut().filter(|d| d.key_check_gen == check) {
                     d.key_check = Some(KeyCheck { key, encrypted, agent });
                     cx.notify();
                 }
@@ -362,11 +390,12 @@ impl GraphEditor {
         let k = d.key_check.as_ref()?;
         let auth_failed = self.dialog_failure().is_some_and(|s| matches!(s, ConnState::AuthErr(_)));
         let quoted = format!("\"{}\"", k.key);
+        let start_agent = AGENT_START.to_string();
         let (text, cmds): (String, Vec<(&'static str, String)>) = match (&k.agent, k.encrypted) {
             (SshAgentStatus::Stopped, true) => (
-                "이 키는 암호로 잠겨 있어요. 연결할 때마다 암호를 물어봐요. 한 번만 입력하려면 Windows의 ssh-agent 서비스를 켜고(관리자 PowerShell) 키를 등록하세요.".into(),
+                format!("이 키는 암호로 잠겨 있어요. 연결할 때마다 암호를 물어봐요. 한 번만 입력하려면 ssh-agent를 켜고{AGENT_WHERE} 키를 등록하세요."),
                 vec![
-                    ("md-cmd-agent", "Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent".into()),
+                    ("md-cmd-agent", start_agent),
                     ("md-cmd-add", format!("ssh-add {quoted}")),
                 ],
             ),
@@ -376,7 +405,7 @@ impl GraphEditor {
             ),
             (SshAgentStatus::Stopped, false) if auth_failed => (
                 "ssh-agent가 꺼져 있어요. 키를 ssh-agent로만 쓰고 있었다면 위 키 파일을 직접 고르거나 ssh-agent를 켜세요.".into(),
-                vec![("md-cmd-agent", "Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent".into())],
+                vec![("md-cmd-agent", start_agent)],
             ),
             (_, true) => ("이 키는 암호로 잠겨 있어요. 연결할 때 암호를 물어봐요.".into(), vec![]),
             _ => return None,
@@ -452,11 +481,23 @@ impl GraphEditor {
                 d.identity.update(cx, |t, cx| t.set_text(path, cx));
             }
         }
-        if let Some(d) = self.machine_dialog.as_mut() {
-            d.key_setup_started = true;
-        }
         let label = if cfg.label.is_empty() { cfg.target.clone() } else { cfg.label.clone() };
+        // The dialog makes way for the drawer, where the password is typed; the drawer's
+        // "연결" button takes it from there.
+        if let Some(d) = self.machine_dialog.take() {
+            d.stop_test();
+        }
+        self.setup_connect = Some(cfg.clone());
         self.run_ssh_setup_in_terminal(cfg, machines::key_setup_remote_command(&pubkey), format!("{label} 키 등록"), window, cx);
+    }
+
+    /// "연결" on the key setup drawer: save the machine (with the new key) and connect.
+    pub(super) fn finish_key_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup_terminal = None;
+        window.focus(&self.focus);
+        let Some(cfg) = self.setup_connect.take() else { return };
+        let id = self.save_machine_cfg(cfg, cx);
+        self.open_graph(id, None, cx);
     }
 
     fn reset_host_key_from_dialog(&mut self, cx: &mut Context<Self>) {
@@ -685,19 +726,6 @@ impl GraphEditor {
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(RED)).child(diag.title))
                 .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(TEXT)).child(diag.hint))
                 .child(actions)
-                .when(d.key_setup_started, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().text_xs().text_color(rgb(MUTED)).child("아래 터미널에서 비밀번호를 입력하세요. 끝나면 →"))
-                            .child(
-                                button("md-after-key", "다시 연결", GREEN)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_machine_dialog(cx))),
-                            ),
-                    )
-                })
                 .child(
                     div()
                         .flex()

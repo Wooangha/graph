@@ -189,8 +189,9 @@ pub struct SshConfigEntry {
 }
 
 pub fn ssh_config_entries() -> Vec<SshConfigEntry> {
-    ssh_directory().and_then(|path| std::fs::read_to_string(path.join("config")).ok())
-        .map(|contents| parse_ssh_config(&contents)).unwrap_or_default()
+    let Some(dir) = ssh_directory() else { return Vec::new() };
+    let Ok(contents) = std::fs::read_to_string(dir.join("config")) else { return Vec::new() };
+    parse_ssh_config_from_dir(&contents, Some(&dir), 0)
 }
 
 #[cfg(test)]
@@ -198,13 +199,32 @@ pub(super) fn parse_ssh_config_hosts(contents: &str) -> Vec<String> {
     parse_ssh_config(contents).into_iter().map(|entry| entry.alias).collect()
 }
 
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        if let Some(home) = home_directory() {
+            return if trimmed == "~" { home } else { home.join(&trimmed[2..]) };
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    home.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 #[derive(Default)]
 struct ConfigValues {
     hostname: Option<String>,
     user: Option<String>,
     port: Option<u16>,
-    identity_file: Option<String>,
-    proxy_jump: Option<String>,
+    identity_files: Vec<String>,
+    /// `Some(None)` represents an explicit `ProxyJump none` that blocks fallback `Host *` rules.
+    proxy_jump: Option<Option<String>>,
 }
 
 struct ConfigBlock {
@@ -212,13 +232,44 @@ struct ConfigBlock {
     values: ConfigValues,
 }
 
+#[cfg(test)]
 fn parse_ssh_config(contents: &str) -> Vec<SshConfigEntry> {
-    let mut blocks = vec![ConfigBlock { patterns: vec!["*".into()], values: ConfigValues::default() }];
-    let mut active = Some(0);
-    let mut aliases = Vec::new();
-    let mut seen = HashSet::new();
+    parse_ssh_config_from_dir(contents, None, 0)
+}
+
+fn expand_include_paths(pattern: &str, base_dir: &Path) -> Vec<PathBuf> {
+    let expanded = expand_tilde(pattern);
+    let full = if expanded.is_absolute() { expanded } else { base_dir.join(expanded) };
+    let Some(file_pat) = full.file_name().and_then(|n| n.to_str()) else { return Vec::new() };
+    if !file_pat.contains(['*', '?']) {
+        return full.is_file().then_some(full).into_iter().collect();
+    }
+    let Some(parent) = full.parent() else { return Vec::new() };
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| wildcard_matches(file_pat, n)))
+        .collect();
+    matches.sort();
+    matches
+}
+
+fn parse_ssh_config_into(
+    contents: &str,
+    base_dir: Option<&Path>,
+    depth: usize,
+    blocks: &mut Vec<ConfigBlock>,
+    aliases: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut active = Some(0usize);
     for line in contents.lines() {
         let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let boundary = line.find(|ch: char| ch.is_whitespace() || ch == '=').unwrap_or(line.len());
         let directive = &line[..boundary];
         let rest = line[boundary..].trim_start().trim_start_matches('=').trim_start();
@@ -226,6 +277,20 @@ fn parse_ssh_config(contents: &str) -> Vec<SshConfigEntry> {
         if !complete {
             if directive.eq_ignore_ascii_case("host") || directive.eq_ignore_ascii_case("match") {
                 active = None;
+            }
+            continue;
+        }
+        if directive.eq_ignore_ascii_case("include") {
+            if depth < 4
+                && let Some(dir) = base_dir
+            {
+                for pat in &values {
+                    for inc_path in expand_include_paths(pat, dir) {
+                        if let Ok(inc_contents) = std::fs::read_to_string(&inc_path) {
+                            parse_ssh_config_into(&inc_contents, base_dir, depth + 1, blocks, aliases, seen);
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -255,27 +320,49 @@ fn parse_ssh_config(contents: &str) -> Vec<SshConfigEntry> {
                     properties.port.get_or_insert(port);
                 }
             } else if directive.eq_ignore_ascii_case("identityfile") {
-                // IdentityFile can accumulate in SSH; this single-key UI exposes the first.
-                properties.identity_file.get_or_insert(value);
-            } else if directive.eq_ignore_ascii_case("proxyjump") {
-                if !value.eq_ignore_ascii_case("none") {
-                    properties.proxy_jump.get_or_insert(value);
+                if !properties.identity_files.contains(&value) {
+                    properties.identity_files.push(value);
                 }
+            } else if directive.eq_ignore_ascii_case("proxyjump") {
+                let resolved = (!value.eq_ignore_ascii_case("none")).then_some(value);
+                properties.proxy_jump.get_or_insert(resolved);
             }
         }
     }
+}
+
+fn parse_ssh_config_from_dir(contents: &str, base_dir: Option<&Path>, depth: usize) -> Vec<SshConfigEntry> {
+    let mut blocks = vec![ConfigBlock { patterns: vec!["*".into()], values: ConfigValues::default() }];
+    let mut aliases = Vec::new();
+    let mut seen = HashSet::new();
+    parse_ssh_config_into(contents, base_dir, depth, &mut blocks, &mut aliases, &mut seen);
     aliases.into_iter().map(|alias| {
         let mut entry = SshConfigEntry { alias, ..Default::default() };
+        let mut identity_candidates: Vec<String> = Vec::new();
+        let mut proxy_jump: Option<Option<String>> = None;
         for block in &blocks {
             if host_patterns_match(&block.patterns, &entry.alias) {
                 let properties = &block.values;
                 entry.hostname = entry.hostname.or_else(|| properties.hostname.clone());
                 entry.user = entry.user.or_else(|| properties.user.clone());
                 entry.port = entry.port.or(properties.port);
-                entry.identity_file = entry.identity_file.or_else(|| properties.identity_file.clone());
-                entry.proxy_jump = entry.proxy_jump.or_else(|| properties.proxy_jump.clone());
+                for id in &properties.identity_files {
+                    if !identity_candidates.contains(id) {
+                        identity_candidates.push(id.clone());
+                    }
+                }
+                if proxy_jump.is_none() {
+                    proxy_jump = properties.proxy_jump.clone();
+                }
             }
         }
+        // Prefer the first IdentityFile that actually exists on disk, falling back to the first declared.
+        entry.identity_file = identity_candidates
+            .iter()
+            .find(|p| expand_tilde(p).is_file())
+            .cloned()
+            .or_else(|| identity_candidates.into_iter().next());
+        entry.proxy_jump = proxy_jump.flatten();
         entry
     }).collect()
 }
@@ -534,5 +621,28 @@ Host="quoted" 'another'
         let names: Vec<_> = keys_in_directory(&dir.0).into_iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["id_ed25519", "id_rsa", "id_ecdsa", "id_dsa", "identity", "a_custom.pem", "README", "z_custom.key"]);
         assert!(keys_in_directory(&dir.0.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn config_supports_include_proxyjump_none_and_existing_identity_preference() {
+        let dir = TestDir::new();
+        let conf_d = dir.0.join("config.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+        let real_key = dir.0.join("real_key");
+        std::fs::write(&real_key, "key").unwrap();
+        std::fs::write(
+            conf_d.join("work.conf"),
+            format!(
+                "Host direct\n  HostName direct.example\n  ProxyJump none\n  IdentityFile /nonexistent/missing_key\n  IdentityFile {}\n",
+                real_key.display()
+            ),
+        )
+        .unwrap();
+        let root_cfg = "Include config.d/*.conf\nHost *\n  ProxyJump bastion\n";
+        let entries = parse_ssh_config_from_dir(root_cfg, Some(&dir.0), 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "direct");
+        assert_eq!(entries[0].proxy_jump, None, "ProxyJump none must override Host *");
+        assert_eq!(entries[0].identity_file.as_deref(), Some(real_key.to_string_lossy().as_ref()));
     }
 }

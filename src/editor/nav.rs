@@ -13,7 +13,7 @@ use crate::store::{Store, StoreIndex};
 
 use super::canvas::PendingDelete;
 use super::components::dot;
-use super::machines_ui::{MachineConn, state_badge, state_hint};
+use super::machines_ui::{MachineConn, rtt_color, state_badge, state_hint};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, NAV_W, PANEL, RAISED, RED, TEXT, alpha,
     folder_name,
@@ -310,6 +310,34 @@ pub(super) fn short_path(path: &str) -> String {
 }
 
 impl GraphEditor {
+    /// `path` on `machine` with that machine's home shown as `~` (a remote one's own home, not
+    /// this PC's).
+    pub(super) fn short_path_on(&self, machine: &crate::machines::MachineId, path: &str) -> String {
+        match self.machine(machine).filter(|m| !m.is_local()) {
+            Some(m) => {
+                let home = m.info.as_ref().map(|i| i.home.as_str()).filter(|h| !h.trim().is_empty());
+                short_remote_path(path, home)
+            }
+            None => short_path(path),
+        }
+    }
+}
+
+/// A remote path with its home as `~`. Remote paths are compared exactly (POSIX is
+/// case-sensitive), unlike this PC's Windows paths.
+fn short_remote_path(path: &str, home: Option<&str>) -> String {
+    let p = path.trim();
+    let Some(h) = home.map(|h| h.trim().trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) else {
+        return p.to_string();
+    };
+    match p.strip_prefix(h) {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => format!("~{rest}"),
+        _ => p.to_string(),
+    }
+}
+
+impl GraphEditor {
     pub(super) fn graph_live_status(&self, id: &str, fallback_nodes: usize) -> GraphStatusSummary {
         if id == self.active_graph_id {
             summarize_runtime(&self.runtime, self.graph.nodes.len())
@@ -342,7 +370,7 @@ impl GraphEditor {
             } else {
                 folder_name(&ws_path)
             };
-            let ws_hint = short_path(&ws_path);
+            let ws_hint = self.short_path_on(machine, &ws_path);
 
             let ws_path_toggle = ws_path.clone();
             let ws_path_add = ws_path.clone();
@@ -351,6 +379,7 @@ impl GraphEditor {
             let m_toggle = machine.clone();
             let m_add = machine.clone();
             let m_rm = machine.clone();
+            let m_term = machine.clone();
 
             let header = div()
                 .flex()
@@ -409,7 +438,7 @@ impl GraphEditor {
                                 }),
                         ),
                 )
-                .when(!ws_path.is_empty() && *machine == MachineId::Local, |d| {
+                .when(!ws_path.is_empty(), |d| {
                     d.child(
                         div()
                             .id(SharedString::from(format!("nav{mi}-ws-term-{ws_idx}")))
@@ -428,7 +457,7 @@ impl GraphEditor {
                             .child(">_")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.open_external_terminal_at(std::path::Path::new(&ws_path_term), cx);
+                                this.open_terminal_on(m_term.clone(), ws_path_term.clone(), cx);
                             })),
                     )
                 })
@@ -893,7 +922,10 @@ impl GraphEditor {
                     })
                     .when(!m.is_local() && !m.connected(), |d| {
                         d.child(div().flex_none().text_size(px(10.)).text_color(rgb(color)).child(word))
-                    }),
+                    })
+                    .children(m.rtt_ms.filter(|_| !m.is_local() && m.connected()).map(|ms| {
+                        div().flex_none().text_size(px(10.)).text_color(rgb(rtt_color(ms))).child(format!("{ms}ms"))
+                    })),
             );
         if !m.is_local() {
             row = row
@@ -905,7 +937,7 @@ impl GraphEditor {
                             })),
                     )
                 })
-                .when(connecting, |d| {
+                .when(connecting || installing, |d| {
                     let id_stop = id_off.clone();
                     d.child(
                         self.machine_action(SharedString::from(format!("nav-m-stop-{mi}")), "✕", false).on_click(
@@ -1112,6 +1144,17 @@ impl GraphEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortens_a_remote_path_with_the_remote_home() {
+        assert_eq!(short_remote_path("/home/me/proj", Some("/home/me")), "~/proj");
+        assert_eq!(short_remote_path("/home/me", Some("/home/me/")), "~");
+        // A sibling or a different case is a different folder on Linux.
+        assert_eq!(short_remote_path("/home/me2/proj", Some("/home/me")), "/home/me2/proj");
+        assert_eq!(short_remote_path("/Home/me/proj", Some("/home/me")), "/Home/me/proj");
+        // Unknown home (an older backend): the path as it is.
+        assert_eq!(short_remote_path("/home/me/proj", None), "/home/me/proj");
+    }
 
     #[test]
     fn shortens_home_prefix_cleanly() {

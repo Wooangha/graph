@@ -414,10 +414,15 @@ impl TextInput {
     }
 
     /// Shows dots instead of the text (for secrets such as an API key).
-    #[allow(dead_code)]
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self
+    }
+
+    /// Shows or hides a masked field's text ("보기").
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        self.masked = masked;
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {

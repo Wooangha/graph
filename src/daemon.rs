@@ -423,7 +423,7 @@ pub fn run(args: &[String]) {
         eprintln!("daemon.json 을 쓰지 못했어요: {e}");
     }
     println!("AI Graph 백엔드 실행 중 — {} (pid {})", server.addr(), info.pid);
-    println!("  웹 콘솔  : {}", server.web_url());
+    println!("  웹 콘솔  : http://{}/ (토큰은 앱 설정 또는 `ai-graph status`에서 확인)", server.addr());
     println!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>"));
     println!("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
 
@@ -431,11 +431,12 @@ pub fn run(args: &[String]) {
         std::thread::sleep(Duration::from_millis(700));
         hub.save_changed();
     }
-    hub.shutdown();
-    server.stop();
+    // Remove daemon.json before slow shutdown work so a rapid reconnect does not attach to this dying process.
     if read_info(&root).is_some_and(|i| i.pid == std::process::id()) {
         std::fs::remove_file(info_path(&root)).ok();
     }
+    hub.shutdown();
+    server.stop();
     println!("AI Graph 백엔드를 종료했어요.");
 }
 

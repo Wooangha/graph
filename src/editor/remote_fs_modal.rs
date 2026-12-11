@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Subscription, Window, div, prelude::*, px, relative, rgb,
+    MouseDownEvent, ScrollHandle, Subscription, Window, div, prelude::*, px, relative, rgb,
 };
 
 use crate::client::{DirEntry, DirListing};
@@ -30,6 +30,7 @@ pub(super) struct RemoteFolderPicker {
     pub(super) selected: usize,
     pub(super) request_gen: u64,
     pub(super) focus: FocusHandle,
+    pub(super) scroll: ScrollHandle,
     _sub: Subscription,
 }
 
@@ -78,9 +79,12 @@ impl GraphEditor {
         let initial = start_path_for(purpose, &self.graph.workspace);
         let initial_text = initial.clone().unwrap_or_default();
         let path_input = cx.new(|cx| TextInput::new(cx, initial_text, "원격 경로 입력 후 Enter…"));
-        let sub = cx.subscribe(&path_input, |this: &mut GraphEditor, input, _: &Submit, cx| {
+        let sub = cx.subscribe_in(&path_input, window, |this: &mut GraphEditor, input, _: &Submit, window, cx| {
             let raw = input.read(cx).text().trim().to_string();
             let target = (!raw.is_empty()).then_some(raw);
+            if let Some(focus) = this.remote_folder_picker.as_ref().map(|p| p.focus.clone()) {
+                window.focus(&focus);
+            }
             this.load_remote_folder(target, cx);
         });
         let focus = cx.focus_handle();
@@ -96,6 +100,7 @@ impl GraphEditor {
             selected: 0,
             request_gen: 0,
             focus,
+            scroll: ScrollHandle::new(),
             _sub: sub,
         });
         self.load_remote_folder(initial, cx);
@@ -119,6 +124,7 @@ impl GraphEditor {
         let Some(picker) = self.remote_folder_picker.as_mut() else { return };
         picker.request_gen = picker.request_gen.wrapping_add(1);
         let request_gen = picker.request_gen;
+        let include_hidden = picker.show_hidden;
         picker.loading = true;
         picker.error = None;
         picker.selected = 0;
@@ -128,7 +134,10 @@ impl GraphEditor {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let got = cx.background_executor().spawn(async move { backend.list_dir(path.as_deref()) }).await;
+            let got = cx
+                .background_executor()
+                .spawn(async move { backend.list_dir(path.as_deref(), include_hidden) })
+                .await;
             this.update(cx, |this, cx| {
                 let Some(picker) = this.remote_folder_picker.as_mut().filter(|p| p.request_gen == request_gen) else {
                     return;
@@ -157,12 +166,15 @@ impl GraphEditor {
 
     fn confirm_remote_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(picker) = self.remote_folder_picker.as_ref() else { return };
+        if picker.loading || picker.error.is_some() || picker.listing.is_none() {
+            return;
+        }
         let path = picker
             .listing
             .as_ref()
             .map(|l| l.path.clone())
             .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| picker.current_path.trim().to_string());
+            .unwrap_or_default();
         if path.is_empty() {
             return;
         }
@@ -199,6 +211,7 @@ impl GraphEditor {
             "up" => {
                 if let Some(picker) = self.remote_folder_picker.as_mut() {
                     picker.selected = step_selection(picker.selected, -1, visible_paths.len());
+                    picker.scroll.scroll_to_item(picker.selected);
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -206,6 +219,7 @@ impl GraphEditor {
             "down" => {
                 if let Some(picker) = self.remote_folder_picker.as_mut() {
                     picker.selected = step_selection(picker.selected, 1, visible_paths.len());
+                    picker.scroll.scroll_to_item(picker.selected);
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -246,7 +260,7 @@ impl GraphEditor {
             .map(|l| l.path.clone())
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| picker.current_path.trim().to_string());
-        let can_confirm = !effective_path.is_empty() && !picker.loading;
+        let can_confirm = !effective_path.is_empty() && !picker.loading && picker.error.is_none() && picker.listing.is_some();
         let retry_path = (!picker.current_path.trim().is_empty()).then(|| picker.current_path.trim().to_string());
         let show_hidden = picker.show_hidden;
 
@@ -376,11 +390,15 @@ impl GraphEditor {
                     .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                     .child("숨김 폴더")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(p) = this.remote_folder_picker.as_mut() {
+                        let target = if let Some(p) = this.remote_folder_picker.as_mut() {
                             p.show_hidden = !p.show_hidden;
                             p.selected = 0;
-                        }
-                        cx.notify();
+                            let current = p.current_path.trim().to_string();
+                            (!current.is_empty()).then_some(current)
+                        } else {
+                            return;
+                        };
+                        this.load_remote_folder(target, cx);
                     })),
             );
 
@@ -506,6 +524,7 @@ impl GraphEditor {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&picker.scroll)
                 .py_1()
                 .children(rows)
                 .into_any_element()

@@ -58,10 +58,18 @@ impl Backend {
 
     /// Lists directories on this backend; an omitted or empty path uses its home directory.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    pub fn list_dir(&self, path: Option<&str>) -> Result<DirListing> {
-        let endpoint = match path {
-            Some(path) => format!("/api/fs/list?path={}", encode_query_component(path)),
-            None => "/api/fs/list".to_string(),
+    pub fn list_dir(&self, path: Option<&str>, include_hidden: bool) -> Result<DirListing> {
+        let mut params = Vec::new();
+        if let Some(path) = path.filter(|p| !p.is_empty()) {
+            params.push(format!("path={}", encode_query_component(path)));
+        }
+        if include_hidden {
+            params.push("hidden=1".to_string());
+        }
+        let endpoint = if params.is_empty() {
+            "/api/fs/list".to_string()
+        } else {
+            format!("/api/fs/list?{}", params.join("&"))
         };
         Ok(serde_json::from_value(self.client.call("GET", &endpoint, None)?)?)
     }
@@ -87,6 +95,9 @@ impl Backend {
 
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn upload_attachment(&self, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+        if bytes.is_empty() || bytes.len() > 3 * 1024 * 1024 {
+            bail!("첨부 이미지 크기가 허용 범위(최대 3 MiB)를 벗어났어요");
+        }
         let encoded = crate::remote::encode_base64(bytes);
         let v = self
             .client
@@ -95,6 +106,22 @@ impl Backend {
             .call("POST", "/api/attachments", Some(&json!({ "ext": ext, "data_base64": encoded })))?;
         let path = v["path"].as_str().ok_or_else(|| anyhow!("no attachment path returned"))?;
         Ok(PathBuf::from(path))
+    }
+
+    /// Fetches raw bytes of a file inside the remote backend's attachments or registered workspaces.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn fetch_file(&self, path: &str) -> Result<Vec<u8>> {
+        let endpoint = format!("/api/attachments/raw?path={}", encode_query_component(path));
+        let (code, bytes) = self.client.clone().with_timeout(Duration::from_secs(15)).request_raw_bytes("GET", &endpoint, None)?;
+        if !(200..300).contains(&code) {
+            let text = String::from_utf8_lossy(&bytes);
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .unwrap_or_else(|| format!("HTTP {code}"));
+            bail!("원격 파일을 읽지 못했어요 ({code}): {msg}");
+        }
+        Ok(bytes)
     }
 }
 
@@ -272,11 +299,17 @@ fn daemon_exe(root: &Path) -> Result<PathBuf> {
         let tmp = dir.join(format!("copy-{}.tmp", std::process::id()));
         std::fs::copy(&me, &tmp).context("copying the app for the backend")?;
         std::fs::rename(&tmp, &target).or_else(|e| if target.exists() { Ok(()) } else { Err(e) })?;
-        // Old copies that no running daemon holds can go.
+        // Only remove old daemon copies (`ai-graph-daemon-*`); never touch the installed
+        // `ai-graph` binary itself which lives in the same `<root>/bin/` directory on Linux/macOS.
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
-                if e.path() != target {
-                    std::fs::remove_file(e.path()).ok();
+                let p = e.path();
+                let is_old_copy = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("ai-graph-daemon-"));
+                if is_old_copy && p != target {
+                    std::fs::remove_file(p).ok();
                 }
             }
         }
