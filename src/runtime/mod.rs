@@ -10,6 +10,7 @@
 
 mod acp;
 mod cli;
+pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod health;
 mod mirror;
 mod proc;

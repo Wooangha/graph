@@ -99,6 +99,8 @@ impl Hub {
     /// `auto_resume` is on), plus the active graph.
     pub fn open(store: Store) -> Result<Arc<Self>> {
         crate::runtime::health::cached();
+        // Turn files (MCP config with its token) live in this store, not a shared temp folder.
+        crate::runtime::set_turn_files_root(store.root());
         let mut index = store.load_index().context("reading the store index")?;
         let settings: Settings = std::fs::read(store.root().join("settings.json"))
             .ok()
@@ -385,6 +387,8 @@ pub fn run(args: &[String]) {
         println!("AI Graph 백엔드가 이미 실행 중이에요 ({}, pid {}).", info.addr, info.pid);
         return;
     }
+    // A crashed daemon may have left turn files behind.
+    crate::runtime::clean_stale_turn_files(&root);
     let token = token.unwrap_or_else(|| persistent_token(&root));
     let hub = match Hub::open(store) {
         Ok(h) => h,

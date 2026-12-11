@@ -121,13 +121,63 @@ fn claude_mcp_config(job: &TurnJob) -> String {
     json!({ "mcpServers": { "graph": { "type": "http", "url": job.mcp_url } } }).to_string()
 }
 
-/// Writes `contents` to a file of this turn in the temp folder.
+/// Where this process keeps its turns' files: `<store root>/turns/<pid>`, next to the token it
+/// protects rather than in a shared temp folder. Set by the daemon to its store; otherwise the
+/// default store.
+static TURN_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Puts turn files under `store_root` (the daemon's store).
+pub(crate) fn set_turn_files_root(store_root: &Path) {
+    *TURN_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(store_root.to_path_buf());
+}
+
+fn turns_dir() -> PathBuf {
+    let root = TURN_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| crate::store::Store::open_default().root().to_path_buf());
+    root.join("turns").join(std::process::id().to_string())
+}
+
+/// Writes `contents` to a file of this turn, readable only by this user.
 fn write_turn_file(job: &TurnJob, name: &str, contents: &str) -> anyhow::Result<TurnFile> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("ai-graph-{}-{}-{seq}-{name}", std::process::id(), job.node.id));
-    std::fs::write(&path, contents).map_err(|e| anyhow::anyhow!("임시 파일을 쓰지 못했어요 ({}): {e}", path.display()))?;
+    let dir = turns_dir();
+    let path = dir.join(format!("{}-{seq}-{name}", job.node.id));
+    write_private(&dir, &path, contents).map_err(|e| anyhow::anyhow!("임시 파일을 쓰지 못했어요 ({}): {e}", path.display()))?;
     Ok(TurnFile(path))
+}
+
+/// Creates `path` in `dir` so only this user can read it (0600 in a 0700 folder on Unix).
+fn write_private(dir: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        open.mode(0o600);
+    }
+    open.open(path)?.write_all(contents.as_bytes())
+}
+
+/// Removes the turn folders of processes that are gone (a crash leaves them behind); a running
+/// process's folder is left alone. Called when the daemon starts.
+pub(crate) fn clean_stale_turn_files(store_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(store_root.join("turns")) else { return };
+    for e in entries.flatten() {
+        let alive = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|pid| pid == std::process::id() || super::proc::pid_alive(pid));
+        if !alive {
+            std::fs::remove_dir_all(e.path()).ok();
+        }
+    }
 }
 
 /// Claude's command and the text for its stdin. The system prompt goes in a flag, except
@@ -472,6 +522,47 @@ mod tests {
         drop(files);
         assert!(paths.iter().all(|p| !p.exists()), "and is removed after");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn turn_files_are_private_and_live_in_the_store() {
+        let root = std::env::temp_dir().join(format!("aig-turnroot-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let dir = root.join("turns").join(std::process::id().to_string());
+        let path = dir.join("x-mcp.json");
+        super::write_private(&dir, &path, "{\"token\":\"t\"}").unwrap();
+        assert!(path.starts_with(&root));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\":\"t\"}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn startup_cleans_turn_files_of_gone_processes_only() {
+        let root = std::env::temp_dir().join(format!("aig-turnclean-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        // A process that is still running, besides this one.
+        #[cfg(windows)]
+        let mut other = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        #[cfg(unix)]
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let dirs = [std::process::id(), other.id(), u32::MAX - 7].map(|pid| root.join("turns").join(pid.to_string()));
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+        }
+        super::clean_stale_turn_files(&root);
+        assert!(dirs[0].exists(), "this process's files stay");
+        assert!(dirs[1].exists(), "a running process's files stay");
+        assert!(!dirs[2].exists(), "a crashed process's files go");
+        other.kill().ok();
+        other.wait().ok();
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
