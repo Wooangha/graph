@@ -76,6 +76,12 @@ impl Backend {
         Ok(serde_json::from_value(self.client.call("GET", "/api/health", None)?)?)
     }
 
+    /// Asks the backend to check its CLIs again (after an install or a login).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn refresh_health(&self) -> Result<crate::runtime::health::HealthReport> {
+        Ok(serde_json::from_value(self.client.call("POST", "/api/health/refresh", Some(&json!({})))?)?)
+    }
+
     pub fn settings(&self) -> Result<crate::daemon::Settings> {
         Ok(serde_json::from_value(self.client.call("GET", "/api/settings", None)?)?)
     }

@@ -338,6 +338,8 @@ pub struct GraphEditor {
     /// Why the last check failed (shown in the health card), and when auto-retry may resume.
     pub(super) health_error: Option<String>,
     pub(super) health_retry_at: Option<std::time::Instant>,
+    pub(super) health_focus: Option<Runtime>,
+    pub(super) auth_noticed: HashSet<(String, u64, u32)>,
     /// Saved agent presets (`%APPDATA%i-graphpresets.json`).
     pub(super) presets: Vec<templates::Preset>,
     /// False when the preset file is unreadable and could not be backed up (saving is blocked).
@@ -562,6 +564,8 @@ impl GraphEditor {
             health_loading: false,
             health_error: None,
             health_retry_at: None,
+            health_focus: None,
+            auth_noticed: HashSet::new(),
             presets: loaded_presets.presets,
             presets_writable: loaded_presets.writable,
             overlay: palette::Overlay::new(cx),
@@ -603,6 +607,7 @@ impl GraphEditor {
             self.active_seen_version = active_v;
             self.pull_runtime_graph(cx);
             self.watch_budget();
+            self.watch_auth_failures();
             {
                 let s = self.runtime.lock();
                 self.unread.observe_active(&self.active_graph_id, self.selected, &self.graph, &s);

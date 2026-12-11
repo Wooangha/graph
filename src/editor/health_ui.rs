@@ -5,7 +5,7 @@
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, div, prelude::*, rgb};
 
 use crate::model::Runtime;
-use crate::runtime::health::{HealthReport, RuntimeHealth};
+use crate::runtime::health::{FailureKind, HealthReport, RuntimeHealth, install_help};
 
 use super::GraphEditor;
 use super::components::{card, chip, dot, ghost};
@@ -42,6 +42,18 @@ pub fn diagnostics_text(report: &HealthReport) -> String {
             h.path.as_deref().unwrap_or("(없음)"),
             h.version.as_deref().unwrap_or("(알 수 없음)"),
         ));
+        if h.status == "unavailable" {
+            let (install_cmd, login_cmd, docs_url) = install_help(h.runtime);
+            if !install_cmd.is_empty() {
+                out.push_str(&format!("    설치: {install_cmd}\n"));
+            }
+            if !login_cmd.is_empty() {
+                out.push_str(&format!("    로그인: {login_cmd}\n"));
+            }
+            if !docs_url.is_empty() {
+                out.push_str(&format!("    안내: {docs_url}\n"));
+            }
+        }
         if let Some(d) = &h.diagnostic {
             out.push_str(&format!("    {}\n", d.trim()));
         }
@@ -52,7 +64,6 @@ pub fn diagnostics_text(report: &HealthReport) -> String {
     out
 }
 
-/// Pure rule behind `health_due`: nothing is asked while a check runs, once everything is known,/// or during the backoff after a failure.pub fn health_poll_due(    loading: bool,    report: Option<&HealthReport>,    retry_at: Option<std::time::Instant>,    now: std::time::Instant,) -> bool {    if loading {        return false;    }    let pending = report.is_none_or(|h| h.runtimes.iter().any(|r| r.status == "checking"));    pending && retry_at.is_none_or(|t| now >= t)}
 /// Pure rule behind `health_due`: nothing is asked while a check runs, once everything is known,
 /// or during the backoff after a failure.
 pub fn health_poll_due(
@@ -113,6 +124,16 @@ impl GraphEditor {
     /// Asks the backend for a fresh check on a background thread. A failure is kept and shown
     /// (and retried after `HEALTH_BACKOFF`) instead of being retried every poll.
     pub(super) fn refresh_health(&mut self, cx: &mut Context<Self>) {
+        self.check_health(false, cx);
+    }
+
+    /// "다시 확인": has the backend probe its CLIs again (after an install or a login), then
+    /// follows the new results as they come in.
+    pub(super) fn recheck_health(&mut self, cx: &mut Context<Self>) {
+        self.check_health(true, cx);
+    }
+
+    fn check_health(&mut self, rescan: bool, cx: &mut Context<Self>) {
         if self.health_loading {
             return;
         }
@@ -120,7 +141,10 @@ impl GraphEditor {
         self.health_loading = true;
         let asked = self.backend_key();
         cx.spawn(async move |this, cx| {
-            let got = cx.background_executor().spawn(async move { backend.health() }).await;
+            let got = cx
+                .background_executor()
+                .spawn(async move { if rescan { backend.refresh_health() } else { backend.health() } })
+                .await;
             this.update(cx, |this, cx| {
                 // The window may have moved to another backend while the check ran.
                 if this.backend_key() != asked {
@@ -145,6 +169,57 @@ impl GraphEditor {
         .detach();
     }
 
+    /// A runtime that can't run was picked (the add menu): show how to set it up instead of
+    /// adding an agent that would only fail.
+    pub(super) fn show_runtime_help(&mut self, rt: Runtime, cx: &mut Context<Self>) {
+        self.health_focus = Some(rt);
+        self.open_overview_tab(super::OverviewTab::Settings, cx);
+        self.notice_with(
+            super::toast::Severity::Warn,
+            format!(
+                "{}가 아직 준비되지 않았어요. 설정 탭의 실행 환경 점검에서 설치·로그인 방법을 확인하세요.",
+                rt.label()
+            ),
+        );
+        cx.notify();
+    }
+
+    /// A turn failed because its CLI isn't logged in: say once per failed turn, with the login
+    /// command to copy. Called when the runtime changes.
+    pub(super) fn watch_auth_failures(&mut self) {
+        let failed: Vec<(u64, u32, Runtime, String)> = {
+            let s = self.runtime.lock();
+            s.nodes
+                .iter()
+                .filter(|(_, n)| n.failure_kind == Some(FailureKind::Auth) && n.status == crate::runtime::Status::Error)
+                .filter_map(|(id, n)| s.graph.node(*id).map(|cfg| (*id, n.turns, cfg.runtime, cfg.name.clone())))
+                .collect()
+        };
+        for (id, turns, rt, name) in failed {
+            if !self.auth_noticed.insert((self.active_graph_id.clone(), id, turns)) {
+                continue;
+            }
+            let (_, login, docs) = install_help(rt);
+            let spec = if login.is_empty() {
+                super::toast::ToastSpec::new(
+                    super::toast::Severity::Error,
+                    format!("{name}: {} 로그인이 필요해요. 공식 안내를 확인하세요.", rt.label()),
+                )
+                .with_action("안내 주소 복사", super::toast::ToastAction::Copy(docs.to_string()))
+            } else {
+                super::toast::ToastSpec::new(
+                    super::toast::Severity::Error,
+                    format!(
+                        "{name}: {} 로그인이 필요해요. 터미널에서 `{login}`을(를) 실행한 뒤 다시 보내 주세요.",
+                        rt.label()
+                    ),
+                )
+                .with_action("로그인 명령 복사", super::toast::ToastAction::Copy(login.to_string()))
+            };
+            self.notice_spec(spec.with_key(format!("auth-{}", rt.label())));
+        }
+    }
+
     /// Overview card: version/path per CLI, missing workdirs, refresh and copy diagnostics.
     pub(super) fn render_health_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows: Vec<AnyElement> = match &self.health {
@@ -157,10 +232,64 @@ impl GraphEditor {
                         "unavailable" => (RED, false),
                         _ => (AMBER, false),
                     };
+                    let focused = self.health_focus == Some(h.runtime);
+                    let rt = h.runtime;
+                    let (install_cmd, login_cmd, docs_url) = install_help(rt);
+                    let show_help = !ok || focused;
+                    let help_row = show_help.then(|| {
+                        let mut bar = div().flex().flex_wrap().items_center().gap_1p5().pt_0p5();
+                        if !ok && !install_cmd.is_empty() {
+                            let cmd = install_cmd.to_string();
+                            bar = bar.child(
+                                chip(
+                                    gpui::SharedString::from(format!("health-install-{}", rt.label())),
+                                    format!("설치 명령 복사: {install_cmd}"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.copy_text(format!("install-{}", rt.label()), cmd.clone(), cx);
+                                    },
+                                )),
+                            );
+                        }
+                        if !login_cmd.is_empty() {
+                            let cmd = login_cmd.to_string();
+                            bar = bar.child(
+                                chip(
+                                    gpui::SharedString::from(format!("health-login-{}", rt.label())),
+                                    format!("로그인: {login_cmd}"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.copy_text(format!("login-{}", rt.label()), cmd.clone(), cx);
+                                    },
+                                )),
+                            );
+                        }
+                        if !docs_url.is_empty() && (install_cmd.is_empty() || !ok) {
+                            let url = docs_url.to_string();
+                            bar = bar.child(
+                                chip(
+                                    gpui::SharedString::from(format!("health-docs-{}", rt.label())),
+                                    "공식 안내 주소 복사",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.copy_text(format!("docs-{}", rt.label()), url.clone(), cx);
+                                    },
+                                )),
+                            );
+                        }
+                        bar
+                    });
                     div()
                         .flex()
                         .flex_col()
                         .gap_0p5()
+                        .when(focused, |d| d.px_2().py_1p5().rounded_md().border_1().border_color(rgb(AMBER)))
                         .child(
                             div()
                                 .flex()
@@ -185,6 +314,7 @@ impl GraphEditor {
                                 }),
                         )
                         .children(unavailable_hint(h).map(|t| div().text_xs().text_color(rgb(RED)).child(t)))
+                        .children(help_row)
                         .into_any_element()
                 })
                 .collect(),
@@ -210,7 +340,7 @@ impl GraphEditor {
                             .border_1()
                             .border_color(rgb(super::theme::BORDER))
                             .child(if self.health_loading { "확인 중…" } else { "↻ 다시 점검" })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_health(cx))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.recheck_health(cx))),
                     ),
             )
             .children(rows)

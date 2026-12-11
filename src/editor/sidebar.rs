@@ -127,7 +127,11 @@ impl GraphEditor {
                         .when(missing, |d| d.child(div().text_xs().text_color(rgb(RED)).child("미설치")))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toolbar_menu = None;
-                            this.add_agent(rt, cx)
+                            if missing {
+                                this.show_runtime_help(rt, cx);
+                            } else {
+                                this.add_agent(rt, cx);
+                            }
                         })),
                 );
             }

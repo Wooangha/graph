@@ -34,6 +34,11 @@ pub(super) fn route(
         (Get, ["api", "health"]) => {
             return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
         }
+        // "다시 확인": probe the CLIs again (at most every few seconds); answers the report so far.
+        (Post, ["api", "health", "refresh"]) => {
+            crate::runtime::health::rescan();
+            return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
+        }
         (Get, ["api", "fs", "list"]) => return list_directory(query),
         (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
         (Get, ["api", "quota", "claude"]) => {

@@ -62,7 +62,17 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "로그인",
     ]) {
         FailureKind::Auth
-    } else if has(&["quota", "rate limit", "rate_limit", "429", "usage limit", "credit balance", "billing", "한도"]) {
+    } else if has(&[
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "429",
+        "usage limit",
+        "session limit",
+        "credit balance",
+        "billing",
+        "한도",
+    ]) {
         FailureKind::Quota
     } else if has(&[
         "connection",
@@ -327,22 +337,84 @@ pub fn cached() -> Arc<Mutex<HealthReport>> {
                     .collect(),
                 workdirs: Vec::new(),
             }));
-            let scan = report.clone();
-            std::thread::spawn(move || {
-                let runtimes = Runtime::ALL
-                    .into_iter()
-                    .map(|runtime| std::thread::spawn(move || probe(runtime)))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .filter_map(|thread| thread.join().ok())
-                    .collect();
-                let mut report = scan.lock().unwrap_or_else(|e| e.into_inner());
-                report.runtimes = runtimes;
-                report.checked_ms = chrono::Utc::now().timestamp_millis();
-            });
+            start_scan(report.clone());
             report
         })
         .clone()
+}
+
+/// Probes every CLI on background threads and stores the result in `report`.
+fn start_scan(report: Arc<Mutex<HealthReport>>) {
+    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    std::thread::spawn(move || {
+        let runtimes = Runtime::ALL
+            .into_iter()
+            .map(|runtime| std::thread::spawn(move || probe(runtime)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|thread| thread.join().ok())
+            .collect();
+        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+        report.runtimes = runtimes;
+        report.checked_ms = chrono::Utc::now().timestamp_millis();
+    });
+}
+
+static LAST_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Rescans can't come more often than this ("다시 확인" pressed repeatedly).
+pub const RESCAN_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whether a rescan may start now, given when the last one started.
+fn rescan_allowed(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= RESCAN_MIN_INTERVAL)
+}
+
+/// "다시 확인": probes every CLI again (after installing one or logging in), unless a scan
+/// started less than [`RESCAN_MIN_INTERVAL`] ago. Returns whether a new scan started; until it
+/// finishes the runtimes read "checking".
+pub fn rescan() -> bool {
+    let report = cached();
+    let last = *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    if !rescan_allowed(last, std::time::Instant::now()) {
+        return false;
+    }
+    {
+        let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
+        for h in &mut r.runtimes {
+            *h = RuntimeHealth {
+                runtime: h.runtime,
+                path: None,
+                version: None,
+                status: "checking".into(),
+                failure_kind: None,
+                hint: None,
+                diagnostic: None,
+            };
+        }
+    }
+    start_scan(report);
+    true
+}
+
+/// How to get a runtime's CLI working: `(install command, login command, official docs)`. The
+/// one source for the setup screen, the health card and the copied diagnostics. Commands are
+/// the ones in each vendor's own docs; where the docs give none (agy), the command is empty and
+/// only the official page is linked rather than guessing.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn install_help(runtime: Runtime) -> (&'static str, &'static str, &'static str) {
+    match runtime {
+        // Claude Code: npm package; running `claude` once starts the browser login.
+        Runtime::ClaudeCli => (
+            "npm install -g @anthropic-ai/claude-code",
+            "claude",
+            "https://docs.anthropic.com/en/docs/claude-code/setup",
+        ),
+        // Codex CLI: npm package with an explicit `codex login`.
+        Runtime::CodexCli => ("npm install -g @openai/codex", "codex login", "https://github.com/openai/codex"),
+        // Antigravity: installed from its own site; no command line is documented to copy.
+        Runtime::Agy => ("", "", "https://antigravity.google/"),
+    }
 }
 
 #[cfg(test)]
