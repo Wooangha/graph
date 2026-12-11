@@ -1,0 +1,266 @@
+//! The desktop app's side of the backend: find the always-on daemon for this store (starting it
+//! if it isn't running), and store operations over its HTTP API. The same client works for a
+//! remote PC's backend reached through an SSH tunnel.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::daemon::{DaemonInfo, read_info};
+use crate::model::Project;
+use crate::remote::RemoteClient;
+use crate::store::{GraphMeta, Store, StoreIndex};
+
+/// A connection to a backend.
+#[derive(Clone, Debug)]
+pub struct Backend {
+    pub client: RemoteClient,
+    /// `None` for this PC's own daemon; otherwise a label like `user@host` for a remote one.
+    pub remote_label: Option<String>,
+    pub info: DaemonInfo,
+}
+
+impl Backend {
+    pub fn store(&self) -> StoreClient {
+        StoreClient { client: self.client.clone() }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote_label.is_some()
+    }
+
+    /// Asks the backend to save everything and exit (agents' work is kept for a resume).
+    pub fn shutdown(&self) -> Result<()> {
+        self.client.call("POST", "/api/shutdown", Some(&json!({}))).map(drop)
+    }
+
+    pub fn graphs_status(&self) -> Result<Value> {
+        self.client.call("GET", "/api/graphs", None)
+    }
+
+    pub fn settings(&self) -> Result<crate::daemon::Settings> {
+        Ok(serde_json::from_value(self.client.call("GET", "/api/settings", None)?)?)
+    }
+
+    pub fn set_settings(&self, s: &crate::daemon::Settings) -> Result<()> {
+        self.client.call("PUT", "/api/settings", Some(&serde_json::to_value(s)?)).map(drop)
+    }
+}
+
+pub fn ping(info: &DaemonInfo) -> Result<()> {
+    let c = RemoteClient::new(info.port, info.token.clone()).with_timeout(Duration::from_secs(2));
+    let v = c.call("GET", "/api/ping", None)?;
+    if v["pid"].as_u64().is_some_and(|p| p as u32 != info.pid) {
+        bail!("another process answers on port {}", info.port);
+    }
+    Ok(())
+}
+
+/// Connects to this store's daemon, starting one if none answers. The daemon outlives the app.
+pub fn connect_local() -> Result<Backend> {
+    let root = Store::open_default().root().to_path_buf();
+    if let Some(info) = read_info(&root)
+        && ping(&info).is_ok()
+    {
+        // A backend from an older build is replaced, but only while it has nothing to do.
+        if info.version == build_id() || !replace_idle_backend(&info) {
+            return Ok(local_backend(info));
+        }
+    }
+    spawn_daemon(&root)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(info) = read_info(&root)
+            && ping(&info).is_ok()
+        {
+            return Ok(local_backend(info));
+        }
+        if Instant::now() > deadline {
+            let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+            let tail: String = log.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            bail!("백엔드가 20초 안에 응답하지 않았어요.\n{tail}");
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Identifies this build: the exe's size and modified time (the daemon copy carries them in its name).
+pub fn build_id() -> String {
+    let Ok(me) = std::env::current_exe() else { return String::new() };
+    if let Some(rest) = me.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("ai-graph-daemon-")) {
+        return rest.to_string();
+    }
+    let Ok(meta) = std::fs::metadata(&me) else { return String::new() };
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("{}-{stamp}", meta.len())
+}
+
+/// Stops an outdated backend when no agent is working and nothing is queued or open.
+/// Returns true once it is gone.
+fn replace_idle_backend(info: &DaemonInfo) -> bool {
+    let c = RemoteClient::new(info.port, info.token.clone()).with_timeout(Duration::from_secs(5));
+    let Ok(v) = c.call("GET", "/api/graphs", None) else { return false };
+    let busy = v["status"].as_object().is_some_and(|m| {
+        m.values().any(|s| {
+            ["running", "waiting", "open_requests", "queued"].iter().any(|k| s[*k].as_u64().unwrap_or(0) > 0)
+                || s["paused"].as_bool() == Some(true)
+        })
+    });
+    if busy || c.call("POST", "/api/shutdown", Some(&serde_json::json!({}))).is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if ping(info).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+fn local_backend(info: DaemonInfo) -> Backend {
+    Backend { client: RemoteClient::new(info.port, info.token.clone()), remote_label: None, info }
+}
+
+/// A backend on another PC, reached through a tunnel to `local_port`.
+pub fn connect_remote(local_port: u16, token: String, label: String) -> Result<Backend> {
+    let client = RemoteClient::new(local_port, token.clone());
+    let v = client.call("GET", "/api/ping", None).context("원격 백엔드에 연결하지 못했어요")?;
+    let info = DaemonInfo {
+        pid: v["pid"].as_u64().unwrap_or(0) as u32,
+        addr: format!("127.0.0.1:{local_port}"),
+        port: local_port,
+        token,
+        started_ms: v["started_ms"].as_i64().unwrap_or(0),
+        version: String::new(),
+    };
+    Ok(Backend { client, remote_label: Some(label), info })
+}
+
+/// Starts `ai-graph daemon` fully detached (no console, survives the app). It runs from a copy of
+/// this executable under the store so rebuilding the app never fights a locked file.
+fn spawn_daemon(root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root).ok();
+    let exe = daemon_exe(root)?;
+    let log = std::fs::File::create(root.join("daemon.log")).context("creating daemon.log")?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("daemon")
+        .current_dir(std::env::current_dir().unwrap_or_else(|_| root.to_path_buf()))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        // Some job objects forbid breakaway.
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
+    Ok(())
+}
+
+/// `<root>/bin/ai-graph-daemon-<size>-<mtime>.exe`, copied from the current executable.
+fn daemon_exe(root: &Path) -> Result<PathBuf> {
+    let me = std::env::current_exe()?;
+    let meta = std::fs::metadata(&me)?;
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let ext = me.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let dir = root.join("bin");
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join(format!("ai-graph-daemon-{}-{stamp}{ext}", meta.len()));
+    if !target.exists() {
+        let tmp = dir.join(format!("copy-{}.tmp", std::process::id()));
+        std::fs::copy(&me, &tmp).context("copying the app for the backend")?;
+        std::fs::rename(&tmp, &target).or_else(|e| if target.exists() { Ok(()) } else { Err(e) })?;
+        // Old copies that no running daemon holds can go.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path() != target {
+                    std::fs::remove_file(e.path()).ok();
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// Store operations, performed by the backend (the only writer of the store).
+#[derive(Clone, Debug)]
+pub struct StoreClient {
+    client: RemoteClient,
+}
+
+impl StoreClient {
+    fn op(&self, index: &mut StoreIndex, op: &str, body: Value) -> Result<Value> {
+        let v = self.client.call("POST", &format!("/api/store/{op}"), Some(&body))?;
+        *index = serde_json::from_value(v["index"].clone()).context("invalid index from backend")?;
+        Ok(v)
+    }
+
+    pub fn load_index(&self) -> Result<StoreIndex> {
+        let v = self.client.call("GET", "/api/graphs", None)?;
+        Ok(serde_json::from_value(v["index"].clone())?)
+    }
+
+    pub fn ensure_workspace(&self, index: &mut StoreIndex, workspace: &str) -> String {
+        self.op(index, "ensure_workspace", json!({ "workspace": workspace }))
+            .ok()
+            .and_then(|v| v["workspace"].as_str().map(String::from))
+            .unwrap_or_else(|| crate::store::normalize_workspace(workspace))
+    }
+
+    /// Registers the folder, imports graphs saved in it, and returns the graph to open.
+    pub fn open_workspace(&self, index: &mut StoreIndex, workspace: &str) -> Result<String> {
+        let v = self.op(index, "open_workspace", json!({ "workspace": workspace }))?;
+        v["graph"].as_str().map(String::from).ok_or_else(|| anyhow!("no graph returned"))
+    }
+
+    pub fn create_graph(&self, index: &mut StoreIndex, workspace: &str, name: &str, project: &Project) -> Result<GraphMeta> {
+        let v = self.op(index, "create_graph", json!({ "workspace": workspace, "name": name, "project": project }))?;
+        let id = v["graph"].as_str().unwrap_or_default();
+        index.graph(id).cloned().ok_or_else(|| anyhow!("created graph missing from index"))
+    }
+
+    pub fn rename_graph(&self, index: &mut StoreIndex, id: &str, name: &str) -> Result<()> {
+        self.op(index, "rename_graph", json!({ "id": id, "name": name })).map(drop)
+    }
+
+    pub fn move_graph_workspace(&self, index: &mut StoreIndex, id: &str, workspace: &str) -> Result<()> {
+        self.op(index, "move_graph_workspace", json!({ "id": id, "workspace": workspace })).map(drop)
+    }
+
+    pub fn delete_graph(&self, index: &mut StoreIndex, id: &str) -> Result<()> {
+        self.op(index, "delete_graph", json!({ "id": id })).map(drop)
+    }
+
+    pub fn toggle_workspace_collapsed(&self, index: &mut StoreIndex, workspace: &str) -> Result<()> {
+        self.op(index, "toggle_workspace_collapsed", json!({ "workspace": workspace })).map(drop)
+    }
+
+    pub fn remove_workspace(&self, index: &mut StoreIndex, workspace: &str) -> Result<()> {
+        self.op(index, "remove_workspace", json!({ "workspace": workspace })).map(drop)
+    }
+
+    pub fn set_active(&self, index: &mut StoreIndex, id: Option<String>) -> Result<()> {
+        self.op(index, "set_active", json!({ "id": id })).map(drop)
+    }
+}

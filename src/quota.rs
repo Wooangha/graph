@@ -215,7 +215,7 @@ pub fn claude_quota() -> QuotaInfo {
     match CLAUDE_LATEST.lock().ok().and_then(|q| q.clone()) {
         Some(q) => QuotaInfo::Available(q),
         None => QuotaInfo::Missing(
-            "Claude CLI는 한도 조회 명령·캐시 파일이 없어요. 이 앱에서 Claude 에이전트가 한 턴 돌면 스트림의 rate_limit_event로 표시돼요.".into(),
+            "아직 정보가 없어요. Claude 에이전트가 한 턴 돌면 표시돼요 (Claude CLI는 한도 조회 기능이 없어요).".into(),
         ),
     }
 }

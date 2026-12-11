@@ -195,7 +195,7 @@ impl AgentRuntime {
                 }
                 continue;
             }
-            if !has_mail {
+            if !has_mail || s.paused {
                 continue;
             }
 
@@ -528,6 +528,7 @@ mod tests {
             group_turns: HashMap::new(),
             graph_rev: 0,
             max_total_turns: 100,
+            paused: false,
             port: 0,
         };
         s.nodes.insert(id, NodeState::new("t".into()));
@@ -536,6 +537,7 @@ mod tests {
             version: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
             server: None,
+            remote: None,
             threads: Arc::new(Mutex::new(Vec::new())),
         };
         (rt, id)

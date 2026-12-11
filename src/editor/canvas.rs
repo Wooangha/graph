@@ -604,6 +604,88 @@ impl GraphEditor {
             )
         });
 
+        // Backend state the user must see: restored work waiting for a decision, or a lost link.
+        let (paused, queued_after_restart) = {
+            let s = self.runtime.lock();
+            (s.paused, s.nodes.values().map(|n| n.queued()).sum::<usize>() + s.requests.values().filter(|r| r.open).count())
+        };
+        let link_error = self.runtime.binding().filter(|b| !b.is_connected()).map(|b| {
+            b.last_error().unwrap_or_else(|| "백엔드에 연결 중…".to_string())
+        });
+        let banner = if let Some(err) = link_error {
+            Some(
+                div()
+                    .absolute()
+                    .bottom_3()
+                    .left_3()
+                    .right_3()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(620.))
+                            .px_3p5()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(alpha(RED, 0x88))
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .child(format!("⚠ {err} — 다시 연결하는 중이에요. 에이전트는 백엔드에서 계속 실행돼요.")),
+                    )
+                    .into_any_element(),
+            )
+        } else if paused {
+            Some(
+                div()
+                    .absolute()
+                    .bottom_3()
+                    .left_3()
+                    .right_3()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("paused-banner")
+                            .max_w(px(680.))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3p5()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(alpha(ACCENT, 0xaa))
+                            .shadow_md()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(div().flex_1().min_w_0().child(format!(
+                                "종료 전에 하던 작업이 멈춰 있어요 (남은 요청·대기 {queued_after_restart}개). 이어서 진행할까요?"
+                            )))
+                            .child(
+                                ghost("paused-continue")
+                                    .bg(alpha(ACCENT, 0x30))
+                                    .text_color(rgb(TEXT))
+                                    .child("이어서 진행")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.continue_paused(cx))),
+                            )
+                            .child(
+                                ghost("paused-discard")
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .child("버리기")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard_paused(cx))),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         let marquee = match self.drag {
             Drag::Marquee { start } => {
                 let (x, y, w, h) = self.marquee_rect(start, self.mouse);
@@ -668,6 +750,7 @@ impl GraphEditor {
             .children(nodes)
             .children(marquee)
             .children(notice)
+            .children(banner)
             .child(
                 // One bottom row: the hint gives up width (clipped) before it can collide with
                 // the floating layout bar.

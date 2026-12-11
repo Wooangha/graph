@@ -196,3 +196,22 @@ impl NodeState {
         }
     }
 }
+
+impl NodeState {
+    /// Milliseconds since this node last showed activity.
+    pub fn idle_ms(&self) -> u64 {
+        self.last_activity.elapsed().as_millis() as u64
+    }
+}
+
+impl Status {
+    pub fn from_label(s: &str) -> Status {
+        match s {
+            "running" => Status::Running,
+            "waiting" => Status::Waiting,
+            "error" => Status::Error,
+            "archived" => Status::Archived,
+            _ => Status::Idle,
+        }
+    }
+}

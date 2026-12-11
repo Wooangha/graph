@@ -17,6 +17,7 @@ use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
 use crate::model::{NODE_H, Runtime};
+use crate::daemon::Hub;
 use crate::runtime::{AgentRuntime, Party};
 use crate::terminal::{TermLineKind, TerminalRunner};
 
@@ -35,8 +36,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct Ctx {
     token: String,
-    rt: AgentRuntime,
-    terminal: TerminalRunner,
+    hub: Arc<Hub>,
 }
 
 pub struct RemoteServer {
@@ -50,7 +50,7 @@ pub struct RemoteServer {
 impl RemoteServer {
     /// Binds `bind_addr` (e.g. `127.0.0.1:7878`, `0.0.0.0:7878`, or port 0 for any free port) and
     /// serves the API on a background thread. `token` defaults to 32 random bytes (64 hex chars).
-    pub fn start(bind_addr: &str, token: Option<String>, rt: AgentRuntime, terminal: TerminalRunner) -> anyhow::Result<Self> {
+    pub fn start(bind_addr: &str, token: Option<String>, hub: Arc<Hub>) -> anyhow::Result<Self> {
         let token = match token.map(|t| t.trim().to_string()) {
             Some(t) if t.is_empty() => bail!("the remote token must not be empty"),
             Some(t) => t,
@@ -59,7 +59,7 @@ impl RemoteServer {
         let server = Arc::new(tiny_http::Server::http(bind_addr).map_err(|e| anyhow::anyhow!("binding {bind_addr}: {e}"))?);
         let addr = server.server_addr().to_ip().context("the remote server has no IP address")?;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let ctx = Arc::new(Ctx { token: token.clone(), rt, terminal });
+        let ctx = Arc::new(Ctx { token: token.clone(), hub });
         let thread = {
             let (server, shutdown) = (server.clone(), shutdown.clone());
             std::thread::spawn(move || serve(server, ctx, shutdown))
@@ -76,11 +76,13 @@ impl RemoteServer {
         self.addr.port()
     }
 
+    #[allow(dead_code)]
     pub fn token(&self) -> &str {
         &self.token
     }
 
     /// Whether the listener is still up (false after `stop`).
+    #[allow(dead_code)]
     pub fn is_running(&self) -> bool {
         !self.shutdown.load(Ordering::Relaxed)
     }
@@ -173,10 +175,58 @@ fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
 }
 
 fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String, String)], body: &Value) -> ApiResult {
-    use tiny_http::Method::{Delete, Get, Post};
-    let rt = &ctx.rt;
+    use tiny_http::Method::{Get, Post, Put};
+    let hub = &ctx.hub;
+    let internal = |e: anyhow::Error| api_err(400, format!("{e:#}"));
+    // Backend-wide routes.
     match (method, segs) {
-        (Get, ["api", "state"]) => Ok(state_json(ctx)),
+        (Get, ["api", "ping"]) => {
+            return Ok(json!({ "ok": true, "pid": std::process::id(), "started_ms": hub.started_ms }));
+        }
+        (Get, ["api", "graphs"]) => {
+            return Ok(json!({ "index": hub.index(), "status": hub.graphs_status() }));
+        }
+        (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),
+        (Get, ["api", "settings"]) => return Ok(serde_json::to_value(hub.settings()).unwrap_or_default()),
+        (Put, ["api", "settings"]) => {
+            let s: crate::daemon::Settings = serde_json::from_value(body.clone()).map_err(|e| api_err(400, e.to_string()))?;
+            hub.set_settings(s).map_err(internal)?;
+            return Ok(serde_json::to_value(hub.settings()).unwrap_or_default());
+        }
+        (Post, ["api", "shutdown"]) => {
+            hub.request_quit();
+            return Ok(json!({ "ok": true }));
+        }
+        (Get, ["api", "terminal"]) => {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            return Ok(terminal_json(&hub.terminal, since));
+        }
+        (Post, ["api", "terminal", "run"]) => {
+            let command = body["command"].as_str().map(str::trim).unwrap_or_default();
+            if command.is_empty() {
+                return Err(api_err(400, "`command` is required"));
+            }
+            hub.terminal.run_command(command).map_err(|e| api_err(409, e))?;
+            return Ok(json!({ "ok": true }));
+        }
+        (Post, ["api", "terminal", "stop"]) => {
+            hub.terminal.stop();
+            return Ok(json!({ "ok": true }));
+        }
+        _ => {}
+    }
+    // Graph routes: `/api/g/<id>/...` for a given graph, plain `/api/...` for the active one.
+    let (loaded, rest): (_, Vec<&str>) = match segs {
+        ["api", "g", gid, rest @ ..] => {
+            (hub.graph(gid).map_err(|e| api_err(404, format!("{e:#}")))?, std::iter::once("api").chain(rest.iter().copied()).collect())
+        }
+        _ => (hub.active().map_err(|e| api_err(404, format!("{e:#}")))?, segs.to_vec()),
+    };
+    let rt = &loaded.rt;
+    match (method, rest.as_slice()) {
+        (Get, ["api", "state"]) => Ok(state_json(rt, &hub.terminal, &loaded.id)),
+        (Post, ["api", "mirror"]) => Ok(mirror_json(rt, body)),
+        (Put, ["api", "graph"]) => put_graph(rt, body),
         (Get, ["api", "node", id, "log"]) => {
             let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
             node_log(rt, parse_id(id)?, since)
@@ -184,30 +234,104 @@ fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String,
         (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
         (Post, ["api", "stop_all"]) => {
             rt.stop_all();
-            ctx.terminal.stop();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "continue"]) => {
+            rt.continue_paused();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "discard"]) => {
+            rt.discard_paused();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "reset_all_sessions"]) => {
+            rt.reset_all_sessions();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "clear_completed_requests"]) => {
+            rt.clear_completed_requests();
             Ok(json!({ "ok": true }))
         }
         (Post, ["api", "agent"]) => add_agent(rt, body),
         (Post, ["api", "edge"]) => edit_edge(rt, body, true),
-        (Delete, ["api", "edge"]) => edit_edge(rt, body, false),
-        (Get, ["api", "terminal"]) => {
-            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
-            Ok(terminal_json(&ctx.terminal, since))
-        }
-        (Post, ["api", "terminal", "run"]) => {
-            let command = body["command"].as_str().map(str::trim).unwrap_or_default();
-            if command.is_empty() {
-                return Err(api_err(400, "`command` is required"));
-            }
-            ctx.terminal.run_command(command).map_err(|e| api_err(409, e))?;
-            Ok(json!({ "ok": true }))
-        }
-        (Post, ["api", "terminal", "stop"]) => {
-            ctx.terminal.stop();
-            Ok(json!({ "ok": true }))
-        }
+        (tiny_http::Method::Delete, ["api", "edge"]) => edit_edge(rt, body, false),
         _ => Err(api_err(404, "not found")),
     }
+}
+
+/// Long-poll for a client mirroring a graph: waits (up to `wait_ms`, at most 25 s) until the
+/// runtime version differs from `version`, then returns everything a UI shows. Logs are sent
+/// incrementally from each node's `logs[id]` (next seq the client lacks); `reset` means the client
+/// must replace that node's log.
+fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
+    let known = body["version"].as_u64();
+    let wait = Duration::from_millis(body["wait_ms"].as_u64().unwrap_or(0).min(25_000));
+    let deadline = Instant::now() + wait;
+    while known == Some(rt.version()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let version = rt.version();
+    let s = rt.lock();
+    let nodes: Vec<Value> = s
+        .nodes
+        .iter()
+        .map(|(id, st)| {
+            let next = st.log.last().map_or(0, |l| l.seq + 1);
+            let first = st.log.first().map_or(0, |l| l.seq);
+            let have = body["logs"][id.to_string()].as_u64();
+            let (reset, entries): (bool, Vec<&crate::runtime::LogEntry>) = match have {
+                Some(h) if h >= first && h <= next => (false, st.log.iter().filter(|e| e.seq >= h).collect()),
+                _ => (true, st.log.iter().collect()),
+            };
+            json!({
+                "id": id,
+                "status": st.status.label(),
+                "turns": st.turns,
+                "usage": {
+                    "input_tokens": st.usage.input_tokens,
+                    "output_tokens": st.usage.output_tokens,
+                    "cost_usd": st.usage.cost_usd,
+                    "has_usage": st.usage.has_usage,
+                    "has_cost": st.usage.has_cost,
+                },
+                "active": st.active,
+                "session_id": st.session_id,
+                "queued": st.queued(),
+                "idle_ms": st.idle_ms(),
+                "reset": reset,
+                "log": entries,
+            })
+        })
+        .collect();
+    let mut requests: Vec<&crate::runtime::Request> = s.requests.values().collect();
+    requests.sort_by_key(|r| r.id);
+    json!({
+        "version": version,
+        "graph_rev": s.graph_rev,
+        "graph": s.graph,
+        "paused": s.paused,
+        "total_turns": s.total_turns,
+        "max_total_turns": s.max_total_turns,
+        "group_turns": s.group_turns,
+        "nodes": nodes,
+        "requests": requests,
+    })
+}
+
+/// A client's edited graph: folds in what agents changed since `seen_rev` (like the desktop
+/// editor always did), applies it, and bumps the revision so other clients pick it up.
+fn put_graph(rt: &AgentRuntime, body: &Value) -> ApiResult {
+    let mut graph: crate::model::Graph =
+        serde_json::from_value(body["graph"].clone()).map_err(|e| api_err(400, format!("invalid graph: {e}")))?;
+    let mut seen = body["seen_rev"].as_u64().unwrap_or(0);
+    rt.sync_editor(&mut graph, &mut seen);
+    let rev = {
+        let mut s = rt.lock();
+        s.graph_rev += 1;
+        s.graph_rev
+    };
+    nudge(rt);
+    Ok(json!({ "graph": graph, "graph_rev": rev }))
 }
 
 fn parse_id(s: &str) -> Result<u64, (u16, String)> {
@@ -220,8 +344,7 @@ fn nudge(rt: &AgentRuntime) {
     rt.clear_log(u64::MAX);
 }
 
-fn state_json(ctx: &Ctx) -> Value {
-    let rt = &ctx.rt;
+fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> Value {
     let version = rt.version();
     let s = rt.lock();
     let name_of = |p: Party| match p {
@@ -290,13 +413,15 @@ fn state_json(ctx: &Ctx) -> Value {
         "max_total_turns": s.max_total_turns,
         "graph_rev": s.graph_rev,
         "version": version,
+        "graph_id": graph_id,
+        "paused": s.paused,
     });
     drop(s);
     let mut out = out;
     out["terminal"] = json!({
-        "cwd": ctx.terminal.cwd().display().to_string(),
-        "running": ctx.terminal.is_running(),
-        "version": ctx.terminal.version(),
+        "cwd": terminal.cwd().display().to_string(),
+        "running": terminal.is_running(),
+        "version": terminal.version(),
     });
     out
 }
@@ -338,6 +463,10 @@ fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value) -> ApiRes
             rt.reset_session(id);
             Ok(json!({ "ok": true }))
         }
+        "clear_log" => {
+            rt.clear_log(id);
+            Ok(json!({ "ok": true }))
+        }
         "archive" => {
             let archived = body["archived"].as_bool().unwrap_or(true);
             rt.set_archived(id, archived);
@@ -352,6 +481,7 @@ fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
     let runtime = Runtime::parse(runtime_name).ok_or_else(|| api_err(400, format!("unknown runtime {runtime_name:?}")))?;
     let text = |k: &str| body[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let (name, description, system_prompt, model) = (text("name"), text("description"), text("system_prompt"), text("model"));
+    let effort = text("effort");
 
     let mut s = rt.lock();
     if let Some(name) = &name
@@ -375,6 +505,9 @@ fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
     }
     if let Some(v) = model {
         node.model = v;
+    }
+    if let Some(v) = effort {
+        node.effort = v;
     }
     let out = json!({ "id": id, "name": node.name, "runtime": runtime.label() });
     s.graph_rev += 1;
@@ -460,7 +593,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 32 bytes as 64 hex chars, from SipHash keyed by the OS-seeded `RandomState`.
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut out = String::with_capacity(64);
@@ -756,6 +889,12 @@ pub struct RemoteClient {
 impl RemoteClient {
     pub fn new(base_port: u16, token: String) -> Self {
         Self { host: "127.0.0.1".into(), port: base_port, token: token.trim().to_string(), timeout: Duration::from_secs(5) }
+    }
+
+    /// The same client with another read/write timeout (long polls need more than 5 s).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     #[allow(dead_code)]
@@ -1197,27 +1336,36 @@ mod tests {
         rt: AgentRuntime,
         server: RemoteServer,
         node: u64,
+        hub: Arc<Hub>,
+        dir: std::path::PathBuf,
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.server.stop();
-            self.rt.shutdown();
+            self.hub.shutdown();
+            std::fs::remove_dir_all(&self.dir).ok();
         }
     }
 
     /// One agent with `max_turns = 0`, so messages are recorded but no CLI is ever launched.
     fn fixture() -> Fixture {
-        let rt = AgentRuntime::start().expect("runtime");
         let mut g = Graph::default();
         let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
         let n = g.node_mut(node).unwrap();
         n.name = "boss".into();
         n.max_turns = 0;
-        rt.sync_graph(&g);
-        let terminal = TerminalRunner::new(std::env::temp_dir());
-        let server = RemoteServer::start("127.0.0.1:0", None, rt.clone(), terminal).expect("server");
-        Fixture { rt, server, node }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("aig-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let store = crate::store::Store::in_dir(dir.clone());
+        let mut index = crate::store::StoreIndex::default();
+        let project = crate::model::Project { graph: g, ..Default::default() };
+        let meta = store.create_graph(&mut index, "", "test", &project).unwrap();
+        store.set_active(&mut index, Some(meta.id)).unwrap();
+        let hub = Hub::open(store).expect("hub");
+        let rt = hub.active().unwrap().rt.clone();
+        let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).expect("server");
+        Fixture { rt, server, node, hub, dir }
     }
 
     fn client(f: &Fixture) -> RemoteClient {
@@ -1408,5 +1556,79 @@ mod tests {
         assert!(SshTunnel::start("me@box evil", 7878, None, None, None).is_err());
         assert!(SshTunnel::start("", 7878, None, None, None).is_err());
         assert!(free_local_port().unwrap() > 0);
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::model::Graph;
+    use crate::runtime::LogKind;
+
+    /// The desktop app's view of a backend: a mirror runtime plus store operations over HTTP.
+    #[test]
+    fn mirror_follows_backend_and_forwards_edits() {
+        let dir = std::env::temp_dir().join(format!("aig-mirror-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::Store::in_dir(dir.clone());
+        let mut index = crate::store::StoreIndex::default();
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
+        g.node_mut(node).unwrap().max_turns = 0; // never launches a CLI
+        let meta = store.create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() }).unwrap();
+        store.set_active(&mut index, Some(meta.id.clone())).unwrap();
+        let hub = Hub::open(store).unwrap();
+        let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
+        let backend = crate::client::Backend {
+            client: RemoteClient::new(server.port(), server.token().to_string()),
+            remote_label: None,
+            info: Default::default(),
+        };
+        let backend_rt = hub.graph(&meta.id).unwrap().rt.clone();
+
+        let mirror = AgentRuntime::attach(backend.client.clone(), &meta.id).unwrap();
+        assert_eq!(mirror.lock().graph.nodes.len(), 1);
+
+        // A chat message goes to the backend and its log comes back through the long poll.
+        mirror.user_message(node, "hi from the app".into());
+        assert!(backend_rt.lock().nodes[&node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hi from the app"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mirror.lock().nodes.get(&node).is_some_and(|n| n.log.iter().any(|e| e.text == "hi from the app")) {
+            assert!(Instant::now() < deadline, "mirror never saw the log entry");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(mirror.lock().requests.values().any(|r| r.content == "hi from the app"));
+
+        // Graph edits are applied by the backend and adopted by the mirror.
+        let mut edited = mirror.lock().graph.clone();
+        let mut rev = mirror.lock().graph_rev;
+        let second = edited.add_agent(Runtime::CodexCli, 100.0, 0.0);
+        edited.node_mut(second).unwrap().name = "helper".into();
+        mirror.sync_editor(&mut edited, &mut rev);
+        assert!(backend_rt.lock().graph.node(second).is_some_and(|n| n.name == "helper"));
+        assert_eq!(rev, backend_rt.lock().graph_rev);
+        assert!(edited.node(second).is_some());
+
+        // Store operations go through the backend too.
+        let sc = backend.store();
+        let mut idx = sc.load_index().unwrap();
+        let created = sc.create_graph(&mut idx, "", "second", &crate::model::Project::default()).unwrap();
+        assert!(idx.graph(&created.id).is_some());
+        sc.rename_graph(&mut idx, &created.id, "renamed").unwrap();
+        assert_eq!(hub.index().graph(&created.id).unwrap().name, "renamed");
+        sc.delete_graph(&mut idx, &created.id).unwrap();
+        assert!(hub.index().graph(&created.id).is_none());
+
+        // Closing the app's mirror leaves the backend's agents alone.
+        mirror.shutdown();
+        assert!(!backend_rt.is_shutdown());
+
+        // Saving writes the graph file.
+        hub.save_changed();
+        let saved = hub.store.load_graph(&meta.id).unwrap();
+        assert!(saved.graph.node(second).is_some());
+        server.stop();
+        hub.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

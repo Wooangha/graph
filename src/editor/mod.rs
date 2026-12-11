@@ -26,7 +26,8 @@ use gpui::{
 
 use crate::model::{Graph, GroupKind, NODE_H, NODE_W, Project, Runtime};
 use crate::runtime::AgentRuntime;
-use crate::store::{Store, StoreIndex, normalize_workspace};
+use crate::client::{Backend, StoreClient};
+use crate::store::{StoreIndex, normalize_workspace};
 use crate::terminal::TerminalRunner;
 use crate::text_input::{Changed, PasteImage, Submit, TextInput};
 
@@ -127,32 +128,24 @@ pub(super) struct FieldEditor {
     pub(super) input: Entity<TextInput>,
 }
 
-/// A non-active graph kept alive in memory so its agents keep running while the user works
-/// on another graph.
-pub(super) struct BgGraph {
-    pub(super) graph: Graph,
-    pub(super) graph_rev: u64,
-    pub(super) runtime: AgentRuntime,
-    pub(super) pan: Point<Pixels>,
-    pub(super) last_seen_version: u64,
-    pub(super) dirty: bool,
-    pub(super) path: Option<PathBuf>,
-}
-
 pub struct GraphEditor {
     pub(super) graph: Graph,
-    /// The runtime graph revision this editor has absorbed (agent-made changes).
+    /// The backend graph revision this editor has taken in.
     pub(super) graph_rev: u64,
+    /// Mirror of the active graph as the backend runs it.
     pub(super) runtime: AgentRuntime,
     pub(super) pan: Point<Pixels>,
-    pub(super) store: Store,
+    /// The backend this window shows (this PC's daemon, or another PC's through a tunnel).
+    pub(super) backend: Backend,
+    pub(super) store: StoreClient,
     pub(super) store_index: StoreIndex,
-    /// True when `load_index()` failed on startup so we never overwrite an unreadable `index.json`.
-    pub(super) store_readonly: bool,
     pub(super) active_graph_id: String,
-    pub(super) active_dirty: bool,
     pub(super) active_seen_version: u64,
-    pub(super) bg_graphs: HashMap<String, BgGraph>,
+    /// Per-graph activity from the backend (`/api/graphs`), refreshed every ~2 s.
+    pub(super) graph_status: HashMap<String, serde_json::Value>,
+    status_loading: bool,
+    /// Pan position per graph, so switching back keeps the view.
+    pans: HashMap<String, Point<Pixels>>,
     pub(super) nav_open: bool,
     pub(super) renaming_graph: Option<(String, Entity<TextInput>, Subscription)>,
     pub(super) shutting_down: bool,
@@ -206,10 +199,14 @@ pub struct GraphEditor {
     pub(super) terminal_history_cursor: Option<usize>,
     /// Remote control (host server + SSH client) panel state.
     remote: remote_panel::RemotePanelState,
+    /// Backend settings (auto-resume), fetched at startup.
+    pub(super) backend_settings: crate::daemon::Settings,
+    /// This PC's own backend, kept while the window shows a remote one.
+    pub(super) home_backend: Option<Backend>,
 }
 
 impl GraphEditor {
-    pub fn new(runtime: AgentRuntime, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Backend, open_workspace: Option<String>, cx: &mut Context<Self>) -> Self {
         let chat = cx.new(|cx| TextInput::new(cx, "", "메시지 보내기… (Shift+Enter 줄바꿈)").chat());
         let chat_sub = cx.subscribe(&chat, |this: &mut Self, _, _: &Submit, cx| this.send_chat(cx));
         let chat_image_sub = cx.subscribe(&chat, |this: &mut Self, _, image: &PasteImage, cx| {
@@ -232,8 +229,7 @@ impl GraphEditor {
             cx.notify();
         });
 
-        // Poll active & background runtimes for updates, refresh open-request clocks,
-        // and debounced auto-save dirty graphs every ~2 seconds.
+        // Poll the mirrored runtime for updates and refresh open-request clocks.
         cx.spawn(async move |this, cx| {
             let mut ticks = 0u32;
             loop {
@@ -249,84 +245,44 @@ impl GraphEditor {
         })
         .detach();
 
-        let store = Store::open_default();
-        let mut startup_notice: Option<String> = None;
-        let (mut store_index, index_failed) = match store.load_index() {
-            Ok(idx) => (idx, false),
-            Err(e) => {
-                startup_notice = Some(format!(
-                    "저장된 인덱스를 읽지 못했어요 (자동 저장 일시 중지): {e:#}"
-                ));
-                (StoreIndex::default(), true)
-            }
-        };
-
-        let (active_graph_id, graph, graph_rev) = if index_failed {
-            let mut graph = Graph::example();
-            let ws = std::env::current_dir()
-                .map(|p| normalize_workspace(&p.display().to_string()))
-                .unwrap_or_default();
-            graph.workspace = ws;
-            graph.default_models = load_app_defaults();
-            let project = Project { graph: graph.clone(), ..Default::default() };
-            let rev = runtime.load_project(&project);
-            (String::new(), graph, rev)
-        } else {
-            let mut restored: Option<(String, Project)> = None;
-            if let Some(id) = store_index.active_graph.clone()
-                && let Ok(project) = store.load_graph(&id)
-            {
-                restored = Some((id, project));
-            }
-            if restored.is_none() {
-                for meta in &store_index.graphs {
-                    if let Ok(project) = store.load_graph(&meta.id) {
-                        restored = Some((meta.id.clone(), project));
-                        break;
-                    }
+        let store = backend.store();
+        let mut notices: Vec<String> = Vec::new();
+        let mut store_index = store.load_index().unwrap_or_else(|e| {
+            notices.push(format!("그래프 목록을 읽지 못했어요: {e:#}"));
+            StoreIndex::default()
+        });
+        let mut target = store_index.active_graph.clone().or_else(|| store_index.graphs.first().map(|g| g.id.clone()));
+        if let Some(ws) = open_workspace.as_deref() {
+            match store.open_workspace(&mut store_index, ws) {
+                Ok(id) => {
+                    target = Some(id);
+                    notices.push(format!("워크스페이스를 열었어요: {ws}"));
                 }
+                Err(e) => notices.push(format!("워크스페이스를 열지 못했어요: {e:#}")),
             }
-
-            if let Some((id, mut project)) = restored {
-                if project.graph.default_models.is_empty() {
-                    project.graph.default_models = load_app_defaults();
-                }
-                if project.graph.workspace.trim().is_empty()
-                    && let Some(meta) = store_index.graph(&id)
-                    && !meta.workspace.is_empty()
-                {
-                    project.graph.workspace = meta.workspace.clone();
-                }
-                if store_index.active_graph.as_deref() != Some(id.as_str()) {
-                    let _ = store.set_active(&mut store_index, Some(id.clone()));
-                }
-                let rev = runtime.load_project(&project);
-                (id, project.graph, rev)
-            } else {
-                let mut graph = Graph::example();
-                let ws = std::env::current_dir()
-                    .map(|p| normalize_workspace(&p.display().to_string()))
-                    .unwrap_or_default();
-                graph.workspace = ws.clone();
-                graph.default_models = load_app_defaults();
-                let project = Project { graph: graph.clone(), ..Default::default() };
-                let id = match store.create_graph(&mut store_index, &ws, "기본 그래프", &project) {
-                    Ok(meta) => {
-                        let _ = store.set_active(&mut store_index, Some(meta.id.clone()));
-                        meta.id
-                    }
-                    Err(e) => {
-                        startup_notice = Some(format!(
-                            "기본 그래프 저장 실패 (자동 저장 일시 중지): {e:#}"
-                        ));
-                        String::new()
-                    }
-                };
-                let rev = runtime.load_project(&project);
-                (id, graph, rev)
+        }
+        if target.is_none() {
+            let ws = std::env::current_dir().map(|p| normalize_workspace(&p.display().to_string())).unwrap_or_default();
+            let project = Project { graph: Graph { workspace: ws.clone(), ..Graph::example() }, ..Default::default() };
+            match store.create_graph(&mut store_index, &ws, "기본 그래프", &project) {
+                Ok(meta) => target = Some(meta.id),
+                Err(e) => notices.push(format!("기본 그래프를 만들지 못했어요: {e:#}")),
             }
+        }
+        let active_graph_id = target.unwrap_or_default();
+        let runtime = AgentRuntime::attach(backend.client.clone(), &active_graph_id).unwrap_or_else(|e| {
+            notices.push(format!("그래프를 불러오지 못했어요: {e:#}"));
+            AgentRuntime::start().expect("failed to start a placeholder runtime")
+        });
+        if store_index.active_graph.as_deref() != Some(active_graph_id.as_str()) {
+            store.set_active(&mut store_index, Some(active_graph_id.clone())).ok();
+        }
+        let (graph, graph_rev) = {
+            let s = runtime.lock();
+            (s.graph.clone(), s.graph_rev)
         };
         let active_seen_version = runtime.version();
+        let backend_settings = backend.settings().unwrap_or_default();
 
         let terminal = TerminalRunner::new(workspace_dir(&graph));
         let terminal_input = cx.new(|cx| TextInput::new(cx, "", "명령 입력… (↑/↓ 기록)").bare());
@@ -340,13 +296,14 @@ impl GraphEditor {
             graph_rev,
             runtime,
             pan: point(px(60.), px(60.)),
+            backend,
             store,
             store_index,
-            store_readonly: index_failed,
             active_graph_id,
-            active_dirty: false,
             active_seen_version,
-            bg_graphs: HashMap::new(),
+            graph_status: HashMap::new(),
+            status_loading: false,
+            pans: HashMap::new(),
             nav_open: true,
             renaming_graph: None,
             shutting_down: false,
@@ -377,7 +334,7 @@ impl GraphEditor {
             pending_images: Vec::new(),
             log_scroll: ScrollHandle::new(),
             last_log_len: 0,
-            notice: startup_notice,
+            notice: (!notices.is_empty()).then(|| notices.join("\n")),
             path: None,
             account_quota: None,
             quota_loading: false,
@@ -393,6 +350,8 @@ impl GraphEditor {
             terminal_scroll: ScrollHandle::new(),
             terminal_history_cursor: None,
             remote,
+            backend_settings,
+            home_backend: None,
         }
     }
 
@@ -403,20 +362,7 @@ impl GraphEditor {
         if active_v != self.active_seen_version {
             self.active_seen_version = active_v;
             self.pull_runtime_graph(cx);
-            self.active_dirty = true;
             changed = true;
-        }
-
-        for bg in self.bg_graphs.values_mut() {
-            let bv = bg.runtime.version();
-            if bv != bg.last_seen_version {
-                bg.last_seen_version = bv;
-                if let Some(g) = bg.runtime.take_graph_update(&mut bg.graph_rev) {
-                    bg.graph.absorb(&g);
-                }
-                bg.dirty = true;
-                changed = true;
-            }
         }
 
         let terminal_v = self.terminal.version();
@@ -438,9 +384,7 @@ impl GraphEditor {
         }
 
         if ticks % 25 == 0 {
-            if self.flush_dirty_to_store() {
-                changed = true;
-            }
+            self.refresh_graph_status(cx);
             self.poll_remote_client(cx);
         }
 
@@ -449,118 +393,60 @@ impl GraphEditor {
         }
     }
 
-    /// Ensures the store index is readable before any mutating write. When startup failed to read
-    /// `index.json` (e.g. a transient lock/permission error), retries `load_index()` to auto-recover
-    /// once the lock clears; refuses writes otherwise so the existing `index.json` is never clobbered.
+    /// Fetches every graph's activity and the index from the backend, off the UI thread.
+    fn refresh_graph_status(&mut self, cx: &mut Context<Self>) {
+        if self.status_loading {
+            return;
+        }
+        self.status_loading = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async move { backend.graphs_status() }).await;
+            this.update(cx, |this, cx| {
+                this.status_loading = false;
+                if let Ok(v) = got {
+                    if let Some(map) = v["status"].as_object() {
+                        this.graph_status = map.clone().into_iter().collect();
+                    }
+                    if let Ok(index) = serde_json::from_value::<StoreIndex>(v["index"].clone())
+                        && index != this.store_index
+                        && this.renaming_graph.is_none()
+                    {
+                        this.store_index = index;
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Store writes go through the backend; nothing to guard locally.
     fn ensure_store_writable(&mut self) -> bool {
-        if !self.store_readonly {
-            return true;
-        }
-        match self.store.load_index() {
-            Ok(idx) => {
-                self.store_index = idx;
-                self.store_readonly = false;
-                true
-            }
-            Err(e) => {
-                self.notice(format!("인덱스를 읽을 수 없어 저장소 변경을 중단했어요: {e:#}"));
-                false
-            }
-        }
+        true
     }
 
+    /// The backend saves continuously; this only reports whether it is reachable.
     pub(super) fn save_active_to_store(&mut self) -> bool {
-        if !self.ensure_store_writable() {
-            return false;
-        }
-        if self.active_graph_id.is_empty() || self.store_index.graph(&self.active_graph_id).is_none() {
-            return false;
-        }
-        if let Some(g) = self.runtime.take_graph_update(&mut self.graph_rev) {
-            self.graph.absorb(&g);
-        }
-        let project = self.runtime.snapshot(&self.graph);
-        match self.store.save_graph(&mut self.store_index, &self.active_graph_id, &project) {
-            Ok(()) => {
-                self.active_dirty = false;
-                true
-            }
-            Err(e) => {
-                self.notice(format!("자동 저장 실패: {e:#}"));
+        match self.runtime.binding() {
+            Some(b) if !b.is_connected() => {
+                self.notice("백엔드에 연결되어 있지 않아 저장 상태를 확인할 수 없어요.");
                 false
             }
+            _ => true,
         }
     }
 
-    fn flush_dirty_to_store(&mut self) -> bool {
-        if self.store_readonly {
-            return false;
-        }
-        let mut saved = false;
-        if self.active_dirty && self.save_active_to_store() {
-            saved = true;
-        }
-        let dirty_ids: Vec<String> = self
-            .bg_graphs
-            .iter()
-            .filter(|(_, bg)| bg.dirty)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in dirty_ids {
-            let Some(bg) = self.bg_graphs.get_mut(&id) else { continue };
-            if self.store_index.graph(&id).is_none() {
-                bg.dirty = false;
-                continue;
-            }
-            if let Some(g) = bg.runtime.take_graph_update(&mut bg.graph_rev) {
-                bg.graph.absorb(&g);
-            }
-            let project = bg.runtime.snapshot(&bg.graph);
-            if self.store.save_graph(&mut self.store_index, &id, &project).is_ok() {
-                bg.dirty = false;
-                saved = true;
-            }
-        }
-        saved
-    }
-
-    /// Stops all agents so interrupted statuses and stop logs are captured, saves every active
-    /// and background graph to disk, then shuts down every runtime's scheduler and MCP server.
-    /// Safe to invoke multiple times during window shutdown.
+    /// The window is closing: stop following the backend. Agents keep running there.
     pub fn save_and_stop_all(&mut self) {
         if self.shutting_down {
             return;
         }
         self.shutting_down = true;
-
         self.stop_remote_all_sync();
         self.terminal.stop();
-        self.runtime.stop_all();
-        for bg in self.bg_graphs.values() {
-            bg.runtime.stop_all();
-        }
-
-        if !self.store_readonly {
-            self.save_active_to_store();
-            let bg_ids: Vec<String> = self.bg_graphs.keys().cloned().collect();
-            for id in bg_ids {
-                if let Some(bg) = self.bg_graphs.get_mut(&id)
-                    && self.store_index.graph(&id).is_some()
-                {
-                    if let Some(g) = bg.runtime.take_graph_update(&mut bg.graph_rev) {
-                        bg.graph.absorb(&g);
-                    }
-                    let project = bg.runtime.snapshot(&bg.graph);
-                    let _ = self.store.save_graph(&mut self.store_index, &id, &project);
-                    bg.dirty = false;
-                }
-            }
-        }
-
         self.runtime.shutdown();
-        for bg in self.bg_graphs.values() {
-            bg.runtime.shutdown();
-        }
     }
 
     fn reset_view_state(&mut self) {
@@ -588,97 +474,144 @@ impl GraphEditor {
         cx.notify();
     }
 
-    /// Switches to `target_id` while keeping the current graph's runtime alive in `bg_graphs`.
-    /// Returns `true` when `target_id` is now active, or `false` if loading/starting failed.
+    /// Shows `target_id`. The previous graph keeps running in the backend.
+    /// Returns `true` when `target_id` is now active.
     pub(super) fn switch_graph(&mut self, target_id: String, cx: &mut Context<Self>) -> bool {
         if target_id == self.active_graph_id {
             return true;
         }
-        if !self.ensure_store_writable() {
-            cx.notify();
-            return false;
-        }
         self.renaming_graph = None;
-
-        // 1) Persist the currently active graph before switching away.
-        self.save_active_to_store();
-
-        // 2) Prepare the target graph before replacing active, so a load error leaves state intact.
-        let next = if let Some(bg) = self.bg_graphs.remove(&target_id) {
-            bg
-        } else {
-            let mut project = match self.store.load_graph(&target_id) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.notice(format!("그래프를 불러오지 못했어요: {e:#}"));
-                    cx.notify();
-                    return false;
-                }
-            };
-            if project.graph.default_models.is_empty() {
-                project.graph.default_models = load_app_defaults();
-            }
-            if project.graph.workspace.trim().is_empty()
-                && let Some(meta) = self.store_index.graph(&target_id)
-                && !meta.workspace.is_empty()
-            {
-                project.graph.workspace = meta.workspace.clone();
-            }
-            let runtime = match AgentRuntime::start() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    self.notice(format!("런타임을 시작하지 못했어요: {e:#}"));
-                    cx.notify();
-                    return false;
-                }
-            };
-            let graph_rev = runtime.load_project(&project);
-            let last_seen_version = runtime.version();
-            BgGraph {
-                graph: project.graph,
-                graph_rev,
-                runtime,
-                pan: point(px(60.), px(60.)),
-                last_seen_version,
-                dirty: false,
-                path: None,
+        let runtime = match AgentRuntime::attach(self.backend.client.clone(), &target_id) {
+            Ok(rt) => rt,
+            Err(e) => {
+                self.notice(format!("그래프를 불러오지 못했어요: {e:#}"));
+                cx.notify();
+                return false;
             }
         };
-
-        // 3) Keep the previous graph running in the background (never stop_all here).
-        //    If the previous graph was deleted or unindexed, shut its runtime down cleanly.
+        let prev = std::mem::replace(&mut self.runtime, runtime);
+        prev.shutdown();
         let prev_id = std::mem::replace(&mut self.active_graph_id, target_id.clone());
-        let prev = BgGraph {
-            graph: std::mem::replace(&mut self.graph, next.graph),
-            graph_rev: std::mem::replace(&mut self.graph_rev, next.graph_rev),
-            runtime: std::mem::replace(&mut self.runtime, next.runtime),
-            pan: std::mem::replace(&mut self.pan, next.pan),
-            last_seen_version: std::mem::replace(&mut self.active_seen_version, next.last_seen_version),
-            dirty: std::mem::replace(&mut self.active_dirty, next.dirty),
-            path: std::mem::replace(&mut self.path, next.path),
-        };
-        if !prev_id.is_empty() && self.store_index.graph(&prev_id).is_some() {
-            self.bg_graphs.insert(prev_id, prev);
-        } else {
-            prev.runtime.shutdown();
+        self.pans.insert(prev_id, self.pan);
+        self.pan = self.pans.get(&target_id).copied().unwrap_or(point(px(60.), px(60.)));
+        {
+            let s = self.runtime.lock();
+            self.graph = s.graph.clone();
+            self.graph_rev = s.graph_rev;
         }
-
-        // 4) Record active graph in store index and reset per-view selection/scroll state.
+        self.active_seen_version = self.runtime.version();
+        self.path = None;
         if let Err(e) = self.store.set_active(&mut self.store_index, Some(target_id)) {
             self.notice(format!("활성 그래프 저장 실패: {e:#}"));
         }
         self.terminal.set_cwd(workspace_dir(&self.graph));
         self.reset_view_state();
-        self.rebind_remote_server_if_running(cx);
         cx.notify();
         true
     }
 
-    pub(super) fn create_empty_graph_in_workspace(&mut self, workspace: String, cx: &mut Context<Self>) -> bool {
-        if !self.ensure_store_writable() {
+    /// Shows another backend in this window (a remote PC's, through an SSH tunnel), or `None` to
+    /// go back to this PC's own backend.
+    pub(super) fn switch_backend(&mut self, remote: Option<Backend>, cx: &mut Context<Self>) {
+        let next = match remote {
+            Some(b) => {
+                if self.home_backend.is_none() {
+                    self.home_backend = Some(self.backend.clone());
+                }
+                b
+            }
+            None => match self.home_backend.take() {
+                Some(home) => home,
+                None => return,
+            },
+        };
+        let store = next.store();
+        let mut index = match store.load_index() {
+            Ok(i) => i,
+            Err(e) => {
+                self.notice(format!("백엔드 그래프 목록을 읽지 못했어요: {e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(id) = index.active_graph.clone().or_else(|| index.graphs.first().map(|g| g.id.clone())) else {
+            self.notice("그 백엔드에는 그래프가 없어요.");
             cx.notify();
-            return false;
+            return;
+        };
+        let runtime = match AgentRuntime::attach(next.client.clone(), &id) {
+            Ok(rt) => rt,
+            Err(e) => {
+                self.notice(format!("그래프를 불러오지 못했어요: {e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        store.set_active(&mut index, Some(id.clone())).ok();
+        let prev = std::mem::replace(&mut self.runtime, runtime);
+        prev.shutdown();
+        self.backend_settings = next.settings().unwrap_or_default();
+        self.notice(match &next.remote_label {
+            Some(l) => format!("원격 백엔드({l})를 이 창에서 보고 있어요. 모든 기능을 그대로 쓸 수 있어요."),
+            None => "이 PC의 백엔드로 돌아왔어요.".to_string(),
+        });
+        self.backend = next;
+        self.store = store;
+        self.store_index = index;
+        self.active_graph_id = id;
+        self.graph_status.clear();
+        self.pans.clear();
+        self.pan = point(px(60.), px(60.));
+        {
+            let s = self.runtime.lock();
+            self.graph = s.graph.clone();
+            self.graph_rev = s.graph_rev;
         }
+        self.active_seen_version = self.runtime.version();
+        self.reset_view_state();
+        cx.notify();
+    }
+
+    /// Restored work after a backend restart: run it.
+    pub(super) fn continue_paused(&mut self, cx: &mut Context<Self>) {
+        self.runtime.continue_paused();
+        self.notice("멈췄던 작업을 이어서 진행해요.");
+        cx.notify();
+    }
+
+    /// Restored work after a backend restart: drop it.
+    pub(super) fn discard_paused(&mut self, cx: &mut Context<Self>) {
+        self.runtime.discard_paused();
+        self.notice("멈췄던 작업을 버렸어요.");
+        cx.notify();
+    }
+
+    pub(super) fn set_auto_resume(&mut self, on: bool, cx: &mut Context<Self>) {
+        let mut s = self.backend_settings.clone();
+        s.auto_resume = on;
+        match self.backend.set_settings(&s) {
+            Ok(()) => self.backend_settings = s,
+            Err(e) => self.notice(format!("설정 저장 실패: {e:#}")),
+        }
+        cx.notify();
+    }
+
+    /// Stops the backend itself (saving first). Unfinished work is kept for a later resume.
+    /// The window closes too, since it has nothing left to show.
+    pub(super) fn shutdown_backend(&mut self, cx: &mut Context<Self>) {
+        match self.backend.shutdown() {
+            Ok(()) => {
+                self.save_and_stop_all();
+                cx.quit();
+            }
+            Err(e) => {
+                self.notice(format!("백엔드를 종료하지 못했어요: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn create_empty_graph_in_workspace(&mut self, workspace: String, cx: &mut Context<Self>) -> bool {
         let ws = self.store.ensure_workspace(&mut self.store_index, &workspace);
         if self.store_index.workspace(&ws).is_some_and(|w| w.collapsed) {
             let _ = self.store.toggle_workspace_collapsed(&mut self.store_index, &ws);
@@ -711,6 +644,8 @@ impl GraphEditor {
         }
     }
 
+    /// Opens a folder as a workspace: graphs saved in its `.ai-graph/` come back automatically,
+    /// and the most recent one is shown (a new empty graph if it has none).
     pub(super) fn add_workspace_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -722,24 +657,30 @@ impl GraphEditor {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             let path = path.display().to_string();
-            this.update(cx, |this, cx| {
-                if !this.ensure_store_writable() {
-                    cx.notify();
-                    return;
-                }
-                let ws = this.store.ensure_workspace(&mut this.store_index, &path);
-                this.create_empty_graph_in_workspace(ws, cx);
-            })
-            .ok();
+            this.update(cx, |this, cx| this.open_workspace(path, cx)).ok();
         })
         .detach();
     }
 
-    pub(super) fn toggle_workspace_collapsed(&mut self, workspace: String, cx: &mut Context<Self>) {
-        if !self.ensure_store_writable() {
-            cx.notify();
-            return;
+    pub(super) fn open_workspace(&mut self, path: String, cx: &mut Context<Self>) {
+        let before: HashSet<String> = self.store_index.graphs.iter().map(|g| g.id.clone()).collect();
+        match self.store.open_workspace(&mut self.store_index, &path) {
+            Ok(id) => {
+                let imported = self.store_index.graphs.iter().filter(|g| !before.contains(&g.id)).count();
+                if self.switch_graph(id, cx) {
+                    self.notice(if imported > 0 {
+                        format!("워크스페이스를 열고 그래프 {imported}개를 불러왔어요: {path}")
+                    } else {
+                        format!("워크스페이스를 열었어요: {path}")
+                    });
+                }
+            }
+            Err(e) => self.notice(format!("워크스페이스를 열지 못했어요: {e:#}")),
         }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_workspace_collapsed(&mut self, workspace: String, cx: &mut Context<Self>) {
         if let Err(e) = self.store.toggle_workspace_collapsed(&mut self.store_index, &workspace) {
             self.notice(format!("워크스페이스 토글 실패: {e:#}"));
         }
@@ -747,10 +688,6 @@ impl GraphEditor {
     }
 
     pub(super) fn remove_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
-        if !self.ensure_store_writable() {
-            cx.notify();
-            return;
-        }
         match self.store.remove_workspace(&mut self.store_index, &workspace) {
             Ok(()) => self.notice("빈 워크스페이스를 제거했어요."),
             Err(e) => self.notice(format!("{e:#}")),
@@ -805,10 +742,6 @@ impl GraphEditor {
     }
 
     pub(super) fn delete_graph_by_id(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.ensure_store_writable() {
-            cx.notify();
-            return;
-        }
         if self.renaming_graph.as_ref().is_some_and(|(rid, _, _)| rid == &id) {
             self.renaming_graph = None;
         }
@@ -817,35 +750,18 @@ impl GraphEditor {
             .graph(&id)
             .map(|m| m.workspace.clone())
             .unwrap_or_else(|| self.graph.workspace.clone());
-
-        if id != self.active_graph_id {
-            match self.store.delete_graph(&mut self.store_index, &id) {
-                Ok(()) => {
-                    if let Some(bg) = self.bg_graphs.remove(&id) {
-                        bg.runtime.shutdown();
-                    }
-                    self.notice("그래프를 삭제했어요.");
-                }
-                Err(e) => self.notice(format!("그래프 삭제 실패: {e:#}")),
-            }
-            cx.notify();
-            return;
-        }
-
-        // Deleting the active graph: delete from store first, then stop its runtime and switch.
+        // The backend stops the graph's agents and removes its file.
         if let Err(e) = self.store.delete_graph(&mut self.store_index, &id) {
             self.notice(format!("그래프 삭제 실패: {e:#}"));
             cx.notify();
             return;
         }
-        self.runtime.stop_all();
-        if let Some(bg) = self.bg_graphs.remove(&id) {
-            bg.runtime.shutdown();
+        self.graph_status.remove(&id);
+        if id != self.active_graph_id {
+            self.notice("그래프를 삭제했어요.");
+            cx.notify();
+            return;
         }
-        // Clear active_graph_id so switch_graph shuts down the deleted runtime instead of stashing it.
-        self.active_graph_id.clear();
-        self.active_dirty = false;
-
         let mut candidates = Vec::new();
         if let Some(next_id) = self.store_index.active_graph.clone() {
             candidates.push(next_id);
@@ -855,6 +771,7 @@ impl GraphEditor {
                 candidates.push(meta.id.clone());
             }
         }
+        self.active_graph_id.clear();
         for candidate in candidates {
             if self.switch_graph(candidate, cx) {
                 self.notice("그래프를 삭제했어요.");
@@ -862,10 +779,8 @@ impl GraphEditor {
                 return;
             }
         }
-
-        // No remaining loadable graph: create a fresh empty one in the current workspace.
-        if !self.create_empty_graph_in_workspace(fallback_ws, cx) && self.active_graph_id.is_empty() {
-            self.notice("그래프를 삭제했지만 새 그래프를 만들지 못했어요 (자동 저장 일시 중지).");
+        if !self.create_empty_graph_in_workspace(fallback_ws, cx) {
+            self.notice("그래프를 삭제했지만 새 그래프를 만들지 못했어요.");
             cx.notify();
         }
     }
@@ -902,14 +817,18 @@ impl GraphEditor {
 
     pub(super) fn sync(&mut self) {
         self.runtime.sync_editor(&mut self.graph, &mut self.graph_rev);
-        self.active_dirty = true;
     }
 
     /// Takes in agents the runtime created or archived on its own.
     pub(super) fn pull_runtime_graph(&mut self, cx: &mut Context<Self>) {
+        // While dragging, local positions are newer than the backend's: take changes after.
+        if !matches!(self.drag, Drag::None) {
+            return;
+        }
         if let Some(g) = self.runtime.take_graph_update(&mut self.graph_rev) {
             let before = self.graph.nodes.len();
-            self.graph.absorb(&g);
+            // The backend's graph is the truth (it already merged our last edit).
+            self.graph = g;
             if self.graph.nodes.len() > before {
                 self.notice("에이전트가 새 에이전트를 만들었어요");
             }
@@ -1397,12 +1316,7 @@ impl GraphEditor {
 
     pub(super) fn stop_all(&mut self, _: &StopAll, _: &mut Window, cx: &mut Context<Self>) {
         self.runtime.stop_all();
-        self.active_dirty = true;
-        for bg in self.bg_graphs.values_mut() {
-            bg.runtime.stop_all();
-            bg.dirty = true;
-        }
-        self.notice("모든 그래프의 에이전트를 멈췄어요.");
+        self.notice("이 그래프의 에이전트를 모두 멈췄어요.");
         cx.notify();
     }
 

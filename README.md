@@ -11,7 +11,8 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. The full 
 - **MCP server:** the app runs a local MCP server with a per-node token URL. Tools: `list_peers`, `send_message`, `reply_message`, plus `post_group` / `add_member` for group members and `spawn_node` / `archive_node` / `spawn_group` / `archive_group` / `peek_log` for agents allowed to spawn (in a group: the leader only). `list_peers` hides archived peers unless `include_archived` is set, and reports each peer's live activity (active request, inbox length, turns, idle time, last tool, open requests). Each node only sees the tools it may use.
 - **Click a node** to see its live log (tools, thinking, messages) and a multiline chat box (`Enter` to send, `Shift+Enter` for newline). You can message any node.
 - **Request↔reply timeline:** click **타임라인** in the toolbar (or switch tabs in the overview sidebar) to inspect the parent→child request tree, live durations, statuses, late replies, and jump straight to any agent's log.
-- **Remote control (SSH):** click **원격** in the toolbar to share this PC's graph over a bearer-authenticated local HTTP API + web console, or connect to another PC's `ai-graph` through an SSH tunnel to inspect agents, view logs, and send messages.
+- **Always-on backend:** agents run in a background process, so closing the window does not stop them. After a crash or reboot, unfinished work can be resumed (see below).
+- **Remote control (SSH):** reach another PC's backend through an SSH tunnel and use it in this window with the full UI, or in the web console.
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) centers the graph in view.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. **■ Stop all** (Ctrl+.) stops every agent.
 
@@ -43,26 +44,42 @@ To check that every runtime can write files in a folder:
 cargo run -- --filetest C:\temp\ws-test
 ```
 
-## Remote Control (SSH)
+## Backend and app (front/back split)
 
-Run `ai-graph` headlessly as a remote server (binds to `127.0.0.1:7878` by default and prints the generated bearer token and SSH command):
+Agents run in a **backend** process (`ai-graph daemon`), not in the window. The desktop app is a client of it:
+
+- Opening the app attaches to the running backend, or starts one in the background if none is running.
+- **Closing the app does not stop agents.** The backend also stays up when every agent is idle, so the next window (or a remote one) connects to the same work.
+- Each graph is also saved to `<workspace>/.ai-graph/<id>.json`. Opening that folder in the app (or `ai-graph <folder>`, or starting the app inside it) loads its graphs automatically.
+- **Resume after a restart:** if the backend stopped while agents were working (crash, reboot, `ai-graph stop`), the running turns and queued messages are saved. After a restart they are **paused**: the canvas shows a banner with **이어서 진행** (continue) or **버리기** (discard). To continue automatically instead, turn on "재시작 후 자동으로 이어서 진행" in the overview's 백엔드 card.
 
 ```powershell
-cargo run -- --serve
-# Optional custom bind address and fixed token:
-cargo run -- --serve 127.0.0.1:7878 --token <your-token>
+cargo run -- status    # the backend, its web console URL, and each graph's activity
 ```
 
-You can also start/stop the host server from the desktop app under the toolbar **원격** button (or the **원격** tab in the overview sidebar).
+```powershell
+cargo run -- stop      # save and stop the backend (unfinished work is kept)
+```
 
-From another machine, connect via SSH port forwarding and open the web console in a browser:
+```powershell
+cargo run -- daemon    # run the backend in the foreground (127.0.0.1:7878 by default; --token <t> to fix the token)
+```
+
+`AI_GRAPH_STORE=<dir>` points the app and backend at another data folder.
+
+## Remote Control (SSH)
+
+The backend only listens on `127.0.0.1`. To reach it from another machine, forward the port over SSH:
 
 ```powershell
 ssh -N -L 7878:127.0.0.1:7878 user@remote-host
-# Then open http://127.0.0.1:7878/?token=<token>
+# Then open http://127.0.0.1:7878/?token=<token>   (ai-graph status prints the token)
 ```
 
-Or use the **다른 PC 원격 접속 (SSH 클라이언트)** section inside the desktop app's **원격** tab to open the SSH tunnel automatically, inspect remote agents/logs, send messages, or launch the remote web console.
+In the desktop app's **원격** tab:
+
+- **이 PC 공유** shows this backend's token, SSH command and web-console URL.
+- **다른 PC 원격 접속** opens the SSH tunnel for you. **⧉ 이 창에서 열기** then shows the remote backend in this window with the full UI: canvas, logs, timeline, settings and graph list, exactly as on that PC. Use **이 PC 백엔드로 돌아가기** (overview → 백엔드) to come back.
 
 ## Shortcuts
 

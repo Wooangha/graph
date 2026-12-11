@@ -16,6 +16,8 @@ pub struct State {
     /// Turns taken by each group's members in the current user task.
     pub group_turns: HashMap<u64, u32>,
     pub max_total_turns: u32,
+    /// Restored unfinished work waits for the user to continue or discard it: no turn starts.
+    pub paused: bool,
     pub port: u16,
 }
 

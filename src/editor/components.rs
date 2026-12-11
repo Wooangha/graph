@@ -227,7 +227,7 @@ pub fn meter(frac: f64) -> impl IntoElement {
         .w_full()
         .h(px(6.))
         .rounded_full()
-        .bg(rgb(BG))
+        .bg(rgb(RAISED))
         .child(div().h_full().w(relative(frac as f32)).rounded_full().bg(rgb(meter_color(frac))))
 }
 

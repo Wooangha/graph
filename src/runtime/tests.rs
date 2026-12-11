@@ -39,6 +39,7 @@ fn state() -> State {
         group_turns: HashMap::new(),
         graph_rev: 0,
         max_total_turns: 100,
+        paused: false,
         port: 0,
     };
     for id in [a, b, c] {
@@ -59,11 +60,13 @@ fn offline(graph: Graph) -> AgentRuntime {
             total_turns: 0,
             group_turns: HashMap::new(),
             max_total_turns: 100,
+            paused: false,
             port: 0,
         })),
         version: Arc::new(AtomicU64::new(0)),
         shutdown: Arc::new(AtomicBool::new(false)),
         server: None,
+        remote: None,
         threads: Arc::new(Mutex::new(Vec::new())),
     };
     rt.sync_graph(&graph);
@@ -956,6 +959,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         total_turns: 0,
         group_turns: HashMap::new(),
         max_total_turns: 10,
+        paused: false,
         port: 0,
     };
     s.nodes.insert(member, NodeState::new("t".into()));
@@ -1360,7 +1364,7 @@ fn resume_continues_running_and_queued_work_after_restart() {
     // Round-trip through JSON as the store does, then restart.
     let saved: crate::model::Project = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
     let rt2 = offline(Graph::default());
-    rt2.resume_project(&saved);
+    rt2.resume_project(&saved, true);
     let s = rt2.lock();
     assert!(s.requests[&task].open && s.requests[&child].open);
     assert_eq!(s.requests[&task].pending, 1);
@@ -1389,7 +1393,7 @@ fn resume_requeues_open_requests_nobody_is_working_on() {
     let mut saved = rt.snapshot(&g);
     saved.queues.clear(); // e.g. saved by an older version
     let rt2 = offline(Graph::default());
-    rt2.resume_project(&saved);
+    rt2.resume_project(&saved, true);
     let s = rt2.lock();
     assert_eq!(s.nodes[&a].inbox.front(), Some(&InboxItem::Request(task)));
     assert!(s.nodes[&a].resumed);
@@ -1415,4 +1419,36 @@ fn suspended_turn_keeps_its_request_open() {
     let s = rt.lock();
     assert!(s.requests[&task].open);
     assert_eq!(s.requests[&task].status, RequestStatus::Open);
+}
+
+#[test]
+fn restored_work_waits_for_the_user_unless_started() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g.clone());
+    let task = rt.lock().new_request(Party::User, a, "go".into(), None);
+    let saved = rt.snapshot(&g);
+
+    let paused = offline(Graph::default());
+    paused.resume_project(&saved, false);
+    assert!(paused.is_paused());
+    assert!(!paused.tick(), "no turn starts while paused");
+    assert_eq!(paused.lock().nodes[&a].queued(), 1);
+    paused.discard_paused();
+    let s = paused.lock();
+    assert!(!s.paused && !s.requests[&task].open);
+    assert_eq!(s.requests[&task].status, RequestStatus::Interrupted);
+    assert_eq!(s.nodes[&a].queued(), 0);
+    drop(s);
+
+    let other = offline(Graph::default());
+    other.resume_project(&saved, false);
+    other.continue_paused();
+    assert!(!other.is_paused());
+    assert!(other.lock().requests[&task].open);
+
+    // Nothing unfinished: never paused.
+    let idle = offline(Graph::default());
+    idle.resume_project(&offline(Graph::default()).snapshot(&Graph::default()), false);
+    assert!(!idle.is_paused());
 }

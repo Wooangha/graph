@@ -39,18 +39,6 @@ pub(super) struct HostServerInfo {
     pub(super) web_url: String,
 }
 
-impl HostServerInfo {
-    fn from_server(server: &RemoteServer) -> Self {
-        Self {
-            addr: server.addr(),
-            port: server.port(),
-            token: server.token().to_string(),
-            ssh_cmd: server.ssh_command("user@이-PC"),
-            web_url: server.web_url(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RemoteStateSnapshot {
     pub(super) nodes: Vec<RemoteNodeSummary>,
@@ -189,6 +177,7 @@ fn mask_token(token: &str) -> String {
     format!("{head}••••••••{tail}")
 }
 
+#[cfg(test)]
 fn normalize_bind_addr(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -396,160 +385,51 @@ impl GraphEditor {
         }
     }
 
-    /// Rebinds the running host server to the newly active graph's `AgentRuntime`
-    /// while preserving the exact same bind address/port and access token.
-    pub(super) fn rebind_remote_server_if_running(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.remote.host_info.clone() else { return };
-        self.remote.host_gen = self.remote.host_gen.wrapping_add(1);
-        let op_gen = self.remote.host_gen;
-        self.remote.host_busy = true;
-        self.remote.host_error = None;
-
-        let slot = self.remote.host_slot.clone();
-        let shutdown_flag = self.remote.shutdown_flag.clone();
-        let rt = self.runtime.clone();
-        let terminal = self.terminal.clone();
-        let addr = info.addr.clone();
-        let token = info.token.clone();
-        let graph_name = self.active_graph_name();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(old) = guard.take() {
-                        old.stop();
-                    }
-                    if shutdown_flag.load(Ordering::Relaxed) {
-                        bail!("종료 중");
-                    }
-                    let srv = RemoteServer::start(&addr, Some(token), rt, terminal)?;
-                    let info = HostServerInfo::from_server(&srv);
-                    if srv.is_running() {
-                        *guard = Some(srv);
-                    }
-                    Ok::<HostServerInfo, anyhow::Error>(info)
-                })
-                .await;
-
-            this.update(cx, |this, cx| {
-                if this.shutting_down || this.remote.host_gen != op_gen {
-                    return;
-                }
-                this.remote.host_busy = false;
-                match res {
-                    Ok(info) => {
-                        let bound = info.addr.clone();
-                        this.remote.host_info = Some(info);
-                        this.remote.host_error = None;
-                        this.notice(format!("원격 서버를 '{graph_name}' 그래프로 재연결했어요 ({bound})"));
-                    }
-                    Err(e) => {
-                        this.remote.host_info = None;
-                        this.remote.host_error = Some(format!("그래프 전환 후 재시작 실패: {e:#}"));
-                        this.notice(format!("그래프 전환 후 원격 서버를 다시 켜지 못했어요: {e:#}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Starts the local remote-control HTTP/JSON server on a background thread.
+    /// Shows how to reach this PC's backend from another machine (it is always listening).
     pub(super) fn start_remote_server(&mut self, cx: &mut Context<Self>) {
-        if self.remote.host_busy {
+        let b = &self.backend;
+        if b.is_remote() {
+            self.remote.host_error = Some("지금 이 창은 다른 PC의 백엔드를 보고 있어요.".into());
+            cx.notify();
             return;
         }
-        let bind_addr = normalize_bind_addr(self.remote.bind_input.read(cx).text());
-        self.remote.host_gen = self.remote.host_gen.wrapping_add(1);
-        let op_gen = self.remote.host_gen;
-        self.remote.host_busy = true;
+        let port = b.info.port;
+        self.remote.host_info = Some(HostServerInfo {
+            addr: b.info.addr.clone(),
+            port,
+            token: b.info.token.clone(),
+            ssh_cmd: format!("ssh -N -L {port}:127.0.0.1:{port} user@이-PC"),
+            web_url: format!("http://127.0.0.1:{port}/?token={}", b.info.token),
+        });
         self.remote.host_error = None;
         cx.notify();
-
-        let slot = self.remote.host_slot.clone();
-        let shutdown_flag = self.remote.shutdown_flag.clone();
-        let rt = self.runtime.clone();
-        let terminal = self.terminal.clone();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(old) = guard.take() {
-                        old.stop();
-                    }
-                    if shutdown_flag.load(Ordering::Relaxed) {
-                        bail!("종료 중");
-                    }
-                    let srv = RemoteServer::start(&bind_addr, None, rt, terminal)?;
-                    let info = HostServerInfo::from_server(&srv);
-                    if srv.is_running() {
-                        *guard = Some(srv);
-                    }
-                    Ok::<HostServerInfo, anyhow::Error>(info)
-                })
-                .await;
-
-            this.update(cx, |this, cx| {
-                if this.shutting_down || this.remote.host_gen != op_gen {
-                    return;
-                }
-                this.remote.host_busy = false;
-                match res {
-                    Ok(info) => {
-                        let bound = info.addr.clone();
-                        this.remote.host_info = Some(info);
-                        this.remote.host_error = None;
-                        this.notice(format!("원격 호스트 서버를 켰어요 ({bound})"));
-                    }
-                    Err(e) => {
-                        this.remote.host_info = None;
-                        this.remote.host_error = Some(format!("{e:#}"));
-                        this.notice(format!("원격 서버를 켜지 못했어요: {e:#}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
-    /// Stops the local remote-control server on a background thread.
+    /// Hides the connection details; the backend keeps serving (closing it would stop agents).
     pub(super) fn stop_remote_server(&mut self, cx: &mut Context<Self>) {
-        self.remote.host_gen = self.remote.host_gen.wrapping_add(1);
-        let op_gen = self.remote.host_gen;
         self.remote.host_info = None;
-        self.remote.host_busy = true;
-        self.remote.host_error = None;
+        self.notice("접속 정보를 숨겼어요. 백엔드는 계속 켜져 있어요 (루프백 전용이라 SSH 터널로만 접속돼요).");
         cx.notify();
+    }
 
-        let slot = self.remote.host_slot.clone();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(srv) = guard.take() {
-                        srv.stop();
-                    }
-                })
-                .await;
+    /// Shows the connected remote PC's backend in this window, with the full desktop UI.
+    pub(super) fn open_remote_in_window(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = &self.remote.conn else { return };
+        let port = conn.tunnel.local_port();
+        let token = self.remote.token_input.read(cx).text().trim().to_string();
+        let label = self.remote.ssh_host_input.read(cx).text().trim().to_string();
+        match crate::client::connect_remote(port, token, label) {
+            Ok(b) => self.switch_backend(Some(b), cx),
+            Err(e) => {
+                self.notice(format!("원격 백엔드를 열지 못했어요: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
 
-            this.update(cx, |this, cx| {
-                if this.remote.host_gen == op_gen {
-                    this.remote.host_busy = false;
-                    this.notice("원격 호스트 서버를 껐어요.");
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+    /// Goes back to this PC's backend.
+    pub(super) fn close_remote_in_window(&mut self, cx: &mut Context<Self>) {
+        self.switch_backend(None, cx);
     }
 
     pub(super) fn open_remote_url(&mut self, url: String, cx: &mut Context<Self>) {
@@ -693,6 +573,9 @@ impl GraphEditor {
     }
 
     pub(super) fn disconnect_remote_ssh(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_remote() {
+            self.switch_backend(None, cx);
+        }
         self.remote.client_gen = self.remote.client_gen.wrapping_add(1);
         self.remote.connecting = false;
         self.remote.refreshing = false;
@@ -1394,6 +1277,16 @@ impl GraphEditor {
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
+                    .child(
+                        ghost("remote-client-open-here")
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .bg(alpha(ACCENT, 0x30))
+                            .text_color(rgb(TEXT))
+                            .text_xs()
+                            .child("⧉ 이 창에서 열기 (전체 화면 그대로)")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_remote_in_window(cx))),
+                    )
                     .child(
                         ghost("remote-client-web")
                             .flex_none()

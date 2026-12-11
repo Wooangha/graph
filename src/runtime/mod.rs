@@ -10,6 +10,7 @@
 
 mod acp;
 mod cli;
+mod mirror;
 mod scheduler;
 mod state;
 mod timeline;
@@ -49,6 +50,8 @@ pub struct AgentRuntime {
     version: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     server: Option<Arc<tiny_http::Server>>,
+    /// Set when this runtime mirrors a backend: actions are forwarded there.
+    remote: Option<Arc<mirror::Binding>>,
     #[cfg(test)]
     threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
@@ -67,11 +70,13 @@ impl AgentRuntime {
                 total_turns: 0,
                 group_turns: HashMap::new(),
                 max_total_turns: 200,
+                paused: false,
                 port,
             })),
             version: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
             server: Some(server.clone()),
+            remote: None,
             #[cfg(test)]
             threads: Arc::new(Mutex::new(Vec::new())),
         };
@@ -98,6 +103,7 @@ impl AgentRuntime {
 
     /// Stops all running agents and terminates this runtime's background scheduler and MCP server.
     pub fn shutdown(&self) {
+        if self.remote.is_some() { self.detach(); return; }
         self.stop_all();
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(srv) = &self.server {
@@ -119,6 +125,7 @@ impl AgentRuntime {
 
     /// Mirrors the editor's graph into the runtime. Session ids stay runtime-owned.
     pub fn sync_graph(&self, graph: &Graph) {
+        if let Some(b) = &self.remote { let mut g = graph.clone(); let mut rev = self.lock().graph_rev; self.push_graph(b, &mut g, &mut rev); return; }
         let mut s = self.lock();
         sync_graph_locked(&mut s, graph);
     }
@@ -127,6 +134,7 @@ impl AgentRuntime {
     /// since `seen_rev`, so a user edit never wipes an agent-created node.
     /// Runs under a single lock so no runtime mutation can race between absorb and sync.
     pub fn sync_editor(&self, graph: &mut Graph, seen_rev: &mut u64) {
+        if let Some(b) = &self.remote { self.push_graph(b, graph, seen_rev); return; }
         let mut s = self.lock();
         if s.graph_rev != *seen_rev {
             graph.absorb(&s.graph);
@@ -149,14 +157,75 @@ impl AgentRuntime {
 
     /// Loads a saved project. Open requests are closed as interrupted: use [`Self::resume_project`]
     /// to continue them instead.
+    #[allow(dead_code)]
     pub fn load_project(&self, project: &Project) -> u64 {
         self.load_inner(project, false)
     }
 
-    /// Loads a saved project and continues its unfinished work: open requests stay open, queued
-    /// items are queued again, and a turn a shutdown cut off runs again (told that it resumed).
-    pub fn resume_project(&self, project: &Project) -> u64 {
-        self.load_inner(project, true)
+    /// Loads a saved project and restores its unfinished work: open requests stay open, queued
+    /// items are queued again, and a turn a shutdown cut off will run again (told that it resumed).
+    /// With `start` false the restored work waits, paused, until [`Self::continue_paused`] or
+    /// [`Self::discard_paused`]: the user decides.
+    pub fn resume_project(&self, project: &Project, start: bool) -> u64 {
+        let rev = self.load_inner(project, true);
+        if !start && self.has_unfinished_work() {
+            self.lock().paused = true;
+            self.bump();
+        }
+        rev
+    }
+
+    /// Whether restored work is waiting for the user's decision.
+    #[allow(dead_code)]
+    pub fn is_paused(&self) -> bool {
+        self.lock().paused
+    }
+
+    /// Runs the restored work.
+    pub fn continue_paused(&self) {
+        if let Some(b) = &self.remote { b.post("/continue", serde_json::json!({})); return; }
+        let mut s = self.lock();
+        if !s.paused {
+            return;
+        }
+        s.paused = false;
+        let ids: Vec<u64> = s.nodes.keys().copied().collect();
+        for id in ids {
+            if s.nodes[&id].queued() > 0 {
+                s.log(id, LogKind::System, "▶ 멈췄던 작업을 이어서 진행해요");
+            }
+        }
+        drop(s);
+        self.bump();
+    }
+
+    /// Drops the restored work: queues are cleared and open requests closed as interrupted.
+    pub fn discard_paused(&self) {
+        if let Some(b) = &self.remote { b.post("/discard", serde_json::json!({})); return; }
+        let mut s = self.lock();
+        if !s.paused {
+            return;
+        }
+        s.paused = false;
+        let now_ms = chrono::Local::now().timestamp_millis();
+        for r in s.requests.values_mut().filter(|r| r.open) {
+            interrupt_request(r, now_ms);
+        }
+        let ids: Vec<u64> = s.nodes.keys().copied().collect();
+        for id in ids {
+            let n = s.nodes.get_mut(&id).unwrap();
+            let had = !n.inbox.is_empty();
+            n.inbox.clear();
+            n.resumed = false;
+            if had {
+                n.push_log(LogKind::System, "■ 멈췄던 작업을 버렸어요");
+            }
+            s.refresh_status(id);
+        }
+        s.total_turns = 0;
+        s.group_turns.clear();
+        drop(s);
+        self.bump();
     }
 
     fn load_inner(&self, project: &Project, resume: bool) -> u64 {
@@ -218,7 +287,7 @@ impl AgentRuntime {
                 let has_work = s.nodes.get(&id).is_some_and(|n| !n.inbox.is_empty())
                     || s.requests.values().any(|r| r.open && r.to == id);
                 if has_work {
-                    s.log(id, LogKind::System, "── 다시 시작했어요. 멈췄던 작업을 이어서 진행해요. ──");
+                    s.log(id, LogKind::System, "── 다시 시작했어요. 멈췄던 작업이 남아 있어요. ──");
                 }
                 s.refresh_status(id);
             }
@@ -282,6 +351,7 @@ impl AgentRuntime {
 
     /// A chat message from the user to any node (edges don't apply to the user).
     pub fn user_message(&self, node: u64, text: String) {
+        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/message"), serde_json::json!({ "content": text })); return; }
         let mut s = self.lock();
         if s.graph.node(node).is_some_and(|n| n.archived) {
             s.log(
@@ -318,6 +388,7 @@ impl AgentRuntime {
 
     /// Stops `node` and cascades to all dynamically spawned descendants (SPEC §5).
     pub fn stop_node(&self, node: u64) {
+        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/stop"), serde_json::json!({})); return; }
         let mut s = self.lock();
         stop_node_locked(&mut s, node);
         drop(s);
@@ -326,6 +397,7 @@ impl AgentRuntime {
 
     /// Kill all processes, drop all queued messages, close every open request.
     pub fn stop_all(&self) {
+        if let Some(b) = &self.remote { b.post("/stop_all", serde_json::json!({})); return; }
         let mut s = self.lock();
         let now_ms = chrono::Local::now().timestamp_millis();
         for n in s.nodes.values_mut() {
@@ -357,6 +429,7 @@ impl AgentRuntime {
     }
 
     pub fn reset_session(&self, node: u64) {
+        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/reset"), serde_json::json!({})); return; }
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
             n.session_id = None;
@@ -368,6 +441,7 @@ impl AgentRuntime {
     }
 
     pub fn reset_all_sessions(&self) {
+        if let Some(b) = &self.remote { b.post("/reset_all_sessions", serde_json::json!({})); return; }
         let mut s = self.lock();
         for n in s.nodes.values_mut() {
             n.session_id = None;
@@ -379,6 +453,7 @@ impl AgentRuntime {
     }
 
     pub fn clear_log(&self, node: u64) {
+        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/clear_log"), serde_json::json!({})); return; }
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
             n.log.clear();
@@ -388,6 +463,7 @@ impl AgentRuntime {
     }
 
     pub fn clear_completed_requests(&self) {
+        if let Some(b) = &self.remote { b.post("/clear_completed_requests", serde_json::json!({})); return; }
         let mut s = self.lock();
         s.requests.retain(|_, r| r.open);
         drop(s);
@@ -395,6 +471,7 @@ impl AgentRuntime {
     }
 
     pub fn set_archived(&self, node: u64, archived: bool) {
+        if let Some(b) = &self.remote { b.post(&format!("/node/{node}/archive"), serde_json::json!({ "archived": archived })); return; }
         let mut s = self.lock();
         if let Some(cfg) = s.graph.node_mut(node) {
             cfg.archived = archived;

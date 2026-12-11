@@ -112,15 +112,10 @@ impl GraphEditor {
     pub(super) fn graph_live_status(&self, id: &str, fallback_nodes: usize) -> GraphStatusSummary {
         if id == self.active_graph_id {
             summarize_runtime(&self.runtime, self.graph.nodes.len())
-        } else if let Some(bg) = self.bg_graphs.get(id) {
-            summarize_runtime(&bg.runtime, bg.graph.nodes.len())
         } else {
-            GraphStatusSummary {
-                running: 0,
-                waiting: 0,
-                error: 0,
-                node_count: fallback_nodes,
-            }
+            let st = self.graph_status.get(id);
+            let n = |k: &str| st.and_then(|v| v[k].as_u64()).unwrap_or(0) as usize;
+            GraphStatusSummary { running: n("running"), waiting: n("waiting"), error: n("errors"), node_count: fallback_nodes }
         }
     }
 

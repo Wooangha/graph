@@ -68,10 +68,12 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 
 - Status badges: `idle / running / waiting / needs-approval / error / archived`
 - Clicking a node shows its live log (requests received, thinking, tool calls, replies) and a chat box.
-- Saved: graph, node settings, `session_id`, logs. On restart, requests that were running are marked `interrupted`.
+- Saved: graph, node settings, `session_id`, logs, plus each node's running and queued inbox items (`queues`) and turn counters. After a backend restart that work is restored **paused**: the user continues it (running turns resume with a note, open requests nobody holds are re-queued) or discards it (open requests become `interrupted`). The `auto_resume` setting continues it without asking.
+- Each graph is mirrored to `<workspace>/.ai-graph/<id>.json` (`ai-graph/graph-v1`, no session ids). Opening a workspace imports graphs found there.
 
 ## 7. Roadmap
 
 - **v0.1 (done)**: `agent` kind, DAG check, Claude/Codex CLI adapters (resume), async inbox, auto wake-up, auto-reply fallback, timeouts, authenticated per-node MCP server, persistence, UI (canvas, live log, chat, status, turn caps, stop all)
 - **v0.2 (done)**: `array`/`vector` groups (leader rule, `post_group`, `add_member`, group turn cap, group frames in the UI), request↔reply timeline view
 - **v0.3 (done)**: dynamic node creation and caps, permission inheritance, archive, cascade stop, Antigravity (`agy`) runtime. Still open: API runtime, approval UI, worktree option
+- **v0.4 (done)**: backend/front split. `ai-graph daemon` owns every graph's runtime and serves the HTTP API on 127.0.0.1 (`/api/graphs`, `/api/store/{op}`, `/api/settings`, `/api/shutdown`, `/api/g/{graph}/…`, long-poll `mirror`). The desktop app keeps a mirror runtime per shown graph and sends every action to the backend; closing it never stops agents, and the backend never exits on idle. Remote backends work the same way through an SSH tunnel. Opt-in resume after restart; workspace graph files; per-runtime model/effort profiles for delegation.

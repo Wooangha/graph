@@ -10,7 +10,7 @@ use crate::quota::{self, QuotaInfo};
 use crate::runtime::{Status, Usage};
 
 use super::components::{
-    card, chip, dot, ghost, icon_button, limit_meter, meter_row, section_label, setting,
+    card, chip, dot, ghost, icon_button, limit_meter, meter_color, section_label, setting,
     status_pill, tab_button, toggle_row,
 };
 use super::theme::{
@@ -717,6 +717,76 @@ impl GraphEditor {
                     .when(rows.is_empty(), |d| d.child(div().text_sm().text_color(rgb(FAINT)).px_2().child("아직 없어요")))
                     .children(rows),
             )
+            .child({
+                // The backend this window shows: where it runs, and what happens after a restart.
+                let b = &self.backend;
+                let connected = self.runtime.binding().is_none_or(|x| x.is_connected());
+                let where_ = match &b.remote_label {
+                    Some(l) => format!("원격 PC · {l} (터널 127.0.0.1:{})", b.info.port),
+                    None => format!("이 PC · {} · pid {}", b.info.addr, b.info.pid),
+                };
+                let state = if connected { "연결됨" } else { "연결 끊김 · 다시 연결 중" };
+                let auto = self.backend_settings.auto_resume;
+                let is_remote = b.is_remote();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_label("백엔드"))
+                    .child(
+                        card()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("{where_} — {state}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(rgb(MUTED))
+                                    .child("에이전트는 백엔드에서 돌아요. 앱 창을 닫아도, 모두 idle이어도 백엔드는 계속 켜져 있고 다음에 앱을 열면 그대로 이어서 보여 줘요."),
+                            )
+                            .child(
+                                toggle_row(
+                                    "auto-resume",
+                                    "재시작 후 자동으로 이어서 진행",
+                                    if auto {
+                                        "백엔드가 다시 켜지면 멈췄던 작업을 바로 이어서 실행해요.".to_string()
+                                    } else {
+                                        "꺼짐: 멈췄던 작업은 저장만 해 두고, 캔버스 아래에서 [이어서 진행]/[버리기]를 고를 수 있어요.".to_string()
+                                    },
+                                    auto,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_auto_resume(!auto, cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .when(is_remote, |d| {
+                                        d.child(
+                                            ghost("backend-home")
+                                                .border_1()
+                                                .border_color(rgb(BORDER))
+                                                .child("이 PC 백엔드로 돌아가기")
+                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_remote_in_window(cx))),
+                                        )
+                                    })
+                                    .child(
+                                        ghost("backend-quit")
+                                            .border_1()
+                                            .border_color(alpha(RED, 0x66))
+                                            .text_color(rgb(RED))
+                                            .child(if is_remote { "원격 백엔드 종료" } else { "백엔드 종료 (에이전트도 멈춤)" })
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.shutdown_backend(cx))),
+                                    ),
+                            ),
+                    )
+            })
             .child(
                 div()
                     .flex()
@@ -904,47 +974,124 @@ impl GraphEditor {
             None => (loading(), loading()),
         };
         let checked = self.account_quota.as_ref().map(|snap| quota::age_text(snap.checked_at, now));
+
+        // One window ("5시간", "주간"): what is left, big; the bar; when it resets.
+        let tile = |label: String, used: f64, reset: Option<String>| {
+            let frac = (used / 100.).clamp(0., 1.);
+            let left = (100. - used).max(0.);
+            let color = meter_color(frac);
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(if frac >= 0.8 { alpha(color, 0x77) } else { rgb(BORDER) })
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if frac >= 0.8 { rgb(color) } else { rgb(TEXT) })
+                                .child(format!("{left:.0}%")),
+                        )
+                        .child(div().text_xs().text_color(rgb(FAINT)).child("남음")),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(rgb(RAISED))
+                        .child(div().h_full().w(relative((1. - frac) as f32)).rounded_full().bg(rgb(color))),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(reset.unwrap_or_else(|| if used <= 0. { "아직 안 썼어요".to_string() } else { format!("{used:.0}% 사용") })),
+                )
+        };
+
         let section = |rt: Runtime, info: QuotaInfo| {
             let head = div()
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .child(dot(rt.color(), 7.))
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(rt.label()));
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(rt.label()));
             match info {
                 QuotaInfo::Available(q) => {
-                    let mut meta = Vec::new();
-                    if let Some(p) = &q.plan {
-                        meta.push(format!("플랜 {p}"));
-                    }
-                    if let Some(at) = q.observed_at {
-                        meta.push(format!("{} 기준", quota::age_text(at, now)));
-                    }
-                    let windows = q.windows.into_iter().map(|w| {
-                        let mut detail = format!("{:.0}% 사용 · 남은 {:.0}%", w.used_percent, (100. - w.used_percent).max(0.));
-                        if let Some(r) = w.resets_at {
-                            detail.push_str(&format!(" · {}", quota::reset_text(r, now)));
-                        }
-                        meter_row(w.label, detail, w.used_percent / 100.)
-                    });
+                    let plan = q.plan.clone();
+                    let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
+                    let tiles: Vec<_> = q
+                        .windows
+                        .into_iter()
+                        .map(|w| {
+                            let reset = w.resets_at.map(|r| quota::reset_text(r, now));
+                            tile(w.label, w.used_percent, reset)
+                        })
+                        .collect();
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(head.when(!meta.is_empty(), |d| {
-                            d.child(div().flex_1()).child(div().text_xs().text_color(rgb(FAINT)).child(meta.join(" · ")))
-                        }))
-                        .children(windows)
+                        .child(
+                            head.when_some(plan, |d, p| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(RAISED))
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(p),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
+                        )
+                        .child(div().grid().grid_cols(2).gap_2().children(tiles))
                         .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
                 }
                 QuotaInfo::Missing(why) => div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_1p5()
                     .child(head)
-                    .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(FAINT)).child(why)),
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(rgb(FAINT))
+                            .child(why),
+                    ),
             }
         };
+        let divider = || div().h(px(1.)).bg(rgb(BORDER));
         div()
             .flex()
             .flex_col()
@@ -953,28 +1100,32 @@ impl GraphEditor {
                 div()
                     .flex()
                     .items_center()
-                    .child(section_label("계정 한도 (CLI)"))
+                    .gap_2()
+                    .child(section_label("계정 한도"))
                     .child(div().flex_1())
-                    .when_some(checked, |d, c| d.child(div().text_xs().text_color(rgb(FAINT)).child(format!("확인 {c}"))))
+                    .when_some(checked, |d, c| d.child(div().text_xs().text_color(rgb(FAINT)).child(format!("{c} 확인"))))
                     .child(
                         ghost("quota-refresh")
                             .text_xs()
+                            .border_1()
+                            .border_color(rgb(BORDER))
                             .child(if self.quota_loading { "확인 중…" } else { "↻ 새로고침" })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_quota(cx))),
                     ),
             )
             .child(
                 card()
-                    .gap_4()
-                    .child(section(Runtime::ClaudeCli, quota::claude_quota()))
+                    .gap_3()
                     .child(section(Runtime::CodexCli, codex))
+                    .child(divider())
                     .child(section(Runtime::Agy, agy))
+                    .child(divider())
+                    .child(section(Runtime::ClaudeCli, quota::claude_quota()))
                     .child(
                         div()
                             .text_xs()
-                            .line_height(relative(1.45))
                             .text_color(rgb(FAINT))
-                            .child("로컬 기록만 읽어요 — 확인하느라 모델을 호출하거나 한도를 쓰지 않아요."),
+                            .child("CLI의 로컬 기록만 읽어요 · 모델 호출이나 한도 소모 없음"),
                     ),
             )
     }

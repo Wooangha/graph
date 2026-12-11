@@ -484,6 +484,125 @@ impl Store {
     }
 }
 
+
+// ───────────────────────────── workspace graph files ─────────────────────────────
+
+/// Folder inside a workspace where its graphs are kept, so opening the folder (on any machine)
+/// brings its graphs back.
+pub const WORKSPACE_DIR: &str = ".ai-graph";
+
+/// A graph definition stored in `<workspace>/.ai-graph/<id>.json` (no logs or sessions).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceGraphFile {
+    pub format: String,
+    pub id: String,
+    pub name: String,
+    pub graph: crate::model::Graph,
+}
+
+const WORKSPACE_FORMAT: &str = "ai-graph/graph-v1";
+
+/// `<workspace>/.ai-graph`, if the workspace is a real folder.
+pub fn workspace_graph_dir(workspace: &str) -> Option<PathBuf> {
+    let ws = workspace.trim();
+    if ws.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(ws);
+    dir.is_dir().then(|| dir.join(WORKSPACE_DIR))
+}
+
+/// The definition-only copy of a graph written into its workspace. Session ids are dropped:
+/// they belong to this machine's CLI history.
+pub fn workspace_file_for(id: &str, name: &str, graph: &crate::model::Graph) -> WorkspaceGraphFile {
+    let mut graph = graph.clone();
+    for n in &mut graph.nodes {
+        n.session_id = None;
+    }
+    WorkspaceGraphFile { format: WORKSPACE_FORMAT.into(), id: id.into(), name: name.into(), graph }
+}
+
+/// Writes `file` to `<workspace>/.ai-graph/<id>.json` unless it already holds the same bytes.
+/// Returns whether it wrote.
+pub fn write_workspace_file(workspace: &str, file: &WorkspaceGraphFile) -> Result<bool> {
+    let Some(dir) = workspace_graph_dir(workspace) else { return Ok(false) };
+    if !valid_id(&file.id) {
+        bail!("invalid graph id {:?}", file.id);
+    }
+    let path = dir.join(format!("{}.json", file.id));
+    let bytes = serde_json::to_vec_pretty(file)?;
+    if std::fs::read(&path).is_ok_and(|old| old == bytes) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    write_atomic(&path, &bytes)?;
+    Ok(true)
+}
+
+/// Every readable graph file in `<workspace>/.ai-graph/`, sorted by id.
+pub fn read_workspace_files(workspace: &str) -> Vec<WorkspaceGraphFile> {
+    let Some(dir) = workspace_graph_dir(workspace) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut out: Vec<WorkspaceGraphFile> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| serde_json::from_slice::<WorkspaceGraphFile>(&std::fs::read(&p).ok()?).ok())
+        .filter(|f| f.format == WORKSPACE_FORMAT && valid_id(&f.id))
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+impl Store {
+    /// Registers `workspace` and imports every graph saved in its `.ai-graph` folder that the
+    /// index doesn't know yet (keeping its id). Returns the graph to show for this workspace:
+    /// the most recently updated one, or a new empty graph when it has none.
+    pub fn open_workspace(&self, index: &mut StoreIndex, workspace: &str) -> Result<String> {
+        let ws = self.ensure_workspace(index, workspace);
+        for file in read_workspace_files(&ws) {
+            if index.graph(&file.id).is_some() || self.graph_path(&file.id).exists() {
+                continue;
+            }
+            let mut graph = file.graph;
+            graph.workspace = ws.clone();
+            let project = Project { graph, ..Default::default() };
+            write_json(&self.graph_path(&file.id), &project)?;
+            let name = if file.name.trim().is_empty() { Self::default_name(index, &ws) } else { file.name.clone() };
+            index.graphs.push(GraphMeta {
+                id: file.id.clone(),
+                name,
+                workspace: ws.clone(),
+                updated_at_ms: now_ms(),
+                node_count: project.graph.nodes.len(),
+            });
+        }
+        if let Some(w) = index.workspace_mut(&ws) {
+            w.collapsed = false;
+        }
+        let existing = index
+            .graphs
+            .iter()
+            .filter(|g| same_workspace(&g.workspace, &ws))
+            .max_by_key(|g| g.updated_at_ms)
+            .map(|g| g.id.clone());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let project = Project {
+                    graph: crate::model::Graph { workspace: ws.clone(), ..Default::default() },
+                    ..Default::default()
+                };
+                self.create_graph(index, &ws, "", &project)?.id
+            }
+        };
+        index.active_graph = Some(id.clone());
+        self.save_index(index)?;
+        Ok(id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +966,46 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn opening_a_workspace_imports_its_graph_files() {
+        let base = std::env::temp_dir().join(format!("aig-ws-{}-{}", std::process::id(), now_ms()));
+        let ws = base.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_s = ws.display().to_string();
+
+        // Machine A saves a graph into the workspace.
+        let mut g = crate::model::Graph { workspace: ws_s.clone(), ..Default::default() };
+        let id = g.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        g.node_mut(id).unwrap().session_id = Some("secret-session".into());
+        let file = workspace_file_for("gshared1", "팀", &g);
+        assert!(write_workspace_file(&ws_s, &file).unwrap());
+        assert!(!write_workspace_file(&ws_s, &file).unwrap(), "unchanged content is not rewritten");
+
+        // Machine B (an empty store) opens the folder.
+        let store = Store::in_dir(base.join("store"));
+        let mut index = StoreIndex::default();
+        let active = store.open_workspace(&mut index, &ws_s).unwrap();
+        assert_eq!(active, "gshared1");
+        assert_eq!(index.graph("gshared1").unwrap().name, "팀");
+        let loaded = store.load_graph("gshared1").unwrap();
+        assert_eq!(loaded.graph.nodes.len(), 1);
+        assert_eq!(loaded.graph.nodes[0].session_id, None);
+
+        // Opening again doesn't duplicate; a folder without graphs gets a fresh one.
+        store.open_workspace(&mut index, &ws_s).unwrap();
+        assert_eq!(index.graphs.len(), 1);
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let fresh = store.open_workspace(&mut index, &empty.display().to_string()).unwrap();
+        assert_ne!(fresh, "gshared1");
+        assert_eq!(index.graphs.len(), 2);
+        std::fs::remove_dir_all(&base).ok();
     }
 }
