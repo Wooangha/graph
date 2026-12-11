@@ -569,29 +569,15 @@ impl GraphEditor {
         let mut default_rows = div().flex().flex_col().gap_2();
         for rt in Runtime::ALL {
             let current = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
-            let options: Vec<(String, String)> = rt
-                .model_options()
-                .into_iter()
-                .map(|(v, l)| {
-                    let l = if v.is_empty() { "CLI 기본값".to_string() } else { l };
-                    (v, l)
-                })
-                .collect();
-            let model = self.dropdown(
-                format!("dm-{}", rt.label()),
-                options,
-                &current,
-                Rc::new(move |this, v, cx| this.set_default_model(rt, v, cx)),
-                cx,
-            );
             let current_effort = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
-            let efforts: Vec<(String, String)> = std::iter::once(("".to_string(), "기본 강도".to_string()))
-                .chain(crate::capabilities::effort_options(rt).iter().map(|e| (e.to_string(), e.to_string())))
-                .collect();
-            let effort = self.dropdown(
-                format!("de-{}", rt.label()),
-                efforts,
+            let (model, effort) = self.model_effort_dropdowns(
+                &format!("dm-{}", rt.label()),
+                rt,
+                &current,
                 &current_effort,
+                "CLI 기본값".to_string(),
+                "기본 강도".to_string(),
+                Rc::new(move |this, v, cx| this.set_default_model(rt, v, cx)),
                 Rc::new(move |this, v, cx| this.set_default_effort(rt, v, cx)),
                 cx,
             );
@@ -889,28 +875,56 @@ impl GraphEditor {
         });
         let any_agent = rows.iter().any(|r| r.turns > 0 || r.usage.has_usage);
 
+        // A small stat: big number, "/ max" beside it, a thin bar, a label.
+        let stat = |label: &'static str, value: u64, max: Option<u64>, sub: String| {
+            let frac = max.map(|m| if m == 0 { 1.0 } else { value as f64 / m as f64 }).unwrap_or(0.);
+            let color = meter_color(frac);
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .bg(rgb(BG))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1()
+                        .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(value.to_string()))
+                        .when_some(max, |d, m| d.child(div().text_xs().text_color(rgb(FAINT)).child(format!("/ {m}")))),
+                )
+                .when(max.is_some(), |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(rgb(RAISED))
+                            .child(div().h_full().w(relative(frac.clamp(0., 1.) as f32)).rounded_full().bg(rgb(color))),
+                    )
+                })
+                .child(div().text_xs().text_color(rgb(FAINT)).whitespace_nowrap().child(sub))
+        };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(section_label("사용량 & 한도"))
+            .child(section_label("이 그래프"))
             .child(
                 card()
                     .gap_3()
                     .child(
-                        limit_meter("전체 턴", u64::from(total_turns), u64::from(max_turns)).child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(FAINT))
-                                .child("사용자 메시지를 보낼 때마다 0부터 다시 세요"),
-                        ),
-                    )
-                    .child(limit_meter("살아있는 에이전트", live, max_nodes))
-                    .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("요청 {total_reqs}건 · 진행 중 {open_reqs}건")),
+                            .flex()
+                            .gap_2()
+                            .child(stat("턴", u64::from(total_turns), Some(u64::from(max_turns)), "메시지마다 새로 세요".into()))
+                            .child(stat("에이전트", live, Some(max_nodes), "살아있는 수".into()))
+                            .child(stat("요청", open_reqs as u64, None, format!("진행 중 · 전체 {total_reqs}"))),
                     )
                     .when(any_rt, |d| {
                         d.child(div().h(px(1.)).bg(rgb(BORDER)))
@@ -934,59 +948,58 @@ impl GraphEditor {
         };
         let checked = self.account_quota.as_ref().map(|snap| quota::age_text(snap.checked_at, now));
 
-        // One window ("5시간", "주간"): what is left, big; the bar; when it resets.
+        // One window ("5시간", "주간") as a row: label and reset time, the bar, what is left.
         let tile = |label: String, used: f64, reset: Option<String>| {
-            let frac = (used / 100.).clamp(0., 1.);
-            let left = (100. - used).max(0.);
-            let color = meter_color(frac);
+            let left = (100. - used).clamp(0., 100.);
+            let color = if left <= 10. { RED } else if left <= 30. { AMBER } else { GREEN };
+            let unused = used <= 0. && reset.is_none();
+            let label = label
+                .replace("Claude and GPT models", "Claude·GPT")
+                .replace("Gemini Models", "Gemini");
             div()
-                .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_1p5()
-                .px_3()
-                .py_2p5()
-                .rounded_lg()
-                .bg(rgb(BG))
-                .border_1()
-                .border_color(if frac >= 0.8 { alpha(color, 0x77) } else { rgb(BORDER) })
+                .items_center()
+                .gap_3()
+                .py_1()
                 .child(
                     div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(label),
-                )
-                .child(
-                    div()
+                        .w(px(128.))
+                        .flex_none()
                         .flex()
-                        .items_baseline()
-                        .gap_1()
+                        .flex_col()
+                        .child(div().text_sm().text_color(rgb(TEXT)).whitespace_nowrap().overflow_hidden().child(label))
                         .child(
                             div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if frac >= 0.8 { rgb(color) } else { rgb(TEXT) })
-                                .child(format!("{left:.0}%")),
-                        )
-                        .child(div().text_xs().text_color(rgb(FAINT)).child("남음")),
+                                .text_xs()
+                                .text_color(rgb(FAINT))
+                                .whitespace_nowrap()
+                                .child(reset.unwrap_or_else(|| if unused { "아직 안 씀".to_string() } else { format!("{used:.0}% 사용") })),
+                        ),
                 )
                 .child(
                     div()
-                        .w_full()
-                        .h(px(4.))
+                        .flex_1()
+                        .h(px(6.))
                         .rounded_full()
                         .bg(rgb(RAISED))
-                        .child(div().h_full().w(relative((1. - frac) as f32)).rounded_full().bg(rgb(color))),
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((left / 100.) as f32))
+                                .rounded_full()
+                                .bg(if unused { alpha(color, 0x66) } else { rgb(color) }),
+                        ),
                 )
                 .child(
                     div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child(reset.unwrap_or_else(|| if used <= 0. { "아직 안 썼어요".to_string() } else { format!("{used:.0}% 사용") })),
+                        .w(px(44.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if unused { rgb(FAINT) } else if left <= 30. { rgb(color) } else { rgb(TEXT) })
+                        .child(format!("{left:.0}%")),
                 )
         };
 
@@ -1028,7 +1041,7 @@ impl GraphEditor {
                             .child(div().flex_1())
                             .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
                         )
-                        .child(div().grid().grid_cols(2).gap_2().children(tiles))
+                        .child(div().flex().flex_col().children(tiles))
                         .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
                 }
                 QuotaInfo::Missing(why) => div()
@@ -1038,11 +1051,6 @@ impl GraphEditor {
                     .child(head)
                     .child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(BORDER))
                             .text_xs()
                             .line_height(relative(1.45))
                             .text_color(rgb(FAINT))
@@ -1245,16 +1253,14 @@ impl GraphEditor {
         }
 
         // Model and effort: two dropdowns on one row, then what this combination is good at.
-        let mut options = node.runtime.model_options();
-        if let Some(d) = self.default_label(node.runtime)
-            && let Some(first) = options.iter_mut().find(|(v, _)| v.is_empty())
-        {
-            first.1 = format!("기본값 · {d}");
-        }
-        let model_select = self.dropdown(
-            format!("model-{id}"),
-            options,
+        let default_effort = self.graph.default_efforts.get(&node.runtime).cloned().unwrap_or_default();
+        let (model_select, effort_select) = self.model_effort_dropdowns(
+            &format!("node-{id}"),
+            node.runtime,
             &node.model,
+            &node.effort,
+            self.default_label(node.runtime).map(|d| format!("기본값 · {d}")).unwrap_or_else(|| "기본값".to_string()),
+            if default_effort.is_empty() { "기본 강도".to_string() } else { format!("기본 · {default_effort}") },
             Rc::new(move |this, v, cx| {
                 if let Some(n) = this.graph.node_mut(id) {
                     n.model = v;
@@ -1262,19 +1268,6 @@ impl GraphEditor {
                 this.sync();
                 cx.notify();
             }),
-            cx,
-        );
-        let default_effort = self.graph.default_efforts.get(&node.runtime).cloned().unwrap_or_default();
-        let efforts: Vec<(String, String)> = std::iter::once((
-            String::new(),
-            if default_effort.is_empty() { "기본 강도".to_string() } else { format!("기본 · {default_effort}") },
-        ))
-        .chain(crate::capabilities::effort_options(node.runtime).iter().map(|e| (e.to_string(), e.to_string())))
-        .collect();
-        let effort_select = self.dropdown(
-            format!("effort-{id}"),
-            efforts,
-            &node.effort,
             Rc::new(move |this, v, cx| {
                 if let Some(n) = this.graph.node_mut(id) {
                     n.effort = v;
@@ -2202,5 +2195,67 @@ impl GraphEditor {
             )
             .children(list)
             .into_any_element()
+    }
+}
+
+impl GraphEditor {
+    /// The model and effort dropdowns for one runtime. Antigravity bakes effort into the model id
+    /// (`gemini-4-neon-high`), so its model list shows families and its effort list shows only the
+    /// efforts that family comes in.
+    #[allow(clippy::too_many_arguments)]
+    fn model_effort_dropdowns(
+        &self,
+        key: &str,
+        rt: Runtime,
+        model: &str,
+        effort: &str,
+        default_model_label: String,
+        mut default_effort_label: String,
+        set_model: Pick,
+        set_effort: Pick,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
+        let default = (String::new(), default_model_label);
+        let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) = if rt == Runtime::Agy {
+            let families = crate::capabilities::agy_families(&rt.model_options());
+            let (base, suffix) = crate::capabilities::agy_split(model);
+            if let Some(s) = suffix {
+                default_effort_label = format!("기본 · {s}");
+            }
+            let efforts = if model.is_empty() {
+                crate::capabilities::effort_options(rt).to_vec()
+            } else {
+                families.iter().find(|f| f.base == base).map(|f| f.efforts.clone()).unwrap_or_default()
+            };
+            let opts = std::iter::once(default)
+                .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
+                .collect::<Vec<_>>();
+            let pick: Pick = Rc::new(move |this, base: String, cx| {
+                let id = match families.iter().find(|f| f.base == base) {
+                    Some(f) if !f.efforts.is_empty() => {
+                        let e = suffix
+                            .filter(|s| f.efforts.contains(s))
+                            .or_else(|| f.efforts.iter().copied().find(|e| *e == "medium"))
+                            .unwrap_or(f.efforts[0]);
+                        format!("{base}-{e}")
+                    }
+                    _ => base,
+                };
+                set_model(this, id, cx)
+            });
+            (opts, base.to_string(), efforts, pick)
+        } else {
+            let mut opts = rt.model_options();
+            if let Some(first) = opts.iter_mut().find(|(v, _)| v.is_empty()) {
+                first.1 = default.1;
+            }
+            (opts, model.to_string(), crate::capabilities::effort_options(rt).to_vec(), set_model)
+        };
+        let effort_opts: Vec<(String, String)> = std::iter::once((String::new(), default_effort_label))
+            .chain(efforts.into_iter().map(|e| (e.to_string(), e.to_string())))
+            .collect();
+        let m = self.dropdown(format!("{key}-model"), model_opts, &model_current, set_model, cx);
+        let e = self.dropdown(format!("{key}-effort"), effort_opts, effort, set_effort, cx);
+        (m, e)
     }
 }

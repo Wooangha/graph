@@ -27,16 +27,64 @@ pub fn cli_effort(rt: Runtime, effort: &str) -> Option<&'static str> {
 }
 
 /// Antigravity picks effort through the model id: `gemini-4-neon-medium` + "high" →
-/// `gemini-4-neon-high`. A model without an effort suffix (or no effort) is left alone.
+/// `gemini-4-neon-high`. A model without an effort suffix (or no effort) is left alone, and so is
+/// a combination Antigravity does not list (Gemini 4 Carbon has no xhigh).
 pub fn agy_model_with_effort(model: &str, effort: &str) -> String {
     let model = model.trim();
     let Some(effort) = cli_effort(Runtime::Agy, effort) else { return model.to_string() };
+    let (base, suffix) = agy_split(model);
+    if suffix.is_none() {
+        return model.to_string();
+    }
+    let candidate = format!("{base}-{effort}");
+    let known = Runtime::Agy.model_options();
+    if known.len() > 1 && !known.iter().any(|(id, _)| *id == candidate) {
+        return model.to_string();
+    }
+    candidate
+}
+
+/// `gemini-4-neon-high` → (`gemini-4-neon`, Some("high")); ids without an effort suffix → (id, None).
+pub fn agy_split(model: &str) -> (&str, Option<&'static str>) {
     for suffix in effort_options(Runtime::Agy) {
-        if let Some(base) = model.strip_suffix(&format!("-{suffix}")) {
-            return format!("{base}-{effort}");
+        if let Some(base) = model.strip_suffix(suffix).and_then(|b| b.strip_suffix('-')) {
+            return (base, Some(suffix));
         }
     }
-    model.to_string()
+    (model, None)
+}
+
+/// One Antigravity model family and the efforts it comes in (in increasing order).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgyFamily {
+    pub base: String,
+    pub label: String,
+    pub efforts: Vec<&'static str>,
+}
+
+/// Antigravity's model list folded by family: "Gemini 4 Neon (High)", "(Low)", … → "Gemini 4 Neon".
+/// Keeps the list's order; the empty "default" id is skipped.
+pub fn agy_families(options: &[(String, String)]) -> Vec<AgyFamily> {
+    let mut out: Vec<AgyFamily> = Vec::new();
+    for (id, label) in options {
+        if id.is_empty() {
+            continue;
+        }
+        let (base, effort) = agy_split(id);
+        let label = match effort {
+            Some(_) => label.rsplit_once(" (").map(|(l, _)| l).unwrap_or(label).to_string(),
+            None => label.clone(),
+        };
+        match out.iter_mut().find(|f| f.base == base) {
+            Some(f) => f.efforts.extend(effort),
+            None => out.push(AgyFamily { base: base.to_string(), label, efforts: effort.into_iter().collect() }),
+        }
+    }
+    for f in &mut out {
+        f.efforts.sort_by_key(|e| EFFORTS.iter().position(|x| x == e));
+        f.efforts.dedup();
+    }
+    out
 }
 
 /// One profile: what the agent is good at, what to avoid, and relative speed/cost.
@@ -223,6 +271,24 @@ mod tests {
         assert_eq!(agy_model_with_effort("gemini-4-neon-medium", ""), "gemini-4-neon-medium");
         assert_eq!(agy_model_with_effort("gemini-pro-orchestrator", "high"), "gemini-pro-orchestrator");
         assert_eq!(agy_model_with_effort("", "high"), "");
+        assert_eq!(agy_split("gemini-4-neon-xhigh"), ("gemini-4-neon", Some("xhigh")));
+        assert_eq!(agy_split("gemini-pro-orchestrator"), ("gemini-pro-orchestrator", None));
+        let opts: Vec<(String, String)> = [
+            ("", "기본값"),
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let fams = agy_families(&opts);
+        assert_eq!(fams.len(), 3);
+        assert_eq!(fams[0].label, "Gemini 4 Neon");
+        assert_eq!(fams[0].efforts, vec!["low", "high"]);
+        assert_eq!(fams[2].label, "Orchestrator (Carbon)");
+        assert!(fams[2].efforts.is_empty());
     }
 
     #[test]
