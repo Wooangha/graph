@@ -25,6 +25,8 @@ pub(super) struct TurnJob {
     pub(super) mcp_url: String,
     pub(super) system: String,
     pub(super) prompt: String,
+    /// The CLI to start instead of the one found on PATH (tests use a stand-in).
+    pub(super) program: Option<PathBuf>,
 }
 
 impl TurnJob {
@@ -263,7 +265,8 @@ impl AgentRuntime {
             self.drive_acp(&job)
         } else {
             match spawn_cli(&job) {
-                Ok(child) => self.drive_cli(id, job.node.runtime, child),
+                // The turn's files (its MCP config) stay until the CLI has exited.
+                Ok((child, _files)) => self.drive_cli(id, job.node.runtime, child),
                 Err(e) => TurnOutcome { final_text: String::new(), error: Some(format!("실행 실패: {e:#}")) },
             }
         };
@@ -536,6 +539,7 @@ fn begin_turn(
         mcp_url: format!("http://127.0.0.1:{port}/mcp/{}", n.token),
         system,
         prompt,
+        program: None,
     }
 }
 

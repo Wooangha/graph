@@ -475,7 +475,7 @@ mod tests {
     fn streams_a_throttled_draft_and_keeps_complete_tool_output() {
         let job = TurnJob {
             node: AgentNode::default(), workdir: ".".into(), session: None, first_turn: true,
-            mcp_url: String::new(), system: String::new(), prompt: String::new(),
+            mcp_url: String::new(), system: String::new(), prompt: String::new(), program: None,
         };
         let mut acp = Acp::new(&job);
         let chunk = |text| json!({"method": "session/update", "params": {"update": {
@@ -508,6 +508,7 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: String::new(),
             prompt: String::new(),
+            program: None,
         };
         let acp = Acp::new(&job);
         for tool in ["spawn_group", "archive_group", "peek_log"] {

@@ -1,6 +1,7 @@
 //! Claude CLI & Codex CLI subprocess execution and streaming JSON event parsing.
 
 use std::io::{BufRead, BufReader, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
@@ -58,13 +59,49 @@ impl AgentRuntime {
     }
 }
 
-pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<Child> {
+/// A file that exists for one turn (the MCP config), removed when the turn ends.
+pub(super) struct TurnFile(PathBuf);
+
+impl Drop for TurnFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+/// The CLI to start: the file the health check finds too (a `.exe`, or the `.cmd`/`.bat` shim
+/// npm installs), so what is checked is what runs.
+fn launcher(job: &TurnJob) -> PathBuf {
+    job.program
+        .clone()
+        .or_else(|| super::health::executable(job.node.runtime))
+        .unwrap_or_else(|| PathBuf::from(super::health::program(job.node.runtime)))
+}
+
+/// A Windows batch shim (`claude.cmd`). It is started directly, but cmd.exe reads its command
+/// line: nothing multi-line or full of quotes and `&` may go there.
+fn is_batch(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// Starts the turn's CLI and writes the prompt to it. The returned files must outlive the
+/// process.
+pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, Vec<TurnFile>)> {
     let workdir = &job.workdir;
     anyhow::ensure!(workdir.is_dir(), "작업 폴더가 없어요: {}", workdir.display());
 
+    let program = launcher(job);
+    let mut files = Vec::new();
     let (mut cmd, prompt) = match job.node.runtime {
-        Rt::ClaudeCli => (build_claude_command(job), job.prompt_with_image_guidance()),
-        Rt::CodexCli => build_codex_command(job),
+        Rt::ClaudeCli => {
+            let mcp = write_turn_file(job, "mcp.json", &claude_mcp_config(job))?;
+            let built = build_claude_command(job, &program, &mcp.0);
+            files.push(mcp);
+            built
+        }
+        Rt::CodexCli => build_codex_command(job, &program),
         Rt::Agy => anyhow::bail!("Antigravity는 ACP로 실행돼요"),
     };
 
@@ -72,17 +109,32 @@ pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<Child> {
     configure_no_window(&mut cmd);
 
     let mut child =
-        cmd.spawn().map_err(|e| anyhow::anyhow!("{} 실행 실패: {e}", job.node.runtime.label()))?;
+        cmd.spawn().map_err(|e| anyhow::anyhow!("{} 실행 실패 ({}): {e}", job.node.runtime.label(), program.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(prompt.as_bytes())?;
     }
-    Ok(child)
+    Ok((child, files))
 }
 
-fn build_claude_command(job: &TurnJob) -> Command {
+fn claude_mcp_config(job: &TurnJob) -> String {
+    json!({ "mcpServers": { "graph": { "type": "http", "url": job.mcp_url } } }).to_string()
+}
+
+/// Writes `contents` to a file of this turn in the temp folder.
+fn write_turn_file(job: &TurnJob, name: &str, contents: &str) -> anyhow::Result<TurnFile> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("ai-graph-{}-{}-{seq}-{name}", std::process::id(), job.node.id));
+    std::fs::write(&path, contents).map_err(|e| anyhow::anyhow!("임시 파일을 쓰지 못했어요 ({}): {e}", path.display()))?;
+    Ok(TurnFile(path))
+}
+
+/// Claude's command and the text for its stdin. The system prompt goes in a flag, except
+/// through a batch shim, where it can't be on the command line: then the first turn carries it
+/// in the prompt, as Codex's always does.
+fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &Path) -> (Command, String) {
     let n = &job.node;
-    let mut cmd = Command::new("claude");
-    let mcp = json!({ "mcpServers": { "graph": { "type": "http", "url": job.mcp_url } } }).to_string();
+    let mut cmd = Command::new(program);
     let mut tools: Vec<String> = OUR_TOOLS.iter().map(|t| format!("mcp__graph__{t}")).collect();
     tools.extend(["Read", "Glob", "Grep", "WebSearch", "WebFetch"].map(String::from));
     if n.allow_shell {
@@ -91,12 +143,19 @@ fn build_claude_command(job: &TurnJob) -> Command {
 
     cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"])
         .arg("--mcp-config")
-        .arg(mcp)
+        .arg(mcp_config)
         .args(["--permission-mode", if n.allow_shell { "acceptEdits" } else { "default" }])
         .arg("--allowedTools")
-        .arg(tools.join(","))
-        .arg("--append-system-prompt")
-        .arg(&job.system);
+        .arg(tools.join(","));
+    let user_prompt = job.prompt_with_image_guidance();
+    let prompt = if !is_batch(program) {
+        cmd.arg("--append-system-prompt").arg(&job.system);
+        user_prompt
+    } else if job.first_turn && !job.system.trim().is_empty() {
+        format!("{}\n\n===\n\n{}", job.system, user_prompt)
+    } else {
+        user_prompt
+    };
     if !n.model.trim().is_empty() {
         cmd.args(["--model", n.model.trim()]);
     }
@@ -106,12 +165,12 @@ fn build_claude_command(job: &TurnJob) -> Command {
     if let Some(sid) = &job.session {
         cmd.args(["--resume", sid]);
     }
-    cmd
+    (cmd, prompt)
 }
 
-pub(super) fn build_codex_command(job: &TurnJob) -> (Command, String) {
+pub(super) fn build_codex_command(job: &TurnJob, program: &Path) -> (Command, String) {
     let n = &job.node;
-    let mut cmd = Command::new("codex");
+    let mut cmd = Command::new(program);
     let sandbox = if n.allow_shell { "workspace-write" } else { "read-only" };
     let model = if n.model.trim().is_empty() { n.runtime.default_model() } else { n.model.trim() };
 
@@ -370,6 +429,76 @@ mod tests {
 
     use super::{TurnJob, build_claude_command, build_codex_command};
 
+    /// npm installs `claude.cmd`. A system prompt with newlines, `&`, quotes and `%` must not
+    /// reach cmd.exe's command line, and the turn must still run.
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_shim_runs_a_turn_whose_system_prompt_has_newlines_ampersands_and_quotes() {
+        use std::io::Read as _;
+        let dir = std::env::temp_dir().join(format!("aig-shim-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("claude.cmd");
+        std::fs::write(
+            &shim,
+            "@echo off\r\nmore > \"%~dp0stdin.txt\"\r\necho %* > \"%~dp0args.txt\"\r\necho {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\r\n",
+        )
+        .unwrap();
+        let system = "Rule 1\nA & B \"quoted\" | <x> %PATH% ^caret";
+        let job = TurnJob {
+            node: AgentNode { runtime: Runtime::ClaudeCli, ..AgentNode::default() },
+            workdir: dir.clone(),
+            session: None,
+            first_turn: true,
+            mcp_url: "http://127.0.0.1:1/mcp/test".into(),
+            system: system.into(),
+            prompt: "hello".into(),
+            program: Some(shim),
+        };
+        let (mut child, files) = super::spawn_cli(&job).expect("the shim starts");
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(out.contains("\"result\":\"ok\""), "the turn ran: {out}");
+
+        let stdin = std::fs::read_to_string(dir.join("stdin.txt")).unwrap();
+        assert!(stdin.contains("A & B \"quoted\" | <x> %PATH% ^caret") && stdin.contains("hello"), "{stdin}");
+        let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(!args.contains("A & B") && !args.contains("Rule 1"), "the system prompt stays off the command line: {args}");
+        assert!(args.contains("--mcp-config"));
+        assert!(files.iter().all(|f| f.0.is_file()), "the MCP config exists while the turn runs");
+        let paths: Vec<_> = files.iter().map(|f| f.0.clone()).collect();
+        drop(files);
+        assert!(paths.iter().all(|p| !p.exists()), "and is removed after");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_mcp_config_goes_in_a_file_and_an_exe_gets_the_system_prompt_as_a_flag() {
+        let job = TurnJob {
+            node: AgentNode { runtime: Runtime::ClaudeCli, ..AgentNode::default() },
+            workdir: ".".into(),
+            session: None,
+            first_turn: true,
+            mcp_url: "http://127.0.0.1:1/mcp/test".into(),
+            system: "SYSTEM".into(),
+            prompt: "hi".into(),
+            program: None,
+        };
+        let (cmd, prompt) = build_claude_command(&job, std::path::Path::new("claude.exe"), std::path::Path::new("m.json"));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|p| p[0] == "--mcp-config" && p[1] == "m.json"));
+        assert!(args.windows(2).any(|p| p[0] == "--append-system-prompt" && p[1] == "SYSTEM"));
+        assert!(!prompt.contains("SYSTEM"));
+        // Through a batch shim the first turn's prompt carries it; later turns don't repeat it.
+        let (cmd, prompt) = build_claude_command(&job, std::path::Path::new("claude.CMD"), std::path::Path::new("m.json"));
+        assert!(!cmd.get_args().any(|a| a == "--append-system-prompt" || a == "SYSTEM"));
+        assert!(prompt.starts_with("SYSTEM") && prompt.ends_with("hi"));
+        let later = TurnJob { first_turn: false, ..job };
+        let (_, prompt) = build_claude_command(&later, std::path::Path::new("claude.cmd"), std::path::Path::new("m.json"));
+        assert_eq!(prompt, "hi");
+    }
+
     #[test]
     fn orchestration_tools_are_allowed_in_claude_and_codex_commands() {
         let job = TurnJob {
@@ -380,12 +509,13 @@ mod tests {
             mcp_url: "http://127.0.0.1:1/mcp/test".into(),
             system: String::new(),
             prompt: "Inspect orchestration tools".into(),
+            program: None,
         };
-        let claude = build_claude_command(&job);
+        let (claude, _) = build_claude_command(&job, std::path::Path::new("claude"), std::path::Path::new("mcp.json"));
         let claude_args: Vec<_> = claude.get_args().map(|arg| arg.to_string_lossy()).collect();
         let allowlist = claude_args.windows(2)
             .find(|pair| pair[0] == "--allowedTools").unwrap()[1].split(',').collect::<Vec<_>>();
-        let (codex, _) = build_codex_command(&job);
+        let (codex, _) = build_codex_command(&job, std::path::Path::new("codex"));
         let codex_args: Vec<_> = codex.get_args().map(|arg| arg.to_string_lossy()).collect();
         for tool in ["spawn_group", "archive_group", "peek_log"] {
             assert!(allowlist.contains(&format!("mcp__graph__{tool}").as_str()));

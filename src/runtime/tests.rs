@@ -305,6 +305,7 @@ fn image_test_job(prompt: String) -> TurnJob {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "SYSTEM_RULES".into(),
         prompt,
+        program: None,
     }
 }
 
@@ -318,7 +319,7 @@ fn codex_command_attaches_each_image_in_fresh_and_resumed_turns() {
         let mut job = image_test_job(message.clone());
         job.first_turn = !resumed;
         job.session = resumed.then(|| "existing-session".into());
-        let (command, prompt) = build_codex_command(&job);
+        let (command, prompt) = build_codex_command(&job, std::path::Path::new("codex"));
         let args: Vec<_> = command.get_args().collect();
 
         assert_eq!(args[0], "exec");
@@ -380,7 +381,7 @@ fn image_guidance_is_shared_by_text_runtimes_and_ignores_invalid_attachments() {
         job.first_turn = false;
         assert!(job.image_paths().is_empty());
         assert_eq!(job.prompt_with_image_guidance(), message);
-        let (command, prompt) = build_codex_command(&job);
+        let (command, prompt) = build_codex_command(&job, std::path::Path::new("codex"));
         assert!(!command.get_args().any(|arg| arg == "-i" || arg == "--image"));
         assert_eq!(prompt, message);
     }
@@ -935,7 +936,7 @@ fn orchestration_tools_require_a_live_spawn_capable_group_leader() {
 fn orchestration_tools_are_registered_for_codex_and_acp_without_shell_access() {
     let mut job = image_test_job("Inspect the children.".into());
     job.node.allow_shell = false;
-    let (command, _) = build_codex_command(&job);
+    let (command, _) = build_codex_command(&job, std::path::Path::new("codex"));
     let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
     let acp = Acp::new(&job);
     for tool in ["spawn_group", "archive_group", "peek_log"] {
@@ -987,6 +988,7 @@ fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "sys".into(),
         prompt: "hi".into(),
+        program: None,
     };
     let acp = Acp::new(&job);
 
@@ -1029,6 +1031,7 @@ fn acp_resume_fallback_preserves_system_prompt() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "SYSTEM_RULES".into(),
         prompt: "USER_PROMPT".into(),
+        program: None,
     };
     let mut acp = Acp::new(&job);
     assert!(!acp.prompt.contains("SYSTEM_RULES"));
@@ -1246,6 +1249,7 @@ fn acp_handles_updates_and_prompt_completion() {
         mcp_url: "http://127.0.0.1:1/mcp/t".into(),
         system: "sys".into(),
         prompt: "hi".into(),
+        program: None,
     };
     let mut acp = Acp::new(&job);
 

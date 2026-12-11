@@ -66,7 +66,7 @@ pub struct HealthReport {
     pub workdirs: Vec<WorkdirHealth>,
 }
 
-fn program(runtime: Runtime) -> &'static str {
+pub(super) fn program(runtime: Runtime) -> &'static str {
     match runtime { Runtime::ClaudeCli => "claude", Runtime::CodexCli => "codex", Runtime::Agy => "agy" }
 }
 
