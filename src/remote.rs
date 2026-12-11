@@ -1,0 +1,1408 @@
+//! Remote control: an authenticated HTTP/JSON API with an embedded web console, an SSH tunnel
+//! manager, and a tiny HTTP client for driving another machine's `ai-graph`.
+//!
+//! The server listens on 127.0.0.1 by default; reach it from elsewhere through
+//! `ssh -N -L <port>:127.0.0.1:<port> user@host`. Every `/api/*` call needs the bearer token
+//! (`Authorization: Bearer <token>` or `?token=<token>`).
+
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+use serde_json::{Value, json};
+
+use crate::model::{NODE_H, Runtime};
+use crate::runtime::{AgentRuntime, Party};
+use crate::terminal::{TermLineKind, TerminalRunner};
+
+/// Default bind address: loopback only, so the API is reached through an SSH tunnel.
+pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
+/// Maximum request body size (4 MiB), as in `mcp.rs`.
+const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+/// Requests returned by `/api/state` (most recent).
+const MAX_STATE_REQUESTS: usize = 200;
+/// Terminal lines returned by `/api/terminal`.
+const MAX_TERM_LINES: usize = 1000;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// ───────────────────────────── server ─────────────────────────────
+
+struct Ctx {
+    token: String,
+    rt: AgentRuntime,
+    terminal: TerminalRunner,
+}
+
+pub struct RemoteServer {
+    server: Mutex<Option<Arc<tiny_http::Server>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown: Arc<AtomicBool>,
+    addr: SocketAddr,
+    token: String,
+}
+
+impl RemoteServer {
+    /// Binds `bind_addr` (e.g. `127.0.0.1:7878`, `0.0.0.0:7878`, or port 0 for any free port) and
+    /// serves the API on a background thread. `token` defaults to 32 random bytes (64 hex chars).
+    pub fn start(bind_addr: &str, token: Option<String>, rt: AgentRuntime, terminal: TerminalRunner) -> anyhow::Result<Self> {
+        let token = match token.map(|t| t.trim().to_string()) {
+            Some(t) if t.is_empty() => bail!("the remote token must not be empty"),
+            Some(t) => t,
+            None => random_token(),
+        };
+        let server = Arc::new(tiny_http::Server::http(bind_addr).map_err(|e| anyhow::anyhow!("binding {bind_addr}: {e}"))?);
+        let addr = server.server_addr().to_ip().context("the remote server has no IP address")?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::new(Ctx { token: token.clone(), rt, terminal });
+        let thread = {
+            let (server, shutdown) = (server.clone(), shutdown.clone());
+            std::thread::spawn(move || serve(server, ctx, shutdown))
+        };
+        Ok(Self { server: Mutex::new(Some(server)), thread: Mutex::new(Some(thread)), shutdown, addr, token })
+    }
+
+    /// The bound address, e.g. `127.0.0.1:7878`.
+    pub fn addr(&self) -> String {
+        self.addr.to_string()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Whether the listener is still up (false after `stop`).
+    #[allow(dead_code)]
+    pub fn is_running(&self) -> bool {
+        !self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// The port-forwarding command to run on the controlling machine.
+    pub fn ssh_command(&self, user_host: &str) -> String {
+        let p = self.port();
+        format!("ssh -N -L {p}:127.0.0.1:{p} {user_host}")
+    }
+
+    /// The console URL as seen through the tunnel (or locally).
+    pub fn web_url(&self) -> String {
+        format!("http://127.0.0.1:{}/?token={}", self.port(), self.token)
+    }
+
+    /// Stops accepting requests, joins the server thread and releases the port. Idempotent.
+    pub fn stop(&self) {
+        if self.shutdown.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let server = self.server.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(server) = &server {
+            server.unblock();
+        }
+        if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            t.join().ok();
+        }
+        // Last reference: tiny_http closes its listener on drop.
+        drop(server);
+        // tiny_http wakes its accept thread by connecting to the bound address; on Windows a
+        // 0.0.0.0 bind can't be connected to, so nudge it through loopback as well.
+        let nudge = SocketAddr::from(([127, 0, 0, 1], self.addr.port()));
+        TcpStream::connect_timeout(&nudge, Duration::from_millis(200)).ok();
+    }
+}
+
+impl Drop for RemoteServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn serve(server: Arc<tiny_http::Server>, ctx: Arc<Ctx>, shutdown: Arc<AtomicBool>) {
+    // `recv` fails once `unblock` is called.
+    while let Ok(req) = server.recv() {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let ctx = ctx.clone();
+        std::thread::spawn(move || handle_http(req, &ctx));
+    }
+}
+
+type ApiResult = Result<Value, (u16, String)>;
+
+fn api_err(code: u16, msg: impl Into<String>) -> (u16, String) {
+    (code, msg.into())
+}
+
+fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let query = parse_query(query);
+    let method = req.method().clone();
+
+    if path != "/api" && !path.starts_with("/api/") {
+        match (&method, path) {
+            (tiny_http::Method::Get, "/" | "/index.html") => respond_html(req),
+            (tiny_http::Method::Get, "/favicon.ico") => respond_bytes(req, 204, Vec::new(), None),
+            _ => respond_json(req, 404, &json!({ "error": "not found" })),
+        }
+        return;
+    }
+    if !authorized(&req, &query, &ctx.token) {
+        respond_json(req, 401, &json!({ "error": "unauthorized" }));
+        return;
+    }
+    let body = match method {
+        tiny_http::Method::Post | tiny_http::Method::Delete | tiny_http::Method::Put => read_body(&mut req),
+        _ => Ok(Value::Null),
+    };
+    let result = body.and_then(|body| {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        route(ctx, &method, &segs, &query, &body)
+    });
+    match result {
+        Ok(v) => respond_json(req, 200, &v),
+        Err((code, msg)) => respond_json(req, code, &json!({ "error": msg })),
+    }
+}
+
+fn route(ctx: &Ctx, method: &tiny_http::Method, segs: &[&str], query: &[(String, String)], body: &Value) -> ApiResult {
+    use tiny_http::Method::{Delete, Get, Post};
+    let rt = &ctx.rt;
+    match (method, segs) {
+        (Get, ["api", "state"]) => Ok(state_json(ctx)),
+        (Get, ["api", "node", id, "log"]) => {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            node_log(rt, parse_id(id)?, since)
+        }
+        (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
+        (Post, ["api", "stop_all"]) => {
+            rt.stop_all();
+            ctx.terminal.stop();
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "agent"]) => add_agent(rt, body),
+        (Post, ["api", "edge"]) => edit_edge(rt, body, true),
+        (Delete, ["api", "edge"]) => edit_edge(rt, body, false),
+        (Get, ["api", "terminal"]) => {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            Ok(terminal_json(&ctx.terminal, since))
+        }
+        (Post, ["api", "terminal", "run"]) => {
+            let command = body["command"].as_str().map(str::trim).unwrap_or_default();
+            if command.is_empty() {
+                return Err(api_err(400, "`command` is required"));
+            }
+            ctx.terminal.run_command(command).map_err(|e| api_err(409, e))?;
+            Ok(json!({ "ok": true }))
+        }
+        (Post, ["api", "terminal", "stop"]) => {
+            ctx.terminal.stop();
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(api_err(404, "not found")),
+    }
+}
+
+fn parse_id(s: &str) -> Result<u64, (u16, String)> {
+    s.parse().map_err(|_| api_err(400, format!("invalid id {s:?}")))
+}
+
+/// Bumps the runtime's UI version after a direct graph edit (`bump` is private to the runtime;
+/// clearing the log of a node that can't exist changes nothing else).
+fn nudge(rt: &AgentRuntime) {
+    rt.clear_log(u64::MAX);
+}
+
+fn state_json(ctx: &Ctx) -> Value {
+    let rt = &ctx.rt;
+    let version = rt.version();
+    let s = rt.lock();
+    let name_of = |p: Party| match p {
+        Party::User => "user".to_string(),
+        Party::Node(id) => s.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}")),
+    };
+    let nodes: Vec<Value> = s
+        .graph
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut v = serde_json::to_value(n).unwrap_or_else(|_| json!({ "id": n.id, "name": n.name }));
+            v["runtime_label"] = json!(n.runtime.label());
+            match s.nodes.get(&n.id) {
+                Some(st) => {
+                    v["status"] = json!(st.status.label());
+                    v["queued"] = json!(st.queued());
+                    v["turns"] = json!(st.turns);
+                    v["usage"] = json!({
+                        "input_tokens": st.usage.input_tokens,
+                        "output_tokens": st.usage.output_tokens,
+                        "cost_usd": st.usage.cost_usd,
+                        "has_usage": st.usage.has_usage,
+                        "has_cost": st.usage.has_cost,
+                    });
+                    v["session_id"] = json!(st.session_id);
+                    v["log_len"] = json!(st.log.len());
+                    v["log_next_seq"] = json!(st.log.last().map_or(0, |l| l.seq + 1));
+                }
+                None => {
+                    v["status"] = json!(if n.archived { "archived" } else { "idle" });
+                    v["queued"] = json!(0);
+                    v["turns"] = json!(0);
+                    v["usage"] = json!(null);
+                    v["log_len"] = json!(0);
+                    v["log_next_seq"] = json!(0);
+                }
+            }
+            v
+        })
+        .collect();
+    let mut reqs: Vec<_> = s.requests.values().collect();
+    reqs.sort_by_key(|r| r.id);
+    let skip = reqs.len().saturating_sub(MAX_STATE_REQUESTS);
+    let requests: Vec<Value> = reqs[skip..]
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({ "id": r.id }));
+            v["from_name"] = json!(name_of(r.from));
+            v["from_id"] = json!(match r.from {
+                Party::User => None,
+                Party::Node(id) => Some(id),
+            });
+            v["to_name"] = json!(name_of(Party::Node(r.to)));
+            v
+        })
+        .collect();
+    let out = json!({
+        "nodes": nodes,
+        "edges": s.graph.edges,
+        "groups": s.graph.groups,
+        "workspace": s.graph.workspace,
+        "limits": s.graph.limits,
+        "requests": requests,
+        "total_turns": s.total_turns,
+        "max_total_turns": s.max_total_turns,
+        "graph_rev": s.graph_rev,
+        "version": version,
+    });
+    drop(s);
+    let mut out = out;
+    out["terminal"] = json!({
+        "cwd": ctx.terminal.cwd().display().to_string(),
+        "running": ctx.terminal.is_running(),
+        "version": ctx.terminal.version(),
+    });
+    out
+}
+
+fn node_log(rt: &AgentRuntime, id: u64, since: u64) -> ApiResult {
+    let s = rt.lock();
+    let st = s.nodes.get(&id).ok_or_else(|| api_err(404, format!("unknown node {id}")))?;
+    let entries: Vec<&crate::runtime::LogEntry> = st.log.iter().filter(|e| e.seq >= since).collect();
+    Ok(json!({
+        "node": id,
+        "entries": entries,
+        "first_seq": st.log.first().map_or(0, |l| l.seq),
+        "next_seq": st.log.last().map_or(0, |l| l.seq + 1),
+        "log_len": st.log.len(),
+    }))
+}
+
+fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value) -> ApiResult {
+    if rt.lock().graph.node(id).is_none() {
+        return Err(api_err(404, format!("unknown node {id}")));
+    }
+    match action {
+        "message" => {
+            let content = body["content"].as_str().unwrap_or_default();
+            if content.trim().is_empty() {
+                return Err(api_err(400, "`content` is required"));
+            }
+            rt.user_message(id, content.to_string());
+            let s = rt.lock();
+            let request_id =
+                s.requests.values().filter(|r| r.from == Party::User && r.to == id).map(|r| r.id).max();
+            Ok(json!({ "ok": true, "request_id": request_id }))
+        }
+        "stop" => {
+            rt.stop_node(id);
+            Ok(json!({ "ok": true }))
+        }
+        "reset" => {
+            rt.reset_session(id);
+            Ok(json!({ "ok": true }))
+        }
+        "archive" => {
+            let archived = body["archived"].as_bool().unwrap_or(true);
+            rt.set_archived(id, archived);
+            Ok(json!({ "ok": true, "archived": archived }))
+        }
+        other => Err(api_err(404, format!("unknown action {other:?}"))),
+    }
+}
+
+fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
+    let runtime_name = body["runtime"].as_str().unwrap_or("claude");
+    let runtime = Runtime::parse(runtime_name).ok_or_else(|| api_err(400, format!("unknown runtime {runtime_name:?}")))?;
+    let text = |k: &str| body[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (name, description, system_prompt, model) = (text("name"), text("description"), text("system_prompt"), text("model"));
+
+    let mut s = rt.lock();
+    if let Some(name) = &name
+        && (s.graph.nodes.iter().any(|n| &n.name == name) || s.graph.groups.iter().any(|g| &g.name == name))
+    {
+        return Err(api_err(409, format!("name {name:?} is already used")));
+    }
+    let x = s.graph.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+    let y = s.graph.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
+    let (x, y) = if s.graph.nodes.is_empty() { (40.0, 40.0) } else { (x, y + NODE_H + 40.0) };
+    let id = s.graph.add_agent(runtime, x, y);
+    let node = s.graph.node_mut(id).expect("just added");
+    if let Some(v) = name {
+        node.name = v;
+    }
+    if let Some(v) = description {
+        node.description = v;
+    }
+    if let Some(v) = system_prompt {
+        node.system_prompt = v;
+    }
+    if let Some(v) = model {
+        node.model = v;
+    }
+    let out = json!({ "id": id, "name": node.name, "runtime": runtime.label() });
+    s.graph_rev += 1;
+    let graph = s.graph.clone();
+    drop(s);
+    // Creates the node's runtime state (inbox, token) the same way an editor sync would.
+    rt.sync_graph(&graph);
+    nudge(rt);
+    Ok(out)
+}
+
+fn edit_edge(rt: &AgentRuntime, body: &Value, add: bool) -> ApiResult {
+    let (Some(from), Some(to)) = (body["from"].as_u64(), body["to"].as_u64()) else {
+        return Err(api_err(400, "`from` and `to` ids are required"));
+    };
+    let mut s = rt.lock();
+    if add {
+        s.graph.add_edge(from, to).map_err(|e| api_err(400, e))?;
+    } else {
+        let before = s.graph.edges.len();
+        s.graph.edges.retain(|e| !(e.from == from && e.to == to));
+        if s.graph.edges.len() == before {
+            return Err(api_err(404, format!("no edge {from} → {to}")));
+        }
+    }
+    s.graph_rev += 1;
+    drop(s);
+    nudge(rt);
+    Ok(json!({ "ok": true }))
+}
+
+fn terminal_json(terminal: &TerminalRunner, since: u64) -> Value {
+    let (cwd, running, lines) = terminal.snapshot(MAX_TERM_LINES);
+    let next_seq = lines.last().map_or(0, |l| l.seq + 1);
+    let lines: Vec<Value> = lines
+        .iter()
+        .filter(|l| l.seq >= since)
+        .map(|l| {
+            let kind = match l.kind {
+                TermLineKind::Command => "command",
+                TermLineKind::Stdout => "stdout",
+                TermLineKind::Stderr => "stderr",
+                TermLineKind::System => "system",
+            };
+            json!({ "seq": l.seq, "kind": kind, "text": l.text })
+        })
+        .collect();
+    json!({
+        "cwd": cwd.display().to_string(),
+        "running": running,
+        "version": terminal.version(),
+        "lines": lines,
+        "next_seq": next_seq,
+    })
+}
+
+fn authorized(req: &tiny_http::Request, query: &[(String, String)], token: &str) -> bool {
+    let header = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| {
+            let v = h.value.as_str().trim();
+            v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(str::trim)
+        });
+    if let Some(given) = header
+        && ct_eq(given.as_bytes(), token.as_bytes())
+    {
+        return true;
+    }
+    query_get(query, "token").is_some_and(|given| ct_eq(given.as_bytes(), token.as_bytes()))
+}
+
+/// Constant-time comparison: the time taken doesn't depend on where the inputs differ.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// 32 bytes as 64 hex chars, from SipHash keyed by the OS-seeded `RandomState`.
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut out = String::with_capacity(64);
+    for i in 0..4u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        h.write_u64(i);
+        h.write_u32(std::process::id());
+        h.write_usize(&out as *const String as usize);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+fn read_body(req: &mut tiny_http::Request) -> Result<Value, (u16, String)> {
+    let mut buf = Vec::new();
+    if req.as_reader().take(MAX_BODY_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return Err(api_err(400, "could not read the request body"));
+    }
+    if buf.len() as u64 > MAX_BODY_BYTES {
+        return Err(api_err(413, "request too large"));
+    }
+    if buf.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&buf).map_err(|e| api_err(400, format!("invalid JSON: {e}")))
+}
+
+fn parse_query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+fn query_get<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn percent_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' => match (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (Some(h), Some(l)) => {
+                    out.push(h * 16 + l);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn header(s: &str) -> tiny_http::Header {
+    s.parse().expect("static header")
+}
+
+fn respond_bytes(req: tiny_http::Request, code: u16, body: Vec<u8>, content_type: Option<&str>) {
+    let mut resp = tiny_http::Response::from_data(body)
+        .with_status_code(code)
+        .with_header(header("Cache-Control: no-store"))
+        .with_header(header("X-Content-Type-Options: nosniff"))
+        .with_header(header("Referrer-Policy: no-referrer"));
+    if let Some(ct) = content_type {
+        resp = resp.with_header(header(&format!("Content-Type: {ct}")));
+    }
+    if code == 401 {
+        resp = resp.with_header(header("WWW-Authenticate: Bearer"));
+    }
+    req.respond(resp).ok();
+}
+
+fn respond_json(req: tiny_http::Request, code: u16, v: &Value) {
+    respond_bytes(req, code, v.to_string().into_bytes(), Some("application/json; charset=utf-8"));
+}
+
+fn respond_html(req: tiny_http::Request) {
+    let resp = tiny_http::Response::from_data(CONSOLE_HTML.as_bytes().to_vec())
+        .with_header(header("Content-Type: text/html; charset=utf-8"))
+        .with_header(header("Cache-Control: no-store"))
+        .with_header(header("X-Content-Type-Options: nosniff"))
+        .with_header(header("Referrer-Policy: no-referrer"))
+        .with_header(header("X-Frame-Options: DENY"))
+        .with_header(header(
+            "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ));
+    req.respond(resp).ok();
+}
+
+// ───────────────────────────── SSH tunnel ─────────────────────────────
+
+/// An `ssh -N -L` child process forwarding a local port to the remote machine's API port.
+/// The process is killed on `stop` or drop.
+#[allow(dead_code)]
+pub struct SshTunnel {
+    target: String,
+    local_port: u16,
+    remote_port: u16,
+    child: Mutex<Option<Child>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+#[allow(dead_code)]
+impl SshTunnel {
+    /// Starts `ssh` forwarding `127.0.0.1:<local_port>` → the target's `127.0.0.1:<remote_port>`.
+    /// `local_port: None` picks a free port. Fails right away if `ssh` can't start or exits at once
+    /// (bad host, auth, or the forward can't be set up); use [`SshTunnel::wait_ready`] to wait until
+    /// the forward accepts connections.
+    pub fn start(
+        ssh_target: &str,
+        remote_port: u16,
+        local_port: Option<u16>,
+        ssh_port: Option<u16>,
+        identity_file: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let target = ssh_target.trim();
+        validate_ssh_target(target)?;
+        let local_port = match local_port {
+            Some(p) if p != 0 => p,
+            _ => free_local_port()?,
+        };
+        let args = ssh_args(target, remote_port, local_port, ssh_port, identity_file.map(str::trim).filter(|s| !s.is_empty()));
+        let mut cmd = Command::new("ssh");
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().context("could not start `ssh` (is OpenSSH installed and on PATH?)")?;
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(pipe) = child.stderr.take() {
+            let sink = stderr.clone();
+            std::thread::spawn(move || drain_stderr(pipe, sink));
+        }
+        let tunnel = Self { target: target.to_string(), local_port, remote_port, child: Mutex::new(Some(child)), stderr };
+        // Catch immediate failures (unknown host, refused auth, port in use) before reporting success.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400) {
+            if !tunnel.is_alive() {
+                std::thread::sleep(Duration::from_millis(100));
+                bail!("ssh exited: {}", tunnel.last_error().unwrap_or_else(|| "no output".into()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(tunnel)
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    pub fn remote_port(&self) -> u16 {
+        self.remote_port
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    /// What `ssh` last wrote to stderr (trimmed), if anything.
+    pub fn last_error(&self) -> Option<String> {
+        let s = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    }
+
+    /// Blocks until the local end accepts connections, ssh dies, or `timeout` passes.
+    pub fn wait_ready(&self, timeout: Duration) -> anyhow::Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.local_port));
+        let start = Instant::now();
+        loop {
+            if !self.is_alive() {
+                bail!("ssh exited: {}", self.last_error().unwrap_or_else(|| "no output".into()));
+            }
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                bail!("the tunnel to {} did not come up within {:?}", self.target, timeout);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Kills the ssh process. Idempotent.
+    pub fn stop(&self) {
+        if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            c.kill().ok();
+            c.wait().ok();
+        }
+    }
+}
+
+impl Drop for SshTunnel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Rejects targets that ssh would parse as options (e.g. `-oProxyCommand=…`) or split.
+fn validate_ssh_target(target: &str) -> anyhow::Result<()> {
+    if target.is_empty() {
+        bail!("the SSH target is empty");
+    }
+    if target.starts_with('-') || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid SSH target {target:?}");
+    }
+    Ok(())
+}
+
+fn ssh_args(target: &str, remote_port: u16, local_port: u16, ssh_port: Option<u16>, identity: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["-N", "-T"].map(String::from).to_vec();
+    for opt in ["ExitOnForwardFailure=yes", "BatchMode=yes", "ServerAliveInterval=30", "ServerAliveCountMax=3"] {
+        args.push("-o".into());
+        args.push(opt.into());
+    }
+    if let Some(p) = ssh_port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    if let Some(i) = identity {
+        args.push("-i".into());
+        args.push(i.to_string());
+    }
+    args.push("-L".into());
+    args.push(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"));
+    // `--` ends option parsing so the target is never read as a flag.
+    args.push("--".into());
+    args.push(target.to_string());
+    args
+}
+
+fn free_local_port() -> anyhow::Result<u16> {
+    let l = TcpListener::bind("127.0.0.1:0").context("finding a free local port")?;
+    Ok(l.local_addr()?.port())
+}
+
+fn drain_stderr(mut pipe: impl std::io::Read, sink: Arc<Mutex<String>>) {
+    const KEEP: usize = 4096;
+    let mut buf = [0u8; 1024];
+    while let Ok(n) = pipe.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
+        s.push_str(&String::from_utf8_lossy(&buf[..n]));
+        if s.len() > KEEP {
+            let mut cut = s.len() - KEEP;
+            while !s.is_char_boundary(cut) {
+                cut += 1;
+            }
+            s.drain(..cut);
+        }
+    }
+}
+
+// ───────────────────────────── client ─────────────────────────────
+
+/// A dependency-free HTTP/1.1 JSON client for a [`RemoteServer`] on `127.0.0.1:<port>`
+/// (usually the local end of an [`SshTunnel`]).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct RemoteClient {
+    host: String,
+    port: u16,
+    token: String,
+    timeout: Duration,
+}
+
+#[allow(dead_code)]
+impl RemoteClient {
+    pub fn new(base_port: u16, token: String) -> Self {
+        Self { host: "127.0.0.1".into(), port: base_port, token: token.trim().to_string(), timeout: Duration::from_secs(5) }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn fetch_state(&self) -> anyhow::Result<Value> {
+        self.call("GET", "/api/state", None)
+    }
+
+    pub fn fetch_node_log(&self, node_id: u64, since: u64) -> anyhow::Result<Value> {
+        self.call("GET", &format!("/api/node/{node_id}/log?since={since}"), None)
+    }
+
+    pub fn send_message(&self, node_id: u64, content: &str) -> anyhow::Result<()> {
+        self.call("POST", &format!("/api/node/{node_id}/message"), Some(&json!({ "content": content }))).map(drop)
+    }
+
+    pub fn stop_node(&self, node_id: u64) -> anyhow::Result<()> {
+        self.call("POST", &format!("/api/node/{node_id}/stop"), Some(&json!({}))).map(drop)
+    }
+
+    pub fn reset_node(&self, node_id: u64) -> anyhow::Result<()> {
+        self.call("POST", &format!("/api/node/{node_id}/reset"), Some(&json!({}))).map(drop)
+    }
+
+    pub fn set_archived(&self, node_id: u64, archived: bool) -> anyhow::Result<()> {
+        self.call("POST", &format!("/api/node/{node_id}/archive"), Some(&json!({ "archived": archived }))).map(drop)
+    }
+
+    pub fn stop_all(&self) -> anyhow::Result<()> {
+        self.call("POST", "/api/stop_all", Some(&json!({}))).map(drop)
+    }
+
+    /// Adds an agent; returns `{id, name, runtime}`.
+    pub fn add_agent(&self, runtime: &str, name: Option<&str>, description: Option<&str>) -> anyhow::Result<Value> {
+        self.call("POST", "/api/agent", Some(&json!({ "runtime": runtime, "name": name, "description": description })))
+    }
+
+    pub fn add_edge(&self, from: u64, to: u64) -> anyhow::Result<()> {
+        self.call("POST", "/api/edge", Some(&json!({ "from": from, "to": to }))).map(drop)
+    }
+
+    pub fn remove_edge(&self, from: u64, to: u64) -> anyhow::Result<()> {
+        self.call("DELETE", "/api/edge", Some(&json!({ "from": from, "to": to }))).map(drop)
+    }
+
+    pub fn run_terminal(&self, command: &str) -> anyhow::Result<()> {
+        self.call("POST", "/api/terminal/run", Some(&json!({ "command": command }))).map(drop)
+    }
+
+    pub fn stop_terminal(&self) -> anyhow::Result<()> {
+        self.call("POST", "/api/terminal/stop", Some(&json!({}))).map(drop)
+    }
+
+    pub fn fetch_terminal(&self) -> anyhow::Result<Value> {
+        self.call("GET", "/api/terminal", None)
+    }
+
+    pub fn web_url(&self) -> String {
+        format!("http://{}:{}/?token={}", self.host, self.port, self.token)
+    }
+
+    /// A JSON call; non-2xx statuses become errors carrying the server's `error` message.
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<Value> {
+        let (code, text) = self.request_raw(method, path, body)?;
+        let value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).with_context(|| format!("{method} {path}: invalid JSON response"))?
+        };
+        if !(200..300).contains(&code) {
+            let msg = value["error"].as_str().unwrap_or("request failed");
+            bail!("{method} {path}: HTTP {code}: {msg}");
+        }
+        Ok(value)
+    }
+
+    /// Sends one request (`Connection: close`) and returns the status code and body text.
+    pub fn request_raw(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, String)> {
+        let addr: SocketAddr = format!("{}:{}", self.host, self.port).parse().context("invalid remote address")?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout).with_context(|| format!("connecting to {addr}"))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        let payload = body.map(Value::to_string).unwrap_or_default();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",
+            self.host, self.port
+        );
+        if !self.token.is_empty() {
+            head.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
+        }
+        if body.is_some() {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(payload.as_bytes())?;
+        stream.flush()?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).with_context(|| format!("reading the response to {method} {path}"))?;
+        parse_http_response(&raw)
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_http_response(raw: &[u8]) -> anyhow::Result<(u16, String)> {
+    let split = find(raw, b"\r\n\r\n").context("malformed HTTP response (no header end)")?;
+    let head = std::str::from_utf8(&raw[..split]).context("non-UTF-8 HTTP headers")?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).context("malformed HTTP status line")?;
+    let (mut chunked, mut length) = (false, None);
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if k == "content-length" {
+            length = v.parse::<usize>().ok();
+        }
+    }
+    let mut body = &raw[split + 4..];
+    let decoded;
+    if chunked {
+        decoded = decode_chunked(body)?;
+        body = &decoded;
+    } else if let Some(n) = length {
+        body = &body[..n.min(body.len())];
+    }
+    Ok((code, String::from_utf8_lossy(body).into_owned()))
+}
+
+fn decode_chunked(mut b: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let pos = find(b, b"\r\n").context("malformed chunk header")?;
+        let line = std::str::from_utf8(&b[..pos])?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
+        b = &b[pos + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if b.len() < size {
+            bail!("truncated chunk");
+        }
+        out.extend_from_slice(&b[..size]);
+        b = b[size..].strip_prefix(b"\r\n").unwrap_or(&b[size..]);
+    }
+}
+
+// ───────────────────────────── web console ─────────────────────────────
+
+const CONSOLE_HTML: &str = r###"<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>AI Graph 원격 콘솔</title>
+<style>
+:root{--bg:#1a1918;--panel:#201f1e;--card:#262624;--line:#363431;--text:#ebe7e1;--muted:#9b958c;--accent:#d97757;--ok:#7bc47f;--warn:#e0b252;--err:#e0685a;--blue:#7ea6f0}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif}
+button,select,input,textarea{font:inherit;color:inherit}
+button{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px 11px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#1a1918;font-weight:600}
+button.danger{background:#3a2420;border-color:#6b3a30;color:#f0a596}
+button.danger:hover{border-color:var(--err)}
+input,select,textarea{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:6px 9px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+header{display:flex;align-items:center;gap:12px;height:52px;padding:0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0;font-weight:600}
+header h1 span{color:var(--accent)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
+.dot.on{background:var(--ok)}.dot.off{background:var(--err)}
+.stat{color:var(--muted);font-size:12px}
+.spacer{flex:1}
+main{display:grid;grid-template-columns:290px 1fr;height:calc(100% - 52px)}
+aside{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+aside h2{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:14px 14px 6px}
+#agents{flex:1;overflow:auto;padding:0 8px 8px}
+.agent{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.agent:hover{background:var(--card)}
+.agent.sel{background:var(--card);border-color:var(--accent)}
+.agent .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent .rt{font-size:11px;color:var(--muted)}
+.agent.archived .nm{color:var(--muted);text-decoration:line-through}
+.badge{font-size:11px;padding:1px 8px;border-radius:99px;background:#34322f;color:var(--muted);white-space:nowrap}
+.badge.running{background:var(--accent);color:#1a1918}
+.badge.waiting{background:#2b3550;color:var(--blue)}
+.badge.error{background:#43241f;color:var(--err)}
+.badge.answered{background:#263a28;color:var(--ok)}
+.badge.interrupted{background:#3d3420;color:var(--warn)}
+.badge.open{background:#3a2a22;color:var(--accent)}
+.newagent{border-top:1px solid var(--line);padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.newagent input{grid-column:1/3}
+section{display:flex;flex-direction:column;min-height:0;min-width:0}
+.tabs{display:flex;gap:2px;padding:8px 12px 0;border-bottom:1px solid var(--line);background:var(--panel)}
+.tab{border:none;background:none;border-radius:7px 7px 0 0;padding:7px 14px;color:var(--muted)}
+.tab.on{background:var(--bg);color:var(--text);box-shadow:inset 0 2px 0 var(--accent)}
+.view{display:none;flex:1;flex-direction:column;min-height:0}
+.view.on{display:flex}
+.bar{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.bar .title{font-weight:600}
+.scroll{flex:1;overflow:auto;padding:10px 16px;min-height:0}
+.empty{color:var(--muted);padding:30px;text-align:center}
+.e{padding:6px 10px;margin:4px 0;border-radius:8px;background:var(--panel);border-left:3px solid var(--line);white-space:pre-wrap;word-break:break-word}
+.e .k{font-size:11px;color:var(--muted);margin-right:6px}
+.e.UserIn{border-left-color:var(--accent);background:#2a2320}
+.e.Assistant,.e.ReplyOut{border-left-color:var(--ok)}
+.e.Thinking{color:var(--muted);font-style:italic}
+.e.Tool,.e.ToolResult{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#c9c3ba}
+.e.SendOut,.e.RequestIn,.e.ReplyIn{border-left-color:var(--blue)}
+.e.System{color:var(--muted);background:transparent}
+.e.Error{border-left-color:var(--err);color:#f0a596}
+.composer{display:flex;gap:8px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel)}
+.composer textarea{flex:1;resize:none;height:58px}
+.req{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 12px;margin:6px 0}
+.req .hd{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:4px}
+.req .hd b{color:var(--text)}
+.req .c{white-space:pre-wrap;word-break:break-word}
+.req .r{white-space:pre-wrap;word-break:break-word;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);color:#cfd8c9}
+#term{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-all}
+#term .command{color:var(--accent)}#term .stderr{color:var(--err)}#term .system{color:var(--muted)}
+.composer input{flex:1;font-family:ui-monospace,Consolas,monospace}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:10}
+.modal.on{display:flex}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;width:min(420px,92vw);display:flex;flex-direction:column;gap:10px}
+.modal .box p{margin:0;color:var(--muted);font-size:13px}
+#toast{position:fixed;right:16px;bottom:16px;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:9px 14px;display:none;max-width:60vw;z-index:20}
+#toast.on{display:block}
+@media(max-width:760px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{max-height:36vh}}
+</style>
+</head>
+<body>
+<header>
+  <div class="dot" id="conn"></div>
+  <h1>AI Graph <span>원격</span></h1>
+  <span class="stat" id="stats"></span>
+  <div class="spacer"></div>
+  <button class="danger" id="stopAll">■ 모두 정지</button>
+</header>
+<main>
+  <aside>
+    <h2>에이전트</h2>
+    <div id="agents"></div>
+    <div class="newagent">
+      <select id="newRt"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select>
+      <button class="primary" id="addAgent">+ 추가</button>
+      <input id="newName" placeholder="이름 (선택)">
+    </div>
+  </aside>
+  <section>
+    <div class="tabs">
+      <button class="tab on" data-tab="log">로그 · 채팅</button>
+      <button class="tab" data-tab="timeline">타임라인</button>
+      <button class="tab" data-tab="term">터미널</button>
+    </div>
+    <div class="view on" id="v-log">
+      <div class="bar" id="nodeBar"><span class="stat">왼쪽에서 에이전트를 선택하세요.</span></div>
+      <div class="scroll" id="log"></div>
+      <div class="composer">
+        <textarea id="msg" placeholder="메시지 입력 — Enter 전송, Shift+Enter 줄바꿈"></textarea>
+        <button class="primary" id="send">전송</button>
+      </div>
+    </div>
+    <div class="view" id="v-timeline">
+      <div class="scroll" id="timeline"></div>
+    </div>
+    <div class="view" id="v-term">
+      <div class="bar"><span class="stat" id="termCwd"></span><span class="spacer"></span><span class="badge" id="termState">idle</span></div>
+      <div class="scroll" id="term"></div>
+      <div class="composer">
+        <input id="cmd" placeholder="명령 입력 후 Enter">
+        <button class="primary" id="run">실행</button>
+        <button class="danger" id="termStop">중지</button>
+      </div>
+    </div>
+  </section>
+</main>
+<div class="modal" id="tokModal"><div class="box">
+  <b>접속 토큰</b>
+  <p id="tokMsg">서버를 띄운 콘솔에 표시된 토큰을 입력하세요.</p>
+  <input id="tokIn" type="password" placeholder="64자리 토큰" autocomplete="off">
+  <button class="primary" id="tokOk">연결</button>
+</div></div>
+<div id="toast"></div>
+<script>
+"use strict";
+const $=s=>document.getElementById(s);
+let token=null,sel=null,tab="log",st=null,busy=false;
+let logNode=null,logNext=0,termNext=0;
+const KIND={UserIn:"사용자",RequestIn:"요청 수신",ReplyIn:"답장 수신",Assistant:"응답",Thinking:"생각",Tool:"도구",ToolResult:"도구 결과",SendOut:"요청 전송",ReplyOut:"답장",System:"시스템",Error:"오류"};
+const STATUS={idle:"대기",running:"실행 중",waiting:"답장 대기",error:"오류",archived:"보관됨"};
+(function(){const u=new URL(location.href);const t=u.searchParams.get("token");if(t){token=t;u.searchParams.delete("token");history.replaceState(null,"",u.pathname+u.search+u.hash);}})();
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;}
+let toastT=null;
+function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),3500);}
+function askToken(m){$("tokMsg").textContent=m||"서버를 띄운 콘솔에 표시된 토큰을 입력하세요.";$("tokModal").classList.add("on");$("tokIn").focus();}
+$("tokOk").onclick=()=>{const v=$("tokIn").value.trim();if(!v)return;token=v;$("tokIn").value="";$("tokModal").classList.remove("on");poll();};
+$("tokIn").onkeydown=e=>{if(e.key==="Enter")$("tokOk").click();};
+async function api(method,path,body){
+  const h={"Authorization":"Bearer "+token};
+  if(body!==undefined)h["Content-Type"]="application/json";
+  const r=await fetch(path,{method,headers:h,body:body!==undefined?JSON.stringify(body):undefined,cache:"no-store"});
+  if(r.status===401){token=null;askToken("토큰이 올바르지 않아요. 다시 입력하세요.");throw new Error("401");}
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||("HTTP "+r.status));
+  return j;
+}
+async function act(method,path,body,ok){try{await api(method,path,body);if(ok)toast(ok);poll();}catch(e){if(e.message!=="401")toast("실패: "+e.message);}}
+function setConn(on){$("conn").className="dot "+(on?"on":"off");}
+function node(id){return st&&st.nodes.find(n=>n.id===id);}
+function renderHeader(){
+  const run=st.nodes.filter(n=>n.status==="running").length;
+  $("stats").textContent=`에이전트 ${st.nodes.length} · 실행 중 ${run} · 턴 ${st.total_turns}/${st.max_total_turns} · v${st.version}`;
+}
+function renderAgents(){
+  const box=$("agents");box.replaceChildren();
+  if(!st.nodes.length){box.append(el("div","empty","에이전트가 없어요"));return;}
+  for(const n of st.nodes){
+    const a=el("div","agent"+(n.id===sel?" sel":"")+(n.archived?" archived":""));
+    const t=el("div","nm");t.append(el("div",null,n.name));t.append(el("div","rt",n.runtime_label+(n.queued?` · 대기열 ${n.queued}`:"")+(n.turns?` · ${n.turns}턴`:"")));
+    a.append(t,el("span","badge "+n.status,STATUS[n.status]||n.status));
+    a.onclick=()=>{sel=n.id;setTab("log");renderAgents();poll();};
+    box.append(a);
+  }
+}
+function renderNodeBar(n){
+  const bar=$("nodeBar");bar.replaceChildren();
+  if(!n){bar.append(el("span","stat","왼쪽에서 에이전트를 선택하세요."));return;}
+  bar.append(el("span","title",n.name),el("span","badge "+n.status,STATUS[n.status]||n.status));
+  if(n.usage&&n.usage.has_usage)bar.append(el("span","stat",`토큰 ${n.usage.input_tokens}/${n.usage.output_tokens}`+(n.usage.has_cost?` · $${n.usage.cost_usd.toFixed(3)}`:"")));
+  bar.append(el("span","spacer"));
+  const b1=el("button","danger","■ 중지");b1.onclick=()=>act("POST",`/api/node/${n.id}/stop`,{},"중지했어요");
+  const b2=el("button",null,"세션 초기화");b2.onclick=()=>{if(confirm(n.name+" 의 세션을 초기화할까요?"))act("POST",`/api/node/${n.id}/reset`,{},"세션을 초기화했어요");};
+  const b3=el("button",null,n.archived?"복원":"보관");b3.onclick=()=>act("POST",`/api/node/${n.id}/archive`,{archived:!n.archived});
+  bar.append(b1,b2,b3);
+}
+async function pollLog(){
+  const n=sel!=null?node(sel):null;renderNodeBar(n);
+  const box=$("log");
+  if(!n){if(logNode!==null){box.replaceChildren();logNode=null;}if(!box.childNodes.length)box.append(el("div","empty","선택된 에이전트가 없어요"));return;}
+  if(logNode!==sel){box.replaceChildren();logNode=sel;logNext=0;}
+  if(n.log_next_seq===logNext&&box.childNodes.length)return;
+  const j=await api("GET",`/api/node/${sel}/log?since=${logNext}`);
+  if(logNode!==sel)return;
+  if(j.next_seq<logNext){box.replaceChildren();logNext=0;return;}
+  const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
+  const empty=box.querySelector(".empty");if(empty&&j.entries.length)empty.remove();
+  for(const e of j.entries){const d=el("div","e "+e.kind);d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}`),document.createTextNode(e.text));box.append(d);}
+  while(box.childNodes.length>2000)box.firstChild.remove();
+  if(!box.childNodes.length)box.append(el("div","empty","로그가 없어요"));
+  logNext=j.next_seq;
+  if(atBottom||j.entries.length===box.childNodes.length)box.scrollTop=box.scrollHeight;
+}
+function short(s,n){s=s||"";return s.length>n?s.slice(0,n)+"…":s;}
+function renderTimeline(){
+  const box=$("timeline");box.replaceChildren();
+  const reqs=st.requests.slice().reverse();
+  if(!reqs.length){box.append(el("div","empty","요청이 아직 없어요"));return;}
+  const LBL={Open:"진행 중",Answered:"응답함",Error:"오류",Interrupted:"중단"};
+  for(const r of reqs){
+    const c=el("div","req");const hd=el("div","hd");
+    hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),el("span","badge "+String(r.status).toLowerCase(),LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
+    c.append(hd,el("div","c",short(r.content,600)));
+    if(r.reply)c.append(el("div","r",short(r.reply,800)));
+    box.append(c);
+  }
+}
+async function pollTerm(){
+  const j=await api("GET",`/api/terminal?since=${termNext}`);
+  $("termCwd").textContent=j.cwd;const s=$("termState");s.textContent=j.running?"실행 중":"대기";s.className="badge "+(j.running?"running":"idle");
+  const box=$("term");
+  if(j.next_seq<termNext){box.replaceChildren();termNext=0;return;}
+  const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
+  for(const l of j.lines){box.append(el("div",l.kind,(l.kind==="command"?"> ":"")+l.text));}
+  while(box.childNodes.length>3000)box.firstChild.remove();
+  termNext=j.next_seq;
+  if(atBottom)box.scrollTop=box.scrollHeight;
+}
+async function poll(){
+  if(!token){askToken();return;}
+  if(busy)return;busy=true;
+  try{
+    st=await api("GET","/api/state");setConn(true);renderHeader();renderAgents();
+    if(tab==="log")await pollLog();else if(tab==="timeline")renderTimeline();else await pollTerm();
+  }catch(e){if(e.message!=="401")setConn(false);}
+  finally{busy=false;}
+}
+function setTab(t){tab=t;for(const b of document.querySelectorAll(".tab"))b.classList.toggle("on",b.dataset.tab===t);for(const v of ["log","timeline","term"])$("v-"+v).classList.toggle("on",v===t);}
+for(const b of document.querySelectorAll(".tab"))b.onclick=()=>{setTab(b.dataset.tab);poll();};
+async function send(){
+  const t=$("msg").value;if(!t.trim())return;
+  if(sel==null){toast("먼저 에이전트를 선택하세요");return;}
+  try{await api("POST",`/api/node/${sel}/message`,{content:t});$("msg").value="";poll();}catch(e){if(e.message!=="401")toast("전송 실패: "+e.message);}
+}
+$("send").onclick=send;
+$("msg").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}};
+$("stopAll").onclick=()=>{if(confirm("모든 에이전트와 터미널을 정지할까요?"))act("POST","/api/stop_all",{},"모두 정지했어요");};
+$("addAgent").onclick=async()=>{
+  const name=$("newName").value.trim();
+  try{const j=await api("POST","/api/agent",{runtime:$("newRt").value,name:name||undefined});$("newName").value="";sel=j.id;toast(`${j.name} 을(를) 추가했어요`);poll();}catch(e){if(e.message!=="401")toast("추가 실패: "+e.message);}
+};
+async function runCmd(){const c=$("cmd").value;if(!c.trim())return;try{await api("POST","/api/terminal/run",{command:c});$("cmd").value="";poll();}catch(e){if(e.message!=="401")toast("실행 실패: "+e.message);}}
+$("run").onclick=runCmd;
+$("cmd").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();runCmd();}};
+$("termStop").onclick=()=>act("POST","/api/terminal/stop",{},"터미널을 중지했어요");
+setInterval(poll,1000);
+poll();
+</script>
+</body>
+</html>
+"###;
+
+// ───────────────────────────── tests ─────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Graph;
+    use crate::runtime::LogKind;
+
+    struct Fixture {
+        rt: AgentRuntime,
+        server: RemoteServer,
+        node: u64,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.stop();
+            self.rt.shutdown();
+        }
+    }
+
+    /// One agent with `max_turns = 0`, so messages are recorded but no CLI is ever launched.
+    fn fixture() -> Fixture {
+        let rt = AgentRuntime::start().expect("runtime");
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
+        let n = g.node_mut(node).unwrap();
+        n.name = "boss".into();
+        n.max_turns = 0;
+        rt.sync_graph(&g);
+        let terminal = TerminalRunner::new(std::env::temp_dir());
+        let server = RemoteServer::start("127.0.0.1:0", None, rt.clone(), terminal).expect("server");
+        Fixture { rt, server, node }
+    }
+
+    fn client(f: &Fixture) -> RemoteClient {
+        RemoteClient::new(f.server.port(), f.server.token().to_string())
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn generates_hex_token_and_helpers() {
+        let f = fixture();
+        let tok = f.server.token();
+        assert_eq!(tok.len(), 64);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tok, random_token());
+        let p = f.server.port();
+        assert!(p > 0);
+        assert_eq!(f.server.addr(), format!("127.0.0.1:{p}"));
+        assert_eq!(f.server.ssh_command("me@box"), format!("ssh -N -L {p}:127.0.0.1:{p} me@box"));
+        assert_eq!(f.server.web_url(), format!("http://127.0.0.1:{p}/?token={tok}"));
+        assert_eq!(client(&f).web_url(), f.server.web_url());
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_token() {
+        let f = fixture();
+        let none = RemoteClient::new(f.server.port(), String::new());
+        assert_eq!(none.request_raw("GET", "/api/state", None).unwrap().0, 401);
+        let wrong = RemoteClient::new(f.server.port(), "0".repeat(64));
+        assert_eq!(wrong.request_raw("GET", "/api/state", None).unwrap().0, 401);
+        assert!(wrong.fetch_state().is_err());
+        assert_eq!(wrong.request_raw("POST", "/api/stop_all", Some(&json!({}))).unwrap().0, 401);
+        // The query-string form works too.
+        let path = format!("/api/state?token={}", f.server.token());
+        assert_eq!(none.request_raw("GET", &path, None).unwrap().0, 200);
+    }
+
+    #[test]
+    fn state_message_log_and_stop_all() {
+        let f = fixture();
+        let c = client(&f);
+        let state = c.fetch_state().unwrap();
+        let nodes = state["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"], "boss");
+        assert!(nodes[0]["status"].is_string());
+        assert!(state["terminal"]["cwd"].is_string());
+        assert!(state["version"].is_u64());
+
+        c.send_message(f.node, "hello remote").unwrap();
+        {
+            let s = f.rt.lock();
+            assert!(s.requests.values().any(|r| r.from == Party::User && r.to == f.node && r.content == "hello remote"));
+            assert!(s.nodes[&f.node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hello remote"));
+        }
+        let log = c.fetch_node_log(f.node, 0).unwrap();
+        let entries = log["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["kind"] == "UserIn" && e["text"] == "hello remote"));
+        let next = log["next_seq"].as_u64().unwrap();
+        assert!(c.fetch_node_log(f.node, next).unwrap()["entries"].as_array().unwrap().iter().all(|e| e["seq"].as_u64().unwrap() >= next));
+        let state = c.fetch_state().unwrap();
+        assert!(state["requests"].as_array().unwrap().iter().any(|r| r["content"] == "hello remote" && r["from_name"] == "user"));
+
+        assert!(c.send_message(f.node, "   ").is_err());
+        assert!(c.send_message(9999, "x").is_err());
+
+        c.stop_all().unwrap();
+        assert!(f.rt.lock().nodes[&f.node].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("전체 정지")));
+        assert!(wait_for(|| f.rt.lock().requests.values().all(|r| !r.open)));
+    }
+
+    #[test]
+    fn graph_edits_and_node_actions() {
+        let f = fixture();
+        let c = client(&f);
+        let rev = f.rt.lock().graph_rev;
+        let added = c.add_agent("codex", Some("helper"), Some("does math")).unwrap();
+        let helper = added["id"].as_u64().unwrap();
+        {
+            let s = f.rt.lock();
+            assert!(s.graph_rev > rev);
+            assert!(s.nodes.contains_key(&helper), "runtime state created for the new agent");
+            assert_eq!(s.graph.node(helper).unwrap().description, "does math");
+        }
+        assert!(c.add_agent("codex", Some("helper"), None).is_err(), "duplicate name");
+        assert!(c.add_agent("nope", None, None).is_err());
+
+        c.add_edge(f.node, helper).unwrap();
+        assert!(f.rt.lock().graph.can_send(f.node, helper));
+        assert!(c.add_edge(helper, f.node).is_err(), "cycle");
+        c.remove_edge(f.node, helper).unwrap();
+        assert!(c.remove_edge(f.node, helper).is_err());
+
+        c.set_archived(helper, true).unwrap();
+        assert!(f.rt.lock().graph.node(helper).unwrap().archived);
+        c.set_archived(helper, false).unwrap();
+        c.reset_node(f.node).unwrap();
+        c.stop_node(f.node).unwrap();
+        assert_eq!(c.fetch_state().unwrap()["nodes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn terminal_endpoints() {
+        let f = fixture();
+        let c = client(&f);
+        let t = c.fetch_terminal().unwrap();
+        assert!(t["cwd"].is_string());
+        assert_eq!(t["running"], false);
+        assert!(c.run_terminal("").is_err());
+        c.stop_terminal().unwrap();
+    }
+
+    #[test]
+    fn serves_web_console_and_404s() {
+        let f = fixture();
+        let anon = RemoteClient::new(f.server.port(), String::new());
+        let (code, html) = anon.request_raw("GET", "/", None).unwrap();
+        assert_eq!(code, 200);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("AI Graph") && html.contains("#d97757"));
+        assert!(!html.contains(f.server.token()));
+        assert_eq!(anon.request_raw("GET", "/nope", None).unwrap().0, 404);
+        assert_eq!(client(&f).request_raw("GET", "/api/nope", None).unwrap().0, 404);
+    }
+
+    #[test]
+    fn stop_releases_port_and_thread() {
+        let f = fixture();
+        let c = client(&f);
+        c.fetch_state().unwrap();
+        let start = Instant::now();
+        f.server.stop();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!f.server.is_running());
+        f.server.stop(); // idempotent
+        let addr = SocketAddr::from(([127, 0, 0, 1], f.server.port()));
+        assert!(
+            wait_for(|| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err()),
+            "port should stop accepting connections"
+        );
+        assert!(c.fetch_state().is_err());
+    }
+
+    #[test]
+    fn rejects_bad_body_and_large_body() {
+        let f = fixture();
+        let c = client(&f);
+        let big = "x".repeat(MAX_BODY_BYTES as usize + 10);
+        let r = c.request_raw("POST", &format!("/api/node/{}/message", f.node), Some(&json!({ "content": big })));
+        // The server may close before reading everything; either a 413 or a broken connection is fine.
+        if let Ok((code, _)) = r {
+            assert_eq!(code, 413);
+        }
+        assert!(!f.rt.lock().requests.values().any(|r| r.content.len() > 1000));
+    }
+
+    #[test]
+    fn helpers() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(!ct_eq(b"", b"a"));
+        assert_eq!(percent_decode("a%20b+c%2"), "a b c%2");
+        assert_eq!(parse_query("since=5&token=ab%3D"), vec![("since".into(), "5".into()), ("token".into(), "ab=".into())]);
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
+        let (code, body) = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!((code, body.as_str()), (200, "{}"));
+    }
+
+    #[test]
+    fn ssh_tunnel_args_and_validation() {
+        let args = ssh_args("me@box", 7878, 5000, Some(2222), Some("C:\\keys\\id"));
+        let joined = args.join(" ");
+        assert!(joined.starts_with("-N -T -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3"));
+        assert!(joined.contains("-p 2222") && joined.contains("-i C:\\keys\\id"));
+        assert!(joined.ends_with("-L 127.0.0.1:5000:127.0.0.1:7878 -- me@box"));
+        assert!(validate_ssh_target("me@box").is_ok());
+        assert!(SshTunnel::start("-oProxyCommand=calc", 7878, None, None, None).is_err());
+        assert!(SshTunnel::start("me@box evil", 7878, None, None, None).is_err());
+        assert!(SshTunnel::start("", 7878, None, None, None).is_err());
+        assert!(free_local_port().unwrap() > 0);
+    }
+}

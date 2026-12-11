@@ -314,7 +314,6 @@ impl GraphEditor {
                     .border_color(alpha(ACCENT, 0x66))
                     .text_color(rgb(ACCENT))
                     .when(running, |d| d.text_color(rgb(MUTED)).border_color(rgb(BORDER)))
-                    .hover(|s| s.bg(rgb(RAISED)))
                     .child("실행")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_terminal_command(cx))),
             );

@@ -3,6 +3,7 @@ mod editor;
 mod mcp;
 mod model;
 mod quota;
+mod remote;
 mod runtime;
 mod store;
 mod terminal;
@@ -18,6 +19,10 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--selftest") {
         selftest(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--serve") {
+        serve(&args[1..]);
         return;
     }
     // `agy models` hits the network; warm the list up off the UI thread.
@@ -182,6 +187,111 @@ pub fn selftest(args: &[String]) {
         if start.elapsed().as_secs() > 600 {
             println!("\nSELFTEST TIMED OUT");
             std::process::exit(2);
+        }
+    }
+}
+
+/// `ai-graph --serve [addr] [--token <tok>]`: headless remote-control server.
+/// Loads the last active graph (or creates the example one), serves the API and web console,
+/// and saves changes back to the store every few seconds.
+pub fn serve(args: &[String]) {
+    let mut addr = remote::DEFAULT_BIND.to_string();
+    let mut token = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--token" => match it.next() {
+                Some(t) => token = Some(t.clone()),
+                None => {
+                    eprintln!("--token needs a value");
+                    std::process::exit(2);
+                }
+            },
+            s if !s.starts_with("--") => addr = s.to_string(),
+            other => {
+                eprintln!("unknown option {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // A bare host gets the default port.
+    if addr.parse::<std::net::SocketAddr>().is_err() && !addr.contains(':') {
+        addr = format!("{addr}:7878");
+    }
+
+    let store = store::Store::open_default();
+    let mut index = match store.load_index() {
+        Ok(i) => Some(i),
+        Err(e) => {
+            eprintln!("경고: 저장소 색인을 읽지 못했어요 ({e:#}). 이번 실행은 저장하지 않아요.");
+            None
+        }
+    };
+    let mut graph_id = None;
+    let mut project = model::Project { graph: model::Graph::example(), ..Default::default() };
+    if let Some(idx) = index.as_mut() {
+        match idx.active_graph.clone() {
+            Some(id) => match store.load_graph(&id) {
+                Ok(p) => {
+                    project = p;
+                    graph_id = Some(id);
+                }
+                Err(e) => eprintln!("경고: 그래프 {id} 를 읽지 못했어요 ({e:#}). 예제 그래프로 실행하고 저장하지 않아요."),
+            },
+            None => match store.create_graph(idx, "", "", &project) {
+                Ok(meta) => {
+                    store.set_active(idx, Some(meta.id.clone())).ok();
+                    graph_id = Some(meta.id);
+                }
+                Err(e) => eprintln!("경고: 새 그래프를 저장하지 못했어요 ({e:#})."),
+            },
+        }
+    }
+
+    let rt = runtime::AgentRuntime::start().expect("failed to start the agent runtime");
+    rt.load_project(&project);
+    let cwd = {
+        let s = rt.lock();
+        let ws = s.graph.workspace.trim().to_string();
+        if ws.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(ws) }
+    };
+    let terminal = terminal::TerminalRunner::new(cwd);
+    let server = match remote::RemoteServer::start(&addr, token, rt.clone(), terminal) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("원격 서버를 시작하지 못했어요: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    let loopback = server.addr().starts_with("127.") || server.addr().starts_with("[::1]");
+    println!("AI Graph 원격 서버 실행 중 — {}", server.addr());
+    println!("  토큰       : {}", server.token());
+    println!("  웹 콘솔    : {}", server.web_url());
+    println!("  SSH 터널   : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>"));
+    println!("               그다음 위 웹 콘솔 주소를 브라우저로 여세요.");
+    if !loopback {
+        println!("  주의: 루프백이 아닌 주소에 바인딩했어요. 평문 HTTP라 SSH 터널 사용을 권장해요.");
+    }
+    match &graph_id {
+        Some(id) => println!("  그래프     : {id} (변경 사항은 자동 저장돼요)"),
+        None => println!("  그래프     : 저장하지 않음"),
+    }
+    println!("Ctrl+C 로 종료합니다.");
+
+    let mut seen = rt.version();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let v = rt.version();
+        if v == seen {
+            continue;
+        }
+        seen = v;
+        if let (Some(idx), Some(id)) = (index.as_mut(), graph_id.as_deref()) {
+            let graph = rt.lock().graph.clone();
+            let snapshot = rt.snapshot(&graph);
+            if let Err(e) = store.save_graph(idx, id, &snapshot) {
+                eprintln!("저장 실패: {e:#}");
+            }
         }
     }
 }
