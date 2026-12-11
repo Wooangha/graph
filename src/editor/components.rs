@@ -151,9 +151,14 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) 
         .child(label.into())
 }
 
-pub fn tab_button(id: &'static str, label: &'static str, on: bool) -> Stateful<gpui::Div> {
+pub fn tab_button(id: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .whitespace_nowrap()
         .pb_2()
         .text_sm()
         .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })

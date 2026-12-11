@@ -1,7 +1,8 @@
 //! Top toolbar, resizable right sidebar, overview, node/group settings, and multi-select panel.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent,
+    AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent,
+    anchored, deferred, point,
     SharedString, div, prelude::*, px, relative, rgb,
 };
 
@@ -14,28 +15,23 @@ use super::components::{
     status_pill, tab_button, toggle_row,
 };
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
+    ACCENT, AMBER, BG, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
     SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name,
 };
 use super::{
     DeleteSelected, Drag, GraphEditor, NewProject, OpenProject, OverviewTab, SaveProject, StopAll,
-    OpenPalette, ShowShortcuts, Tab, ToggleNav, ToggleTerminal,
+    OpenPalette, ShowShortcuts, Tab, ToggleNav, ToggleTerminal, ToolbarMenu,
 };
 
 impl GraphEditor {
     // ---- toolbar ----
 
     pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (turns, max, running, open_reqs) = {
+        let (turns, max, running) = {
             let s = self.runtime.lock();
             let running = s.nodes.values().filter(|n| n.status == Status::Running).count();
-            let open_reqs = s.requests.values().filter(|r| r.open).count();
-            (s.total_turns, s.max_total_turns, running, open_reqs)
+            (s.total_turns, s.max_total_turns, running)
         };
-        let timeline_active =
-            self.selected.is_none() && self.multi.is_empty() && self.overview_tab == OverviewTab::Timeline;
-        let remote_active =
-            self.selected.is_none() && self.multi.is_empty() && self.overview_tab == OverviewTab::Remote;
         let remote_connected = self.is_remote_active();
         let ws = if self.graph.workspace.trim().is_empty() {
             "폴더 선택".to_string()
@@ -44,33 +40,102 @@ impl GraphEditor {
         };
         let active_name = self.active_graph_name();
         let terminal_running = self.terminal.is_running();
+        let menu = self.toolbar_menu;
         let sep = || div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(BORDER));
-        let mut adds = div().flex_none().flex().items_center().gap_1();
-        for rt in Runtime::ALL {
-            let short = match rt {
-                Runtime::Agy => "Agy",
-                _ => rt.label(),
-            };
-            adds = adds.child(
-                ghost(SharedString::from(format!("add-{}", rt.label())))
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .child(dot(rt.color(), 7.5))
-                    .child(format!("+ {short}"))
-                    .when(self.unavailable_runtime(rt).is_some(), |d| d.child(div().text_xs().text_color(rgb(RED)).child("미설치")))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_agent(rt, cx))),
-            );
-        }
 
-        // Left side wraps onto extra rows as the window narrows; the right side holds the
-        // critical controls and never gives up `■ 모두 정지`.
+        // "+ 추가" dropdown: one entry per runtime, then the two group kinds.
+        let add_menu = (menu == Some(ToolbarMenu::Add)).then(|| {
+            let mut items = toolbar_menu_panel("add-menu", cx);
+            for rt in Runtime::ALL {
+                let missing = self.unavailable_runtime(rt).is_some();
+                items = items.child(
+                    menu_item(SharedString::from(format!("add-{}", rt.label())))
+                        .child(dot(rt.color(), 7.5))
+                        .child(div().flex_1().child(format!("{} 에이전트", rt.label())))
+                        .when(missing, |d| d.child(div().text_xs().text_color(rgb(RED)).child("미설치")))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.add_agent(rt, cx)
+                        })),
+                );
+            }
+            items = items.child(menu_sep());
+            for (kind, icon, label, hint) in [
+                (GroupKind::Array, "▦", "Array 그룹", "인원 고정"),
+                (GroupKind::Vector, "▤", "Vector 그룹", "멤버가 멤버를 추가"),
+            ] {
+                items = items.child(
+                    menu_item(SharedString::from(format!("add-group-{label}")))
+                        .child(div().w(px(8.)).text_color(rgb(PURPLE)).child(icon))
+                        .child(div().flex_1().child(label))
+                        .child(div().text_xs().text_color(rgb(FAINT)).child(hint))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.add_group(kind, cx)
+                        })),
+                );
+            }
+            deferred(anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(items))
+        });
+
+        // "⋯" dropdown: things used now and then.
+        let more_menu = (menu == Some(ToolbarMenu::More)).then(|| {
+            let entry = |id: &'static str, label: &'static str, key: &'static str| {
+                menu_item(id)
+                    .child(div().flex_1().child(label))
+                    .child(div().text_xs().text_color(rgb(FAINT)).child(key))
+            };
+            let items = toolbar_menu_panel("more-menu", cx)
+                .child(entry("m-new", "새 그래프", "Ctrl+N").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.toolbar_menu = None;
+                    this.new_project(&NewProject, w, cx)
+                })))
+                .child(entry("m-open", "파일에서 열기…", "Ctrl+O").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.toolbar_menu = None;
+                    this.open(&OpenProject, w, cx)
+                })))
+                .child(entry("m-save", "파일로 내보내기…", "Ctrl+S").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.toolbar_menu = None;
+                    this.save(&SaveProject, w, cx)
+                })))
+                .child(menu_sep())
+                .child(entry("m-timeline", "타임라인", "").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.toolbar_menu = None;
+                    this.open_overview_tab(OverviewTab::Timeline, cx)
+                })))
+                .child(
+                    entry("m-remote", "원격 접속", "")
+                        .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.open_overview_tab(OverviewTab::Remote, cx)
+                        })),
+                )
+                .child(entry("m-settings", "그래프 설정", "").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.toolbar_menu = None;
+                    this.open_overview_tab(OverviewTab::Settings, cx)
+                })))
+                .child(entry("m-keys", "단축키", "?").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.toolbar_menu = None;
+                    this.show_shortcuts(&ShowShortcuts, w, cx)
+                })));
+            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(34.))).snap_to_window().child(items))
+        });
+
         let left = div()
             .flex_1()
             .min_w_0()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_1p5()
+            .gap_2()
+            .child(
+                ghost("toggle-nav")
+                    .flex_none()
+                    .px_2()
+                    .when(self.nav_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .child("☰")
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_nav(&ToggleNav, w, cx))),
+            )
             .child(
                 div()
                     .flex_none()
@@ -78,85 +143,48 @@ impl GraphEditor {
                     .items_center()
                     .gap_2()
                     .whitespace_nowrap()
-                    .child(
-                        ghost("toggle-nav")
-                            .px_2()
-                            .when(self.nav_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                            .child("☰")
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                                this.toggle_nav(&ToggleNav, w, cx)
-                            })),
-                    )
                     .child(dot(ACCENT, 9.))
                     .child(div().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("AI Graph"))
                     .child(div().text_xs().text_color(rgb(FAINT)).child("/"))
                     .child(
                         div()
-                            .max_w(px(140.))
+                            .max_w(px(160.))
                             .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(TEXT))
                             .child(active_name),
                     ),
             )
-            .child(sep())
             .child(
                 ghost("workspace")
                     .flex_none()
                     .whitespace_nowrap()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child(div().text_color(rgb(MUTED)).child("워크스페이스"))
-                    .child(
-                        div()
-                            .max_w(px(120.))
-                            .overflow_hidden()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
-                            .child(ws),
-                    )
-                    .child(div().text_color(rgb(FAINT)).child("▾"))
+                    .text_xs()
+                    .child(div().text_color(rgb(FAINT)).child("📁"))
+                    .child(div().max_w(px(140.)).overflow_hidden().text_color(rgb(MUTED)).child(ws))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(None, cx))),
             )
-            .child(adds)
             .child(sep())
             .child(
                 div()
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .relative()
                     .child(
-                        ghost("add-array")
-                            .flex_none()
+                        ghost("add-menu-btn")
                             .whitespace_nowrap()
-                            .child(div().text_color(rgb(PURPLE)).child("▦"))
-                            .child("Array")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.add_group(GroupKind::Array, cx)
-                            })),
+                            .bg(if menu == Some(ToolbarMenu::Add) { rgb(RAISED) } else { alpha(ACCENT, 0x22) })
+                            .text_color(rgb(TEXT))
+                            .child("+ 추가")
+                            .child(div().text_xs().text_color(rgb(FAINT)).child("▾"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::Add, cx))),
                     )
-                    .child(
-                        ghost("add-vector")
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child(div().text_color(rgb(PURPLE)).child("▤"))
-                            .child("Vector")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.add_group(GroupKind::Vector, cx)
-                            })),
-                    ),
+                    .children(add_menu),
             );
 
-        // Secondary controls may wrap (right-aligned) on very narrow windows; the stop button
-        // sits outside this group so it is always on screen.
-        let secondary = div()
-            .min_w_0()
+        let right = div()
+            .flex_none()
             .flex()
-            .flex_wrap()
-            .justify_end()
             .items_center()
             .gap_1p5()
             .when(running > 0, |d| {
@@ -182,22 +210,20 @@ impl GraphEditor {
                 div()
                     .flex_none()
                     .whitespace_nowrap()
+                    .px_1()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(FAINT))
                     .child(format!("턴 {turns}/{max}")),
             )
             .child(
-                ghost("timeline-btn")
+                ghost("palette-btn")
                     .flex_none()
                     .whitespace_nowrap()
-                    .when(timeline_active, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    .when(open_reqs > 0, |d| d.child(dot(BLUE, 6.)))
-                    .child(if open_reqs > 0 {
-                        format!("타임라인 ({open_reqs})")
-                    } else {
-                        "타임라인".to_string()
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_timeline(cx))),
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child("찾기")
+                    .child(div().text_xs().text_color(rgb(FAINT)).child("Ctrl+K"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_palette(&OpenPalette, w, cx))),
             )
             .child(
                 ghost("terminal-btn")
@@ -206,74 +232,22 @@ impl GraphEditor {
                     .when(self.terminal_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                     .when(terminal_running, |d| d.child(dot(ACCENT, 6.)))
                     .child(">_ 터미널")
-                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                        this.toggle_terminal(&ToggleTerminal, w, cx)
-                    })),
-            )
-            .child(
-                ghost("remote-btn")
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .when(remote_active, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
-                    .child("원격")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_remote(cx))),
-            )
-            .child(
-                ghost("palette-btn")
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .child("찾기 Ctrl+K")
-                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_palette(&OpenPalette, w, cx))),
-            )
-            .child(
-                ghost("shortcuts-btn")
-                    .flex_none()
-                    .px_2()
-                    .whitespace_nowrap()
-                    .child("?")
-                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.show_shortcuts(&ShowShortcuts, w, cx))),
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_terminal(&ToggleTerminal, w, cx))),
             )
             .child(
                 div()
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
+                    .relative()
                     .child(
-                        ghost("new")
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child("새로")
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                                this.new_project(&NewProject, w, cx)
-                            })),
+                        ghost("more-menu-btn")
+                            .px_2()
+                            .when(menu == Some(ToolbarMenu::More), |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .when(remote_connected, |d| d.child(dot(GREEN, 6.)))
+                            .child("⋯")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_toolbar_menu(ToolbarMenu::More, cx))),
                     )
-                    .child(
-                        ghost("open")
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child("열기")
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open(&OpenProject, w, cx))),
-                    )
-                    .child(
-                        ghost("save")
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child("저장")
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.save(&SaveProject, w, cx))),
-                    ),
-            );
-
-        // `flex_initial` (shrink allowed) lets `secondary` wrap when even the right side is too
-        // wide; the stop button itself never shrinks.
-        let right = div()
-            .flex_initial()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(secondary)
+                    .child(div().absolute().top_0().right_0().children(more_menu)),
+            )
             .child(
                 ghost("stop-all")
                     .flex_none()
@@ -287,19 +261,31 @@ impl GraphEditor {
 
         div()
             .w_full()
-            .min_h(px(48.))
+            .h(px(48.))
             .flex_none()
-            .py_1p5()
             .px_3()
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_3()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(left)
             .child(right)
+    }
+
+    pub(super) fn toggle_toolbar_menu(&mut self, which: ToolbarMenu, cx: &mut Context<Self>) {
+        self.toolbar_menu = if self.toolbar_menu == Some(which) { None } else { Some(which) };
+        cx.notify();
+    }
+
+    /// Shows the overview side panel on `tab` (deselecting so the panel is visible).
+    pub(super) fn open_overview_tab(&mut self, tab: OverviewTab, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.multi.clear();
+        self.overview_tab = tab;
+        cx.notify();
     }
 
     // ---- sidebar shell + drag resize handle ----
@@ -449,98 +435,46 @@ impl GraphEditor {
     // ---- root panel (overview + timeline) ----
 
     fn render_root_panel(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (total_reqs, open_reqs) = {
-            let s = self.runtime.lock();
-            (s.requests.len(), s.requests.values().filter(|r| r.open).count())
-        };
-        let tl_label: SharedString = if open_reqs > 0 {
-            format!("타임라인 ({open_reqs})").into()
-        } else if total_reqs > 0 {
-            format!("타임라인 · {total_reqs}").into()
-        } else {
-            "타임라인".into()
-        };
-        let header = div()
+        let open_reqs = self.runtime.lock().requests.values().filter(|r| r.open).count();
+        let tabs: [(OverviewTab, &'static str, SharedString); 5] = [
+            (OverviewTab::Overview, "root-overview", "개요".into()),
+            (
+                OverviewTab::Timeline,
+                "root-timeline",
+                if open_reqs > 0 { format!("타임라인 {open_reqs}").into() } else { "타임라인".into() },
+            ),
+            (OverviewTab::Usage, "root-usage", "사용량".into()),
+            (OverviewTab::Settings, "root-settings", "설정".into()),
+            (OverviewTab::Remote, "root-remote", "원격".into()),
+        ];
+        let mut header = div()
             .flex_none()
             .px_4()
             .pt_3()
             .flex()
             .gap_4()
             .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                tab_button("root-overview", "개요", self.overview_tab == OverviewTab::Overview).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.overview_tab = OverviewTab::Overview;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                div()
-                    .id("root-timeline")
-                    .pb_2()
-                    .text_sm()
-                    .font_weight(if self.overview_tab == OverviewTab::Timeline {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .border_b_2()
-                    .cursor_pointer()
-                    .when(self.overview_tab == OverviewTab::Timeline, |d| {
-                        d.border_color(rgb(ACCENT)).text_color(rgb(TEXT))
-                    })
-                    .when(self.overview_tab != OverviewTab::Timeline, |d| {
-                        d.border_color(gpui::transparent_black())
-                            .text_color(rgb(FAINT))
-                            .hover(|s| s.text_color(rgb(MUTED)))
-                    })
-                    .child(tl_label)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.overview_tab = OverviewTab::Timeline;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("root-remote")
-                    .pb_2()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_sm()
-                    .font_weight(if self.overview_tab == OverviewTab::Remote {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .border_b_2()
-                    .cursor_pointer()
-                    .when(self.overview_tab == OverviewTab::Remote, |d| {
-                        d.border_color(rgb(ACCENT)).text_color(rgb(TEXT))
-                    })
-                    .when(self.overview_tab != OverviewTab::Remote, |d| {
-                        d.border_color(gpui::transparent_black())
-                            .text_color(rgb(FAINT))
-                            .hover(|s| s.text_color(rgb(MUTED)))
-                    })
-                    .when(self.is_remote_active(), |d| d.child(dot(GREEN, 6.)))
-                    .child("원격")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.overview_tab = OverviewTab::Remote;
+            .border_color(rgb(BORDER));
+        for (tab, id, label) in tabs {
+            let remote_dot = tab == OverviewTab::Remote && self.is_remote_active();
+            header = header.child(
+                tab_button(id, label, self.overview_tab == tab)
+                    .when(remote_dot, |d| d.child(dot(GREEN, 6.)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.overview_tab = tab;
                         cx.notify();
                     })),
             );
+        }
         let body = match self.overview_tab {
-            OverviewTab::Overview => self.render_overview(cx).into_any_element(),
             OverviewTab::Timeline => self.render_timeline(cx).into_any_element(),
             OverviewTab::Remote => self.render_remote_panel(cx).into_any_element(),
+            tab => self.render_overview(tab, cx).into_any_element(),
         };
         vec![header.into_any_element(), body]
     }
 
-    fn render_overview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_overview(&self, tab: OverviewTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let quota_card = self.render_account_quota(cx);
         let templates_card = self.render_templates_card(cx);
         let health_card = self.render_health_card(cx);
@@ -605,7 +539,7 @@ impl GraphEditor {
             ("생성 깊이", "자식의 자식… 몇 단계까지", l.max_depth, 2),
             ("전체 턴", "사용자 메시지 하나당 그래프 전체 턴", l.max_total_turns, 3),
         ];
-        let limit_rows = limit_specs.into_iter().map(|(label, hint, value, idx)| {
+        let limit_rows: Vec<_> = limit_specs.into_iter().map(|(label, hint, value, idx)| {
             let step = if idx == 3 { 10 } else { 1 };
             let bump = move |this: &mut Self, delta: i64, cx: &mut Context<Self>| {
                 let l = &mut this.graph.limits;
@@ -649,7 +583,7 @@ impl GraphEditor {
                     chip(("lim-inc", idx), "+", false)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, step, cx))),
                 )
-        });
+        }).collect();
         let mut default_rows = div().flex().flex_col().gap_3();
         for rt in Runtime::ALL {
             let current = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
@@ -658,7 +592,11 @@ impl GraphEditor {
                 options.push((current.clone(), current.clone()));
             }
             let mut chips = div().flex().flex_wrap().gap_1p5();
-            for (i, (value, label)) in options.into_iter().enumerate() {
+            let key = format!("default-{}", rt.label());
+            let expanded = self.expanded_models.contains(&key);
+            let foldable = expanded && options.len() > MODELS_SHOWN + 1;
+            let (shown, hidden) = compact_models(options, &current, expanded);
+            for (i, (value, label)) in shown.into_iter().enumerate() {
                 let on = value == current;
                 let label = if value.is_empty() { "CLI 기본값".to_string() } else { label };
                 chips = chips.child(
@@ -669,6 +607,7 @@ impl GraphEditor {
                     ),
                 );
             }
+            chips = chips.children(more_models_chip(SharedString::from(format!("dm-more-{}", rt.label())), key, hidden, foldable, cx));
             default_rows = default_rows.child(
                 div()
                     .flex()
@@ -701,158 +640,186 @@ impl GraphEditor {
             );
         }
         let line = |s: &'static str| div().text_sm().line_height(relative(1.5)).text_color(rgb(MUTED)).child(s);
+        let scroll = div().id("overview").flex_1().min_h_0().overflow_y_scroll().p_4().flex().flex_col().gap_4();
+        match tab {
+            OverviewTab::Usage => scroll.child(self.render_usage_card()).child(quota_card),
+            OverviewTab::Settings => scroll
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_label("기본 모델"))
+                        .child(
+                            card()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(relative(1.45))
+                                        .text_color(rgb(MUTED))
+                                        .child("에이전트 설정에서 모델을 '기본값'으로 두면 여기서 고른 모델을 써요."),
+                                )
+                                .child(default_rows),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_label("한도와 예산"))
+                        .child(card().gap_3().children(limit_rows).child(self.render_budget_rows())),
+                )
+                .child(self.render_backend_card(cx))
+                .child(health_card)
+                .child(templates_card)
+                .children(self.render_confirm(Confirm::ResetAllSessions, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_label("정리"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    ghost("reset-all")
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child("모든 세션 초기화")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.confirm = Some(Confirm::ResetAllSessions);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    ghost("clear-reqs")
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child("끝난 요청 정리")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.runtime.clear_completed_requests();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
+            _ => {
+                let empty = self.graph.nodes.is_empty();
+                let help_open = self.help_open || empty;
+                scroll
+                    // An empty graph: start from a template, or add agents from the toolbar.
+                    .when(empty, |d| d.child(templates_card))
+                    .when(!group_rows.is_empty(), |d| {
+                        d.child(div().flex().flex_col().gap_1().child(section_label("그룹")).children(group_rows))
+                    })
+                    .when(!empty, |d| {
+                        d.child(div().flex().flex_col().gap_1().child(section_label("에이전트")).children(rows))
+                    })
+                    .child(
+                        card()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("help-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("사용법"))
+                                    .child(div().text_xs().text_color(rgb(FAINT)).child(if help_open { "접기" } else { "펼치기" }))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.help_open = !this.help_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(help_open, |d| {
+                                d.child(line("노드 하나가 에이전트 하나예요. 연결된 에이전트끼리 메시지를 주고받아요."))
+                                    .child(line("a → b 연결이면 a만 b에게 요청하고, b는 답장만 해요. 오른쪽 점에서 왼쪽 점으로 끌어 연결해요."))
+                                    .child(line("노드를 누르면 실시간 활동과 채팅창이 열려요. 아무 노드에나 말할 수 있어요."))
+                                    .child(line("그룹은 밖에서 보면 노드 하나예요. 리더(★)만 밖과 주고받고, 멤버끼리는 자유롭게 대화해요."))
+                                    .child(line("앱을 닫아도 에이전트는 백엔드에서 계속 돌아요. Ctrl+K로 무엇이든 찾고, ?로 단축키를 볼 수 있어요."))
+                            }),
+                    )
+            }
+        }
+    }
+
+    /// The backend this window shows: where it runs, and what happens after a restart.
+    fn render_backend_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.backend;
+        let connected = self.runtime.binding().is_none_or(|x| x.is_connected());
+        let where_ = match &b.remote_label {
+            Some(l) => format!("원격 PC · {l}"),
+            None => "이 PC".to_string(),
+        };
+        let auto = self.backend_settings.auto_resume;
+        let is_remote = b.is_remote();
         div()
-            .id("overview")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_4()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(self.render_usage_card())
-            .child(quota_card)
-            .child(health_card)
-            .child(templates_card)
+            .gap_2()
+            .child(section_label("백엔드"))
             .child(
                 card()
-                    .gap_1p5()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("에이전트 그래프"))
-                    .child(line("노드 하나가 에이전트 하나예요. 연결된 에이전트끼리 MCP로 메시지를 주고받아요."))
-                    .child(line("a → b 연결이면 a만 b에게 요청하고, b는 그 요청에 답장만 해요."))
-                    .child(line("요청은 비동기라서 답장은 나중에 새 턴으로 도착해요."))
-                    .child(line("노드를 누르면 실시간 활동과 채팅창이 열려요. 사용자는 아무 노드에나 말할 수 있어요."))
-                    .child(line("그룹은 밖에서 보면 노드 하나예요. 리더(★)만 밖과 주고받고, 멤버끼리는 자유롭게 대화해요."))
-                    .child(line("'에이전트 만들기'가 켜진 에이전트는 아래 한도 안에서 새 에이전트를 만들 수 있어요.")),
-            )
-            .when(!group_rows.is_empty(), |d| {
-                d.child(div().flex().flex_col().gap_1().child(section_label("그룹")).children(group_rows))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(section_label("에이전트"))
-                    .when(rows.is_empty(), |d| d.child(div().text_sm().text_color(rgb(FAINT)).px_2().child("아직 없어요")))
-                    .children(rows),
-            )
-            .child({
-                // The backend this window shows: where it runs, and what happens after a restart.
-                let b = &self.backend;
-                let connected = self.runtime.binding().is_none_or(|x| x.is_connected());
-                let where_ = match &b.remote_label {
-                    Some(l) => format!("원격 PC · {l} (터널 127.0.0.1:{})", b.info.port),
-                    None => format!("이 PC · {} · pid {}", b.info.addr, b.info.pid),
-                };
-                let state = if connected { "연결됨" } else { "연결 끊김 · 다시 연결 중" };
-                let auto = self.backend_settings.auto_resume;
-                let is_remote = b.is_remote();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label("백엔드"))
+                    .gap_3()
                     .child(
-                        card()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT))
-                                    .child(format!("{where_} — {state}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(relative(1.45))
-                                    .text_color(rgb(MUTED))
-                                    .child("에이전트는 백엔드에서 돌아요. 앱 창을 닫아도, 모두 idle이어도 백엔드는 계속 켜져 있고 다음에 앱을 열면 그대로 이어서 보여 줘요."),
-                            )
-                            .child(
-                                toggle_row(
-                                    "auto-resume",
-                                    "재시작 후 자동으로 이어서 진행",
-                                    if auto {
-                                        "백엔드가 다시 켜지면 멈췄던 작업을 바로 이어서 실행해요.".to_string()
-                                    } else {
-                                        "꺼짐: 멈췄던 작업은 저장만 해 두고, 캔버스 아래에서 [이어서 진행]/[버리기]를 고를 수 있어요.".to_string()
-                                    },
-                                    auto,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(dot(if connected { GREEN } else { RED }, 7.))
+                            .child(div().text_sm().text_color(rgb(TEXT)).child(where_))
+                            .child(div().flex_1())
+                            .child(div().text_xs().text_color(rgb(FAINT)).child(if connected { "연결됨" } else { "다시 연결 중…" })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(rgb(MUTED))
+                            .child("앱을 닫아도 에이전트는 백엔드에서 계속 돌아요."),
+                    )
+                    .child(
+                        toggle_row(
+                            "auto-resume",
+                            "재시작 후 자동으로 이어서 진행",
+                            if auto {
+                                "백엔드가 다시 켜지면 멈췄던 작업을 바로 이어서 실행해요.".to_string()
+                            } else {
+                                "꺼짐: 멈췄던 작업은 캔버스 아래에서 이어서 할지 고를 수 있어요.".to_string()
+                            },
+                            auto,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_auto_resume(!auto, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .when(is_remote, |d| {
+                                d.child(
+                                    ghost("backend-home")
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child("이 PC 백엔드로 돌아가기")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_remote_in_window(cx))),
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_auto_resume(!auto, cx))),
-                            )
+                            })
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .when(is_remote, |d| {
-                                        d.child(
-                                            ghost("backend-home")
-                                                .border_1()
-                                                .border_color(rgb(BORDER))
-                                                .child("이 PC 백엔드로 돌아가기")
-                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_remote_in_window(cx))),
-                                        )
-                                    })
-                                    .child(
-                                        ghost("backend-quit")
-                                            .border_1()
-                                            .border_color(alpha(RED, 0x66))
-                                            .text_color(rgb(RED))
-                                            .child(if is_remote { "원격 백엔드 종료" } else { "백엔드 종료 (에이전트도 멈춤)" })
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.shutdown_backend(cx))),
-                                    ),
+                                ghost("backend-quit")
+                                    .border_1()
+                                    .border_color(alpha(RED, 0x66))
+                                    .text_color(rgb(RED))
+                                    .child(if is_remote { "원격 백엔드 종료" } else { "백엔드 종료 (에이전트도 멈춤)" })
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.shutdown_backend(cx))),
                             ),
-                    )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label("기본 모델"))
-                    .child(
-                        card()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(relative(1.45))
-                                    .text_color(rgb(MUTED))
-                                    .child("노드 설정에서 모델을 '기본값'으로 두면 여기서 고른 모델을 써요. 다음 프로젝트에도 기억돼요."),
-                            )
-                            .child(default_rows),
                     ),
             )
-            .child(div().flex().flex_col().gap_2().child(section_label("한도")).child(card().gap_3().children(limit_rows).child(self.render_budget_rows())))
-            .children(self.render_confirm(Confirm::ResetAllSessions, cx))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        ghost("reset-all")
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child("모든 세션 초기화")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm = Some(Confirm::ResetAllSessions);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ghost("clear-reqs")
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child("끝난 요청 정리")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.runtime.clear_completed_requests();
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .into_any_element()
     }
 
     /// Turn and agent budgets with meters, plus tokens and cost per runtime and per agent.
@@ -1316,6 +1283,11 @@ impl GraphEditor {
             options.push((node.model.clone(), node.model.clone()));
         }
         let mut chips = div().flex().flex_wrap().gap_1p5();
+        let key = format!("node-{}-{}", id, node.runtime.label());
+        let expanded = self.expanded_models.contains(&key);
+        let foldable = expanded && options.len() > MODELS_SHOWN + 1;
+        let (options, hidden) = compact_models(options, &node.model, expanded);
+        let more = more_models_chip(SharedString::from(format!("model-more-{id}")), key, hidden, foldable, cx);
         for (i, (value, label)) in options.into_iter().enumerate() {
             chips = chips.child(chip(("model", i), label, node.model == value).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
@@ -1327,6 +1299,7 @@ impl GraphEditor {
                 },
             )));
         }
+        let chips = chips.children(more);
 
         // Effort: chips, then what this runtime/model/effort is good at.
         let default_effort = self.graph.default_efforts.get(&node.runtime).cloned().unwrap_or_default();
@@ -1516,7 +1489,9 @@ impl GraphEditor {
                 .child(format!("↳ {} 이(가) 만든 에이전트 (깊이 {})", p.name, node.spawn_depth))
         });
 
-        let fields = self.fields.iter().map(|f| {
+        let last_prompt = self.fields.iter().rposition(|f| f.in_prompt);
+        let (identity, limits): (Vec<_>, Vec<_>) = self.fields.iter().enumerate().map(|(fi, f)| (f.in_prompt, {
+            let note = f.in_prompt && Some(fi) == last_prompt;
             div()
                 .min_w_0()
                 .flex()
@@ -1531,7 +1506,7 @@ impl GraphEditor {
                         .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
                 )
                 .child(f.input.clone())
-                .when(f.in_prompt && new_session_runtime && has_session, |d| {
+                .when(note && new_session_runtime && has_session, |d| {
                     d.child(
                         div()
                             .flex()
@@ -1539,7 +1514,7 @@ impl GraphEditor {
                             .gap_2()
                             .text_xs()
                             .text_color(rgb(AMBER))
-                            .child("다음 새 세션부터 적용돼요 · 이 에이전트는 이미 세션이 있어요")
+                            .child("이름·역할·지시사항은 다음 새 세션부터 적용돼요")
                             .child(
                                 chip(SharedString::from(format!("fresh-session-{}", f.label)), "지금 새 세션", false).on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
@@ -1550,12 +1525,14 @@ impl GraphEditor {
                             ),
                     )
                 })
-                .when(f.in_prompt && !new_session_runtime && running, |d| {
-                    d.child(div().text_xs().text_color(rgb(AMBER)).child("다음 턴부터 적용돼요"))
+                .when(note && !new_session_runtime && running, |d| {
+                    d.child(div().text_xs().text_color(rgb(AMBER)).child("이름·역할·지시사항은 다음 턴부터 적용돼요"))
                 })
                 .children(f.error.clone().map(|e| div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))))
-        })
-        .collect::<Vec<_>>();
+        }))
+        .partition(|(in_prompt, _)| *in_prompt);
+        let identity = identity.into_iter().map(|(_, e)| e);
+        let limits = limits.into_iter().map(|(_, e)| e);
 
         let runtime_hint = self.unavailable_runtime(node.runtime).and_then(super::health_ui::unavailable_hint).map(|t| {
             div().text_xs().line_height(relative(1.45)).text_color(rgb(RED)).child(format!("⚠ {} 사용 불가: {t}", node.runtime.label()))
@@ -1585,6 +1562,7 @@ impl GraphEditor {
             .children(origin)
             .children(running_note)
             .children(runtime_confirm)
+            .children(identity)
             .child(setting(
                 "실행 환경",
                 div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint),
@@ -1593,7 +1571,7 @@ impl GraphEditor {
             .child(setting("생각 강도 (effort)", effort_box))
             .child(setting("작업 폴더", workspace))
             .child(setting("권한", div().flex().flex_col().gap_2().child(permission).child(spawn).child(archive)))
-            .children(fields)
+            .children(limits)
             .child(
                 div()
                     .pt_2()
@@ -1954,4 +1932,94 @@ impl GraphEditor {
             self.set_runtime(id, rt, cx);
         }
     }
+}
+
+/// The box a toolbar dropdown draws its items in. Clicking outside closes it.
+fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .occlude()
+        .min_w(px(220.))
+        .p_1()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .rounded_lg()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .shadow_lg()
+        .text_sm()
+        .text_color(rgb(TEXT))
+        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.toolbar_menu = None;
+            cx.notify();
+        }))
+}
+
+fn menu_item(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(RAISED)))
+}
+
+fn menu_sep() -> gpui::Div {
+    div().my_1().h(px(1.)).bg(rgb(BORDER))
+}
+
+/// Long model lists show the first few plus the selected one; the rest unfold on demand.
+const MODELS_SHOWN: usize = 6;
+
+fn compact_models(options: Vec<(String, String)>, current: &str, expanded: bool) -> (Vec<(String, String)>, usize) {
+    if expanded || options.len() <= MODELS_SHOWN + 1 {
+        return (options, 0);
+    }
+    let total = options.len();
+    let shown: Vec<_> = options
+        .into_iter()
+        .enumerate()
+        .filter(|(i, (v, _))| *i < MODELS_SHOWN || v == current)
+        .map(|(_, o)| o)
+        .collect();
+    let hidden = total - shown.len();
+    (shown, hidden)
+}
+
+/// "+N개 더" / "접기" toggle for a compacted model list (`hidden == 0` and folded: nothing).
+fn more_models_chip(
+    id: SharedString,
+    key: String,
+    hidden: usize,
+    foldable: bool,
+    cx: &mut Context<GraphEditor>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    if hidden == 0 && !foldable {
+        return None;
+    }
+    let label = if hidden > 0 { format!("+{hidden}개 더") } else { "접기".to_string() };
+    Some(
+        div()
+            .id(id)
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .text_xs()
+            .text_color(rgb(FAINT))
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(TEXT)))
+            .child(label)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.expanded_models.remove(&key) {
+                    this.expanded_models.insert(key.clone());
+                }
+                cx.notify();
+            })),
+    )
 }

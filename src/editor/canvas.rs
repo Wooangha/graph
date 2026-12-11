@@ -954,7 +954,7 @@ impl GraphEditor {
                                     .bg(alpha(BG, 0xcc))
                                     .text_xs()
                                     .text_color(rgb(FAINT))
-                                    .child("빈 곳 드래그: 범위 선택 · 우클릭/휠: 이동 · 오른쪽 점 → 왼쪽 점: 연결 · Ctrl+D: 복제 · Delete: 삭제"),
+                                    .child("오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
                             ),
                     )
                     .child(self.render_canvas_controls(cx)),

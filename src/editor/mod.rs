@@ -134,7 +134,16 @@ pub(super) enum Tab {
 pub(super) enum OverviewTab {
     Overview,
     Timeline,
+    Usage,
+    Settings,
     Remote,
+}
+
+/// A dropdown opened from the toolbar.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ToolbarMenu {
+    Add,
+    More,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,6 +209,12 @@ pub struct GraphEditor {
     _field_subs: Vec<Subscription>,
     pub(super) tab: Tab,
     pub(super) overview_tab: OverviewTab,
+    /// Open toolbar dropdown, if any.
+    pub(super) toolbar_menu: Option<ToolbarMenu>,
+    /// Overview help card unfolded.
+    pub(super) help_open: bool,
+    /// Model lists unfolded (key: "default-<runtime>" or "node-<id>").
+    pub(super) expanded_models: HashSet<String>,
     pub(super) timeline_filter: TimelineFilter,
     pub(super) expanded_requests: HashSet<u64>,
     pub(super) activity_filter: ActivityFilter,
@@ -389,6 +404,9 @@ impl GraphEditor {
             _field_subs: Vec::new(),
             tab: Tab::Activity,
             overview_tab: OverviewTab::Overview,
+            toolbar_menu: None,
+            help_open: false,
+            expanded_models: HashSet::new(),
             timeline_filter: TimelineFilter::All,
             expanded_requests: HashSet::new(),
             activity_filter: ActivityFilter::All,
@@ -1222,6 +1240,10 @@ impl GraphEditor {
     }
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.toolbar_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.pending_delete.take().is_some() {
             cx.notify();
             return;
@@ -1241,15 +1263,6 @@ impl GraphEditor {
         self.multi.clear();
         self.select(None, cx);
         self.overview_tab = if already_open { OverviewTab::Overview } else { OverviewTab::Timeline };
-        cx.notify();
-    }
-
-    pub(super) fn toggle_remote(&mut self, cx: &mut Context<Self>) {
-        let already_open =
-            self.selected.is_none() && self.multi.is_empty() && self.overview_tab == OverviewTab::Remote;
-        self.multi.clear();
-        self.select(None, cx);
-        self.overview_tab = if already_open { OverviewTab::Overview } else { OverviewTab::Remote };
         cx.notify();
     }
 
