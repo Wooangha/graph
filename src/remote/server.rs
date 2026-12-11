@@ -429,11 +429,11 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 <div id="toast"></div>
 <script>
 "use strict";
-pub(super) const $=s=>document.getElementById(s);
+const $=s=>document.getElementById(s);
 let token=null,sel=null,tab="log",st=null,busy=false;
 let logNode=null,logNext=0,termNext=0;
-pub(super) const KIND={UserIn:"사용자",RequestIn:"요청 수신",ReplyIn:"답장 수신",Assistant:"응답",Thinking:"생각",Tool:"도구",ToolResult:"도구 결과",SendOut:"요청 전송",ReplyOut:"답장",System:"시스템",Error:"오류"};
-pub(super) const STATUS={idle:"대기",running:"실행 중",waiting:"답장 대기",error:"오류",archived:"보관됨"};
+const KIND={UserIn:"사용자",RequestIn:"요청 수신",ReplyIn:"답장 수신",Assistant:"응답",Thinking:"생각",Tool:"도구",ToolResult:"도구 결과",SendOut:"요청 전송",ReplyOut:"답장",System:"시스템",Error:"오류"};
+const STATUS={idle:"대기",running:"실행 중",waiting:"답장 대기",error:"오류",archived:"보관됨"};
 (function(){const u=new URL(location.href);const t=u.searchParams.get("token");if(t){token=t;u.searchParams.delete("token");history.replaceState(null,"",u.pathname+u.search+u.hash);}})();
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;}
 let toastT=null;
@@ -554,3 +554,13 @@ poll();
 </body>
 </html>
 "###;
+
+#[cfg(test)]
+mod tests {
+    use super::CONSOLE_HTML;
+
+    #[test]
+    fn console_html_has_no_rust_visibility_tokens() {
+        assert!(!CONSOLE_HTML.contains("pub(super)"));
+    }
+}
