@@ -2416,24 +2416,25 @@ impl GraphEditor {
                     .into_any_element()
             }
 
-            LogKind::System => div()
-                .w_full()
-                .py_0p5()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .bg(alpha(SURFACE, 0xcc))
-                        .border_1()
-                        .border_color(alpha(BORDER, 0x88))
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child(self.log_views.plain(&copy_key, &format!("{} · {}", entry.text, entry.time), cx)),
-                )
-                .into_any_element(),
+            LogKind::System => {
+                let full = format!("{} · {}", entry.text, entry.time);
+                let is_long = entry.text.contains('\n') || entry.text.chars().count() > 72;
+                let pill = div()
+                    .max_w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_1()
+                    .when(is_long, |d| d.w_full().rounded_lg().py_1p5())
+                    .when(!is_long, |d| d.rounded_full())
+                    .bg(alpha(SURFACE, 0xcc))
+                    .border_1()
+                    .border_color(alpha(BORDER, 0x88))
+                    .text_xs()
+                    .line_height(relative(1.45))
+                    .text_color(rgb(FAINT))
+                    .child(self.log_views.plain(&copy_key, &full, cx));
+                div().w_full().min_w_0().py_0p5().flex().justify_center().child(pill).into_any_element()
+            }
 
             LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => self.render_compact_work_row(entry, cx),
         }
