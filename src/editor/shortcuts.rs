@@ -1,0 +1,174 @@
+//! Every key binding of the editor window in one table (E2): `bind_keys` registers it, the
+//! terminal's mask is made from it and the palette's shortcut sheet lists it. Keys use
+//! `secondary-` (Cmd on macOS, Ctrl elsewhere); GPUI's `cmd-` would be the Win key on Windows.
+
+use gpui::{App, KeyBinding};
+
+use super::{
+    CancelRename, ClearSelection, ClosePalette, DeleteSelected, DuplicateSelected, FindInLog, FitView, NewProject,
+    OpenPalette, OpenProject, PaletteDown, PaletteUp, RenameSelected, SaveProject, SaveProjectAs, ShowShortcuts,
+    StopAll, ToggleNav, ToggleTerminal, UndoDelete,
+};
+
+/// One GPUI binding: keystroke, key context, and the binding itself.
+pub struct Binding {
+    pub key: &'static str,
+    pub context: Option<&'static str>,
+    make: fn(&'static str, Option<&'static str>) -> KeyBinding,
+}
+
+/// A line of the shortcut sheet and the bindings behind it.
+pub struct Shortcut {
+    pub desc: &'static str,
+    pub bindings: &'static [Binding],
+    /// The key also works inside the terminal. Otherwise the terminal keeps it for itself.
+    pub in_terminal: bool,
+}
+
+macro_rules! bind {
+    ($key:literal, $action:expr, $context:expr) => {
+        Binding { key: $key, context: $context, make: |k, c| KeyBinding::new(k, $action, c) }
+    };
+}
+
+const CANVAS: Option<&str> = Some("GraphCanvas");
+
+pub const SHORTCUTS: &[Shortcut] = &[
+    Shortcut { desc: "저장", bindings: &[bind!("secondary-s", SaveProject, None)], in_terminal: false },
+    Shortcut {
+        desc: "다른 이름으로 저장",
+        bindings: &[bind!("secondary-shift-s", SaveProjectAs, None)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "프로젝트 파일 열기", bindings: &[bind!("secondary-o", OpenProject, None)], in_terminal: false
+    },
+    Shortcut { desc: "새 그래프", bindings: &[bind!("secondary-n", NewProject, None)], in_terminal: false },
+    Shortcut {
+        desc: "명령 팔레트 (에이전트·그룹·그래프 찾기)",
+        bindings: &[bind!("secondary-k", OpenPalette, None)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "활동 로그 / 타임라인 검색",
+        bindings: &[bind!("secondary-f", FindInLog, None)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "선택한 에이전트·그룹(없으면 그래프) 이름 바꾸기",
+        bindings: &[bind!("f2", RenameSelected, None)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "모든 에이전트 멈춤", bindings: &[bind!("secondary-.", StopAll, None)], in_terminal: false
+    },
+    Shortcut {
+        desc: "터미널 열기/닫기", bindings: &[bind!("secondary-`", ToggleTerminal, None)], in_terminal: true
+    },
+    Shortcut {
+        desc: "그래프 목록 열기/닫기", bindings: &[bind!("secondary-b", ToggleNav, None)], in_terminal: false
+    },
+    Shortcut { desc: "화면에 맞추기", bindings: &[bind!("secondary-0", FitView, None)], in_terminal: false },
+    Shortcut {
+        desc: "선택한 에이전트 복제 (캔버스)",
+        bindings: &[bind!("secondary-d", DuplicateSelected, CANVAS)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "마지막 삭제 되돌리기 (캔버스)",
+        bindings: &[bind!("secondary-z", UndoDelete, CANVAS)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "선택 삭제 (확인 후, 캔버스)",
+        bindings: &[bind!("delete", DeleteSelected, CANVAS), bind!("backspace", DeleteSelected, CANVAS)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "선택 해제 · 이름 변경/팔레트 닫기",
+        bindings: &[
+            bind!("escape", ClearSelection, CANVAS),
+            bind!("escape", CancelRename, Some("GraphRename")),
+            bind!("escape", ClosePalette, Some("Palette")),
+        ],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "터미널 입력 기록 / 팔레트 항목 이동",
+        bindings: &[
+            bind!("up", PaletteUp, Some("Palette > TextInput")),
+            bind!("down", PaletteDown, Some("Palette > TextInput")),
+        ],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "이 단축키 목록",
+        bindings: &[bind!("shift-/", ShowShortcuts, CANVAS), bind!("f1", ShowShortcuts, None)],
+        in_terminal: false,
+    },
+];
+
+/// The distinct keys of a line, in table order.
+pub fn keys(s: &Shortcut) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for b in s.bindings {
+        if !out.contains(&b.key) {
+            out.push(b.key);
+        }
+    }
+    out
+}
+
+/// Keys the terminal gets itself instead of the app shortcut (bound to `NoAction` there).
+pub fn terminal_mask() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for s in SHORTCUTS.iter().filter(|s| !s.in_terminal) {
+        for k in keys(s) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// Registers the table, then the terminal mask. Called after `text_input::bind_keys`, so the
+/// palette's ↑/↓ win over plain cursor movement.
+pub fn bind_keys(cx: &mut App) {
+    let mut all: Vec<KeyBinding> =
+        SHORTCUTS.iter().flat_map(|s| s.bindings.iter()).map(|b| (b.make)(b.key, b.context)).collect();
+    all.extend(terminal_mask().into_iter().map(|k| KeyBinding::new(k, gpui::NoAction, Some("Terminal"))));
+    cx.bind_keys(all);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_platform_neutral() {
+        for s in SHORTCUTS {
+            for b in s.bindings {
+                assert!(!b.key.starts_with("ctrl-") && !b.key.starts_with("cmd-"), "{} should use secondary-", b.key);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_keeps_every_app_key_but_the_terminal_toggle() {
+        let mask = terminal_mask();
+        assert!(!mask.contains(&"secondary-`"));
+        for k in ["secondary-d", "secondary-z", "escape", "up", "down", "delete", "f1", "secondary-k"] {
+            assert!(mask.contains(&k), "{k} is missing from the terminal mask");
+        }
+        let all: usize = SHORTCUTS.iter().map(|s| keys(s).len()).sum();
+        assert_eq!(mask.len(), all - 1, "one key per binding, minus the terminal toggle");
+    }
+
+    #[test]
+    fn no_binding_is_registered_outside_the_table() {
+        for (name, src) in [("mod.rs", include_str!("mod.rs")), ("palette.rs", include_str!("palette.rs"))] {
+            assert!(!src.contains("KeyBinding::new("), "{name} registers a key outside shortcuts.rs");
+        }
+    }
+}

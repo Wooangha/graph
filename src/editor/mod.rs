@@ -18,6 +18,7 @@ mod remote_fs_modal;
 mod remote_images;
 mod remote_panel;
 mod setup_ui;
+mod shortcuts;
 mod sidebar;
 mod templates;
 mod term_view;
@@ -34,7 +35,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, ScrollHandle, Subscription, Window, actions, div, point, prelude::*, px, rgb,
 };
 
@@ -81,52 +82,7 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("delete", DeleteSelected, Some("GraphCanvas")),
-        KeyBinding::new("backspace", DeleteSelected, Some("GraphCanvas")),
-        KeyBinding::new("ctrl-d", DuplicateSelected, Some("GraphCanvas")),
-        KeyBinding::new("cmd-d", DuplicateSelected, Some("GraphCanvas")),
-        KeyBinding::new("escape", ClearSelection, Some("GraphCanvas")),
-        KeyBinding::new("escape", CancelRename, Some("GraphRename")),
-        KeyBinding::new("ctrl-0", FitView, None),
-        KeyBinding::new("ctrl-b", ToggleNav, None),
-        KeyBinding::new("ctrl-s", SaveProject, None),
-        KeyBinding::new("ctrl-shift-s", SaveProjectAs, None),
-        KeyBinding::new("ctrl-o", OpenProject, None),
-        KeyBinding::new("ctrl-n", NewProject, None),
-        KeyBinding::new("ctrl-.", StopAll, None),
-        KeyBinding::new("ctrl-`", ToggleTerminal, None),
-        KeyBinding::new("ctrl-f", FindInLog, None),
-        KeyBinding::new("ctrl-z", UndoDelete, Some("GraphCanvas")),
-        KeyBinding::new("ctrl-k", OpenPalette, None),
-        KeyBinding::new("f2", RenameSelected, None),
-        KeyBinding::new("shift-/", ShowShortcuts, Some("GraphCanvas")),
-        KeyBinding::new("f1", ShowShortcuts, None),
-        KeyBinding::new("escape", ClosePalette, Some("Palette")),
-        // Registered after `text_input::bind_keys`, so these win over plain cursor movement.
-        // The terminal gets these keys itself instead of the app shortcuts.
-        KeyBinding::new("delete", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("backspace", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-d", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("escape", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-z", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("shift-/", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-0", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-b", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-s", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-shift-s", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-o", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-n", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-.", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-f", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-k", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("f1", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("f2", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("up", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("down", gpui::NoAction, Some("Terminal")),
-        KeyBinding::new("up", PaletteUp, Some("Palette > TextInput")),
-        KeyBinding::new("down", PaletteDown, Some("Palette > TextInput")),
-    ]);
+    shortcuts::bind_keys(cx);
 }
 
 #[derive(Clone, Copy)]

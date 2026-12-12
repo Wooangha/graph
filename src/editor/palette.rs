@@ -16,33 +16,23 @@ use super::{
     ShowShortcuts, StopAll, Tab, ToggleTerminal,
 };
 
-/// Every key binding of the editor window: (GPUI keystrokes, what it does).
-/// `bind_keys` in `mod.rs` must stay in sync; a test checks that.
-pub const SHORTCUTS: &[(&[&str], &str)] = &[
-    (&["ctrl-s"], "저장"),
-    (&["ctrl-shift-s"], "다른 이름으로 저장"),
-    (&["ctrl-o"], "프로젝트 파일 열기"),
-    (&["ctrl-n"], "새 그래프"),
-    (&["ctrl-k"], "명령 팔레트 (에이전트·그룹·그래프 찾기)"),
-    (&["ctrl-f"], "활동 로그 / 타임라인 검색"),
-    (&["f2"], "선택한 에이전트·그룹(없으면 그래프) 이름 바꾸기"),
-    (&["ctrl-."], "모든 에이전트 멈춤"),
-    (&["ctrl-`"], "터미널 열기/닫기"),
-    (&["ctrl-b"], "그래프 목록 열기/닫기"),
-    (&["ctrl-0"], "화면에 맞추기"),
-    (&["ctrl-d", "cmd-d"], "선택한 에이전트 복제 (캔버스)"),
-    (&["ctrl-z"], "마지막 삭제 되돌리기 (캔버스)"),
-    (&["delete", "backspace"], "선택 삭제 (확인 후, 캔버스)"),
-    (&["escape"], "선택 해제 · 이름 변경/팔레트 닫기"),
-    (&["up", "down"], "터미널 입력 기록 / 팔레트 항목 이동"),
-    (&["shift-/", "f1"], "이 단축키 목록"),
-];
+use super::shortcuts::{self, SHORTCUTS};
 
-/// "ctrl-shift-s" → "Ctrl+Shift+S".
+/// The shortcut sheet: (keys as shown, what they do), one line per row of `SHORTCUTS`.
+pub fn sheet_rows() -> Vec<(String, &'static str)> {
+    SHORTCUTS
+        .iter()
+        .map(|s| (shortcuts::keys(s).iter().map(|k| pretty_key(k)).collect::<Vec<_>>().join(" / "), s.desc))
+        .collect()
+}
+
+/// "secondary-shift-s" → "Ctrl+Shift+S" ("Cmd+Shift+S" on macOS).
 pub fn pretty_key(k: &str) -> String {
     k.split('-')
         .filter(|p| !p.is_empty())
         .map(|p| match p {
+            "secondary" if cfg!(target_os = "macos") => "Cmd".to_string(),
+            "secondary" => "Ctrl".to_string(),
             "ctrl" => "Ctrl".to_string(),
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
@@ -425,9 +415,7 @@ impl GraphEditor {
     }
 
     fn render_shortcut_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = SHORTCUTS.iter().map(|(keys, desc)| {
-            let keys_text =
-                keys.iter().filter(|k| !k.starts_with("cmd-")).map(|k| pretty_key(k)).collect::<Vec<_>>().join(" / ");
+        let rows = sheet_rows().into_iter().map(|(keys_text, desc)| {
             div()
                 .flex()
                 .items_baseline()
@@ -444,7 +432,7 @@ impl GraphEditor {
                         .text_color(rgb(ACCENT_SOFT))
                         .child(keys_text),
                 )
-                .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT)).child(*desc))
+                .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT)).child(desc))
         });
         self.panel()
             .child(
@@ -549,21 +537,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_editor_key_binding_is_listed_in_the_cheat_sheet() {
-        let src = include_str!("mod.rs");
-        let mut found = 0;
-        for line in src.lines() {
-            let Some(rest) = line.trim().strip_prefix("KeyBinding::new(\"") else { continue };
-            let key = rest.split('"').next().unwrap();
-            found += 1;
-            assert!(SHORTCUTS.iter().any(|(keys, _)| keys.contains(&key)), "binding {key:?} is missing from SHORTCUTS");
+    fn the_cheat_sheet_is_the_shortcut_table() {
+        let rows = sheet_rows();
+        assert_eq!(rows.len(), SHORTCUTS.len());
+        for (row, s) in rows.iter().zip(SHORTCUTS) {
+            assert_eq!(row.1, s.desc);
+            let keys: Vec<String> = shortcuts::keys(s).iter().map(|k| pretty_key(k)).collect();
+            assert_eq!(row.0, keys.join(" / "));
         }
-        assert!(found >= 15, "only found {found} bindings");
+        let mod_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        assert!(rows.iter().any(|(k, d)| *k == format!("{mod_key}+S") && *d == "저장"));
+        assert!(rows.iter().any(|(k, _)| k == "Delete / Backspace"));
+        assert!(SHORTCUTS.iter().map(|s| s.bindings.len()).sum::<usize>() >= 20);
     }
 
     #[test]
     fn prettifies_keystrokes() {
         assert_eq!(pretty_key("ctrl-shift-s"), "Ctrl+Shift+S");
+        let mod_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        assert_eq!(pretty_key("secondary-shift-s"), format!("{mod_key}+Shift+S"));
         assert_eq!(pretty_key("ctrl-."), "Ctrl+.");
         assert_eq!(pretty_key("f2"), "F2");
         assert_eq!(pretty_key("escape"), "Esc");

@@ -104,23 +104,26 @@ In the desktop app's **원격** tab:
 
 ## Shortcuts
 
+Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers the keys, decides which keys the terminal keeps for itself, and fills the in-app sheet (? or F1). **Ctrl** below is **Cmd** on macOS.
+
 | Key | Action |
 |---|---|
 | Ctrl+S / Ctrl+Shift+S | Save / save as (JSON: graph, sessions, logs) |
 | Ctrl+O | Open |
 | Ctrl+N | New project |
-| Delete | Delete the selected node or group (asks first) |
+| Delete / Backspace (canvas) | Delete the selected node or group (asks first) |
 | Ctrl+Z (canvas) | Undo the last node or group delete |
-| Ctrl+D | Duplicate the selected node |
+| Ctrl+D (canvas) | Duplicate the selected node |
 | Ctrl+K | Command palette: find agents, groups, graphs and commands |
 | Ctrl+F | Search the activity log or timeline |
 | F2 | Rename the selection (or the graph) |
 | ? or F1 | Shortcut sheet |
 | Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y (text) | Undo / redo in text fields |
-| Escape | Clear selection / cancel drag |
+| Escape | Clear selection / cancel rename / close the palette |
+| ↑ / ↓ | Move in the palette (in the terminal: input history) |
 | Ctrl+0 | Fit graph in view |
 | Ctrl+B | Toggle workspace sidebar |
-| Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기): a real PowerShell session. Drag, double-click (word) or triple-click (line) selects; Ctrl+C or right-click copies a selection; Ctrl+V or right-click pastes; Ctrl+Shift+C copies everything; Shift+PgUp/PgDn scrolls |
+| Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기): a real PowerShell session. Drag, double-click (word) or triple-click (line) selects; Ctrl+C or right-click copies a selection; Ctrl+V or right-click pastes; Ctrl+Shift+C copies everything; Shift+PgUp/PgDn scrolls. Inside the terminal, every other shortcut goes to the shell |
 | Ctrl+. | Stop all |
 
 ## Roadmap
