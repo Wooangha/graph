@@ -415,6 +415,12 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
   <input id="tokIn" type="password" placeholder="64자리 토큰" autocomplete="off">
   <button class="primary" id="tokOk">연결</button>
 </div></div>
+<div class="modal" id="setupModal"><div class="box">
+  <b>아직 그래프가 없어요</b>
+  <p>이 컴퓨터에서 에이전트가 작업할 폴더의 절대 경로를 입력하면 빈 그래프를 만들어요.</p>
+  <input id="setupWs" placeholder="/home/me/project" autocomplete="off">
+  <button class="primary" id="setupOk">그래프 만들기</button>
+</div></div>
 <div id="toast"></div>
 <script>
 "use strict";
@@ -514,7 +520,10 @@ async function poll(){
   if(!token){askToken();return;}
   if(busy)return;busy=true;
   try{
-    st=await api("GET","/api/state");setConn(true);renderHeader();renderAgents();
+    const s=await api("GET","/api/state");setConn(true);
+    $("setupModal").classList.toggle("on",s.graph===null);
+    if(s.graph===null){st=null;$("stats").textContent="그래프 없음";$("agents").replaceChildren(el("div","empty","그래프가 없어요"));return;}
+    st=s;renderHeader();renderAgents();
     if(tab==="log")await pollLog();else if(tab==="timeline")renderTimeline();else await pollTerm();
   }catch(e){if(e.message!=="401")setConn(false);}
   finally{busy=false;}
@@ -537,6 +546,8 @@ async function runCmd(){const c=$("cmd").value;if(!c.trim())return;try{await api
 $("run").onclick=runCmd;
 $("cmd").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();runCmd();}};
 $("termStop").onclick=()=>act("POST","/api/terminal/stop",{},"터미널을 중지했어요");
+$("setupOk").onclick=()=>{const w=$("setupWs").value.trim();if(!w){toast("작업 폴더를 입력하세요");return;}act("POST","/api/store/open_workspace",{workspace:w},"그래프를 만들었어요");};
+$("setupWs").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)$("setupOk").click();};
 setInterval(poll,1000);
 poll();
 </script>

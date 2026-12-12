@@ -115,20 +115,13 @@ impl Hub {
         crate::runtime::health::cached();
         // Turn files (MCP config with its token) live in this store, not a shared temp folder.
         crate::runtime::set_turn_files_root(store.root());
-        let mut index = store.load_index().context("reading the store index")?;
+        let index = store.load_index().context("reading the store index")?;
         let settings: Settings = std::fs::read(store.root().join("settings.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        if index.graphs.is_empty() {
-            let ws = std::env::current_dir()
-                .map(|d| store::normalize_workspace(&d.display().to_string()))
-                .unwrap_or_default();
-            let project = Project { graph: Graph { workspace: ws.clone(), ..Graph::example() }, ..Default::default() };
-            let meta = store.create_graph(&mut index, &ws, "기본 그래프", &project)?;
-            store.set_active(&mut index, Some(meta.id))?;
-        }
-        let cwd = std::env::current_dir().unwrap_or_default();
+        // No graph is created here: an empty store shows the first-run setup instead.
+        let cwd = store.root().to_path_buf();
         let hub = Arc::new(Self {
             store,
             index: Mutex::new(index),
@@ -163,8 +156,8 @@ impl Hub {
                 report.workdirs.push(crate::runtime::health::WorkdirHealth {
                     graph_id: loaded.id.clone(),
                     node_id: node.id,
-                    path: path.display().to_string(),
-                    exists: path.is_dir(),
+                    path: path.as_ref().map_or_else(|| "(선택 안 함)".to_string(), |p| p.display().to_string()),
+                    exists: path.is_some_and(|p| p.is_dir()),
                 });
             }
         }
@@ -386,15 +379,17 @@ impl Hub {
     }
 }
 
-/// `ai-graph daemon [addr] [--token T]`: runs the backend in the foreground until it is asked to
+/// `ai-graph daemon [addr] [--token T] [--workspace DIR]`: runs the backend in the foreground until it is asked to
 /// quit (`POST /api/shutdown`). Exits right away if a daemon for this store already answers.
 pub fn run(args: &[String]) {
     let mut bind: Option<String> = None;
     let mut token: Option<String> = None;
+    let mut workspace: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--token" => token = it.next().cloned(),
+            "--workspace" => workspace = it.next().cloned(),
             s if !s.starts_with("--") => bind = Some(s.to_string()),
             other => {
                 eprintln!("unknown option {other}");
@@ -424,6 +419,13 @@ pub fn run(args: &[String]) {
             std::process::exit(1);
         }
     };
+    // `--workspace <dir>` starts an empty graph there, but only for a store that has none.
+    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty())
+        && hub.index().graphs.is_empty()
+        && let Err(e) = hub.store_op("open_workspace", &json!({ "workspace": ws }))
+    {
+        eprintln!("작업 폴더 {ws} 를 열지 못했어요: {e:#}");
+    }
     let bind = bind
         .map(|b| if b.parse::<std::net::SocketAddr>().is_err() && !b.contains(':') { format!("{b}:7878") } else { b })
         .unwrap_or_else(|| crate::remote::DEFAULT_BIND.to_string());

@@ -84,6 +84,10 @@ pub(super) fn route(
             hub.graph(gid).map_err(|e| api_err(404, format!("{e:#}")))?,
             std::iter::once("api").chain(rest.iter().copied()).collect(),
         ),
+        // An empty store has no active graph yet: its state is a valid "nothing here" answer.
+        ["api", "state"] if matches!(method, Get) && hub.index().graphs.is_empty() => {
+            return Ok(json!({ "graph": null, "graphs": [] }));
+        }
         _ => (hub.active().map_err(|e| api_err(404, format!("{e:#}")))?, segs.to_vec()),
     };
     let rt = &loaded.rt;

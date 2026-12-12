@@ -1368,7 +1368,8 @@ impl GraphEditor {
         // Workspace.
         let own = !node.workdir.trim().is_empty();
         let workdir = self.graph.workdir_for(node);
-        let effective = workdir.display().to_string();
+        let effective =
+            workdir.as_ref().map_or_else(|| "작업 폴더를 선택해 주세요".to_string(), |p| p.display().to_string());
         let workspace = div()
             .flex()
             .flex_col()
@@ -1411,9 +1412,11 @@ impl GraphEditor {
                         chip("ws-own", if own { "이 노드 전용 폴더 ✓" } else { "다른 폴더 선택…" }, own)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_folder(Some(id), cx))),
                     )
-                    .child(chip("ws-terminal", ">_ 터미널 열기", false).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.open_terminal_at(workdir.display().to_string(), cx),
-                    ))),
+                    .when_some(workdir, |d, workdir| {
+                        d.child(chip("ws-terminal", ">_ 터미널 열기", false).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.open_terminal_at(workdir.display().to_string(), cx),
+                        )))
+                    }),
             );
 
         let shell_on = node.allow_shell;

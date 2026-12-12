@@ -634,7 +634,8 @@ fn begin_turn(
     now: Instant,
 ) -> TurnJob {
     let system = s.system_text(&node_cfg);
-    let workdir = s.graph.workdir_for(&node_cfg);
+    // No folder: an empty path, which the launcher refuses before starting anything.
+    let workdir = s.graph.workdir_for(&node_cfg).unwrap_or_default();
     node_cfg.model = s.graph.model_for(&node_cfg);
     node_cfg.effort = s.graph.effort_for(&node_cfg);
     if node_cfg.runtime == crate::model::Runtime::Agy {

@@ -617,6 +617,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_store_has_no_graph_until_one_is_created() {
+        let dir = std::env::temp_dir().join(format!("aig-empty-store-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let hub = Hub::open(crate::store::Store::in_dir(dir.clone())).expect("hub");
+        assert!(hub.index().graphs.is_empty(), "opening a store must not create an example graph");
+        let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).expect("server");
+        let c = RemoteClient::new(server.port(), server.token().to_string());
+        let (code, body) = c.request_raw("GET", "/api/state", None).unwrap();
+        assert_eq!(code, 200);
+        let state: Value = serde_json::from_str(&body).unwrap();
+        assert!(state["graph"].is_null());
+        assert_eq!(state["graphs"], json!([]));
+
+        let ws = dir.join("work");
+        std::fs::create_dir_all(&ws).unwrap();
+        let (code, _) = c
+            .request_raw("POST", "/api/store/open_workspace", Some(&json!({ "workspace": ws.display().to_string() })))
+            .unwrap();
+        assert_eq!(code, 200);
+        let state = c.fetch_state().unwrap();
+        assert!(state["nodes"].as_array().unwrap().is_empty(), "the created graph starts empty");
+        server.stop();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn stop_releases_port_and_thread() {
         let f = fixture();
         let c = client(&f);

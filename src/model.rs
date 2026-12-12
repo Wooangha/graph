@@ -391,10 +391,11 @@ impl Graph {
         Some(id)
     }
 
-    /// The folder a node works in: its own override, else the project workspace, else the app's folder.
-    pub fn workdir_for(&self, node: &AgentNode) -> std::path::PathBuf {
+    /// The folder a node works in: its own override, else the project workspace. `None` when
+    /// neither is set — never the process's current folder.
+    pub fn workdir_for(&self, node: &AgentNode) -> Option<std::path::PathBuf> {
         let pick = if !node.workdir.trim().is_empty() { node.workdir.trim() } else { self.workspace.trim() };
-        if pick.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(pick) }
+        (!pick.is_empty()).then(|| std::path::PathBuf::from(pick))
     }
 
     /// The model a node runs with: its own, else the project default for its runtime, else "" (CLI default).
@@ -949,6 +950,7 @@ impl Graph {
         }
     }
 
+    #[cfg(test)]
     pub fn example() -> Self {
         let mut g = Graph::default();
         let lead = g.add_agent(Runtime::ClaudeCli, 40.0, 190.0);
@@ -1076,6 +1078,17 @@ mod tests {
         assert!(g.add_edge(a, a).is_err());
         assert!(g.add_edge(a, c).is_ok(), "a → c is fine");
         assert!(g.can_send(a, b) && !g.can_send(b, a));
+    }
+
+    #[test]
+    fn workdir_is_the_node_folder_then_the_workspace_and_never_the_current_folder() {
+        let mut g = Graph::default();
+        let id = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        assert_eq!(g.workdir_for(g.node(id).unwrap()), None);
+        g.workspace = "/work".into();
+        assert_eq!(g.workdir_for(g.node(id).unwrap()), Some(std::path::PathBuf::from("/work")));
+        g.node_mut(id).unwrap().workdir = " /own ".into();
+        assert_eq!(g.workdir_for(g.node(id).unwrap()), Some(std::path::PathBuf::from("/own")));
     }
 
     #[test]

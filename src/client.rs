@@ -253,15 +253,15 @@ fn spawn_daemon(root: &Path) -> Result<()> {
     let exe = daemon_exe(root)?;
     let log = std::fs::File::create(root.join("daemon.log")).context("creating daemon.log")?;
     let mut cmd = Command::new(&exe);
-    cmd.arg("daemon")
-        .current_dir(std::env::current_dir().unwrap_or_else(|_| root.to_path_buf()))
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?);
+    cmd.arg("daemon").current_dir(root).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        // Started over SSH the PATH is bare: give the daemon (and its CLIs) the login shell's.
+        if let Some(path) = crate::machines::login_path::login_path() {
+            cmd.env("PATH", path);
+        }
     }
     #[cfg(windows)]
     {

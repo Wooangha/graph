@@ -13,12 +13,21 @@ use super::theme::{ACCENT, BG, BORDER, BORDER_STRONG, CODE_BG, FAINT, MUTED, RAI
 use super::{GraphEditor, Tab};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `NewGraph` is used by O1 first-run setup.
 pub(super) enum PickerMode {
     /// Applies the chosen template or single agent directly into the currently open empty graph.
     EmptyCanvas,
     /// Creates a new graph from the chosen template (or adds a single agent).
     NewGraph,
+}
+
+/// What a new graph starts with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Starter {
+    Empty,
+    /// `TEMPLATES[index]`, with each `(missing, replacement)` runtime swapped.
+    Template(usize, Vec<(Runtime, Runtime)>),
+    /// A single agent of this runtime.
+    Agent(Runtime),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,11 +123,7 @@ impl GraphEditor {
         match mode {
             PickerMode::EmptyCanvas => self.apply_template_to_current_graph(index, swaps, cx),
             PickerMode::NewGraph => {
-                if swaps.is_empty() {
-                    self.new_graph_from_template(index, cx);
-                } else {
-                    self.apply_template_to_current_graph(index, swaps, cx);
-                }
+                self.new_graph_from_starter(Starter::Template(index, swaps.to_vec()), cx);
             }
         }
     }
@@ -228,46 +233,53 @@ impl GraphEditor {
                 .collect();
 
         let runtime_section = opts.show_runtimes.then(|| {
-            let cards = Runtime::ALL.iter().copied().enumerate().map(|(ri, rt)| {
-                let unavail = is_unavailable(rt);
-                div()
-                    .id(SharedString::from(format!("{}-rt-{ri}", opts.id_prefix)))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(if unavail { alpha(RED, 0x55) } else { rgb(BORDER) })
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(rgb(BORDER_STRONG)).bg(rgb(RAISED)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.add_agent(rt, cx);
-                    }))
-                    .child(dot(rt.color(), 8.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
-                            .child(format!("{} 에이전트", rt.label())),
-                    )
-                    .when(unavail, |d| {
-                        d.child(
+            let mode = opts.mode;
+            let cards = Runtime::ALL
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, rt)| !opts.only_installed || !is_unavailable(rt))
+                .map(|(ri, rt)| {
+                    let unavail = is_unavailable(rt);
+                    div()
+                        .id(SharedString::from(format!("{}-rt-{ri}", opts.id_prefix)))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(if unavail { alpha(RED, 0x55) } else { rgb(BORDER) })
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)).bg(rgb(RAISED)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match mode {
+                            PickerMode::EmptyCanvas => this.add_agent(rt, cx),
+                            PickerMode::NewGraph => this.new_graph_from_starter(Starter::Agent(rt), cx),
+                        }))
+                        .child(dot(rt.color(), 8.))
+                        .child(
                             div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(alpha(RED, 0x20))
-                                .text_size(px(10.))
-                                .text_color(rgb(RED))
-                                .child("미설치"),
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(format!("{} 에이전트", rt.label())),
                         )
-                    })
-            });
+                        .when(unavail, |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(alpha(RED, 0x20))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(RED))
+                                    .child("미설치"),
+                            )
+                        })
+                });
             div()
                 .flex()
                 .flex_col()

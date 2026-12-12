@@ -101,6 +101,7 @@ fn is_batch(program: &Path) -> bool {
 /// process is registered) and the files that must outlive it.
 pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, String, Vec<TurnFile>)> {
     let workdir = &job.workdir;
+    anyhow::ensure!(!workdir.as_os_str().is_empty(), "{}", super::health::NO_FOLDER);
     anyhow::ensure!(workdir.is_dir(), "작업 폴더가 없어요: {}", workdir.display());
 
     let program = launcher(job);

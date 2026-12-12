@@ -35,10 +35,13 @@ impl FailureKind {
     }
 }
 
+/// A turn of a node whose graph has no work folder yet (it never falls back to the current folder).
+pub const NO_FOLDER: &str = "작업 폴더를 선택해 주세요";
+
 pub fn classify_failure(text: &str) -> FailureKind {
     let text = text.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|s| text.contains(s));
-    if has(&["작업 폴더가 없", "working directory", "workdir does not exist"]) {
+    if has(&[NO_FOLDER, "작업 폴더가 없", "working directory", "workdir does not exist"]) {
         FailureKind::MissingFolder
     } else if has(&[
         "os error 2",
@@ -426,6 +429,7 @@ mod tests {
         for (text, kind) in [
             ("program not found", FailureKind::NotInstalled),
             ("작업 폴더가 없어요", FailureKind::MissingFolder),
+            (NO_FOLDER, FailureKind::MissingFolder),
             ("401 Unauthorized", FailureKind::Auth),
             ("429 rate_limit exceeded", FailureKind::Quota),
             ("fetch failed: network connection", FailureKind::Network),

@@ -981,14 +981,8 @@ impl GraphEditor {
     }
 
     /// The window's first moments, off the UI thread: read the graph list, open the folder given
-    /// on the command line, make a first graph on an empty PC, then show a graph.
-    pub(super) fn start_up(
-        &mut self,
-        machine: MachineId,
-        open_workspace: Option<String>,
-        make_first: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// on the command line, then show a graph (or the first-run setup when there is none).
+    pub(super) fn start_up(&mut self, machine: MachineId, open_workspace: Option<String>, cx: &mut Context<Self>) {
         self.refresh_backend_settings(cx);
         let target = machine.clone();
         self.store_op(
@@ -1004,19 +998,6 @@ impl GraphEditor {
                             notes.push(format!("워크스페이스를 열었어요: {ws}"));
                         }
                         Err(e) => notes.push(format!("워크스페이스를 열지 못했어요: {e:#}")),
-                    }
-                }
-                if graph.is_none() && i.graphs.is_empty() && make_first {
-                    let ws = std::env::current_dir()
-                        .map(|p| crate::store::normalize_workspace(&p.display().to_string()))
-                        .unwrap_or_default();
-                    let project = crate::model::Project {
-                        graph: crate::model::Graph { workspace: ws.clone(), ..crate::model::Graph::example() },
-                        ..Default::default()
-                    };
-                    match s.create_graph(i, &ws, "기본 그래프", &project) {
-                        Ok(meta) => graph = Some(meta.id),
-                        Err(e) => notes.push(format!("기본 그래프를 만들지 못했어요: {e:#}")),
                     }
                 }
                 Ok((graph, notes))
@@ -1297,6 +1278,7 @@ impl GraphEditor {
             ViewState::Loading(what) => {
                 (card(what.clone(), "잠시만요. 그동안 이전 화면은 바꿀 수 없어요.".into()).into_any_element(), false)
             }
+            ViewState::Empty if self.needs_setup() => (self.render_first_run(&label, cx), true),
             ViewState::Empty => {
                 let ws = self.store_index.workspaces.first().map(|w| w.path.clone()).unwrap_or_default();
                 (

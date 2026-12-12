@@ -15,6 +15,8 @@ use super::theme::{ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, PANEL,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FolderPurpose {
     AddWorkspace,
+    /// The first-run setup screen's folder for the first graph.
+    SetupFolder,
     GraphWorkspace,
     NodeWorkdir(u64),
 }
@@ -37,6 +39,7 @@ pub(super) struct RemoteFolderPicker {
 fn purpose_title(purpose: FolderPurpose) -> &'static str {
     match purpose {
         FolderPurpose::AddWorkspace => "원격 워크스페이스 추가",
+        FolderPurpose::SetupFolder => "원격 작업 폴더 선택",
         FolderPurpose::GraphWorkspace => "원격 그래프 워크스페이스 선택",
         FolderPurpose::NodeWorkdir(_) => "원격 작업 폴더 선택",
     }
@@ -44,7 +47,7 @@ fn purpose_title(purpose: FolderPurpose) -> &'static str {
 
 fn start_path_for(purpose: FolderPurpose, graph_workspace: &str) -> Option<String> {
     match purpose {
-        FolderPurpose::AddWorkspace => None,
+        FolderPurpose::AddWorkspace | FolderPurpose::SetupFolder => None,
         FolderPurpose::GraphWorkspace | FolderPurpose::NodeWorkdir(_) => {
             let trimmed = graph_workspace.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())

@@ -24,6 +24,10 @@ impl AgentRuntime {
     pub(super) fn drive_acp(&self, job: &TurnJob) -> TurnOutcome {
         let id = job.node.id;
         let mut out = TurnOutcome { final_text: String::new(), error: None };
+        if job.workdir.as_os_str().is_empty() {
+            out.error = Some(super::health::NO_FOLDER.to_string());
+            return out;
+        }
         if !job.workdir.is_dir() {
             out.error = Some(format!("작업 폴더가 없어요: {}", job.workdir.display()));
             return out;

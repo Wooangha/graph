@@ -179,7 +179,10 @@ impl State {
              Your peers right now:\n{peers}",
             me = crate::capabilities::node_profile(&self.graph, node).one_line(),
             guide = crate::capabilities::DELEGATION_GUIDE,
-            ws = self.graph.workdir_for(node).display(),
+            ws = self
+                .graph
+                .workdir_for(node)
+                .map_or_else(|| "(not chosen yet)".to_string(), |p| p.display().to_string()),
             access = if node.allow_shell {
                 "You may read and edit files there and run shell commands, like you normally would."
             } else {

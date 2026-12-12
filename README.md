@@ -36,6 +36,14 @@ again after usage drops below it. Budget toast actions stay attached to their or
 cargo run
 ```
 
+**First run.** A PC (or remote machine) with no graph shows a setup screen instead of an example graph:
+
+1. **작업 폴더**: pick the folder the agents work in. It is never the app's current folder; on a remote machine the folder is picked on that machine.
+2. **CLI 확인**: each CLI's status, with its install and login commands to copy and **↻ 다시 점검** after installing.
+3. **시작하기**: a template or a single agent, showing only the runtimes that are installed, or **빈 그래프로 시작**.
+
+An agent with no folder (none of its own, and none on the graph) fails its turn with "작업 폴더를 선택해 주세요" instead of running somewhere unexpected.
+
 Headless check of the CLIs, the MCP server and a reply round trip. It uses a little quota.
 
 ```powershell
@@ -73,6 +81,10 @@ cargo run -- stop      # save and stop the backend (unfinished work is kept)
 ```powershell
 cargo run -- daemon    # run the backend in the foreground (127.0.0.1:7878 by default; --token <t> to fix the token)
 ```
+
+The backend creates no graph by itself. `daemon --workspace <dir>` starts an empty graph in `<dir>`, but only for a store that has no graph yet. Until a graph exists, `GET /api/state` answers `{"graph": null, "graphs": []}` and the web console asks for a folder to create one in.
+
+On Linux and macOS the backend starts with the PATH of the user's login shell (`$SHELL -lic`, 5 s limit), so CLIs installed with npm, cargo or nvm are found even when it was started over SSH. If that fails, it uses `sh`'s PATH plus whichever of `~/.local/bin`, `~/.npm-global/bin`, `~/.cargo/bin` and `~/.nvm/versions/node/*/bin` exist. Windows keeps its PATH as is.
 
 `AI_GRAPH_STORE=<dir>` points the app and backend at another data folder.
 

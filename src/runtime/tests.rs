@@ -2110,3 +2110,25 @@ fn daemon_secrets_are_private_on_unix() {
     assert_eq!(mode(&root), 0o700);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn a_node_without_any_folder_fails_its_turn_asking_for_one() {
+    let mut g = Graph::default();
+    let node = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    assert!(g.workdir_for(g.node(node).unwrap()).is_none(), "no folder must not mean the current folder");
+    let rt = AgentRuntime::start().expect("start runtime");
+    rt.sync_graph(&g);
+    rt.user_message(node, "hi".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rt.lock().nodes[&node].status != Status::Error {
+        assert!(Instant::now() < deadline, "the turn should fail right away");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s = rt.lock();
+    let n = &s.nodes[&node];
+    assert_eq!(n.failure_kind, Some(super::health::FailureKind::MissingFolder));
+    assert!(n.log.iter().any(|e| e.text.contains(super::health::NO_FOLDER)));
+    assert!(n.process.is_none());
+    drop(s);
+    rt.shutdown();
+}

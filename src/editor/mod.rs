@@ -17,6 +17,7 @@ mod remote_backend_card;
 mod remote_fs_modal;
 mod remote_images;
 mod remote_panel;
+mod setup_ui;
 mod sidebar;
 mod templates;
 mod term_view;
@@ -238,6 +239,8 @@ pub struct GraphEditor {
     remote_folder_picker: Option<remote_fs_modal::RemoteFolderPicker>,
     /// A remote folder picker to open at the next render (opening needs the window).
     folder_picker_request: Option<remote_fs_modal::FolderPurpose>,
+    /// The folder chosen on the first-run setup screen (on that machine) for its first graph.
+    setup_dir: Option<(MachineId, String)>,
     /// When "can't edit now" was last said, so typing doesn't repeat it every keystroke.
     edit_block_noticed: Option<std::time::Instant>,
     /// A chat message is on its way to the backend.
@@ -414,7 +417,6 @@ impl GraphEditor {
                 r.backend
             }
         };
-        let is_local = active_machine == MachineId::Local;
         let chat = cx.new(|cx| TextInput::new(cx, "", "메시지 보내기… (Shift+Enter 줄바꿈)").chat());
         let chat_sub = cx.subscribe(&chat, |this: &mut Self, _, _: &Submit, cx| this.send_chat(cx));
         let chat_image_sub = cx.subscribe(&chat, |this: &mut Self, _, image: &PasteImage, cx| {
@@ -463,7 +465,7 @@ impl GraphEditor {
         {
             let machine = active_machine.clone();
             cx.spawn(async move |this, cx| {
-                this.update(cx, |this, cx| this.start_up(machine, open_workspace, is_local, cx)).ok();
+                this.update(cx, |this, cx| this.start_up(machine, open_workspace, cx)).ok();
             })
             .detach();
         }
@@ -497,6 +499,7 @@ impl GraphEditor {
             machine_dialog: None,
             remote_folder_picker: None,
             folder_picker_request: None,
+            setup_dir: None,
             edit_block_noticed: None,
             sending_chat: false,
             window_title: String::new(),
@@ -831,28 +834,38 @@ impl GraphEditor {
         template: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.create_graph_with(self.active_machine.clone(), workspace, template, cx);
+        let starter = template.map_or(picker_cards::Starter::Empty, |i| picker_cards::Starter::Template(i, Vec::new()));
+        self.create_graph_with(self.active_machine.clone(), workspace, starter, cx);
     }
 
     /// A new empty graph in `workspace` on `machine` (shown once it exists).
     pub(super) fn create_graph_on(&mut self, machine: MachineId, workspace: String, cx: &mut Context<Self>) {
-        self.create_graph_with(machine, workspace, None, cx);
+        self.create_graph_with(machine, workspace, picker_cards::Starter::Empty, cx);
     }
 
     fn create_graph_with(
         &mut self,
         machine: MachineId,
         workspace: String,
-        template: Option<usize>,
+        starter: picker_cards::Starter,
         cx: &mut Context<Self>,
     ) {
-        let tpl = template.and_then(|i| templates::TEMPLATES.get(i));
         let mut graph = Graph { default_models: load_app_defaults(), ..Default::default() };
-        if let Some(t) = tpl {
-            templates::apply(t, &mut graph);
+        let mut name = "";
+        match &starter {
+            picker_cards::Starter::Empty => {}
+            picker_cards::Starter::Template(i, swaps) => {
+                if let Some(t) = templates::TEMPLATES.get(*i) {
+                    templates::apply_with_swaps(t, &mut graph, swaps);
+                    name = t.name;
+                }
+            }
+            picker_cards::Starter::Agent(rt) => {
+                graph.add_agent(*rt, 0.0, 0.0);
+            }
         }
-        let name = tpl.map_or("", |t| t.name).to_string();
-        let from_template = tpl.is_some();
+        let name = name.to_string();
+        let from_template = !name.is_empty();
         let target = machine.clone();
         self.store_op(
             machine,
@@ -904,6 +917,10 @@ impl GraphEditor {
     fn apply_picked_folder(&mut self, purpose: remote_fs_modal::FolderPurpose, path: String, cx: &mut Context<Self>) {
         match purpose {
             remote_fs_modal::FolderPurpose::AddWorkspace => self.open_workspace(path, cx),
+            remote_fs_modal::FolderPurpose::SetupFolder => {
+                self.setup_dir = Some((self.active_machine.clone(), path));
+                cx.notify();
+            }
             remote_fs_modal::FolderPurpose::GraphWorkspace => self.set_graph_workspace(path, cx),
             remote_fs_modal::FolderPurpose::NodeWorkdir(id) => {
                 if self.guard_edit(cx) {
