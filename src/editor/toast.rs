@@ -40,6 +40,13 @@ impl Severity {
     }
 }
 
+/// Identifies a graph across backends for toast navigation and usage actions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GraphRef {
+    pub backend_key: String,
+    pub graph_id: String,
+}
+
 /// Identifies a node across backends and graphs for toast navigation and retry actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // Constructed by upcoming O4/V2/R3 callers and unit tests.
@@ -57,6 +64,10 @@ pub enum ToastAction {
     Open(NodeRef),
     /// Switches to the node's backend/graph if needed and retries its last failed request.
     Retry(NodeRef),
+    /// Switches to the graph's backend if needed and opens its budget settings.
+    OpenBudget(GraphRef),
+    /// Switches to the graph's backend if needed and resets its recorded usage.
+    ResetUsage(GraphRef),
     /// Restores the last deleted node/group.
     Undo,
     /// Copies the payload text to the clipboard.
@@ -196,6 +207,11 @@ impl ToastStack {
 
     pub fn dismiss(&mut self, id: u64) {
         self.items.retain(|t| t.id != id);
+    }
+
+    /// Silently removes alerts with this exact key when their condition no longer applies.
+    pub fn clear_key(&mut self, key: &str) {
+        self.items.retain(|t| t.key.as_deref() != Some(key));
     }
 
     pub fn toggle_details(&mut self, id: u64) {
@@ -465,5 +481,23 @@ mod tests {
         s.push("다른 알림", Severity::Info, t0);
         s.clear_action(&ToastAction::Undo);
         assert_eq!(s.items.len(), 1);
+    }
+
+    #[test]
+    fn clearing_a_key_removes_only_that_alert_and_can_be_repeated() {
+        let t0 = Instant::now();
+        let mut s = ToastStack::default();
+        s.push_spec(ToastSpec::new(Severity::Error, "spent").with_key("budget:local:g1"), t0);
+        s.push_spec(ToastSpec::new(Severity::Warn, "remote warning").with_key("budget:remote:g1"), t0);
+        s.push("budget:local:g1", Severity::Info, t0);
+        let preserved_ids: Vec<_> = s.items[1..].iter().map(|toast| toast.id).collect();
+
+        s.clear_key("budget:local:g1");
+        s.clear_key("budget:local:g1");
+        s.clear_key("budget:remote");
+
+        assert_eq!(s.items.iter().map(|toast| toast.id).collect::<Vec<_>>(), preserved_ids);
+        assert_eq!(s.items[0].key.as_deref(), Some("budget:remote:g1"));
+        assert_eq!(s.items[1].key, None);
     }
 }

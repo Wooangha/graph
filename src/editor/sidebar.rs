@@ -677,7 +677,7 @@ impl GraphEditor {
                         .flex_col()
                         .gap_2()
                         .child(section_label("한도와 예산"))
-                        .child(card().gap_3().children(limit_rows).child(self.render_budget_rows())),
+                        .child(card().gap_3().children(limit_rows).child(self.render_budget_rows(cx))),
                 )
                 .child(self.render_backend_card(cx))
                 .children(self.render_confirm(Confirm::ShutdownBackend, cx))

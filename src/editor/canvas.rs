@@ -834,18 +834,21 @@ impl GraphEditor {
             let level = self.budget_level();
             let fraction = self.runtime.lock().budget_fraction();
             let pct = fraction.map_or(String::new(), |f| format!(" {:.0}%", f * 100.0));
+            let spent = level == super::budget_ui::BudgetLevel::Spent;
+            let can_reset_usage = self.can_reset_usage();
             let shown = match level {
-                super::budget_ui::BudgetLevel::Spent => {
-                    Some((RED, format!("예산 소진{pct} · 새 턴이 시작되지 않아요")))
-                }
+                super::budget_ui::BudgetLevel::Spent => Some((RED, format!("예산 소진{pct}"))),
                 super::budget_ui::BudgetLevel::Warning => Some((AMBER, format!("예산{pct} 사용"))),
                 super::budget_ui::BudgetLevel::Fine => None,
             };
             shown.map(|(color, text)| {
                 div()
+                    .id("canvas-budget-badge")
                     .absolute()
                     .top_3()
                     .right_3()
+                    .max_w(px(340.))
+                    .min_w_0()
                     .px_2p5()
                     .py_1()
                     .rounded_full()
@@ -855,7 +858,60 @@ impl GraphEditor {
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(text)
+                    .when(spent, |d| {
+                        d.flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .py_2()
+                            .rounded_lg()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(rgb(MUTED))
+                                    .child("새 턴이 시작되지 않아요. 예산을 늘리거나 사용량을 초기화해 계속하세요."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(
+                                        ghost("canvas-budget-open")
+                                            .flex_none()
+                                            .text_xs()
+                                            .border_1()
+                                            .border_color(rgb(BORDER_STRONG))
+                                            .text_color(rgb(TEXT))
+                                            .child("예산 늘리기")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_budget_settings(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        ghost("canvas-budget-reset")
+                                            .flex_none()
+                                            .text_xs()
+                                            .border_1()
+                                            .border_color(rgb(BORDER_STRONG))
+                                            .when(!can_reset_usage, |d| {
+                                                d.cursor(CursorStyle::Arrow)
+                                                    .opacity(0.5)
+                                                    .text_color(rgb(FAINT))
+                                                    .hover(|s| s.bg(gpui::transparent_black()).text_color(rgb(FAINT)))
+                                            })
+                                            .child("사용량 초기화")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.can_reset_usage() {
+                                                    this.request_reset_usage(cx);
+                                                }
+                                            })),
+                                    ),
+                            )
+                    })
             })
         };
 

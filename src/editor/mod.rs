@@ -328,10 +328,12 @@ pub struct GraphEditor {
     pub(super) toasts: toast::ToastStack,
     /// Deferred node selection/retry waiting for an async graph/machine switch from a toast action.
     pub(super) pending_toast_nav: Option<(toast::NodeRef, bool)>,
+    /// A graph-scoped budget action awaiting its exact backend/graph after navigation.
+    pending_budget_action: Option<(toast::GraphRef, budget_ui::BudgetAction)>,
     /// Token/cost budget inputs of the overview.
     pub(super) budget: budget_ui::BudgetUi,
-    /// The budget level last announced, so each crossing is said once.
-    budget_seen: budget_ui::BudgetLevel,
+    /// Threshold observations, scoped by backend and graph, with quiet load/reset baselines.
+    budget_alerts: budget_ui::BudgetAlerts,
     /// Installed-CLI check from the backend (fetched in the background).
     pub(super) health: Option<crate::runtime::health::HealthReport>,
     pub(super) health_loading: bool,
@@ -559,7 +561,7 @@ impl GraphEditor {
             act: activity::ActivityUi::new(cx),
             confirm: None,
             budget,
-            budget_seen: budget_ui::BudgetLevel::Fine,
+            budget_alerts: budget_ui::BudgetAlerts::default(),
             health: None,
             health_loading: false,
             health_error: None,
@@ -578,6 +580,7 @@ impl GraphEditor {
                 t
             },
             pending_toast_nav: None,
+            pending_budget_action: None,
             path: None,
             account_quota: None,
             quota_loading: false,
@@ -1169,6 +1172,12 @@ impl GraphEditor {
             }
             toast::ToastAction::Open(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), false, cx),
             toast::ToastAction::Retry(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), true, cx),
+            toast::ToastAction::OpenBudget(graph) => {
+                self.run_budget_action(graph.clone(), budget_ui::BudgetAction::Open, cx)
+            }
+            toast::ToastAction::ResetUsage(graph) => {
+                self.run_budget_action(graph.clone(), budget_ui::BudgetAction::Reset, cx)
+            }
         }
         cx.notify();
     }

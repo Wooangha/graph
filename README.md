@@ -16,6 +16,15 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. The full 
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) centers the graph in view.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. **■ Stop all** (Ctrl+.) stops every agent.
 
+## Budgets
+
+Token and cost budgets are cumulative per graph, including across new tasks and app restarts.
+At 80% usage the app shows an amber warning; at 100% it shows a red badge and starts no new turns.
+Use **예산 늘리기** to open the budget settings, or **사용량 초기화** on the badge or budget card to
+restart the graph's token and cost counters. The reset button is disabled until usage has been reported.
+Loading a graph or reconnecting takes a quiet baseline; warnings appear once when a threshold is crossed
+again after usage drops below it. Budget toast actions stay attached to their original backend and graph.
+
 ## Requirements
 
 - Windows with the Rust GNU toolchain. `.cargo/config.toml` links with rustup's bundled lld.

@@ -20,18 +20,15 @@ pub struct State {
     /// Restored unfinished work waits for the user to continue or discard it: no turn starts.
     pub paused: bool,
     pub port: u16,
-    /// The backend's own budget figures, for a runtime that mirrors one (`None` in a real runtime).
+    /// Legacy backend budget figures; mirrors compute budgets from usage and limits instead.
     pub backend_budget: Option<f64>,
     pub backend_budget_warning: bool,
 }
 
 impl State {
-    /// Highest reported budget fraction; absent usage/cost remains unknown. A mirror shows what its
-    /// backend computed.
+    /// Highest budget fraction computed from this graph's usage and current limits.
+    /// Absent usage/cost remains unknown, including when mirroring an older backend.
     pub fn budget_fraction(&self) -> Option<f64> {
-        if self.backend_budget.is_some() {
-            return self.backend_budget;
-        }
         let limits = self.graph.limits;
         let mut fraction: Option<f64> = None;
         if limits.max_tokens > 0 && self.total_usage.has_usage {

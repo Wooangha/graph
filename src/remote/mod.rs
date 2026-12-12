@@ -105,6 +105,65 @@ mod tests {
         RemoteClient::new(f.server.port(), f.server.token().to_string())
     }
 
+    #[test]
+    fn reset_usage_is_authenticated_graph_scoped_and_forwarded_by_mirrors() {
+        let f = fixture();
+        let first = f.hub.active().unwrap().id.clone();
+        let created = f.hub.store_op("create_graph", &json!({ "name": "another graph" })).unwrap();
+        let second = created["graph"].as_str().unwrap();
+        let other = f.hub.graph(second).unwrap().rt.clone();
+        f.hub.store_op("set_active", &json!({ "id": first })).unwrap();
+        let usage = crate::runtime::Usage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cost_usd: 0.5,
+            has_usage: true,
+            has_cost: true,
+        };
+        {
+            let mut s = f.rt.lock();
+            s.total_usage = usage;
+            s.nodes.get_mut(&f.node).unwrap().usage = usage;
+            s.graph.limits.max_tokens = 100;
+        }
+        other.lock().total_usage = usage;
+        let c = client(&f);
+        let anonymous = RemoteClient::new(f.server.port(), "wrong".into());
+        assert_eq!(anonymous.request_raw("POST", "/api/reset_usage", None).unwrap().0, 401);
+        assert_eq!(f.rt.lock().total_usage, usage);
+
+        let mirror = AgentRuntime::attach(c.clone(), &first).unwrap();
+        assert_eq!(mirror.lock().budget_fraction(), Some(1.1));
+        let generation = mirror.snapshot_generation();
+        mirror.reset_usage();
+        mirror.wait_sent();
+        assert_eq!(f.rt.lock().total_usage, crate::runtime::Usage::default());
+        assert_eq!(other.lock().total_usage, usage, "a graph's reset cannot affect another graph");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = mirror.lock();
+            if s.total_usage == crate::runtime::Usage::default() {
+                assert_eq!(s.nodes[&f.node].usage, crate::runtime::Usage::default());
+                assert_eq!(s.budget_fraction(), None);
+                assert!(s.nodes[&f.node].log.iter().any(|entry| entry.kind == LogKind::System
+                    && entry.text == "↺ 사용량(토큰·비용) 예산을 0으로 초기화했어요"));
+                assert_eq!(mirror.snapshot_generation(), generation, "usage reset should re-arm thresholds normally");
+                break;
+            }
+            drop(s);
+            assert!(Instant::now() < deadline, "the reset snapshot never reached the mirror");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        mirror.shutdown();
+
+        f.rt.lock().total_usage = usage;
+        assert_eq!(c.call("POST", &format!("/api/g/{second}/reset_usage"), None).unwrap(), json!({ "ok": true }));
+        assert_eq!(other.lock().total_usage, crate::runtime::Usage::default());
+        assert_eq!(f.rt.lock().total_usage, usage);
+        assert_eq!(c.call("POST", "/api/reset_usage", None).unwrap(), json!({ "ok": true }));
+        assert_eq!(f.rt.lock().total_usage, crate::runtime::Usage::default());
+    }
+
     fn fs_endpoint(path: &Path) -> String {
         // Encode every byte here so the HTTP tests are independent of the client's encoder.
         let encoded: String = path.to_string_lossy().bytes().map(|byte| format!("%{byte:02X}")).collect();

@@ -1240,6 +1240,108 @@ fn budgets_and_usage_survive_project_roundtrip() {
 }
 
 #[test]
+fn resetting_usage_unblocks_the_budget_and_preserves_live_work() {
+    let rt = offline(state().graph);
+    let usage = super::Usage { input_tokens: 90, output_tokens: 20, cost_usd: 2.5, has_usage: true, has_cost: true };
+    let request = {
+        let mut s = rt.lock();
+        s.total_usage = usage;
+        s.total_turns = 17;
+        s.group_turns.insert(99, 5);
+        s.backend_budget = Some(2.0);
+        s.backend_budget_warning = true;
+        s.graph.limits.max_tokens = 100;
+        s.graph.limits.max_cost_usd = 2.0;
+        for (&id, n) in &mut s.nodes {
+            n.usage = usage;
+            n.turns = id as u32;
+            n.session_id = Some(format!("session-{id}"));
+            n.push_log(LogKind::Assistant, "keep this log");
+        }
+        let request = s.new_request(Party::User, 1, "still running".into(), None);
+        let item = s.nodes.get_mut(&1).unwrap().inbox.pop_front().unwrap();
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.active = Some(request);
+        n.current = Some(item);
+        n.status = Status::Running;
+        let waiting = s.new_request(Party::User, 2, "waiting for children".into(), None);
+        let n = s.nodes.get_mut(&2).unwrap();
+        n.active = Some(waiting);
+        n.status = Status::Waiting;
+        assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).is_some());
+        request
+    };
+    let before = rt.version();
+    rt.reset_usage();
+    assert_eq!(rt.version(), before + 1);
+    let s = rt.lock();
+    assert_eq!(s.total_usage, super::Usage::default());
+    assert!(s.backend_budget.is_none() && !s.backend_budget_warning);
+    assert_eq!(s.total_turns, 17);
+    assert_eq!(s.group_turns[&99], 5);
+    assert_eq!(s.requests.len(), 2);
+    assert!(s.requests[&request].open);
+    assert_eq!(s.nodes[&1].current, Some(InboxItem::Request(request)));
+    assert_eq!(s.nodes[&1].status, Status::Running);
+    assert_eq!(s.nodes[&2].status, Status::Waiting);
+    for (&id, n) in &s.nodes {
+        assert_eq!(n.usage, super::Usage::default());
+        assert_eq!(n.turns, id as u32);
+        assert_eq!(n.session_id, Some(format!("session-{id}")));
+        assert!(n.log.iter().any(|entry| entry.text == "keep this log"));
+        assert_eq!(
+            n.log
+                .iter()
+                .filter(|entry| entry.kind == LogKind::System
+                    && entry.text == "↺ 사용량(토큰·비용) 예산을 0으로 초기화했어요")
+                .count(),
+            usize::from(id == 1 || id == 2),
+        );
+    }
+    assert!(check_turn_budget(&s, 1, s.graph.node(1).unwrap()).is_none());
+    let graph = s.graph.clone();
+    drop(s);
+    let saved = rt.snapshot(&graph);
+    assert_eq!(saved.total_usage, super::Usage::default());
+    assert!(saved.usage.values().all(|usage| *usage == super::Usage::default()));
+}
+
+#[test]
+fn resetting_idle_usage_logs_to_the_first_available_node_and_handles_an_empty_graph() {
+    let rt = offline(state().graph);
+    rt.lock().graph.node_mut(1).unwrap().archived = true;
+    rt.reset_usage();
+    let s = rt.lock();
+    assert!(s.nodes[&1].log.is_empty());
+    assert_eq!(s.nodes[&2].log.len(), 1);
+    assert_eq!(s.nodes[&2].log[0].kind, LogKind::System);
+    assert!(s.nodes[&3].log.is_empty());
+    drop(s);
+    let empty = offline(Graph::default());
+    let before = empty.version();
+    empty.reset_usage();
+    assert_eq!(empty.version(), before + 1);
+    assert_eq!(empty.lock().total_usage, super::Usage::default());
+}
+
+#[test]
+fn budget_fraction_uses_usage_and_current_limits_instead_of_backend_hints() {
+    let mut s = state();
+    s.total_usage = super::Usage { input_tokens: 90, output_tokens: 0, cost_usd: 0.2, has_usage: true, has_cost: true };
+    s.graph.limits.max_tokens = 100;
+    s.graph.limits.max_cost_usd = 1.0;
+    s.backend_budget = Some(3.0);
+    s.backend_budget_warning = true;
+    assert_eq!(s.budget_fraction(), Some(0.9));
+    s.graph.limits.max_tokens = 200;
+    assert_eq!(s.budget_fraction(), Some(0.45));
+    s.graph.limits.max_tokens = 0;
+    assert_eq!(s.budget_fraction(), Some(0.2));
+    s.graph.limits.max_cost_usd = 0.0;
+    assert_eq!(s.budget_fraction(), None);
+}
+
+#[test]
 fn drafts_update_one_bubble_and_commit_once() {
     let mut node = NodeState::new("token".into());
     let mut out = TurnOutcome { final_text: String::new(), error: None };

@@ -50,6 +50,10 @@ pub struct Binding {
     stop: AtomicBool,
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     connected: AtomicBool,
+    /// Increments when a snapshot establishes a new backend baseline, under the state lock.
+    snapshot_generation: AtomicU64,
+    /// Backend version of the last applied snapshot, also written under the state lock.
+    snapshot_version: AtomicU64,
     last_error: Mutex<Option<String>>,
     /// Actions and graph pushes waiting for the sender thread, so the UI never waits on the network.
     outbox: Mutex<Outbox>,
@@ -242,6 +246,8 @@ impl AgentRuntime {
             graph_id: graph_id.to_string(),
             stop: AtomicBool::new(false),
             connected: AtomicBool::new(false),
+            snapshot_generation: AtomicU64::new(0),
+            snapshot_version: AtomicU64::new(0),
             last_error: Mutex::new(None),
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
@@ -363,6 +369,13 @@ impl AgentRuntime {
         self.remote.as_ref()
     }
 
+    /// Identifies this mirror's current backend baseline; local runtimes always return zero.
+    /// Read alongside usage while holding the runtime state lock for a consistent snapshot.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn snapshot_generation(&self) -> u64 {
+        self.remote.as_ref().map_or(0, |binding| binding.snapshot_generation.load(Ordering::Relaxed))
+    }
+
     #[allow(dead_code)]
     pub fn is_mirror(&self) -> bool {
         self.remote.is_some()
@@ -420,6 +433,16 @@ impl AgentRuntime {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     fn apply_mirror(&self, v: &Value) -> u64 {
         let mut s = self.lock();
+        let version = v["version"].as_u64().unwrap_or(0);
+        if let Some(binding) = &self.remote {
+            if binding.snapshot_generation.load(Ordering::Relaxed) == 0
+                || !binding.connected.load(Ordering::Relaxed)
+                || version < binding.snapshot_version.load(Ordering::Relaxed)
+            {
+                binding.snapshot_generation.fetch_add(1, Ordering::Relaxed);
+            }
+            binding.snapshot_version.store(version, Ordering::Relaxed);
+        }
         let rev = v["graph_rev"].as_u64().unwrap_or(0);
         if rev >= s.graph_rev
             && let Ok(g) = serde_json::from_value::<Graph>(v["graph"].clone())
@@ -430,8 +453,9 @@ impl AgentRuntime {
         s.paused = v["paused"].as_bool().unwrap_or(false);
         s.total_turns = v["total_turns"].as_u64().unwrap_or(0) as u32;
         s.total_usage = serde_json::from_value(v["total_usage"].clone()).unwrap_or_default();
-        s.backend_budget = v["budget_fraction"].as_f64();
-        s.backend_budget_warning = v["budget_warning"].as_bool().unwrap_or(false);
+        // Every client computes its guardrails from the same mirrored limits and usage.
+        s.backend_budget = None;
+        s.backend_budget_warning = false;
         s.max_total_turns = v["max_total_turns"].as_u64().unwrap_or(200) as u32;
         s.group_turns = serde_json::from_value(v["group_turns"].clone()).unwrap_or_default();
         if let Ok(reqs) = serde_json::from_value::<Vec<Request>>(v["requests"].clone()) {
@@ -485,7 +509,7 @@ impl AgentRuntime {
         s.nodes.retain(|id, _| seen.contains(id));
         drop(s);
         self.bump();
-        v["version"].as_u64().unwrap_or(0)
+        version
     }
 }
 
@@ -499,6 +523,8 @@ mod tests {
             graph_id: graph_id.into(),
             stop: AtomicBool::new(false),
             connected: AtomicBool::new(true),
+            snapshot_generation: AtomicU64::new(0),
+            snapshot_version: AtomicU64::new(0),
             last_error: Mutex::new(None),
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
@@ -508,6 +534,95 @@ mod tests {
 
     fn graph(name: &str) -> Graph {
         Graph { workspace: name.into(), ..Graph::default() }
+    }
+
+    fn usage_snapshot(version: u64, tokens: u64) -> Value {
+        let mut graph = graph("snapshot");
+        let id = graph.add_agent(crate::model::Runtime::ClaudeCli, 0.0, 0.0);
+        graph.limits.max_tokens = 1000;
+        graph.limits.max_cost_usd = 0.0;
+        json!({
+            "version": version,
+            "graph_rev": version,
+            "graph": graph,
+            "total_turns": 0,
+            "total_usage": { "input_tokens": tokens, "has_usage": true },
+            "max_total_turns": 200,
+            "requests": [],
+            "nodes": [{
+                "id": id,
+                "status": "idle",
+                "next_seq": 501,
+                "log": [{ "seq": 500, "time": "12:00:00", "kind": "System", "text": "before reset" }],
+            }],
+            "budget_fraction": 99.0,
+            "budget_warning": true,
+        })
+    }
+
+    #[test]
+    fn snapshot_generation_tracks_backend_baselines_without_treating_log_resets_as_reconnects() {
+        let mut rt = AgentRuntime::inert();
+        assert_eq!(rt.snapshot_generation(), 0, "a local runtime has no backend baseline");
+        let binding = Arc::new(binding("g"));
+        binding.connected.store(false, Ordering::Relaxed);
+        rt.remote = Some(binding.clone());
+        assert_eq!(rt.snapshot_generation(), 0);
+
+        assert_eq!(rt.apply_mirror(&usage_snapshot(100, 900)), 100);
+        {
+            let s = rt.lock();
+            // The UI reads generation and usage under this same lock, even for an initially high baseline.
+            assert_eq!(rt.snapshot_generation(), 1);
+            assert_eq!(binding.snapshot_version.load(Ordering::Relaxed), 100);
+            assert_eq!(s.total_usage.input_tokens, 900);
+            assert_eq!(s.budget_fraction(), Some(0.9), "ignore the backend's bogus 99.0 fraction");
+            assert!(s.backend_budget.is_none());
+            assert!(!s.backend_budget_warning);
+        }
+        binding.connected.store(true, Ordering::Relaxed);
+
+        rt.apply_mirror(&usage_snapshot(101, 950));
+        assert_eq!(rt.snapshot_generation(), 1, "an ordinary poll keeps the baseline");
+        let mut reset = usage_snapshot(102, 1000);
+        reset["nodes"][0]["reset"] = json!(true);
+        reset["nodes"][0]["first_seq"] = json!(0);
+        reset["nodes"][0]["next_seq"] = json!(1);
+        reset["nodes"][0]["log"] = json!([{ "seq": 0, "time": "12:00:01", "kind": "System", "text": "after reset" }]);
+        rt.apply_mirror(&reset);
+        {
+            let s = rt.lock();
+            assert_eq!(rt.snapshot_generation(), 1, "a log reset must not hide a real budget crossing");
+            assert_eq!(s.budget_fraction(), Some(1.0));
+            let node = s.nodes.values().next().unwrap();
+            assert_eq!(node.log.len(), 1);
+            assert_eq!(node.log[0].text, "after reset");
+            assert_eq!(node.log_next_seq(), 1);
+        }
+
+        binding.mark_disconnected("test reconnect");
+        assert_eq!(rt.snapshot_generation(), 1, "a drop alone does not apply a new usage snapshot");
+        rt.apply_mirror(&usage_snapshot(103, 1500));
+        {
+            let s = rt.lock();
+            assert_eq!(rt.snapshot_generation(), 2);
+            assert_eq!(s.total_usage.input_tokens, 1500);
+            assert_eq!(s.budget_fraction(), Some(1.5));
+        }
+        binding.connected.store(true, Ordering::Relaxed);
+        rt.apply_mirror(&usage_snapshot(104, 1600));
+        assert_eq!(rt.snapshot_generation(), 2);
+
+        rt.apply_mirror(&usage_snapshot(2, 800));
+        {
+            let s = rt.lock();
+            assert_eq!(rt.snapshot_generation(), 3, "a backend version rollback establishes a new baseline");
+            assert_eq!(binding.snapshot_version.load(Ordering::Relaxed), 2);
+            assert_eq!(s.total_usage.input_tokens, 800);
+            assert_eq!(s.budget_fraction(), Some(0.8));
+        }
+        rt.apply_mirror(&usage_snapshot(2, 850));
+        assert_eq!(rt.snapshot_generation(), 3, "equal backend versions do not create a new baseline");
     }
 
     #[test]

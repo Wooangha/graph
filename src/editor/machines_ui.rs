@@ -877,6 +877,7 @@ impl GraphEditor {
     /// background. Connects the machine first when needed and opens the graph once it is up,
     /// unless the user has gone elsewhere by then.
     pub(super) fn open_graph(&mut self, machine: MachineId, graph: Option<String>, cx: &mut Context<Self>) {
+        self.pending_budget_action = None;
         self.nav_gen += 1;
         let nav_gen = self.nav_gen;
         self.pending_open = None;
@@ -1119,7 +1120,7 @@ impl GraphEditor {
         }
         self.active_seen_version = self.runtime.version();
         // Another graph's budget is taken in as it is; only later crossings are announced.
-        self.budget_seen = self.budget_level();
+        self.baseline_budget();
         self.path = None;
         self.follow_workspace_in_terminal(cx);
         self.reset_view_state();
@@ -1133,6 +1134,7 @@ impl GraphEditor {
             });
         }
         self.complete_pending_toast_nav(cx);
+        self.complete_pending_budget_action(cx);
         cx.notify();
     }
 

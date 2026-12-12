@@ -648,6 +648,41 @@ impl AgentRuntime {
         self.bump();
     }
 
+    /// Starts token/cost accounting over for this graph, without changing turns or live work.
+    pub fn reset_usage(&self) {
+        const MESSAGE: &str = "↺ 사용량(토큰·비용) 예산을 0으로 초기화했어요";
+        if let Some(b) = &self.remote {
+            b.post("/reset_usage", serde_json::json!({}));
+            return;
+        }
+        let mut s = self.lock();
+        s.total_usage = Usage::default();
+        s.backend_budget = None;
+        s.backend_budget_warning = false;
+        let mut logged = false;
+        for n in s.nodes.values_mut() {
+            n.usage = Usage::default();
+            if n.active.is_some() || n.status == Status::Running {
+                n.push_log(LogKind::System, MESSAGE);
+                logged = true;
+            }
+        }
+        if !logged {
+            let first = s
+                .graph
+                .nodes
+                .iter()
+                .find(|n| !n.archived && s.nodes.contains_key(&n.id))
+                .or_else(|| s.graph.nodes.iter().find(|n| s.nodes.contains_key(&n.id)))
+                .map(|n| n.id);
+            if let Some(id) = first {
+                s.log(id, LogKind::System, MESSAGE);
+            }
+        }
+        drop(s);
+        self.bump();
+    }
+
     pub fn clear_log(&self, node: u64) {
         if let Some(b) = &self.remote {
             b.post(&format!("/node/{node}/clear_log"), serde_json::json!({}));

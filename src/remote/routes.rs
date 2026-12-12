@@ -120,6 +120,10 @@ pub(super) fn route(
             rt.reset_all_sessions();
             Ok(json!({ "ok": true }))
         }
+        (Post, ["api", "reset_usage"]) => {
+            rt.reset_usage();
+            Ok(json!({ "ok": true }))
+        }
         (Post, ["api", "clear_completed_requests"]) => {
             rt.clear_completed_requests();
             Ok(json!({ "ok": true }))
