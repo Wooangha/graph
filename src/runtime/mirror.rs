@@ -60,6 +60,8 @@ pub struct Binding {
     outbox_ready: Condvar,
     /// A job taken from the outbox is being sent.
     sending: AtomicBool,
+    /// Graph pushes the backend refused (not lost on the way): the editor drops its undo history.
+    graph_rejections: AtomicU64,
 }
 
 /// Queued work for the backend, sent in order. Graph pushes coalesce: only the newest is sent.
@@ -192,6 +194,13 @@ impl Binding {
         self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// How many graph pushes the backend refused so far. Transport failures don't count: those
+    /// are sent again.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn graph_rejections(&self) -> u64 {
+        self.graph_rejections.load(Ordering::Relaxed)
+    }
+
     /// The connection under this mirror is known to be gone (its SSH tunnel died): stop sending
     /// and say so now instead of waiting for the next request to time out.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -252,6 +261,7 @@ impl AgentRuntime {
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
+            graph_rejections: AtomicU64::new(0),
         });
         let rt = Self {
             state: Arc::new(Mutex::new(State {
@@ -423,8 +433,12 @@ impl AgentRuntime {
             }
             Err(e) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {e:#}"));
+                let transport = is_transport_error(&e);
+                if !transport {
+                    b.graph_rejections.fetch_add(1, Ordering::Relaxed);
+                }
                 self.bump();
-                is_transport_error(&e)
+                transport
             }
         }
     }
@@ -529,6 +543,7 @@ mod tests {
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
+            graph_rejections: AtomicU64::new(0),
         }
     }
 

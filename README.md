@@ -106,13 +106,16 @@ In the desktop app's **원격** tab:
 
 Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers the keys, decides which keys the terminal keeps for itself, and fills the in-app sheet (? or F1). **Ctrl** below is **Cmd** on macOS.
 
+**Undo on the canvas** records only your own edits, as changes to the nodes, edges and groups they touched. Undo reverts just those changes, so agents that other agents created in the meantime stay. Items that have disappeared since are skipped and listed in the toast. An undo or redo that would delete a running agent, or one with a session, asks first in the same bar as a delete. A restored agent starts with a fresh session and log. A delete toast's **되돌리기** works only while that delete is still the next thing to undo. Typing in the sidebar is not recorded, since text fields have their own Ctrl+Z. If the backend refuses a graph change (not a dropped connection, which is retried), that graph's undo history is cleared and a toast says so.
+
 | Key | Action |
 |---|---|
 | Ctrl+S / Ctrl+Shift+S | Save / save as (JSON: graph, sessions, logs) |
 | Ctrl+O | Open |
 | Ctrl+N | New project |
 | Delete / Backspace (canvas) | Delete the selected node or group (asks first) |
-| Ctrl+Z (canvas) | Undo the last node or group delete |
+| Ctrl+Z (canvas) | Undo the last canvas edit: auto layout, move/drag, connect, edge delete, duplicate, node/group delete (up to 50 per graph) |
+| Ctrl+Shift+Z / Ctrl+Y (canvas) | Redo |
 | Ctrl+D (canvas) | Duplicate the selected node |
 | Ctrl+K | Command palette: find agents, groups, graphs and commands |
 | Ctrl+F | Search the activity log or timeline |

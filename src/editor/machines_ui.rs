@@ -1065,6 +1065,8 @@ impl GraphEditor {
         let local = m.is_local();
         let backend = m.backend.clone();
         let prev = std::mem::replace(&mut self.runtime, runtime);
+        // A new connection counts its own refused pushes from zero.
+        self.graph_rejections_seen = self.runtime.binding().map_or(0, |b| b.graph_rejections());
         if same_machine && target == prev_graph_id {
             // Same graph on a new connection: what didn't get out on the old one goes now.
             self.runtime.adopt_unsent(&prev);

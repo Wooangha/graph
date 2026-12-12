@@ -68,8 +68,8 @@ pub enum ToastAction {
     OpenBudget(GraphRef),
     /// Switches to the graph's backend if needed and resets its recorded usage.
     ResetUsage(GraphRef),
-    /// Restores the last deleted node/group.
-    Undo,
+    /// Undoes this history entry (only while it is the next undo).
+    Undo(u64),
     /// Copies the payload text to the clipboard.
     Copy(String),
 }
@@ -220,9 +220,9 @@ impl ToastStack {
         }
     }
 
-    /// Drops the toasts that carry `action` (it no longer applies).
-    pub fn clear_action(&mut self, action: &ToastAction) {
-        self.items.retain(|t| t.action.as_ref().map(|(_, a)| a) != Some(action));
+    /// Drops "되돌리기" buttons for every history entry but `top`, the next one to undo.
+    pub fn retain_undo(&mut self, top: Option<u64>) {
+        self.items.retain(|t| !matches!(t.action, Some((_, ToastAction::Undo(id))) if Some(id) != top));
     }
 }
 
@@ -474,12 +474,15 @@ mod tests {
     }
 
     #[test]
-    fn clearing_an_action_removes_its_toasts() {
+    fn undo_buttons_stay_only_for_the_next_undo() {
         let t0 = Instant::now();
         let mut s = ToastStack::default();
-        s.push_with("노드를 삭제했어요", Severity::Info, Some(("되돌리기".into(), ToastAction::Undo)), t0);
+        s.push_with("a 삭제", Severity::Info, Some(("되돌리기".into(), ToastAction::Undo(1))), t0);
+        s.push_with("b 삭제", Severity::Info, Some(("되돌리기".into(), ToastAction::Undo(2))), t0);
         s.push("다른 알림", Severity::Info, t0);
-        s.clear_action(&ToastAction::Undo);
+        s.retain_undo(Some(2));
+        assert_eq!(s.items.len(), 2);
+        s.retain_undo(None);
         assert_eq!(s.items.len(), 1);
     }
 

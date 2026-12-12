@@ -71,7 +71,8 @@ actions!(
         CancelRename,
         ToggleTerminal,
         FindInLog,
-        UndoDelete,
+        Undo,
+        Redo,
         OpenPalette,
         ShowShortcuts,
         ClosePalette,
@@ -307,8 +308,12 @@ pub struct GraphEditor {
     pub(super) presets_writable: bool,
     /// Shortcut sheet and command palette.
     pub(super) overlay: palette::Overlay,
-    /// Deletes of nodes/groups that can still be undone (newest last).
-    pub(super) undo_deletes: Vec<undo::DeleteUndo>,
+    /// Undo/redo of canvas edits, per machine and graph.
+    pub(super) histories: undo::Histories,
+    /// The mirror's refused-push count last looked at (see `watch_graph_rejections`).
+    graph_rejections_seen: u64,
+    /// The graph when the current node/group drag started: the drag becomes one undo entry.
+    drag_before: Option<Graph>,
     /// A destructive sidebar action waiting for its second click.
     pub(super) confirm: Option<sidebar::Confirm>,
     pub(super) path: Option<PathBuf>,
@@ -530,7 +535,9 @@ impl GraphEditor {
             presets: loaded_presets.presets,
             presets_writable: loaded_presets.writable,
             overlay: palette::Overlay::new(cx),
-            undo_deletes: Vec::new(),
+            histories: undo::Histories::default(),
+            graph_rejections_seen: 0,
+            drag_before: None,
             toasts: {
                 let mut t = toast::ToastStack::default();
                 for n in &notices {
@@ -568,6 +575,7 @@ impl GraphEditor {
         if active_v != self.active_seen_version {
             self.active_seen_version = active_v;
             self.pull_runtime_graph(cx);
+            self.watch_graph_rejections();
             self.watch_budget();
             self.watch_auth_failures();
             {
@@ -673,7 +681,6 @@ impl GraphEditor {
     }
 
     fn reset_view_state(&mut self) {
-        self.undo_deletes.clear();
         self.confirm = None;
         self.drag = Drag::None;
         self.pending_delete = None;
@@ -1138,7 +1145,7 @@ impl GraphEditor {
     pub(super) fn run_toast_action(&mut self, id: u64, action: &toast::ToastAction, cx: &mut Context<Self>) {
         self.toasts.dismiss(id);
         match action {
-            toast::ToastAction::Undo => self.undo_last_delete(cx),
+            toast::ToastAction::Undo(entry) => self.undo_entry(*entry, cx),
             toast::ToastAction::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 self.notice_with(toast::Severity::Info, "클립보드에 복사했어요.");
@@ -1217,8 +1224,8 @@ impl GraphEditor {
 
     /// Sends the editor's graph to the backend. While nothing editable is on screen (loading,
     /// or the machine is unreachable) the edit is undone instead of being kept only here and
-    /// lost on reconnect.
-    pub(super) fn sync(&mut self) {
+    /// lost on reconnect. Returns whether the edit went out.
+    pub(super) fn sync(&mut self) -> bool {
         if !self.can_edit() {
             self.graph = self.runtime.lock().graph.clone();
             let now = std::time::Instant::now();
@@ -1226,9 +1233,10 @@ impl GraphEditor {
                 self.edit_block_noticed = Some(now);
                 self.notice("지금은 편집할 수 없어요. 연결이 돌아오거나 그래프가 열리면 다시 시도하세요.");
             }
-            return;
+            return false;
         }
         self.runtime.sync_editor(&mut self.graph, &mut self.graph_rev);
+        true
     }
 
     /// Takes in agents the runtime created or archived on its own.
@@ -1259,7 +1267,7 @@ impl GraphEditor {
         if self.selected == id {
             return;
         }
-        if matches!(self.pending_delete, Some(canvas::PendingDelete::Canvas(_))) {
+        if self.pending_delete.as_ref().is_some_and(canvas::PendingDelete::on_canvas) {
             self.pending_delete = None;
         }
         self.stash_chat_draft(cx);
@@ -2035,7 +2043,8 @@ impl Render for GraphEditor {
             .on_action(cx.listener(Self::toggle_nav))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::find_in_log))
-            .on_action(cx.listener(Self::undo_delete_action))
+            .on_action(cx.listener(Self::undo_action))
+            .on_action(cx.listener(Self::redo_action))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::close_palette))

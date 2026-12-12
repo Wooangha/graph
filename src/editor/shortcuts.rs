@@ -6,8 +6,8 @@ use gpui::{App, KeyBinding};
 
 use super::{
     CancelRename, ClearSelection, ClosePalette, DeleteSelected, DuplicateSelected, FindInLog, FitView, NewProject,
-    OpenPalette, OpenProject, PaletteDown, PaletteUp, RenameSelected, SaveProject, SaveProjectAs, ShowShortcuts,
-    StopAll, ToggleNav, ToggleTerminal, UndoDelete,
+    OpenPalette, OpenProject, PaletteDown, PaletteUp, Redo, RenameSelected, SaveProject, SaveProjectAs, ShowShortcuts,
+    StopAll, ToggleNav, ToggleTerminal, Undo,
 };
 
 /// One GPUI binding: keystroke, key context, and the binding itself.
@@ -75,8 +75,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         in_terminal: false,
     },
     Shortcut {
-        desc: "마지막 삭제 되돌리기 (캔버스)",
-        bindings: &[bind!("secondary-z", UndoDelete, CANVAS)],
+        desc: "캔버스 편집 되돌리기 (정렬·이동·연결·복제·삭제)",
+        bindings: &[bind!("secondary-z", Undo, CANVAS)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "캔버스 편집 다시 실행",
+        bindings: &[bind!("secondary-shift-z", Redo, CANVAS), bind!("secondary-y", Redo, CANVAS)],
         in_terminal: false,
     },
     Shortcut {

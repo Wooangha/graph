@@ -16,6 +16,7 @@ use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE, RAISED, RED, SURFACE,
     TEXT, add, alpha, preview, status_color, sub,
 };
+use super::toast::ToastAction;
 use super::{Drag, DuplicateSelected, FitView, GraphEditor};
 
 /// Target awaiting a two-step delete confirmation in the navigator or on the canvas.
@@ -23,6 +24,19 @@ use super::{Drag, DuplicateSelected, FitView, GraphEditor};
 pub(crate) enum PendingDelete {
     Graph(crate::machines::MachineId, String),
     Canvas(Vec<u64>),
+    /// An undo (or redo) that would delete live agents `ids`: confirmed in the same bar.
+    Undo {
+        redo: bool,
+        entry: u64,
+        ids: Vec<u64>,
+    },
+}
+
+impl PendingDelete {
+    /// Asked in the canvas confirm bar (dismissed by clicking elsewhere on the canvas).
+    pub(crate) fn on_canvas(&self) -> bool {
+        matches!(self, Self::Canvas(_) | Self::Undo { .. })
+    }
 }
 
 /// Hover and selection state for canvas edges, so `×` delete buttons only appear when targeted.
@@ -145,9 +159,9 @@ impl GraphEditor {
     }
 
     pub(super) fn auto_layout(&mut self, cx: &mut Context<Self>) {
-        self.pull_runtime_graph(cx);
+        let before = self.begin_edit(cx);
         self.graph.auto_layout();
-        self.sync();
+        self.commit_edit(before, "자동 정렬을");
         self.fit_view(cx);
         self.notice("그래프를 DAG 순서대로 정렬했어요.");
         cx.notify();
@@ -188,8 +202,7 @@ impl GraphEditor {
             if self.edge_ui.hovered == Some(edge) {
                 self.edge_ui.hovered = None;
             }
-            self.graph.edges.retain(|x| *x != edge);
-            self.sync();
+            self.delete_edge(edge, cx);
             cx.notify();
             return;
         } else {
@@ -211,10 +224,10 @@ impl GraphEditor {
         if self.graph.node(id).is_none() {
             return;
         }
-        self.pull_runtime_graph(cx);
+        let before = self.begin_edit(cx);
         let Some(new_id) = self.graph.duplicate_node(id) else { return };
         let new_name = self.graph.node(new_id).map(|n| n.name.clone()).unwrap_or_default();
-        self.sync();
+        self.commit_edit(before, "복제를");
         self.select(Some(new_id), cx);
         self.notice(format!("'{new_name}' 에이전트를 복제했어요."));
         cx.notify();
@@ -243,9 +256,26 @@ impl GraphEditor {
         best.map(|(_, e)| e)
     }
 
+    /// Removes an edge (its `×` button or Delete on a selected edge).
+    fn delete_edge(&mut self, edge: Edge, cx: &mut Context<Self>) {
+        let before = self.begin_edit(cx);
+        self.graph.edges.retain(|x| *x != edge);
+        self.commit_edit(before, "연결 삭제를");
+    }
+
     pub(super) fn confirm_canvas_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(PendingDelete::Canvas(ids)) = self.pending_delete.take() else { return };
-        let before = self.graph.clone();
+        let ids = match self.pending_delete.take() {
+            Some(PendingDelete::Canvas(ids)) => ids,
+            Some(PendingDelete::Undo { redo, entry, .. }) => {
+                self.history_step(redo, Some(entry), cx);
+                return;
+            }
+            other => {
+                self.pending_delete = other;
+                return;
+            }
+        };
+        let before = self.begin_edit(cx);
         if self.selected.is_some_and(|s| ids.contains(&s)) {
             self.select(None, cx);
         }
@@ -258,8 +288,10 @@ impl GraphEditor {
         if self.selected.is_some_and(|s| self.graph.node(s).is_none() && self.graph.group(s).is_none()) {
             self.select(None, cx);
         }
-        self.sync();
-        self.record_delete(&before);
+        let label = delete_label(&before, &self.graph);
+        if let Some(entry) = self.commit_edit(before, "삭제를") {
+            self.notice_action(format!("{label} · Ctrl+Z로 되돌릴 수 있어요"), "되돌리기", ToastAction::Undo(entry));
+        }
         cx.notify();
     }
 
@@ -268,7 +300,7 @@ impl GraphEditor {
     /// Left click/drag on empty canvas: select an edge if clicked on one, else rubber-band selection.
     fn canvas_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        if matches!(self.pending_delete, Some(PendingDelete::Canvas(_))) {
+        if self.pending_delete.as_ref().is_some_and(PendingDelete::on_canvas) {
             self.pending_delete = None;
         }
         self.select(None, cx);
@@ -407,7 +439,15 @@ impl GraphEditor {
                 n.x = n.x.round();
                 n.y = n.y.round();
             }
-            self.sync();
+            // One undo entry for the whole drag, from where it started.
+            match self.drag_before.take() {
+                Some(before) => {
+                    self.commit_edit(before, "이동을");
+                }
+                None => {
+                    self.sync();
+                }
+            }
         }
         if !matches!(self.drag, Drag::None) {
             self.drag = Drag::None;
@@ -416,13 +456,15 @@ impl GraphEditor {
     }
 
     fn finish_connect(&mut self, to: u64, cx: &mut Context<Self>) {
-        if let Drag::Connect { from } = self.drag {
+        if let Drag::Connect { from } = std::mem::replace(&mut self.drag, Drag::None) {
+            let before = self.begin_edit(cx);
             match self.graph.add_edge(from, to) {
-                Ok(()) => self.sync(),
+                Ok(()) => {
+                    self.commit_edit(before, "연결을");
+                }
                 Err(e) => self.notice(e),
             }
         }
-        self.drag = Drag::None;
         cx.notify();
     }
 
@@ -467,6 +509,7 @@ impl GraphEditor {
                     cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         window.focus(&this.focus);
+                        this.drag_before = Some(this.begin_edit(cx));
                         if this.start_multi_move(gid, e.position) {
                             return;
                         }
@@ -589,8 +632,7 @@ impl GraphEditor {
                                 if this.edge_ui.hovered == Some(edge) {
                                     this.edge_ui.hovered = None;
                                 }
-                                this.graph.edges.retain(|x| *x != edge);
-                                this.sync();
+                                this.delete_edge(edge, cx);
                                 cx.notify();
                             }),
                         ),
@@ -748,12 +790,19 @@ impl GraphEditor {
         let banner_shown = banner.is_some();
 
         let delete_confirm = match &self.pending_delete {
-            Some(PendingDelete::Canvas(ids)) => {
+            Some(pending @ (PendingDelete::Canvas(ids) | PendingDelete::Undo { ids, .. })) => {
                 let running_ids: HashSet<u64> = {
                     let s = self.runtime.lock();
                     s.nodes.iter().filter_map(|(&id, st)| (st.status == Status::Running).then_some(id)).collect()
                 };
-                let msg = canvas_delete_confirm_text(&self.graph, &running_ids, ids);
+                let msg = match pending {
+                    PendingDelete::Undo { redo, .. } => format!(
+                        "{} 실행 중이거나 세션이 있는 에이전트가 삭제돼요. {}",
+                        if *redo { "다시 실행하면" } else { "되돌리면" },
+                        canvas_delete_confirm_text(&self.graph, &running_ids, ids)
+                    ),
+                    _ => canvas_delete_confirm_text(&self.graph, &running_ids, ids),
+                };
                 Some(
                     div()
                         .absolute()
@@ -1168,6 +1217,7 @@ impl GraphEditor {
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.focus);
+                    this.drag_before = Some(this.begin_edit(cx));
                     if this.start_multi_move(id, e.position) {
                         return;
                     }
@@ -1455,6 +1505,18 @@ pub(super) fn error_telemetry_text(log: &[LogEntry]) -> String {
 
 pub(super) fn waiting_telemetry_text(pending_children: usize) -> String {
     format!("⏳ 자식 응답 {pending_children}건 대기")
+}
+
+/// The delete toast's text: what left the graph between `before` and `after`.
+fn delete_label(before: &Graph, after: &Graph) -> String {
+    let nodes: Vec<&str> =
+        before.nodes.iter().filter(|n| after.node(n.id).is_none()).map(|n| n.name.as_str()).collect();
+    let groups = before.groups.iter().filter(|g| after.group(g.id).is_none()).count();
+    match (nodes.as_slice(), groups) {
+        ([one], 0) => format!("'{one}'을(를) 삭제했어요"),
+        (_, 0) => format!("에이전트 {}개를 삭제했어요", nodes.len()),
+        _ => format!("그룹 {groups}개와 에이전트 {}개를 삭제했어요", nodes.len()),
+    }
 }
 
 /// Builds the confirmation message for deleting selected nodes/groups on the canvas,
