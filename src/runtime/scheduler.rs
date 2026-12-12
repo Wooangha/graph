@@ -11,7 +11,7 @@ use crate::model::{AgentNode, Runtime as Rt};
 
 use super::cli::spawn_cli;
 use super::proc::ProcessTree;
-use super::{AgentRuntime, InboxItem, LogKind, NodeState, Party, ReqId, State, Status};
+use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status};
 
 const SCHEDULER_POLL_MS: u64 = 100;
 const STDERR_TAIL_LIMIT: usize = 30;
@@ -208,11 +208,14 @@ impl AgentRuntime {
 
     /// Starts turns for idle nodes with mail and enforces timeouts. Returns whether anything changed.
     pub(super) fn tick(&self) -> bool {
+        self.tick_at(Instant::now())
+    }
+
+    /// Runs one scheduler tick with an explicit monotonic time for timeout and kill-grace checks.
+    pub(super) fn tick_at(&self, now: Instant) -> bool {
         let mut changed = false;
         let mut s = self.lock();
         let ids: Vec<u64> = s.nodes.keys().copied().collect();
-        // Killed turns whose CLI never reached EOF (a stuck pipe, an orphan holding it open).
-        let mut overdue = Vec::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
@@ -222,12 +225,18 @@ impl AgentRuntime {
             };
 
             if running {
-                if enforce_timeout(&mut s, id, node_cfg.timeout_min) {
+                if enforce_timeout_at(&mut s, id, node_cfg.timeout_min, now) {
                     changed = true;
                 }
                 let n = &s.nodes[&id];
-                if n.finished_seq != Some(n.turn_seq) && n.killed_at.is_some_and(|t| t.elapsed() > KILL_GRACE) {
-                    overdue.push((id, n.turn_seq));
+                // Finish under the lock already held by this tick; never lock it recursively.
+                if n.finished_seq != Some(n.turn_seq)
+                    && n.kill_reason.is_some()
+                    && n.killed_at.is_some_and(|killed| now.saturating_duration_since(killed) >= KILL_GRACE)
+                {
+                    let seq = n.turn_seq;
+                    changed |=
+                        finish_turn_locked(&mut s, id, seq, TurnOutcome { final_text: String::new(), error: None });
                 }
                 continue;
             }
@@ -285,14 +294,9 @@ impl AgentRuntime {
                 }
                 n.current = Some(item.clone());
             }
-            let job = begin_turn(&mut s, id, node_cfg, active, prompt);
+            let job = begin_turn(&mut s, id, node_cfg, active, prompt, now);
             let rt = self.clone();
             std::thread::spawn(move || rt.run_turn(job));
-        }
-        drop(s);
-        for (id, seq) in overdue {
-            self.finish_turn(id, seq, TurnOutcome { final_text: String::new(), error: None });
-            changed = true;
         }
         changed
     }
@@ -399,101 +403,105 @@ impl AgentRuntime {
     /// already finished for it) and a call for an older turn change nothing.
     pub(super) fn finish_turn(&self, id: u64, seq: u64, out: TurnOutcome) {
         let mut s = self.lock();
-        let Some(n) = s.nodes.get_mut(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) else { return };
-        n.finished_seq = Some(seq);
-        n.killed_at = None;
-        n.process = None;
-        let active = n.active.take();
-        let killed = n.kill_reason.take();
-        let current_item = n.current.take();
-        n.status = Status::Idle;
-        if let Some(draft) = n.draft.take() {
-            n.push_log(LogKind::Assistant, draft.text);
+        let changed = finish_turn_locked(&mut s, id, seq, out);
+        drop(s);
+        if changed {
+            self.bump();
         }
-        if killed == Some("suspended") {
-            // The backend is shutting down: leave requests open so a restart re-runs this turn.
-            return;
-        }
+    }
+}
 
-        match (killed, out.error) {
-            (Some(reason), _) => {
-                let msg = if reason == "timeout" {
-                    "응답 없음으로 시간 초과됐어요"
-                } else {
-                    "사용자가 중지했어요"
-                };
-                s.log(id, LogKind::Error, format!("■ {msg}"));
-                if let Some(r) = active {
-                    s.deliver_reply(r, format!("[system_error] {msg}"), true);
+/// Completes a turn while the caller holds the runtime state lock. Returns whether it changed.
+pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
+    let Some(n) = s.nodes.get_mut(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) else {
+        return false;
+    };
+    n.finished_seq = Some(seq);
+    n.killed_at = None;
+    n.process = None;
+    let active = n.active.take();
+    let killed = n.kill_reason.take();
+    let current_item = n.current.take();
+    n.status = Status::Idle;
+    if let Some(draft) = n.draft.take() {
+        n.push_log(LogKind::Assistant, draft.text);
+    }
+    if killed == Some(KillReason::Suspended) {
+        // The backend is shutting down: leave requests open so a restart re-runs this turn.
+        return true;
+    }
+
+    match (killed, out.error) {
+        (Some(reason), _) => {
+            let msg = reason.message();
+            s.log(id, LogKind::Error, format!("■ {msg}"));
+            if let Some(r) = active {
+                s.deliver_reply(r, format!("[system_error] {msg}"), true);
+            }
+            if reason.sets_error()
+                && let Some(n) = s.nodes.get_mut(&id)
+            {
+                n.status = Status::Error;
+            }
+        }
+        (None, Some(err)) => {
+            let kind = super::health::classify_failure(&err);
+            let err_display = format!("{}\n{err}", kind.hint());
+            if kind == super::health::FailureKind::Quota
+                && let Some(item) = current_item
+            {
+                let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
+                let now_secs = crate::quota::now_secs();
+                let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
+                let retry_at_secs = crate::quota::quota_retry_at_secs(runtime, &err, now_secs, prior_retries);
+                let eta = crate::quota::format_retry_eta(retry_at_secs, now_secs);
+                if let Some(n) = s.nodes.get_mut(&id) {
+                    n.failure_kind = Some(kind);
+                    n.quota_retry_at_ms = Some(retry_at_secs * 1000);
+                    n.quota_retries = n.quota_retries.saturating_add(1);
+                    n.resumed = true;
+                    n.inbox.push_front(item);
+                    n.status = Status::Error;
                 }
-                if reason == "timeout"
-                    && let Some(n) = s.nodes.get_mut(&id)
-                {
+                s.log(id, LogKind::Error, err_display);
+                s.log(
+                    id,
+                    LogKind::System,
+                    format!("⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다."),
+                );
+            } else {
+                if let Some(n) = s.nodes.get_mut(&id) {
+                    n.failure_kind = Some(kind);
+                    n.quota_retry_at_ms = None;
+                }
+                s.log(id, LogKind::Error, err_display.clone());
+                if let Some(r) = active {
+                    s.deliver_reply(r, format!("[system_error] {err_display}"), true);
+                }
+                if let Some(n) = s.nodes.get_mut(&id) {
                     n.status = Status::Error;
                 }
             }
-            (None, Some(err)) => {
-                let kind = super::health::classify_failure(&err);
-                let err_display = format!("{}\n{err}", kind.hint());
-                if kind == super::health::FailureKind::Quota
-                    && let Some(item) = current_item
-                {
-                    let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
-                    let now_secs = crate::quota::now_secs();
-                    let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
-                    let retry_at_secs = crate::quota::quota_retry_at_secs(runtime, &err, now_secs, prior_retries);
-                    let eta = crate::quota::format_retry_eta(retry_at_secs, now_secs);
-                    if let Some(n) = s.nodes.get_mut(&id) {
-                        n.failure_kind = Some(kind);
-                        n.quota_retry_at_ms = Some(retry_at_secs * 1000);
-                        n.quota_retries = n.quota_retries.saturating_add(1);
-                        n.resumed = true;
-                        n.inbox.push_front(item);
-                        n.status = Status::Error;
-                    }
-                    s.log(id, LogKind::Error, err_display);
-                    s.log(
-                        id,
-                        LogKind::System,
-                        format!(
-                            "⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다."
-                        ),
-                    );
-                } else {
-                    if let Some(n) = s.nodes.get_mut(&id) {
-                        n.failure_kind = Some(kind);
-                        n.quota_retry_at_ms = None;
-                    }
-                    s.log(id, LogKind::Error, err_display.clone());
-                    if let Some(r) = active {
-                        s.deliver_reply(r, format!("[system_error] {err_display}"), true);
-                    }
-                    if let Some(n) = s.nodes.get_mut(&id) {
-                        n.status = Status::Error;
-                    }
-                }
+        }
+        (None, None) => {
+            if let Some(n) = s.nodes.get_mut(&id) {
+                n.quota_retries = 0;
+                n.quota_retry_at_ms = None;
+                n.failure_kind = None;
             }
-            (None, None) => {
-                if let Some(n) = s.nodes.get_mut(&id) {
-                    n.quota_retries = 0;
-                    n.quota_retry_at_ms = None;
-                    n.failure_kind = None;
-                }
-                if let Some(r) = active {
-                    let unread_reply = has_unread_reply_for(&s, id, r);
-                    let can_auto = !unread_reply && s.requests.get(&r).is_some_and(|q| q.open && q.pending == 0);
-                    if can_auto {
-                        let text =
-                            if out.final_text.trim().is_empty() { "(빈 응답)".to_string() } else { out.final_text };
-                        s.deliver_reply(r, text, false);
-                    }
+            if let Some(r) = active {
+                let unread_reply = has_unread_reply_for(s, id, r);
+                let can_auto = !unread_reply && s.requests.get(&r).is_some_and(|q| q.open && q.pending == 0);
+                if can_auto {
+                    let text =
+                        if out.final_text.trim().is_empty() { "(빈 응답)".to_string() } else { out.final_text };
+                    s.deliver_reply(r, text, false);
                 }
             }
         }
-        s.refresh_status(id);
-        drop(s);
-        self.bump();
     }
+    s.refresh_status(id);
+    true
 }
 
 /// Stand-in CLIs for tests, by node name, so a test can run real turns through the scheduler.
@@ -507,21 +515,26 @@ fn test_launcher(node_name: &str) -> Option<PathBuf> {
 
 /// Kills a running turn's whole process tree for `reason`. If its CLI doesn't exit within
 /// [`KILL_GRACE`], the scheduler finishes the turn without it.
-pub(super) fn kill_turn(n: &mut NodeState, p: &Arc<Mutex<ProcessTree>>, reason: &'static str) {
-    n.kill_reason = Some(reason);
-    n.killed_at = Some(Instant::now());
-    p.lock().unwrap().kill().ok();
+pub(super) fn kill_turn(n: &mut NodeState, process: &Arc<Mutex<ProcessTree>>, reason: KillReason) {
+    mark_killed_at(n, reason, Instant::now());
+    process.lock().unwrap().kill().ok();
 }
 
-fn enforce_timeout(s: &mut State, id: u64, timeout_min: u32) -> bool {
+pub(super) fn mark_killed_at(n: &mut NodeState, reason: KillReason, now: Instant) {
+    n.kill_reason = Some(reason);
+    n.killed_at.get_or_insert(now);
+}
+
+pub(super) fn enforce_timeout_at(s: &mut State, id: u64, timeout_min: u32, now: Instant) -> bool {
     let Some(n) = s.nodes.get_mut(&id) else { return false };
     let limit = Duration::from_secs(u64::from(timeout_min.max(1)) * 60);
-    if n.last_activity.elapsed() > limit
-        && n.kill_reason.is_none()
-        && let Some(p) = &n.process
+    if n.status == Status::Running && now.saturating_duration_since(n.last_activity) >= limit && n.kill_reason.is_none()
     {
-        let p = p.clone();
-        kill_turn(n, &p, "timeout");
+        // Mark a timed-out turn even if its process has not finished registering yet.
+        mark_killed_at(n, KillReason::Timeout, now);
+        if let Some(process) = &n.process {
+            process.lock().unwrap().kill().ok();
+        }
         return true;
     }
     false
@@ -612,7 +625,14 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
     }
 }
 
-fn begin_turn(s: &mut State, id: u64, mut node_cfg: AgentNode, active: Option<ReqId>, prompt: String) -> TurnJob {
+fn begin_turn(
+    s: &mut State,
+    id: u64,
+    mut node_cfg: AgentNode,
+    active: Option<ReqId>,
+    prompt: String,
+    now: Instant,
+) -> TurnJob {
     let system = s.system_text(&node_cfg);
     let workdir = s.graph.workdir_for(&node_cfg);
     node_cfg.model = s.graph.model_for(&node_cfg);
@@ -639,7 +659,7 @@ fn begin_turn(s: &mut State, id: u64, mut node_cfg: AgentNode, active: Option<Re
     n.kill_reason = None;
     n.turn_runtime = Some(node_cfg.runtime);
     n.turn_session_epoch = n.session_epoch;
-    n.last_activity = Instant::now();
+    n.last_activity = now;
 
     #[cfg(test)]
     let launcher = test_launcher(&node_cfg.name);
@@ -675,10 +695,13 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use crate::model::{Graph, Runtime};
 
-    use super::super::{AgentRuntime, InboxItem, NodeState, Party, Request, RequestStatus, State, Status};
+    use super::super::{
+        AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, Request, RequestStatus, State, Status,
+    };
 
     fn runtime_with_node() -> (AgentRuntime, u64) {
         let mut g = Graph::default();
@@ -722,7 +745,146 @@ mod tests {
     fn prepare_test_turn(rt: &AgentRuntime, id: u64) -> super::TurnJob {
         let mut s = rt.lock();
         let config = s.graph.node(id).unwrap().clone();
-        super::begin_turn(&mut s, id, config, None, "test".into())
+        super::begin_turn(&mut s, id, config, None, "test".into(), Instant::now())
+    }
+
+    fn prepare_request_turn(rt: &AgentRuntime, id: u64, now: Instant) -> (u64, u64) {
+        let mut s = rt.lock();
+        let request = s.new_request(Party::User, id, "finish this task".into(), None);
+        let item = s.nodes.get_mut(&id).unwrap().inbox.pop_front().unwrap();
+        s.nodes.get_mut(&id).unwrap().current = Some(item);
+        let config = s.graph.node(id).unwrap().clone();
+        let job = super::begin_turn(&mut s, id, config, Some(request), "test".into(), now);
+        (job.turn_seq, request)
+    }
+
+    #[test]
+    fn kill_reasons_finish_once_with_their_own_message_and_status() {
+        for (reason, expected_status, expected_message) in [
+            (KillReason::Stopped, Status::Idle, "사용자가 중지했어요"),
+            (KillReason::Timeout, Status::Error, "응답 없음으로 시간 초과됐어요"),
+            (KillReason::WallClock, Status::Error, "최대 턴 실행 시간을 초과했어요"),
+            (KillReason::Deadline, Status::Idle, "요청 응답 기한을 초과했어요"),
+            (KillReason::Suspended, Status::Idle, "백엔드 종료로 작업을 일시 중단했어요"),
+        ] {
+            assert_eq!(reason.message(), expected_message);
+            assert_eq!(reason.sets_error(), expected_status == Status::Error);
+            let (rt, id) = runtime_with_node();
+            let now = Instant::now();
+            let (seq, request) = prepare_request_turn(&rt, id, now);
+            super::mark_killed_at(rt.lock().nodes.get_mut(&id).unwrap(), reason, now);
+            let version = rt.version();
+            rt.finish_turn(
+                id,
+                seq,
+                super::TurnOutcome { final_text: "discarded".into(), error: Some("process killed".into()) },
+            );
+            assert_eq!(rt.version(), version + 1, "accepted completion must bump, including suspension");
+            let log_len = {
+                let s = rt.lock();
+                let n = &s.nodes[&id];
+                assert_eq!(n.status, expected_status, "{reason:?}");
+                assert_eq!(n.finished_seq, Some(seq));
+                assert!(n.active.is_none() && n.current.is_none() && n.kill_reason.is_none() && n.killed_at.is_none());
+                if reason == KillReason::Suspended {
+                    assert!(s.requests[&request].open);
+                    assert_eq!(s.requests[&request].status, RequestStatus::Open);
+                    assert!(s.requests[&request].reply.is_none());
+                } else {
+                    assert!(!s.requests[&request].open);
+                    assert_eq!(s.requests[&request].status, RequestStatus::Error);
+                    assert_eq!(
+                        s.requests[&request].reply.as_deref(),
+                        Some(format!("[system_error] {expected_message}").as_str())
+                    );
+                    assert!(
+                        n.log.iter().any(|entry| entry.kind == LogKind::Error && entry.text.contains(expected_message))
+                    );
+                }
+                n.log.len()
+            };
+            let version = rt.version();
+            rt.finish_turn(id, seq, super::TurnOutcome { final_text: "late completion".into(), error: None });
+            assert_eq!(rt.version(), version, "duplicate completion must not bump");
+            assert_eq!(rt.lock().nodes[&id].log.len(), log_len);
+        }
+    }
+
+    #[test]
+    fn timeout_uses_injected_time_and_gets_its_full_grace_before_forced_finish() {
+        let (rt, id) = runtime_with_node();
+        rt.lock().graph.node_mut(id).unwrap().timeout_min = 1;
+        let started = Instant::now();
+        let (seq, request) = prepare_request_turn(&rt, id, started);
+        assert!(!rt.tick_at(started + Duration::from_secs(59)));
+        let timed_out = started + Duration::from_secs(60);
+        assert!(rt.tick_at(timed_out));
+        {
+            let s = rt.lock();
+            let n = &s.nodes[&id];
+            assert_eq!(n.kill_reason, Some(KillReason::Timeout));
+            assert_eq!(n.killed_at, Some(timed_out));
+            assert_eq!(n.last_activity, started);
+            assert_eq!(n.status, Status::Running);
+            assert!(n.finished_seq.is_none() && s.requests[&request].open);
+        }
+        assert!(!rt.tick_at(timed_out + super::KILL_GRACE - Duration::from_nanos(1)));
+        assert!(rt.tick_at(timed_out + super::KILL_GRACE));
+        let s = rt.lock();
+        let n = &s.nodes[&id];
+        assert_eq!(n.status, Status::Error);
+        assert_eq!(n.finished_seq, Some(seq));
+        assert_eq!(s.requests[&request].status, RequestStatus::Error);
+        assert!(n.kill_reason.is_none() && n.killed_at.is_none());
+    }
+
+    #[test]
+    fn timeout_checks_clamp_earlier_time_and_require_a_running_turn() {
+        let (rt, id) = runtime_with_node();
+        let now = Instant::now();
+        prepare_request_turn(&rt, id, now + Duration::from_secs(60));
+        let mut s = rt.lock();
+        assert!(!super::enforce_timeout_at(&mut s, id, 0, now));
+        assert!(s.nodes[&id].kill_reason.is_none());
+        s.nodes.get_mut(&id).unwrap().status = Status::Idle;
+        assert!(!super::enforce_timeout_at(&mut s, id, 0, now + Duration::from_secs(120)));
+        assert!(!super::enforce_timeout_at(&mut s, u64::MAX, 1, now));
+    }
+
+    #[test]
+    fn forced_finish_requires_reason_and_timestamp_and_does_not_extend_on_another_stop() {
+        let (rt, id) = runtime_with_node();
+        let now = Instant::now();
+        let (seq, _) = prepare_request_turn(&rt, id, now);
+        rt.lock().nodes.get_mut(&id).unwrap().killed_at = Some(now);
+        assert!(!rt.tick_at(now + super::KILL_GRACE), "a timestamp alone is not a kill");
+        {
+            let mut s = rt.lock();
+            let n = s.nodes.get_mut(&id).unwrap();
+            n.kill_reason = Some(KillReason::Stopped);
+            n.killed_at = None;
+        }
+        assert!(!rt.tick_at(now + super::KILL_GRACE), "a reason alone has no grace deadline");
+        {
+            let mut s = rt.lock();
+            let n = s.nodes.get_mut(&id).unwrap();
+            super::mark_killed_at(n, KillReason::Stopped, now);
+            super::mark_killed_at(n, KillReason::Stopped, now + Duration::from_secs(4));
+            assert_eq!(n.killed_at, Some(now));
+        }
+        assert!(rt.tick_at(now + super::KILL_GRACE));
+        assert_eq!(rt.lock().nodes[&id].finished_seq, Some(seq));
+        assert!(!rt.tick_at(now + super::KILL_GRACE + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn suspension_marks_a_turn_before_its_process_registers_and_preserves_the_request() {
+        let (rt, id) = runtime_with_node();
+        let (seq, request) = prepare_request_turn(&rt, id, Instant::now());
+        rt.suspend();
+        assert_eq!(rt.lock().nodes[&id].kill_reason, Some(KillReason::Suspended));
+        rt.finish_turn(id, seq, super::TurnOutcome { final_text: String::new(), error: None });
+        assert!(rt.lock().requests[&request].open);
     }
 
     fn emit_session(rt: &AgentRuntime, id: u64, session: &str) {

@@ -30,7 +30,8 @@ pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
 pub use types::{
-    InboxItem, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus, SavedQueue, Status,
+    InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus,
+    SavedQueue, Status,
 };
 
 use std::collections::HashMap;
@@ -379,8 +380,10 @@ impl AgentRuntime {
     pub fn suspend(&self) {
         let mut s = self.lock();
         for n in s.nodes.values_mut() {
-            if let Some(p) = n.process.clone() {
-                scheduler::kill_turn(n, &p, "suspended");
+            if let Some(process) = n.process.clone() {
+                scheduler::kill_turn(n, &process, KillReason::Suspended);
+            } else if n.status == Status::Running {
+                scheduler::mark_killed_at(n, KillReason::Suspended, std::time::Instant::now());
             }
         }
         drop(s);
@@ -755,11 +758,8 @@ fn remove_deleted_node(s: &mut State, id: u64) {
 /// end, forced after a grace period if the CLI doesn't exit.
 fn stop_turn(n: &mut NodeState) {
     match n.process.clone() {
-        Some(p) => scheduler::kill_turn(n, &p, "stopped"),
-        None => {
-            n.kill_reason = Some("stopped");
-            n.killed_at = Some(std::time::Instant::now());
-        }
+        Some(process) => scheduler::kill_turn(n, &process, KillReason::Stopped),
+        None => scheduler::mark_killed_at(n, KillReason::Stopped, std::time::Instant::now()),
     }
 }
 

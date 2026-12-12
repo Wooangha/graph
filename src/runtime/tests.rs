@@ -19,8 +19,8 @@ use super::scheduler::{
     configure_no_window,
 };
 use super::{
-    AgentRuntime, InboxItem, LogKind, NodeState, Party, Request, RequestStatus, State, Status, build_request_tree,
-    format_duration_ms,
+    AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, Request, RequestStatus, State, Status,
+    build_request_tree, format_duration_ms,
 };
 
 fn state() -> State {
@@ -727,7 +727,7 @@ fn archive_group_tool_closes_running_and_queued_requests_without_duplicate_repli
         let state = rt.lock();
         assert!(state.requests[&root].open);
         assert_eq!(state.requests[&root].pending, 0);
-        assert_eq!(state.nodes[&member].kill_reason, Some("stopped"));
+        assert_eq!(state.nodes[&member].kill_reason, Some(KillReason::Stopped));
         assert!(state.nodes[&member].inbox.is_empty());
         for id in [active, queued] {
             assert!(!state.requests[&id].open);
@@ -1509,7 +1509,7 @@ fn stop_cascades_to_running_descendants_without_requeueing_replies() {
         }
         assert_eq!(s.requests[&root].late_replies, 1);
         for node in [a, b] {
-            assert_eq!(s.nodes[&node].kill_reason, Some("stopped"));
+            assert_eq!(s.nodes[&node].kill_reason, Some(KillReason::Stopped));
             assert!(s.nodes[&node].inbox.is_empty());
         }
     }
@@ -1550,7 +1550,7 @@ fn stop_while_running_without_process_kills_on_register() {
     rt.stop_node(a);
     {
         let s = rt.lock();
-        assert_eq!(s.nodes[&a].kill_reason, Some("stopped"));
+        assert_eq!(s.nodes[&a].kill_reason, Some(KillReason::Stopped));
         assert!(!s.requests[&req].open, "stop must close the running request immediately");
         assert_eq!(s.requests[&req].status, RequestStatus::Error);
     }
@@ -1569,7 +1569,7 @@ fn stop_all_sets_kill_reason_for_running_node_without_process() {
 
     rt.lock().nodes.get_mut(&a).unwrap().status = Status::Running;
     rt.stop_all();
-    assert_eq!(rt.lock().nodes[&a].kill_reason, Some("stopped"));
+    assert_eq!(rt.lock().nodes[&a].kill_reason, Some(KillReason::Stopped));
 }
 
 #[test]
@@ -1690,7 +1690,7 @@ fn suspended_turn_keeps_its_request_open() {
         n.status = Status::Running;
         n.active = Some(task);
         n.current = Some(item);
-        n.kill_reason = Some("suspended");
+        n.kill_reason = Some(KillReason::Suspended);
         task
     };
     rt.finish_turn(a, rt.turn_seq_of(a), TurnOutcome { final_text: String::new(), error: Some("killed".into()) });
@@ -1862,24 +1862,25 @@ fn a_turn_finishes_once_and_an_older_turn_cannot_touch_the_next() {
 fn a_killed_turn_that_never_exits_is_finished_after_the_grace_period() {
     let rt = offline(state().graph);
     let a = rt.lock().graph.nodes[0].id;
+    let killed_at = Instant::now();
     {
         let mut s = rt.lock();
         let n = s.nodes.get_mut(&a).unwrap();
         n.turn_seq = 1;
         n.status = Status::Running;
-        n.kill_reason = Some("stopped");
-        n.killed_at = Some(Instant::now());
+        n.kill_reason = Some(KillReason::Stopped);
+        n.killed_at = Some(killed_at);
     }
-    rt.tick();
+    assert!(!rt.tick_at(killed_at + super::scheduler::KILL_GRACE - Duration::from_millis(1)));
     assert_eq!(rt.lock().nodes[&a].status, Status::Running, "it gets its grace period first");
-    rt.lock().nodes.get_mut(&a).unwrap().killed_at =
-        Some(Instant::now() - super::scheduler::KILL_GRACE - Duration::from_millis(1));
-    rt.tick();
+    assert!(rt.tick_at(killed_at + super::scheduler::KILL_GRACE));
     let s = rt.lock();
     let n = &s.nodes[&a];
     assert_ne!(n.status, Status::Running);
     assert_eq!(n.finished_seq, Some(1));
     assert!(n.log.iter().any(|e| e.kind == LogKind::Error && e.text.contains("중지")));
+    drop(s);
+    assert!(!rt.tick_at(killed_at + super::scheduler::KILL_GRACE + Duration::from_secs(1)));
 }
 
 /// A new task resets the turn budget, and the log says so.

@@ -46,6 +46,34 @@ impl Status {
     }
 }
 
+/// Why a running turn was interrupted. Only execution limits leave the node in Error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillReason {
+    Stopped,
+    Timeout,
+    #[allow(dead_code)] // Used by the upcoming per-turn wall-clock limit.
+    WallClock,
+    #[allow(dead_code)] // Used by the upcoming child-reply deadline.
+    Deadline,
+    Suspended,
+}
+
+impl KillReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Stopped => "사용자가 중지했어요",
+            Self::Timeout => "응답 없음으로 시간 초과됐어요",
+            Self::WallClock => "최대 턴 실행 시간을 초과했어요",
+            Self::Deadline => "요청 응답 기한을 초과했어요",
+            Self::Suspended => "백엔드 종료로 작업을 일시 중단했어요",
+        }
+    }
+
+    pub fn sets_error(self) -> bool {
+        matches!(self, Self::Timeout | Self::WallClock)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RequestStatus {
     #[default]
@@ -183,7 +211,7 @@ pub struct NodeState {
     pub(super) killed_at: Option<Instant>,
     pub(super) last_activity: Instant,
     /// Why the running process was killed, if we killed it.
-    pub(super) kill_reason: Option<&'static str>,
+    pub(super) kill_reason: Option<KillReason>,
     pub(super) first_turn_done: bool,
     /// The inbox item the running turn is handling, so a restart can run it again.
     pub current: Option<InboxItem>,
