@@ -30,3 +30,7 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Tests don't need a fast UI, and optimizing this crate is most of an incremental build.
+[profile.test]
+opt-level = 0
