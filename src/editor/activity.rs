@@ -3,20 +3,21 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight, ScrollHandle, SharedString,
-    Subscription, Window, div, img, point, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseDownEvent, ScrollHandle,
+    SharedString, Subscription, Window, anchored, deferred, div, img, point, prelude::*, px, relative, rgb,
 };
 
 use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status};
 use crate::text_input::{Changed, Submit, TextInput};
 
-use super::components::{chip, copy_button, dot, ghost};
+use super::components::{chip, copy_button, dot, ghost, tip};
 use super::markdown::render_markdown;
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, GREEN, LOG_RENDER_MAX, MUTED, PANEL, PURPLE,
-    RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_META, GREEN, LOG_RENDER_MAX, MUTED, PANEL,
+    PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
 };
 use super::timeline::TimelineFilter;
 use super::{GraphEditor, OverviewTab, Tab};
@@ -79,10 +80,103 @@ pub enum ActivityItem {
     Message(LogEntry),
     /// A `ReplyOut` whose body duplicates the immediately preceding `Assistant` response.
     ReplyDelivered { entry: LogEntry, target: Option<String>, req_id: Option<u64> },
-    /// A single `Thinking` / `Tool` / `ToolResult` entry shown as a compact collapsible row.
-    CompactWork(LogEntry),
-    /// Two or more consecutive `Thinking` / `Tool` / `ToolResult` entries grouped together.
-    WorkGroup { group_id: u64, entries: Vec<LogEntry> },
+    /// The work of a turn folded into one summary line: `Thinking` / `Tool` / `ToolResult`
+    /// entries plus the `Assistant` narration between them. The turn's last `Assistant` entry is
+    /// not in here; it is the answer and shows as a `Message`.
+    Turn {
+        group_id: u64,
+        steps: Vec<LogEntry>,
+        /// "비용 $0.0123" from the turn-end system line, shown when expanded.
+        end_note: Option<String>,
+    },
+}
+
+/// What a folded turn did, in one line: "명령 3개 실행, README.md 편집 · 1분 12초".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnSummary {
+    pub text: String,
+    /// Tool results that reported a failure.
+    pub failed: usize,
+    pub span_ms: Option<u64>,
+}
+
+fn file_name_of(path: &str) -> &str {
+    let path = path.trim().trim_end_matches(['/', '\\']);
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Counts the steps of a turn by what they did. Tool lines come from the runtime's `tool_brief`
+/// ("$ cmd", "Read path", "Edit path", "파일 변경: a, b"); messaging tools ("→ …", "↩ …") are left
+/// out because their request/reply cards already show in the log.
+pub fn summarize_turn(steps: &[LogEntry]) -> TurnSummary {
+    let mut commands = 0usize;
+    let mut other = 0usize;
+    let mut thoughts = 0usize;
+    let mut messaging = 0usize;
+    let mut failed = 0usize;
+    let mut reads: Vec<String> = Vec::new();
+    let mut edits: Vec<String> = Vec::new();
+    let note = |list: &mut Vec<String>, path: &str| {
+        let name = file_name_of(path).to_string();
+        if !name.is_empty() && !list.contains(&name) {
+            list.push(name);
+        }
+    };
+    for e in steps {
+        match e.kind {
+            LogKind::Thinking => thoughts += 1,
+            LogKind::ToolResult if e.text.starts_with("실패: ") => failed += 1,
+            LogKind::Tool => {
+                let line = e.text.lines().next().unwrap_or("");
+                if line.starts_with("$ ") {
+                    commands += 1;
+                } else if let Some(path) = line.strip_prefix("Read ") {
+                    note(&mut reads, path);
+                } else if let Some(path) = line.strip_prefix("Edit ") {
+                    note(&mut edits, path);
+                } else if let Some(files) = line.strip_prefix("파일 변경: ") {
+                    for f in files.split(", ") {
+                        note(&mut edits, f);
+                    }
+                } else if line.starts_with("→ ") || line.starts_with("↩ ") {
+                    messaging += 1;
+                } else {
+                    other += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let files = |list: &[String], verb: &str| match list {
+        [] => None,
+        [one] => Some(format!("{one} {verb}")),
+        many => Some(format!("파일 {}개 {verb}", many.len())),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if commands > 0 {
+        parts.push(format!("명령 {commands}개 실행"));
+    }
+    parts.extend(files(&edits, "편집"));
+    parts.extend(files(&reads, "읽음"));
+    if other > 0 {
+        parts.push(format!("도구 {other}개 사용"));
+    }
+    if parts.is_empty() {
+        parts.push(
+            if messaging > 0 {
+                "메시지 전송"
+            } else if thoughts > 0 {
+                "생각함"
+            } else {
+                "작업 과정"
+            }
+            .to_string(),
+        );
+    }
+    let first = steps.iter().map(|e| e.ms).find(|ms| *ms > 0);
+    let last = steps.iter().rev().map(|e| e.ms).find(|ms| *ms > 0);
+    let span_ms = first.zip(last).map(|(a, b)| b.saturating_sub(a)).filter(|ms| *ms >= 1000);
+    TurnSummary { text: parts.join(", "), failed, span_ms }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +184,9 @@ pub struct ActivityStats {
     pub chat_count: usize,
     pub work_count: usize,
 }
+
+/// Hover group of a message card: its copy button shows while the card is hovered.
+const MSG_GROUP: &str = "msg-card";
 
 /// How far from the bottom (in px) the log still counts as "at the bottom".
 const FOLLOW_TOLERANCE: f32 = 32.0;
@@ -178,15 +275,9 @@ fn scroll_position(h: &ScrollHandle) -> (bool, f32) {
     (is_near_bottom(off, f32::from(h.max_offset().height), FOLLOW_TOLERANCE), off)
 }
 
-/// Entries after `since` (a log end position) that the current filter would show.
-pub fn count_visible_since(log: &[LogEntry], since: usize, filter: ActivityFilter) -> usize {
-    log.iter()
-        .filter(|e| e.seq as usize >= since)
-        .filter(|e| match filter {
-            ActivityFilter::All => true,
-            ActivityFilter::ChatOnly => !is_work_kind(e.kind) && !is_turn_summary_system(e),
-        })
-        .count()
+/// Cards that gained entries at or after `since` (a log end position): what "N개 새 항목" counts.
+pub fn count_cards_since<'a>(items: impl Iterator<Item = &'a ActivityItem>, since: usize) -> usize {
+    items.filter(|i| item_last_seq(i) as usize >= since).count()
 }
 
 /// "45초", "4분 12초", "12분".
@@ -226,12 +317,12 @@ pub enum KindFilter {
     Peers,
 }
 
-/// Whether `item` survives the kind filter. Tool/thinking groups only show under `Any`.
+/// Whether `item` survives the kind filter. Folded turns only show under `Any`.
 pub fn passes_kind(item: &ActivityItem, filter: KindFilter) -> bool {
     let kind = match item {
-        ActivityItem::Message(e) | ActivityItem::CompactWork(e) => e.kind,
+        ActivityItem::Message(e) => e.kind,
         ActivityItem::ReplyDelivered { .. } => LogKind::ReplyOut,
-        ActivityItem::WorkGroup { .. } => return filter == KindFilter::Any,
+        ActivityItem::Turn { .. } => return filter == KindFilter::Any,
     };
     match filter {
         KindFilter::Any => true,
@@ -246,9 +337,9 @@ pub fn passes_kind(item: &ActivityItem, filter: KindFilter) -> bool {
 pub fn item_contains(item: &ActivityItem, query_lower: &str) -> bool {
     let has = |t: &str| t.to_lowercase().contains(query_lower);
     match item {
-        ActivityItem::Message(e) | ActivityItem::CompactWork(e) => has(&e.text),
+        ActivityItem::Message(e) => has(&e.text),
         ActivityItem::ReplyDelivered { entry, .. } => has(&entry.text),
-        ActivityItem::WorkGroup { entries, .. } => entries.iter().any(|e| has(&e.text)),
+        ActivityItem::Turn { steps, .. } => steps.iter().any(|e| has(&e.text)),
     }
 }
 
@@ -264,9 +355,18 @@ pub fn item_req_id(item: &ActivityItem) -> Option<u64> {
 /// The first entry of a card: what its position in a merged feed is read from.
 fn item_first(item: &ActivityItem) -> &LogEntry {
     match item {
-        ActivityItem::Message(e) | ActivityItem::CompactWork(e) => e,
+        ActivityItem::Message(e) => e,
         ActivityItem::ReplyDelivered { entry, .. } => entry,
-        ActivityItem::WorkGroup { entries, .. } => &entries[0],
+        ActivityItem::Turn { steps, .. } => &steps[0],
+    }
+}
+
+/// The last log position a card covers.
+fn item_last_seq(item: &ActivityItem) -> u64 {
+    match item {
+        ActivityItem::Message(e) => e.seq,
+        ActivityItem::ReplyDelivered { entry, .. } => entry.seq,
+        ActivityItem::Turn { steps, .. } => steps.last().map_or(0, |e| e.seq),
     }
 }
 
@@ -405,6 +505,12 @@ pub struct ActivityUi {
     pub last_view_sig: u64,
     /// Result of the last send: an error to show inline, or the "queued" note.
     pub send_feedback: Option<SendFeedback>,
+    /// The status strip's queue rows are open.
+    pub queue_open: bool,
+    /// The log toolbar's ⋯ menu is open.
+    pub menu_open: bool,
+    /// Cards of the node log last shown.
+    prepared: Option<PreparedLog>,
 }
 
 impl ActivityUi {
@@ -425,6 +531,9 @@ impl ActivityUi {
             tl_agents: HashSet::new(),
             send_feedback: None,
             last_view_sig: 0,
+            queue_open: false,
+            menu_open: false,
+            prepared: None,
         }
     }
 
@@ -445,7 +554,7 @@ impl ActivityUi {
 
 /// One card of the feed: what to draw, whose agent colors it uses, and (team feed) who sent it.
 struct FeedItem {
-    item: ActivityItem,
+    item: Rc<ActivityItem>,
     meta: Option<(String, u32)>,
     sender: Option<(String, u32)>,
 }
@@ -553,11 +662,36 @@ pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped:
     out
 }
 
+/// What identifies the cards of a shown log: the same entries under the same filter give the
+/// same cards, so they are only rebuilt when the log grows, is trimmed or cleared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepKey {
+    graph: String,
+    node: u64,
+    filter: ActivityFilter,
+    len: usize,
+    first: Option<u64>,
+    last: Option<u64>,
+}
+
+/// Cards made from a log, and their counts.
+type Prepared = (Vec<ActivityItem>, ActivityStats);
+
+/// The cards of the log on screen, kept between frames (typing in the composer re-renders the
+/// panel on every key).
+pub struct PreparedLog {
+    key: PrepKey,
+    items: Vec<Rc<ActivityItem>>,
+    stats: ActivityStats,
+}
+
 /// What the log view reads from a node, copied out while the runtime is locked.
 #[derive(Default)]
 struct NodeSnap {
-    log: Vec<LogEntry>,
-    session: Option<String>,
+    /// End position of the log (last seq + 1).
+    total: usize,
+    /// The cache key of the shown log, and its cards when the cache did not have them.
+    prepared: Option<(PrepKey, Option<Prepared>)>,
     run: Option<RunInfo>,
     hidden_older: usize,
     dropped: u64,
@@ -569,13 +703,6 @@ struct NodeSnap {
     working_tool: Option<String>,
 }
 
-/// The "작업 중" card at the bottom of a running node's log.
-struct Working {
-    node: u64,
-    tool: String,
-    elapsed_ms: Option<u64>,
-}
-
 struct FeedParams<'a> {
     /// Scroll-memory key: (graph id, node or group id).
     key: (String, u64),
@@ -583,30 +710,29 @@ struct FeedParams<'a> {
     total: usize,
     /// Visible entries added after a given end position.
     added: &'a dyn Fn(usize) -> usize,
+    /// The folded turn a running node is working on (shows its latest steps).
+    live_turn: Option<u64>,
     stats: ActivityStats,
     /// Older entries not rendered ("더 보기").
     hidden_older: usize,
     /// Entries the runtime dropped past its log limit.
     dropped: u64,
-    run_strip: Option<AnyElement>,
     /// One-line fix for a failed node ("터미널에서 해당 CLI에 로그인해 주세요").
     failure_hint: Option<&'static str>,
     /// Scheduled automatic revival after a quota limit: `(node_id, retry_at_ms)`.
     quota_retry: Option<(u64, i64)>,
     member_chips: Option<AnyElement>,
-    /// Running + queued items above the composer.
-    queue_panel: Option<AnyElement>,
+    /// "● 실행 중 · 대기 N" above the composer (running node or a queue).
+    status_strip: Option<AnyElement>,
     queue_len: usize,
-    working: Option<Working>,
     /// The last request failed or was interrupted: offer "다시 보내기" at the end of the log.
     retry: Option<(u64, RequestStatus)>,
     /// The streaming text of the turn in progress, and whose it is.
     draft: Option<(LogEntry, Option<(String, u32)>)>,
     /// The node whose log "Markdown으로 내보내기" writes.
     export_node: Option<u64>,
-    session: Option<String>,
-    to_label: String,
-    to_color: u32,
+    /// The composer's "To:" line, only when it is not plainly the open node: (label, color).
+    to: Option<(String, u32)>,
     empty_hint: &'static str,
 }
 
@@ -718,43 +844,57 @@ fn normalize_body(s: &str) -> String {
 ///   into a compact `ReplyDelivered` badge.
 /// - Filters or groups `Thinking` / `Tool` / `ToolResult` entries according to `filter`.
 pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<ActivityItem>, ActivityStats) {
+    /// Closes the run of work + narration collected so far: everything up to the last work entry
+    /// folds into a `Turn`; `Assistant` entries after it are the answer and stay messages.
+    fn flush(
+        run: &mut Vec<LogEntry>,
+        items: &mut Vec<ActivityItem>,
+        filter: ActivityFilter,
+        turn_at: &mut Option<usize>,
+        last_assistant: &mut Option<String>,
+    ) {
+        let answers = match run.iter().rposition(|e| is_work_kind(e.kind)) {
+            Some(last_work) => {
+                let answers = run.split_off(last_work + 1);
+                let steps = std::mem::take(run);
+                if filter == ActivityFilter::All {
+                    *turn_at = Some(items.len());
+                    items.push(ActivityItem::Turn { group_id: steps[0].seq, steps, end_note: None });
+                }
+                answers
+            }
+            None => std::mem::take(run),
+        };
+        for e in answers {
+            *last_assistant = Some(normalize_body(&e.text));
+            items.push(ActivityItem::Message(e));
+        }
+    }
+
     let mut items = Vec::new();
     let mut stats = ActivityStats::default();
     let mut last_assistant: Option<String> = None;
-    let mut work_buf: Vec<LogEntry> = Vec::new();
-
-    let flush_work = |buf: &mut Vec<LogEntry>, out: &mut Vec<ActivityItem>| {
-        if buf.len() == 1 {
-            out.push(ActivityItem::CompactWork(buf.remove(0)));
-        } else if buf.len() >= 2 {
-            let group_id = buf[0].seq;
-            let entries = std::mem::take(buf);
-            out.push(ActivityItem::WorkGroup { group_id, entries });
-        }
-    };
+    let mut run: Vec<LogEntry> = Vec::new();
+    // The newest folded turn since the last incoming message: where a turn-end note goes.
+    let mut turn_at: Option<usize> = None;
 
     for entry in log {
         if is_work_kind(entry.kind) {
             stats.work_count += 1;
-            if filter == ActivityFilter::All {
-                work_buf.push(entry.clone());
-            }
+            run.push(entry.clone());
             continue;
         }
-
-        // Flush any buffered work entries before a non-work item.
-        if filter == ActivityFilter::All {
-            flush_work(&mut work_buf, &mut items);
+        if entry.kind == LogKind::Assistant {
+            stats.chat_count += 1;
+            run.push(entry.clone());
+            continue;
         }
+        flush(&mut run, &mut items, filter, &mut turn_at, &mut last_assistant);
 
         match entry.kind {
             LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn => {
                 last_assistant = None;
-                stats.chat_count += 1;
-                items.push(ActivityItem::Message(entry.clone()));
-            }
-            LogKind::Assistant => {
-                last_assistant = Some(normalize_body(&entry.text));
+                turn_at = None;
                 stats.chat_count += 1;
                 items.push(ActivityItem::Message(entry.clone()));
             }
@@ -779,50 +919,38 @@ pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<
                 items.push(ActivityItem::Message(entry.clone()));
             }
             LogKind::System => {
-                if filter == ActivityFilter::ChatOnly && is_turn_summary_system(entry) {
-                    continue;
+                if is_turn_summary_system(entry) {
+                    if filter == ActivityFilter::ChatOnly {
+                        continue;
+                    }
+                    if let Some(ActivityItem::Turn { end_note, .. }) = turn_at.and_then(|i| items.get_mut(i)) {
+                        *end_note = Some(entry.text.trim_start_matches("턴 종료 ·").trim().to_string());
+                        continue;
+                    }
                 }
                 items.push(ActivityItem::Message(entry.clone()));
             }
-            LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => unreachable!(),
+            LogKind::Assistant | LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => unreachable!(),
         }
     }
-
-    if filter == ActivityFilter::All {
-        flush_work(&mut work_buf, &mut items);
-    }
+    flush(&mut run, &mut items, filter, &mut turn_at, &mut last_assistant);
 
     (items, stats)
 }
 
-/// Thin strip under the filter bar while the node runs: elapsed time and the idle countdown.
-fn render_run_strip(run: RunInfo, timeout_min: u32) -> AnyElement {
-    let (idle_text, warn) = idle_state(run.idle_ms, timeout_min);
-    let mut head = "실행 중".to_string();
-    if let Some(ms) = run.elapsed_ms {
-        head.push_str(&format!(" · {} 경과", fmt_span(ms)));
+/// The newest folded turn when nothing has come in after it, i.e. the turn a running node is
+/// working on right now (its latest steps stay visible).
+fn live_turn_id<'a>(items: impl DoubleEndedIterator<Item = &'a ActivityItem>) -> Option<u64> {
+    for item in items.rev() {
+        match item {
+            ActivityItem::Turn { group_id, .. } => return Some(*group_id),
+            ActivityItem::Message(e) if matches!(e.kind, LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn) => {
+                return None;
+            }
+            _ => {}
+        }
     }
-    div()
-        .flex_none()
-        .px_4()
-        .py_1()
-        .flex()
-        .items_center()
-        .gap_2()
-        .border_b_1()
-        .border_color(rgb(BORDER))
-        .bg(alpha(ACCENT, 0x0c))
-        .text_xs()
-        .child(dot(ACCENT, 6.))
-        .child(div().text_color(rgb(MUTED)).child(head))
-        .child(div().flex_1())
-        .child(
-            div()
-                .font_weight(if warn { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .text_color(rgb(if warn { AMBER } else { FAINT }))
-                .child(idle_text),
-        )
-        .into_any_element()
+    None
 }
 
 impl GraphEditor {
@@ -863,6 +991,7 @@ impl GraphEditor {
         let query = self.act.search.active_query();
         let limit = self.act.limit(&key);
         let name_of = |n: u64| self.graph.node(n).map_or_else(|| format!("#{n}"), |x| x.name.clone());
+        let filter = self.activity_filter;
         let snap = {
             let s = self.runtime.lock();
             match s.nodes.get(&id) {
@@ -882,11 +1011,22 @@ impl GraphEditor {
                             .map(|r| (now_ms - r.created_ms).max(0) as u64),
                         idle_ms: st.idle_ms(),
                     });
-                    let log = st.log[skip..].to_vec();
+                    let log = &st.log[skip..];
+                    let prep_key = PrepKey {
+                        graph: self.active_graph_id.clone(),
+                        node: id,
+                        filter,
+                        len: log.len(),
+                        first: log.first().map(|e| e.seq),
+                        last: log.last().map(|e| e.seq),
+                    };
+                    // Only a changed log (or filter) is turned into cards again.
+                    let fresh = (self.act.prepared.as_ref().map(|p| &p.key) != Some(&prep_key))
+                        .then(|| prepare_activity_items(log, filter));
                     NodeSnap {
-                        working_tool: run.is_some().then(|| last_tool_line(&log).unwrap_or_default()),
-                        log,
-                        session: st.session_id.clone(),
+                        working_tool: run.is_some().then(|| last_tool_line(log).unwrap_or_default()),
+                        total: log.last().map_or(0, |e| e.seq as usize + 1),
+                        prepared: Some((prep_key, fresh)),
                         run,
                         hidden_older: skip,
                         dropped: st.dropped_entries,
@@ -901,8 +1041,8 @@ impl GraphEditor {
             }
         };
         let NodeSnap {
-            log,
-            session,
+            total,
+            prepared,
             run,
             hidden_older,
             dropped,
@@ -915,120 +1055,189 @@ impl GraphEditor {
         } = snap;
         let node_meta = self.graph.node(id).map(|n| (n.name.clone(), n.runtime.color()));
         let timeout_min = self.graph.node(id).map_or(30, |n| n.timeout_min);
-        let total = log.last().map_or(0, |e| e.seq as usize + 1);
-        let filter = self.activity_filter;
-
-        let (items, stats) = prepare_activity_items(&log, filter);
+        if let Some((key, Some((items, stats)))) = prepared {
+            self.act.prepared = Some(PreparedLog { key, items: items.into_iter().map(Rc::new).collect(), stats });
+        }
+        let (items, stats) = self
+            .act
+            .prepared
+            .as_ref()
+            .filter(|p| p.key.graph == self.active_graph_id && p.key.node == id)
+            .map(|p| (p.items.clone(), p.stats))
+            .unwrap_or_default();
+        let live_turn = run.and_then(|_| live_turn_id(items.iter().map(|i| &**i)));
+        let added = {
+            let items = items.clone();
+            move |prev: usize| count_cards_since(items.iter().map(|i| &**i), prev)
+        };
         let feed: Vec<FeedItem> =
             items.into_iter().map(|item| FeedItem { item, meta: node_meta.clone(), sender: None }).collect();
 
-        // Who the composer sends to: the node itself, or "group → leader" for a group.
+        // Who the composer sends to: only worth a line for a group ("group → leader"); a node's
+        // composer obviously talks to the node whose panel it sits in.
         let to_name = node_meta.as_ref().map_or_else(|| "?".to_string(), |(n, _)| n.clone());
-        let to_label = match self.selected.and_then(|s| self.graph.group(s)) {
-            Some(g) => format!("{} → {}", g.name, to_name),
-            None => to_name,
-        };
+        let group_to = self.selected.and_then(|s| self.graph.group(s)).map(|g| format!("{} → {}", g.name, to_name));
         let queue_len = queue.len();
-        let queue_panel = (!queue.is_empty()).then(|| self.render_queue_panel(queue, cx));
-        let working = run.zip(working_tool).map(|(r, tool)| Working { node: id, tool, elapsed_ms: r.elapsed_ms });
-        let added = |prev: usize| count_visible_since(&log, prev, filter);
+        let status_strip = (run.is_some() || !queue.is_empty())
+            .then(|| self.render_status_strip(id, run, timeout_min, working_tool.unwrap_or_default(), queue, cx));
         let params = FeedParams {
             key,
             total,
             added: &added,
+            live_turn,
             stats,
             hidden_older,
             dropped,
-            run_strip: run.map(|r| render_run_strip(r, timeout_min)),
             failure_hint: if quota_retry_at_ms.is_some() { None } else { failure.map(|f| f.hint()) },
             quota_retry: quota_retry_at_ms.map(|at| (id, at)),
             member_chips: None,
-            queue_panel,
+            status_strip,
             queue_len,
-            working,
             retry,
             draft: draft.map(|d| (d, node_meta.clone())),
             export_node: Some(id),
-            session,
-            to_label,
-            to_color: node_meta.as_ref().map_or(ACCENT, |(_, c)| *c),
+            to: group_to.map(|label| (label, node_meta.as_ref().map_or(ACCENT, |(_, c)| *c))),
             empty_hint: "아래에 메시지를 보내면 이 에이전트가 일을 시작해요",
         };
         self.render_feed(params, feed, cx)
     }
 
-    /// "처리 중 / 대기 N" above the composer: what the node works on now and what waits, with a
-    /// cancel button on requests that have not started and came from the user.
-    fn render_queue_panel(&self, rows: Vec<QueueRow>, cx: &mut Context<Self>) -> AnyElement {
+    /// The one status line above the composer: "● 실행 중 1:53 · {last tool} · 대기 1 ▸ ■ 중지".
+    /// The idle countdown only shows from 75% of the timeout on; "대기 N ▸" opens the queue rows
+    /// (with a cancel button on requests from the user that have not started).
+    fn render_status_strip(
+        &self,
+        node: u64,
+        run: Option<RunInfo>,
+        timeout_min: u32,
+        tool: String,
+        rows: Vec<QueueRow>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let waiting = rows.iter().filter(|r| !r.running).count();
-        let head = if waiting > 0 { format!("처리 중 · 대기 {waiting}개") } else { "처리 중".to_string() };
-        let body = rows.into_iter().enumerate().map(|(i, r)| {
-            let cancel = r.cancel;
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(34.))
-                        .text_color(rgb(if r.running { ACCENT } else { FAINT }))
-                        .child(if r.running { "진행" } else { "대기" }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(150.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(rgb(MUTED))
-                        .child(r.who),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(rgb(TEXT))
-                        .child(r.preview),
-                )
-                .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(r.time))
-                .when_some(cancel, |d, rid| {
-                    d.child(
-                        ghost(("queue-cancel", i))
+        let open = self.act.queue_open && !rows.is_empty();
+        let mut head = if run.is_some() { "실행 중".to_string() } else { "멈춤".to_string() };
+        if let Some(ms) = run.and_then(|r| r.elapsed_ms) {
+            head.push_str(&format!(" {}", fmt_span(ms)));
+        }
+        let idle = run.map(|r| idle_state(r.idle_ms, timeout_min)).filter(|(_, warn)| *warn).map(|(text, _)| text);
+        let queue_rows = open.then(|| {
+            rows.into_iter().enumerate().map(|(i, r)| {
+                let cancel = r.cancel;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
                             .flex_none()
-                            .px_1p5()
-                            .py_0p5()
-                            .text_xs()
-                            .text_color(rgb(RED))
-                            .child("취소")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                match this.runtime.cancel_queued(rid) {
-                                    Ok(()) => this.notice(format!("요청 #{rid}을(를) 취소했어요.")),
-                                    Err(e) => this.notice_error(e.to_string()),
-                                }
-                                cx.notify();
-                            })),
+                            .w(px(34.))
+                            .text_color(rgb(if r.running { ACCENT } else { FAINT }))
+                            .child(if r.running { "진행" } else { "대기" }),
                     )
-                })
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(150.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(MUTED))
+                            .child(r.who),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(TEXT))
+                            .child(r.preview),
+                    )
+                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(r.time))
+                    .when_some(cancel, |d, rid| {
+                        d.child(
+                            ghost(("queue-cancel", i))
+                                .flex_none()
+                                .px_1p5()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(rgb(RED))
+                                .child("취소")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    match this.runtime.cancel_queued(rid) {
+                                        Ok(()) => this.notice(format!("요청 #{rid}을(를) 취소했어요.")),
+                                        Err(e) => this.notice_error(e.to_string()),
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            })
         });
+        let line = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(dot(if run.is_some() { ACCENT } else { FAINT }, 6.))
+            .child(div().flex_none().text_color(rgb(MUTED)).child(head))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family("Consolas")
+                    .text_color(rgb(FAINT))
+                    .when(!tool.is_empty(), |d| d.child(tool)),
+            )
+            .when_some(idle, |d, text| {
+                d.child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(AMBER)).child(text))
+            })
+            .when(waiting > 0 || open, |d| {
+                let label = if waiting > 0 { format!("대기 {waiting}") } else { "대기열".to_string() };
+                d.child(
+                    ghost("queue-toggle")
+                        .flex_none()
+                        .px_1p5()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{label} {}", if open { "▾" } else { "▸" }))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.act.queue_open = !this.act.queue_open;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(run.is_some(), |d| {
+                d.child(
+                    ghost("working-stop")
+                        .flex_none()
+                        .px_1p5()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(rgb(RED))
+                        .child("■ 중지")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.runtime.stop_node(node);
+                            cx.notify();
+                        })),
+                )
+            });
         div()
             .flex_none()
-            .mx_3()
-            .mt_2()
-            .px_3()
-            .py_1p5()
+            .px_4()
+            .py_1()
             .flex()
             .flex_col()
             .gap_1()
-            .rounded_lg()
-            .bg(alpha(SURFACE, 0xcc))
-            .border_1()
+            .border_t_1()
             .border_color(rgb(BORDER))
-            .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(head))
-            .children(body)
+            .bg(rgb(PANEL))
+            .child(line)
+            .when_some(queue_rows, |d, rows| d.children(rows))
             .into_any_element()
     }
 
@@ -1096,56 +1305,6 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    /// "작업 중 · {last tool} · {elapsed} [■ 중지]" at the very end of a running node's log.
-    fn render_working_card(&self, w: Working, cx: &mut Context<Self>) -> AnyElement {
-        let node = w.node;
-        let mut text = "작업 중".to_string();
-        if !w.tool.is_empty() {
-            text.push_str(&format!(" · {}", w.tool));
-        }
-        if let Some(ms) = w.elapsed_ms {
-            text.push_str(&format!(" · {}", fmt_span(ms)));
-        }
-        div()
-            .w_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1p5()
-            .rounded_lg()
-            .bg(alpha(ACCENT, 0x12))
-            .border_1()
-            .border_color(alpha(ACCENT, 0x44))
-            .child(dot(ACCENT, 7.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .font_family("Consolas")
-                    .text_color(rgb(MUTED))
-                    .child(text),
-            )
-            .child(
-                ghost("working-stop")
-                    .flex_none()
-                    .px_2()
-                    .py_0p5()
-                    .text_xs()
-                    .text_color(rgb(RED))
-                    .child("■ 중지")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.runtime.stop_node(node);
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// Writes `node`'s retained log to a Markdown file the user picks.
     pub(super) fn export_log_markdown(&mut self, node: u64, cx: &mut Context<Self>) {
         let Some(name) = self.graph.node(node).map(|n| n.name.clone()) else { return };
@@ -1196,7 +1355,6 @@ impl GraphEditor {
         let mut summary: Vec<(u64, String, Status)> = Vec::new();
         let mut stats = ActivityStats::default();
         let mut total = 0usize;
-        let mut session = None;
         {
             let s = self.runtime.lock();
             for (mi, mid) in group.members.iter().enumerate() {
@@ -1205,9 +1363,6 @@ impl GraphEditor {
                 let st = s.nodes.get(mid);
                 summary.push((*mid, node.name.clone(), st.map_or(Status::Idle, |x| x.status)));
                 let Some(st) = st else { continue };
-                if mi == 0 {
-                    session = st.session_id.clone();
-                }
                 total += st.log.last().map_or(0, |e| e.seq as usize + 1);
                 if self.act.team_hidden.contains(mid) {
                     continue;
@@ -1227,7 +1382,11 @@ impl GraphEditor {
                 stats.work_count += st_stats.work_count;
                 for item in items {
                     let sender = Some((node.name.clone(), color));
-                    rows.push((item_time_key(&item), mi, FeedItem { item, meta: sender.clone(), sender }));
+                    rows.push((
+                        item_time_key(&item),
+                        mi,
+                        FeedItem { item: Rc::new(item), meta: sender.clone(), sender },
+                    ));
                 }
             }
         }
@@ -1263,22 +1422,19 @@ impl GraphEditor {
             key: (self.active_graph_id.clone(), gid),
             total,
             added: &added,
+            live_turn: None,
             stats,
             hidden_older: 0,
             dropped: 0,
-            run_strip: None,
             failure_hint: None,
             quota_retry: None,
             member_chips: Some(chips),
-            queue_panel: None,
+            status_strip: None,
             queue_len: 0,
-            working: None,
             retry: None,
             draft: None,
             export_node: None,
-            session,
-            to_label,
-            to_color: leader.map_or(ACCENT, |(_, c)| c),
+            to: Some((to_label, leader.map_or(ACCENT, |(_, c)| c))),
             empty_hint: "멤버들이 일을 시작하면 대화가 시간순으로 모여요",
         };
         self.render_feed(params, feed, cx)
@@ -1325,8 +1481,9 @@ impl GraphEditor {
         if !matches.is_empty() && action == FollowAction::StickToBottom {
             action = FollowAction::None; // do not pull the reader off a search hit
         }
-        // A resized bottom (working card, draft, queue panel) must not drop a reader who was following.
-        let sig = u64::from(p.working.is_some())
+        // A resized bottom (status strip, draft, queue rows) must not drop a reader who was following.
+        let sig = u64::from(p.status_strip.is_some())
+            | (u64::from(self.act.queue_open) << 63)
             | ((p.draft.as_ref().map_or(0, |d| d.0.text.len()) as u64) << 1)
             | (u64::from(p.retry.is_some()) << 62)
             | ((p.queue_len as u64) << 40);
@@ -1346,7 +1503,7 @@ impl GraphEditor {
         }
         let new_count = self.log_follow.new_count;
 
-        let filter_bar = self.render_activity_filter_bar(p.stats, p.export_node, cx);
+        let toolbar = self.render_feed_toolbar(p.member_chips.take(), p.export_node, cx);
         let search_bar = self.act.search.open.then(|| self.render_search_bar(cx));
         let log_empty = feed.is_empty();
         let rendered_items: Vec<AnyElement> = feed
@@ -1355,7 +1512,7 @@ impl GraphEditor {
             .map(|(i, f)| {
                 let highlighted = current_item == Some(i) || (focus_rid.is_some() && item_req_id(&f.item) == focus_rid);
                 let sender = f.sender;
-                let el = self.render_activity_item(f.item, f.meta.as_ref(), cx);
+                let el = self.render_activity_item(&f.item, f.meta.as_ref(), p.live_turn, cx);
                 if sender.is_none() && !highlighted {
                     return el;
                 }
@@ -1390,7 +1547,6 @@ impl GraphEditor {
             .collect();
         // The turn in progress: streaming text (own cache key, never a log seq) and the working card.
         let draft_el = p.draft.take().map(|(entry, meta)| self.render_draft_card(entry, meta.as_ref(), cx));
-        let working_el = p.working.take().map(|w| self.render_working_card(w, cx));
         let retry_el = p.retry.map(|(rid, status)| self.render_retry_row(rid, status, cx));
         self.log_views.finish_frame();
 
@@ -1433,7 +1589,7 @@ impl GraphEditor {
                 let (title, hint) = if !query.is_empty() || kind != KindFilter::Any {
                     ("조건에 맞는 항목이 없어요", "검색어나 상단의 필터를 바꿔 보세요")
                 } else if p.stats.work_count > 0 && self.activity_filter == ActivityFilter::ChatOnly {
-                    ("표시할 대화 메시지가 없어요", "상단의 '전체 로그'를 누르면 도구·생각 기록을 볼 수 있어요")
+                    ("표시할 대화 메시지가 없어요", "⋯ 메뉴에서 '대화만 보기'를 끄면 작업 과정도 보여요")
                 } else {
                     ("아직 활동이 없어요", p.empty_hint)
                 };
@@ -1450,7 +1606,6 @@ impl GraphEditor {
             })
             .children(rendered_items)
             .children(draft_el)
-            .children(working_el)
             .children(retry_el);
 
         // The "↓ N개 새 항목" button floats over the bottom of the log.
@@ -1528,37 +1683,31 @@ impl GraphEditor {
                     .child(format!("⚠ {hint}"))
             })
         };
-        let composer = self.render_composer(p.session.as_deref(), p.to_label, p.to_color, cx);
+        let composer = self.render_composer(p.to.take(), p.queue_len, cx);
         div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .flex()
             .flex_col()
-            .child(filter_bar)
-            .children(p.member_chips)
+            .child(toolbar)
             .children(search_bar)
-            .children(p.run_strip)
             .children(failure_banner)
             .child(log_area)
-            .children(p.queue_panel)
+            .children(p.status_strip.take())
             .child(composer)
             .into_any_element()
     }
 
-    fn render_composer(
-        &self,
-        session: Option<&str>,
-        to_label: String,
-        to_color: u32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The chat box. `to` is the "To:" line (groups only); `queue_len` hides the "queued" note
+    /// while the status strip above already shows the queue.
+    fn render_composer(&self, to: Option<(String, u32)>, queue_len: usize, cx: &mut Context<Self>) -> AnyElement {
         let chat_text = self.chat.read(cx).text().to_string();
         let feedback_row = self
             .selected
             .map(|sel| (self.active_graph_id.clone(), sel))
             .zip(self.act.send_feedback.as_ref())
-            .filter(|(key, fb)| fb.visible(key, &chat_text))
+            .filter(|(key, fb)| fb.visible(key, &chat_text) && (fb.error || queue_len == 0))
             .map(|(_, fb)| {
                 let color = if fb.error { RED } else { AMBER };
                 div()
@@ -1574,22 +1723,24 @@ impl GraphEditor {
                     .text_color(rgb(color))
                     .child(format!("{} {}", if fb.error { "⚠" } else { "⏳" }, fb.message))
             });
-        let to_row = div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .text_xs()
-            .child(div().flex_none().text_color(rgb(FAINT)).child("To:"))
-            .child(dot(to_color, 7.))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
-                    .child(to_label),
-            );
+        let to_row = to.map(|(label, color)| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .child(div().flex_none().text_color(rgb(FAINT)).child("To:"))
+                .child(dot(color, 7.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(label),
+                )
+        });
         div()
             .flex_none()
             .w_full()
@@ -1614,7 +1765,7 @@ impl GraphEditor {
                     .bg(rgb(SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER_STRONG))
-                    .child(to_row)
+                    .children(to_row)
                     .when(!self.pending_images.is_empty(), |d| d.child(self.render_pending_images(cx)))
                     // A definite width all the way down lets the composer wrap (even URLs
                     // without spaces) instead of growing past the panel.
@@ -1636,19 +1787,15 @@ impl GraphEditor {
                             .gap_2()
                             .text_xs()
                             .text_color(rgb(FAINT))
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(format!(
-                                "세션 {}",
-                                session.map(|s| preview(s, 14)).unwrap_or_else(|| "새로 시작".into())
-                            )))
-                            .child(div().flex_1())
                             .child(
                                 ghost("attach-chat-image")
                                     .flex_none()
                                     .px_2()
                                     .text_xs()
-                                    .child("🖼 이미지")
+                                    .child("📎 이미지")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_chat_images(cx))),
                             )
+                            .child(div().flex_1())
                             .child(
                                 div()
                                     .id("send")
@@ -1709,12 +1856,7 @@ impl GraphEditor {
                     set_expanded(&mut self.expanded_log_items, entry.seq, true, false);
                 }
             }
-            ActivityItem::CompactWork(e) => {
-                if hit(&e.text) {
-                    set_expanded(&mut self.expanded_log_items, e.seq, true, invert);
-                }
-            }
-            ActivityItem::WorkGroup { group_id, entries } => {
+            ActivityItem::Turn { group_id, steps: entries, .. } => {
                 let hits: Vec<u64> = entries.iter().filter(|e| hit(&e.text)).map(|e| e.seq).collect();
                 if !hits.is_empty() {
                     set_expanded(&mut self.expanded_tool_groups, *group_id, true, invert);
@@ -1816,101 +1958,211 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    fn render_activity_filter_bar(
+    /// The thin row above the log: a group's member chips, a removable chip per active filter,
+    /// and 🔍 / ⋯ on the right. Filters, "expand all" and the export live in the ⋯ menu.
+    fn render_feed_toolbar(
         &self,
-        stats: ActivityStats,
+        member_chips: Option<AnyElement>,
         export_node: Option<u64>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let chat_label =
-            if stats.chat_count > 0 { format!("대화만 · {}", stats.chat_count) } else { "대화만".to_string() };
-        let all_label = if stats.work_count > 0 {
-            format!("전체 로그 · 도구·생각 {}", stats.work_count)
-        } else {
-            "전체 로그".to_string()
-        };
-        let show_expand_toggle = self.activity_filter == ActivityFilter::All && stats.work_count > 0;
         let kind = self.act.kind;
+        let chat_only = self.activity_filter == ActivityFilter::ChatOnly;
+        let mut active: Vec<AnyElement> = Vec::new();
+        if chat_only {
+            active.push(
+                chip("act-chat-on", "대화만 ×", true)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.activity_filter = ActivityFilter::All;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if kind != KindFilter::Any {
+            let label = if kind == KindFilter::Errors { "오류만 ×" } else { "에이전트 간 메시지만 ×" };
+            active.push(
+                chip("act-kind-on", label, true)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.act.toggle_kind(kind);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if self.expand_all_tools {
+            active.push(
+                chip("act-expand-on", "모두 펼침 ×", true)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_expand_all(cx)))
+                    .into_any_element(),
+            );
+        }
 
+        let menu = self.act.menu_open.then(|| {
+            let row = |id: &'static str, label: &'static str, on: bool| {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .child(div().w(px(12.)).text_color(rgb(ACCENT)).child(if on { "✓" } else { "" }))
+                    .child(div().flex_1().child(label))
+            };
+            let panel = div()
+                .id("act-menu")
+                .occlude()
+                .min_w(px(210.))
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .rounded_lg()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .shadow_lg()
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.act.menu_open = false;
+                    this.popup_dismissed = Some(("act-menu".to_string(), std::time::Instant::now()));
+                    cx.notify();
+                }))
+                .child(row("act-m-chat", "대화만 보기", chat_only).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.act.menu_open = false;
+                        this.activity_filter = if this.activity_filter == ActivityFilter::ChatOnly {
+                            ActivityFilter::All
+                        } else {
+                            ActivityFilter::ChatOnly
+                        };
+                        cx.notify();
+                    },
+                )))
+                .child(row("act-m-errors", "오류만", kind == KindFilter::Errors).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.act.menu_open = false;
+                        this.act.toggle_kind(KindFilter::Errors);
+                        cx.notify();
+                    },
+                )))
+                .child(row("act-m-peers", "에이전트 간 메시지만", kind == KindFilter::Peers).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.act.menu_open = false;
+                        this.act.toggle_kind(KindFilter::Peers);
+                        cx.notify();
+                    },
+                )))
+                .child(row("act-m-expand", "작업 과정 모두 펼치기", self.expand_all_tools).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.act.menu_open = false;
+                        this.toggle_expand_all(cx);
+                    },
+                )))
+                .when_some(export_node, |d, node| {
+                    d.child(div().my_1().h(px(1.)).bg(rgb(BORDER))).child(
+                        row("act-m-export", "Markdown으로 내보내기…", false).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.act.menu_open = false;
+                                this.export_log_markdown(node, cx);
+                            },
+                        )),
+                    )
+                });
+            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(panel))
+        });
+
+        let has_chips = member_chips.is_some() || !active.is_empty();
         div()
             .flex_none()
             .px_4()
-            .py_2()
+            .py_1()
             .flex()
             .items_center()
-            .flex_wrap()
             .gap_1p5()
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
-            .child(chip("act-chat", chat_label, self.activity_filter == ActivityFilter::ChatOnly).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.activity_filter = ActivityFilter::ChatOnly;
-                    cx.notify();
-                }),
-            ))
-            .child(chip("act-all", all_label, self.activity_filter == ActivityFilter::All).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.activity_filter = ActivityFilter::All;
-                    cx.notify();
-                },
-            )))
-            .child(chip("act-errors", "오류만", kind == KindFilter::Errors).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.act.toggle_kind(KindFilter::Errors);
-                    cx.notify();
-                },
-            )))
-            .child(chip("act-peers", "에이전트 간 메시지", kind == KindFilter::Peers).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.act.toggle_kind(KindFilter::Peers);
-                    cx.notify();
-                },
-            )))
-            .child(div().flex_1())
-            .when(show_expand_toggle, |d| {
-                let label = if self.expand_all_tools { "도구·생각 접기" } else { "도구·생각 펼치기" };
-                d.child(chip("act-expand-tools", label, self.expand_all_tools).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.expand_all_tools = !this.expand_all_tools;
-                        this.expanded_log_items.clear();
-                        this.expanded_tool_groups.clear();
-                        cx.notify();
-                    },
-                )))
-            })
-            .when_some(export_node, |d, node| {
-                d.child(
-                    chip("act-export", "⤓ Markdown", false)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.export_log_markdown(node, cx))),
-                )
-            })
             .child(
-                chip("act-search", "🔍 찾기 Ctrl+F", self.act.search.open)
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .children(member_chips)
+                    .children(active)
+                    .when(!has_chips, |d| d.child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child("활동"))),
+            )
+            .child(
+                ghost("act-search")
+                    .flex_none()
+                    .px_2()
+                    .when(self.act.search.open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .child("🔍")
+                    .tooltip(tip("로그에서 찾기 · Ctrl+F"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_log_search(window, cx))),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .relative()
+                    .child(
+                        ghost("act-more")
+                            .px_2()
+                            .when(self.act.menu_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .child("⋯")
+                            .tooltip(tip("필터 · 펼치기 · 내보내기"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let just_closed = this.popup_dismissed.as_ref().is_some_and(|(k, at)| {
+                                    k == "act-menu" && at.elapsed() < std::time::Duration::from_millis(250)
+                                });
+                                if !just_closed {
+                                    this.act.menu_open = !this.act.menu_open;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().absolute().top_0().right_0().children(menu)),
+            )
+    }
+
+    /// "작업 과정 모두 펼치기": flips every folded turn and step (per-item toggles start over).
+    fn toggle_expand_all(&mut self, cx: &mut Context<Self>) {
+        self.expand_all_tools = !self.expand_all_tools;
+        self.expanded_log_items.clear();
+        self.expanded_tool_groups.clear();
+        cx.notify();
     }
 
     fn render_activity_item(
         &self,
-        item: ActivityItem,
+        item: &ActivityItem,
         node_meta: Option<&(String, u32)>,
+        live_turn: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match item {
             ActivityItem::ReplyDelivered { entry, target, req_id } => {
-                self.render_reply_delivered_badge(entry, target, req_id, cx)
+                self.render_reply_delivered_badge(entry, target.as_deref(), *req_id, cx)
             }
-            ActivityItem::CompactWork(entry) => self.render_compact_work_row(entry, cx),
-            ActivityItem::WorkGroup { group_id, entries } => self.render_work_group(group_id, entries, cx),
+            ActivityItem::Turn { group_id, steps, end_note } => {
+                self.render_turn(*group_id, steps, end_note.as_deref(), live_turn == Some(*group_id), cx)
+            }
             ActivityItem::Message(entry) => self.render_message_card(entry, node_meta, cx),
         }
     }
 
     fn render_reply_delivered_badge(
         &self,
-        entry: LogEntry,
-        target: Option<String>,
+        entry: &LogEntry,
+        target: Option<&str>,
         req_id: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1993,43 +2245,52 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    fn render_work_group(&self, group_id: u64, entries: Vec<LogEntry>, cx: &mut Context<Self>) -> AnyElement {
+    /// A folded turn: one faint line "명령 3개 실행, README.md 편집 · 1분 12초 ▸" (a red "실패 N" when
+    /// a tool failed). Expanded, it lists the steps with the narration between them dimmed; while
+    /// the turn runs and it is folded, the latest three steps stay visible under the line.
+    fn render_turn(
+        &self,
+        group_id: u64,
+        steps: &[LogEntry],
+        end_note: Option<&str>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let toggled = self.expanded_tool_groups.contains(&group_id);
-        let expanded = if self.expand_all_tools { !toggled } else { toggled };
-
-        let mut think_n = 0usize;
-        let mut tool_n = 0usize;
-        let mut res_n = 0usize;
-        let mut last_tool_preview = String::new();
-        for e in &entries {
-            match e.kind {
-                LogKind::Thinking => think_n += 1,
-                LogKind::Tool => {
-                    tool_n += 1;
-                    last_tool_preview = preview(&e.text, 44);
-                }
-                LogKind::ToolResult => res_n += 1,
-                _ => {}
-            }
-        }
-        let mut parts = Vec::new();
-        if tool_n > 0 {
-            parts.push(format!("도구 {tool_n}"));
-        }
-        if res_n > 0 {
-            parts.push(format!("결과 {res_n}"));
-        }
-        if think_n > 0 {
-            parts.push(format!("생각 {think_n}"));
-        }
-        let summary = format!("작업 과정 · {}", parts.join(" · "));
-        let time = entries.last().map(|e| e.time.clone()).unwrap_or_default();
-
-        let rows: Vec<AnyElement> = if expanded {
-            entries.into_iter().map(|e| self.render_compact_work_row(e, cx)).collect()
+        let expanded = self.expand_all_tools != toggled;
+        let summary = summarize_turn(steps);
+        let shown: &[LogEntry] = if expanded {
+            steps
+        } else if live {
+            &steps[steps.len().saturating_sub(3)..]
         } else {
-            Vec::new()
+            &[]
         };
+        let mut meta = Vec::new();
+        if let Some(ms) = summary.span_ms {
+            meta.push(fmt_span(ms));
+        }
+        if expanded && let Some(note) = end_note.filter(|n| !n.is_empty()) {
+            meta.push(note.to_string());
+        }
+        let rows: Vec<AnyElement> = shown
+            .iter()
+            .map(|e| {
+                if e.kind == LogKind::Assistant {
+                    let key = format!("msg-{}", e.seq);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .opacity(0.62)
+                        .child(render_markdown(&key, &e.text, self.copied_key.as_deref(), &self.log_views, cx))
+                        .into_any_element()
+                } else {
+                    self.render_compact_work_row(e, cx)
+                }
+            })
+            .collect();
+        let has_rows = !rows.is_empty();
 
         div()
             .w_full()
@@ -2038,61 +2299,35 @@ impl GraphEditor {
             .gap_1()
             .child(
                 div()
-                    .id(("work-grp", group_id))
-                    .w_full()
+                    .id(("turn", group_id))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .bg(alpha(SURFACE, 0xcc))
-                    .border_1()
-                    .border_color(if expanded { rgb(BORDER_STRONG) } else { rgb(BORDER) })
+                    .gap_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)))
+                    .hover(|s| s.text_color(rgb(MUTED)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.expanded_tool_groups.remove(&group_id) {
                             this.expanded_tool_groups.insert(group_id);
                         }
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_xs().text_color(rgb(AMBER)).child(if expanded {
-                        "▾"
-                    } else {
-                        "▸"
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(MUTED))
-                            .child(summary),
-                    )
-                    .when(!expanded && !last_tool_preview.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .font_family("Consolas")
-                                .text_color(rgb(FAINT))
-                                .child(format!("— {last_tool_preview}")),
-                        )
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(summary.text))
+                    .when(summary.failed > 0, |d| {
+                        d.child(div().flex_none().text_color(rgb(RED)).child(format!("실패 {}", summary.failed)))
                     })
-                    .when(expanded || last_tool_preview.is_empty(), |d| d.child(div().flex_1()))
-                    .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(time)),
+                    .when(!meta.is_empty(), |d| d.child(div().flex_none().child(format!("· {}", meta.join(" · ")))))
+                    .child(div().flex_none().child(if expanded { "▾" } else { "▸" })),
             )
-            .when(expanded, |d| {
+            .when(has_rows, |d| {
                 d.child(
                     div()
-                        .ml_2()
+                        .ml_1()
                         .pl_2p5()
-                        .border_l_2()
-                        .border_color(rgb(BORDER_STRONG))
+                        .border_l_1()
+                        .border_color(rgb(BORDER))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2102,7 +2337,7 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    fn render_compact_work_row(&self, entry: LogEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_compact_work_row(&self, entry: &LogEntry, cx: &mut Context<Self>) -> AnyElement {
         let seq = entry.seq;
         let toggled = self.expanded_log_items.contains(&seq);
         let expanded = if self.expand_all_tools { !toggled } else { toggled };
@@ -2135,11 +2370,9 @@ impl GraphEditor {
                     .px_2p5()
                     .py_1()
                     .rounded_md()
-                    .bg(if expanded { rgb(SURFACE) } else { alpha(SURFACE, 0x88) })
-                    .border_1()
-                    .border_color(if expanded { rgb(BORDER_STRONG) } else { alpha(BORDER, 0x99) })
+                    .when(expanded, |d| d.bg(rgb(SURFACE)))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)))
+                    .hover(|s| s.bg(rgb(RAISED)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.expanded_log_items.remove(&seq) {
                             this.expanded_log_items.insert(seq);
@@ -2232,7 +2465,7 @@ impl GraphEditor {
 
     fn render_message_card(
         &self,
-        entry: LogEntry,
+        entry: &LogEntry,
         node_meta: Option<&(String, u32)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2241,6 +2474,16 @@ impl GraphEditor {
         let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
         let raw_text = entry.text.clone();
         let key_for_copy = copy_key.clone();
+        // Copy shows while the card is hovered (and stays while it reports "copied").
+        let copy = |payload: String, cx: &mut Context<Self>| {
+            copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied)
+                .when(!is_copied, |d| d.opacity(0.).group_hover(MSG_GROUP, |s| s.opacity(1.)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.copy_text(key_for_copy.clone(), payload.clone(), cx);
+                }))
+        };
+        let time = |t: String| div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(t);
 
         match entry.kind {
             LogKind::UserIn => div()
@@ -2250,37 +2493,24 @@ impl GraphEditor {
                 .items_end()
                 .child(
                     div()
+                        .group(MSG_GROUP)
                         .max_w(relative(0.88))
                         .min_w(px(140.))
                         .px_3p5()
                         .py_2p5()
                         .rounded_xl()
                         .bg(rgb(USER_BUBBLE_BG))
-                        .border_1()
-                        .border_color(alpha(ACCENT, 0x66))
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ACCENT))
-                                        .child("나"),
-                                )
-                                .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time))
+                                .child(time(entry.time.clone()))
                                 .child(div().flex_1())
-                                .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text(key_for_copy.clone(), raw_text.clone(), cx);
-                                    }),
-                                )),
+                                .child(copy(raw_text, cx)),
                         )
                         .child(div().text_sm().line_height(relative(1.55)).text_color(rgb(TEXT)).child(
                             render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx),
@@ -2288,50 +2518,40 @@ impl GraphEditor {
                 )
                 .into_any_element(),
 
+            // The answer: no frame, full-contrast text; the name line is quiet metadata.
             LogKind::Assistant => {
                 let (agent_name, agent_color) =
                     node_meta.map(|(n, c)| (n.clone(), *c)).unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
                 let md = render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx);
                 div()
+                    .group(MSG_GROUP)
                     .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded_xl()
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2p5()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .pb_1p5()
-                            .border_b_1()
-                            .border_color(alpha(BORDER, 0x88))
-                            .child(dot(agent_color, 7.5))
+                            .gap_1p5()
+                            .child(dot(agent_color, 6.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_size(px(FS_META))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(MUTED))
                                     .child(agent_name),
                             )
-                            .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time))
+                            .child(time(entry.time.clone()))
                             .child(div().flex_1())
-                            .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(key_for_copy.clone(), raw_text.clone(), cx);
-                                }),
-                            )),
+                            .child(copy(raw_text, cx)),
                     )
                     .child(md)
                     .into_any_element()
             }
 
+            // Requests and replies: a colored rule on the left instead of a tinted box; errors
+            // keep the tinted box so they never blend in.
             LogKind::RequestIn | LogKind::ReplyIn | LogKind::SendOut | LogKind::ReplyOut | LogKind::Error => {
                 let (label, icon, color) = match entry.kind {
                     LogKind::RequestIn => ("요청 받음", "←", PURPLE),
@@ -2340,12 +2560,13 @@ impl GraphEditor {
                     LogKind::ReplyOut => ("답장 보냄", "→", GREEN),
                     _ => ("오류", "!", RED),
                 };
+                let is_error = entry.kind == LogKind::Error;
 
                 let routed = parse_routed_message(entry.kind, &entry.text);
                 let peer_name = routed.as_ref().map(|r| r.peer.to_string());
                 let req_id = routed.as_ref().and_then(|r| r.req_id);
                 let body_str = routed.as_ref().map(|r| r.body).unwrap_or(&entry.text);
-                let body_el = if entry.kind == LogKind::Error {
+                let body_el = if is_error {
                     div()
                         .w_full()
                         .min_w_0()
@@ -2360,32 +2581,29 @@ impl GraphEditor {
                 let copy_payload = body_str.to_string();
 
                 div()
+                    .group(MSG_GROUP)
                     .w_full()
-                    .px_3p5()
-                    .py_3()
-                    .rounded_xl()
-                    .bg(alpha(color, 0x12))
-                    .border_1()
-                    .border_color(alpha(color, 0x48))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
+                    .when(is_error, |d| {
+                        d.px_3p5()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(alpha(color, 0x12))
+                            .border_1()
+                            .border_color(alpha(color, 0x48))
+                    })
+                    .when(!is_error, |d| d.pl_3().border_l_2().border_color(alpha(color, 0x88)))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .pb_1p5()
-                            .border_b_1()
-                            .border_color(alpha(color, 0x2a))
+                            .gap_1p5()
+                            .text_size(px(FS_META))
                             .child(
                                 div()
                                     .flex_none()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(alpha(color, 0x24))
-                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(color))
                                     .child(format!("{icon} {label}")),
@@ -2396,21 +2614,15 @@ impl GraphEditor {
                                         .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(MUTED))
                                         .child(name),
                                 )
                             })
                             .when_some(req_id, |d, rid| d.child(req_badge(("req-jump", seq), rid, cx)))
+                            .child(time(entry.time.clone()))
                             .child(div().flex_1())
-                            .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time))
-                            .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(key_for_copy.clone(), copy_payload.clone(), cx);
-                                }),
-                            )),
+                            .child(copy(copy_payload, cx)),
                     )
                     .child(body_el)
                     .into_any_element()
@@ -2502,27 +2714,95 @@ mod tests {
     }
 
     #[test]
-    fn groups_consecutive_work_items_and_filters_in_chat_only_mode() {
+    fn folds_a_turn_into_one_item_and_keeps_the_last_answer_as_a_message() {
         let log = vec![
             mk(1, LogKind::UserIn, "코드 확인"),
-            mk(2, LogKind::Thinking, "생각 1"),
-            mk(3, LogKind::Tool, "read_file src/main.rs"),
-            mk(4, LogKind::ToolResult, "ok"),
-            mk(5, LogKind::Assistant, "확인 완료"),
-            mk(6, LogKind::Tool, "single tool"),
-            mk(7, LogKind::System, "턴 종료 · 입력 20 / 출력 10 토큰"),
+            mk(2, LogKind::Assistant, "먼저 파일을 볼게요"),
+            mk(3, LogKind::Thinking, "생각 1"),
+            mk(4, LogKind::Tool, "Read src/main.rs"),
+            mk(5, LogKind::ToolResult, "ok"),
+            mk(6, LogKind::Assistant, "이제 테스트를 돌려요"),
+            mk(7, LogKind::Tool, "$ cargo test"),
+            mk(8, LogKind::Assistant, "확인 완료"),
+            mk(9, LogKind::ReplyOut, "→ user (req 3): 확인 완료"),
+            mk(10, LogKind::System, "턴 종료 · 입력 20 / 출력 10 토큰"),
         ];
 
-        let (all_items, stats) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All);
         assert_eq!(stats.work_count, 4);
-        assert_eq!(all_items.len(), 5);
-        assert!(matches!(&all_items[1], ActivityItem::WorkGroup { group_id: 2, entries } if entries.len() == 3));
-        assert!(matches!(&all_items[3], ActivityItem::CompactWork(e) if e.seq == 6));
+        assert_eq!(items.len(), 4, "user, turn, answer, delivered badge: {items:?}");
+        match &items[1] {
+            ActivityItem::Turn { group_id, steps, end_note } => {
+                assert_eq!(*group_id, 2);
+                // Narration before and between the tools is folded in; the answer is not.
+                assert_eq!(steps.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3, 4, 5, 6, 7]);
+                assert_eq!(end_note.as_deref(), Some("입력 20 / 출력 10 토큰"));
+            }
+            other => panic!("expected a turn, got {other:?}"),
+        }
+        assert!(matches!(&items[2], ActivityItem::Message(e) if e.seq == 8));
+        assert!(matches!(&items[3], ActivityItem::ReplyDelivered { req_id: Some(3), .. }));
 
-        let (chat_items, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly);
-        assert_eq!(chat_items.len(), 2);
-        assert!(matches!(&chat_items[0], ActivityItem::Message(e) if e.kind == LogKind::UserIn));
-        assert!(matches!(&chat_items[1], ActivityItem::Message(e) if e.kind == LogKind::Assistant));
+        // "대화만" drops the folded work (narration included) and the turn-end line.
+        let (chat, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly);
+        let seqs: Vec<u64> = chat.iter().map(|i| item_first(i).seq).collect();
+        assert_eq!(seqs, vec![1, 8, 9]);
+    }
+
+    #[test]
+    fn a_turn_without_tools_stays_plain_messages() {
+        let log = vec![
+            mk(1, LogKind::UserIn, "안녕"),
+            mk(2, LogKind::Assistant, "안녕하세요"),
+            mk(3, LogKind::System, "턴 종료 · 비용 $0.0100"),
+        ];
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| matches!(i, ActivityItem::Message(_))));
+    }
+
+    #[test]
+    fn the_running_turn_is_marked_live_until_new_input_arrives() {
+        let items = prepare_activity_items(
+            &[mk(1, LogKind::UserIn, "go"), mk(2, LogKind::Tool, "$ ls"), mk(3, LogKind::Assistant, "보는 중")],
+            ActivityFilter::All,
+        )
+        .0;
+        assert_eq!(live_turn_id(items.iter()), Some(2));
+
+        let items = prepare_activity_items(
+            &[mk(1, LogKind::Tool, "$ ls"), mk(2, LogKind::UserIn, "다음")],
+            ActivityFilter::All,
+        )
+        .0;
+        assert_eq!(live_turn_id(items.iter()), None);
+    }
+
+    #[test]
+    fn turn_summary_names_what_the_tools_did() {
+        let mut steps = vec![
+            mk(1, LogKind::Tool, "$ cargo build"),
+            mk(2, LogKind::ToolResult, "ok"),
+            mk(3, LogKind::Tool, "$ cargo test"),
+            mk(4, LogKind::ToolResult, "실패: exit 101"),
+            mk(5, LogKind::Tool, "Edit C:\\repo\\README.md"),
+            mk(6, LogKind::Tool, "파일 변경: README.md"),
+            mk(7, LogKind::Tool, "Read src/a.rs"),
+            mk(8, LogKind::Tool, "Read src/b.rs"),
+            mk(9, LogKind::Tool, "→ helper: 조사해 줘"),
+            mk(10, LogKind::Tool, "list_peers"),
+            mk(11, LogKind::Thinking, "음"),
+        ];
+        steps[0].ms = 1_000;
+        steps[10].ms = 73_000;
+        let s = summarize_turn(&steps);
+        assert_eq!(s.text, "명령 2개 실행, README.md 편집, 파일 2개 읽음, 도구 1개 사용");
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.span_ms, Some(72_000));
+
+        assert_eq!(summarize_turn(&[mk(1, LogKind::Thinking, "음")]).text, "생각함");
+        assert_eq!(summarize_turn(&[mk(1, LogKind::Tool, "↩ req 4: 끝")]).text, "메시지 전송");
+        assert_eq!(summarize_turn(&[mk(1, LogKind::Tool, "$ ls")]).span_ms, None);
     }
 
     #[test]
@@ -2574,16 +2854,18 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_entries_the_filter_would_show() {
+    fn counts_only_cards_the_filter_shows() {
         let log = vec![
             mk(1, LogKind::UserIn, "a"),
             mk(2, LogKind::Tool, "t"),
             mk(3, LogKind::System, "턴 종료 · 입력 1 / 출력 1 토큰"),
             mk(4, LogKind::Assistant, "b"),
         ];
-        assert_eq!(count_visible_since(&log, 2, ActivityFilter::All), 3);
-        assert_eq!(count_visible_since(&log, 2, ActivityFilter::ChatOnly), 1);
-        assert_eq!(count_visible_since(&log, 5, ActivityFilter::All), 0);
+        let all = prepare_activity_items(&log, ActivityFilter::All).0;
+        let chat = prepare_activity_items(&log, ActivityFilter::ChatOnly).0;
+        assert_eq!(count_cards_since(all.iter(), 2), 2); // the turn (with its end note) and the answer
+        assert_eq!(count_cards_since(chat.iter(), 2), 1);
+        assert_eq!(count_cards_since(all.iter(), 5), 0);
     }
 
     #[test]
