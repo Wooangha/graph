@@ -27,7 +27,7 @@ mod tests;
 
 pub use state::State;
 #[cfg(any(feature = "gui", test))]
-pub use timeline::{build_request_tree, format_duration_ms};
+pub use timeline::{build_request_tree, format_duration_ms, subtree_usage};
 #[allow(unused_imports)]
 pub use types::Usage;
 pub use types::{

@@ -20,7 +20,7 @@ use super::scheduler::{
 };
 use super::{
     AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, Request, RequestStatus, State, Status,
-    build_request_tree, format_duration_ms,
+    build_request_tree, format_duration_ms, subtree_usage,
 };
 
 fn state() -> State {
@@ -1092,6 +1092,73 @@ fn build_request_tree_and_duration_formatting() {
     assert_eq!(format_duration_ms(450), "450ms");
     assert_eq!(format_duration_ms(3200), "3.2s");
     assert_eq!(format_duration_ms(135_000), "2m 15s");
+}
+
+#[test]
+fn usage_rolls_up_to_every_ancestor_once() {
+    let req = |id: u64, parent: Option<u64>, tokens: u64| {
+        let mut r = Request { id, parent, ..Default::default() };
+        if tokens > 0 {
+            r.usage.add(tokens, 0, (id == 3).then_some(0.5));
+        }
+        r
+    };
+    // 1 → 2 → 3 and 1 → 4; 9's parent is gone; 7 and 8 name each other.
+    let reqs = [
+        req(1, None, 10),
+        req(2, Some(1), 0),
+        req(3, Some(2), 100),
+        req(4, Some(1), 1000),
+        req(9, Some(99), 5),
+        req(7, Some(8), 1),
+        req(8, Some(7), 2),
+    ];
+    let total = subtree_usage(&reqs);
+    let tokens = |id: u64| total[&id].input_tokens;
+    assert_eq!((tokens(1), tokens(2), tokens(3), tokens(4), tokens(9)), (1110, 100, 100, 1000, 5));
+    assert_eq!((tokens(7), tokens(8)), (3, 3));
+    assert!(total[&1].has_cost && total[&1].cost_usd == 0.5 && !total[&4].has_cost);
+}
+
+#[test]
+fn a_turns_usage_goes_to_the_request_it_works_on() {
+    let rt = offline(state().graph);
+    let (first, second) = {
+        let mut s = rt.lock();
+        let first = s.new_request(Party::User, 1, "a".into(), None);
+        (first, s.new_request(Party::User, 1, "b".into(), None))
+    };
+    let spend = |active: Option<u64>, input: u64| {
+        rt.lock().nodes.get_mut(&1).unwrap().active = active;
+        let mut out = TurnOutcome { final_text: String::new(), error: None };
+        let events = vec![Ev::Usage { input, output: 1, cost: Some(0.1) }];
+        assert!(rt.apply_turn_events(1, rt.turn_seq_of(1), events, &mut out, &mut Instant::now()));
+    };
+    spend(Some(first), 10);
+    spend(Some(second), 200);
+    // The reply to something it asked is handled for the same request.
+    spend(Some(first), 30);
+    spend(None, 4000);
+    spend(Some(777), 1); // cleared meanwhile
+    {
+        let s = rt.lock();
+        assert_eq!((s.requests[&first].usage.input_tokens, s.requests[&first].usage.output_tokens), (40, 2));
+        assert_eq!(s.requests[&second].usage.input_tokens, 200);
+        assert_eq!(s.total_usage.input_tokens, 4241);
+    }
+    // It is saved with the request, and older files without it still load.
+    let graph = rt.lock().graph.clone();
+    let mut saved = serde_json::to_value(rt.snapshot(&graph)).unwrap();
+    let load = |v: &serde_json::Value| {
+        let restored = offline(Graph::default());
+        restored.load_project(&serde_json::from_value(v.clone()).unwrap());
+        restored.lock().requests[&first].usage
+    };
+    assert_eq!(load(&saved).input_tokens, 40);
+    for r in saved["requests"].as_array_mut().unwrap() {
+        r.as_object_mut().unwrap().remove("usage").unwrap();
+    }
+    assert!(!load(&saved).has_usage);
 }
 
 #[test]

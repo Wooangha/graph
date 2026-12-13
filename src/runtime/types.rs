@@ -106,6 +106,16 @@ impl Usage {
             self.has_cost = true;
         }
     }
+
+    /// Adds what another part of the work used.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(super) fn merge(&mut self, other: &Usage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cost_usd += other.cost_usd;
+        self.has_usage |= other.has_usage;
+        self.has_cost |= other.has_cost;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +199,9 @@ pub struct Request {
     /// How long the current wait for children's replies has lasted (ms), counted only while not
     /// paused; `limits.max_wait_min` is checked against it.
     pub waited_ms: u64,
+    /// What the turns that worked on this request used, without the requests it led to (see
+    /// `subtree_usage`). A usage reset doesn't clear it.
+    pub usage: Usage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

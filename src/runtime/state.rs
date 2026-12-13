@@ -103,6 +103,7 @@ impl State {
                 finished_ms: None,
                 late_replies: 0,
                 waited_ms: 0,
+                usage: Default::default(),
             },
         );
         if let Some(p) = parent.and_then(|p| self.requests.get_mut(&p)) {

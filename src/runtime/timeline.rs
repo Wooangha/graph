@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{ReqId, Request};
+use super::{ReqId, Request, Usage};
 
 /// Orders requests as a parent→child tree for the timeline view: newest root requests first,
 /// and children chronologically under their parent. Returns `(request_id, depth)`.
@@ -54,6 +54,22 @@ fn walk_tree(
             walk_tree(kid, depth + 1, children, visited, out);
         }
     }
+}
+
+/// Each request's usage together with that of every request it led to.
+pub fn subtree_usage(requests: &[Request]) -> HashMap<ReqId, Usage> {
+    let parents: HashMap<ReqId, Option<ReqId>> = requests.iter().map(|r| (r.id, r.parent)).collect();
+    let mut total: HashMap<ReqId, Usage> = HashMap::with_capacity(requests.len());
+    for r in requests {
+        let mut at = Some(r.id);
+        // A loaded file could have a cycle of parents: count a request once per ancestor.
+        let mut seen = HashSet::new();
+        while let Some(id) = at.filter(|id| parents.contains_key(id) && seen.insert(*id)) {
+            total.entry(id).or_default().merge(&r.usage);
+            at = parents[&id];
+        }
+    }
+    total
 }
 
 /// Formats an elapsed duration in milliseconds for timeline badges (e.g. `420ms`, `3.2s`, `2m 15s`).

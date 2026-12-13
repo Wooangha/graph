@@ -443,9 +443,13 @@ impl AgentRuntime {
         if !s.nodes.get(&id).is_some_and(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) {
             return false;
         }
+        let request = s.nodes.get(&id).and_then(|n| n.active);
         for event in &events {
             if let Ev::Usage { input, output, cost } = event {
                 s.total_usage.add(*input, *output, *cost);
+                if let Some(r) = request.and_then(|r| s.requests.get_mut(&r)) {
+                    r.usage.add(*input, *output, *cost);
+                }
             }
         }
         let runtime = s.graph.node(id).map(|cfg| cfg.runtime);
@@ -1307,6 +1311,7 @@ mod tests {
                     finished_ms: Some(0),
                     late_replies: 0,
                     waited_ms: 0,
+                    usage: Default::default(),
                 },
             );
             s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));
