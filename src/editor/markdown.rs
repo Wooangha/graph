@@ -73,6 +73,15 @@ struct MarkdownTextCacheState {
     highlight: String,
 }
 
+impl MarkdownTextCacheState {
+    /// Drops the views and parsed blocks that were not drawn since the last `begin_frame`.
+    fn prune(&mut self) {
+        let visible = &self.visible;
+        self.views.retain(|key, _| visible.contains(key));
+        self.blocks.finish_frame();
+    }
+}
+
 /// Byte ranges of the case-insensitive occurrences of `query` in `text`.
 pub fn find_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     let q = query.to_lowercase();
@@ -137,6 +146,11 @@ fn content_hash(text: &str) -> u64 {
     h.finish()
 }
 
+/// How many text blocks a scope keeps before the ones not on screen are dropped. The activity
+/// feed only draws visible rows; keeping the rest preserves selections and parsed Markdown while
+/// scrolling around.
+const KEEP_VIEWS: usize = 1500;
+
 impl MarkdownTextCache {
     pub fn begin_frame(&self, scope: String) {
         let mut state = self.state.borrow_mut();
@@ -144,6 +158,9 @@ impl MarkdownTextCache {
         if new_scope {
             state.views.clear();
             state.scope = scope;
+        } else if state.views.len() > KEEP_VIEWS {
+            // `visible` still holds what the last frame drew.
+            state.prune();
         }
         state.visible.clear();
         state.highlight.clear();
@@ -155,11 +172,10 @@ impl MarkdownTextCache {
         self.state.borrow_mut().highlight = query.trim().to_lowercase();
     }
 
+    /// Drops everything this frame did not draw. Only for views built entirely inside `render`;
+    /// a lazily drawn list relies on `begin_frame` instead.
     pub fn finish_frame(&self) {
-        let mut state = self.state.borrow_mut();
-        let MarkdownTextCacheState { views, visible, blocks, .. } = &mut *state;
-        views.retain(|key, _| visible.contains(key));
-        blocks.finish_frame();
+        self.state.borrow_mut().prune();
     }
 
     /// The parsed blocks of `text`, cached under `key` until the text changes.

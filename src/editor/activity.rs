@@ -1,18 +1,21 @@
 //! Activity log panel: deduplicating redundant ReplyOut entries, collapsing tool/thinking
 //! noise, filter toggles, Markdown message cards, copy buttons, and the chat composer.
 
+mod feed_list;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseDownEvent, ScrollHandle,
-    SharedString, Subscription, Window, anchored, deferred, div, img, point, prelude::*, px, relative, rgb,
+    SharedString, Subscription, Window, anchored, deferred, div, img, list, point, prelude::*, px, relative, rgb,
 };
 
 use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status};
 use crate::text_input::{Changed, Submit, TextInput};
 
+use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use super::components::{chip, copy_button, dot, ghost, tip};
 use super::markdown::render_markdown;
 use super::theme::{
@@ -188,22 +191,13 @@ pub struct ActivityStats {
 /// Hover group of a message card: its copy button shows while the card is hovered.
 const MSG_GROUP: &str = "msg-card";
 
-/// How far from the bottom (in px) the log still counts as "at the bottom".
-const FOLLOW_TOLERANCE: f32 = 32.0;
-
-/// True when a scroll view sits at (or within `tol` px of) its end, or has nothing to scroll.
-/// `offset_y` is GPUI's scroll offset (0 at the top, negative further down).
-pub fn is_near_bottom(offset_y: f32, max_y: f32, tol: f32) -> bool {
-    max_y <= 0.0 || -offset_y >= max_y - tol
-}
-
 /// What the log view should do with its scroll position this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FollowAction {
     None,
     StickToBottom,
-    /// Put back the offset this node's log had when it was last left.
-    Restore(f32),
+    /// Put back the row this node's log showed when it was last left.
+    Restore(Anchor),
 }
 
 /// Follow-the-bottom state of the activity log: it only chases new entries while the reader is at
@@ -215,12 +209,12 @@ pub struct LogFollow {
     last_total: usize,
     /// Entries (visible under the current filter) that arrived while scrolled up.
     pub new_count: usize,
-    saved: HashMap<(String, u64), f32>,
+    saved: HashMap<(String, u64), Anchor>,
 }
 
 impl LogFollow {
     /// `total` is the log's end position (last seq + 1); `added_since(prev)` counts the visible
-    /// entries that came after `prev`. `near_bottom` / `offset_y` describe the scroll view as it
+    /// entries that came after `prev`. `near_bottom` / `anchor` describe the scroll view as it
     /// was drawn last frame, i.e. before this frame's new entries. `reset` jumps back to the
     /// bottom (log cleared).
     pub fn update(
@@ -228,22 +222,21 @@ impl LogFollow {
         key: (String, u64),
         total: usize,
         near_bottom: bool,
-        offset_y: f32,
+        anchor: Option<Anchor>,
         reset: bool,
         added_since: impl FnOnce(usize) -> usize,
     ) -> FollowAction {
         if self.key.as_ref() != Some(&key) {
             if let Some(old) = self.key.take() {
-                if near_bottom {
-                    self.saved.remove(&old);
-                } else {
-                    self.saved.insert(old, offset_y);
-                }
+                match anchor {
+                    Some(a) if !near_bottom => self.saved.insert(old, a),
+                    _ => self.saved.remove(&old),
+                };
             }
             self.last_total = total;
             self.new_count = 0;
             let action = match self.saved.get(&key) {
-                Some(y) => FollowAction::Restore(*y),
+                Some(a) => FollowAction::Restore(*a),
                 None => FollowAction::StickToBottom,
             };
             self.key = Some(key);
@@ -264,15 +257,15 @@ impl LogFollow {
         FollowAction::None
     }
 
+    /// Whether `key`'s log is the one shown last frame.
+    pub fn is_showing(&self, key: &(String, u64)) -> bool {
+        self.key.as_ref() == Some(key)
+    }
+
     /// The reader asked to jump to the newest entry.
     pub fn jumped_to_bottom(&mut self) {
         self.new_count = 0;
     }
-}
-
-fn scroll_position(h: &ScrollHandle) -> (bool, f32) {
-    let off = f32::from(h.offset().y);
-    (is_near_bottom(off, f32::from(h.max_offset().height), FOLLOW_TOLERANCE), off)
 }
 
 /// Cards that gained entries at or after `since` (a log end position): what "N개 새 항목" counts.
@@ -511,6 +504,9 @@ pub struct ActivityUi {
     pub menu_open: bool,
     /// Cards of the node log last shown.
     prepared: Option<PreparedLog>,
+    /// Scroll state of the feed, and this frame's rows (drawn lazily, only those on screen).
+    list: FeedList,
+    rows: FeedRows,
 }
 
 impl ActivityUi {
@@ -534,6 +530,8 @@ impl ActivityUi {
             queue_open: false,
             menu_open: false,
             prepared: None,
+            list: FeedList::new(),
+            rows: FeedRows::default(),
         }
     }
 
@@ -557,6 +555,34 @@ struct FeedItem {
     item: Rc<ActivityItem>,
     meta: Option<(String, u32)>,
     sender: Option<(String, u32)>,
+}
+
+/// One row of the feed.
+enum FeedRow {
+    /// Entries the runtime dropped past its log limit.
+    Dropped(u64),
+    /// Older entries not shown yet ("더 보기").
+    More(usize),
+    Empty {
+        title: &'static str,
+        hint: &'static str,
+    },
+    Card(FeedItem),
+    /// The streaming text of the turn in progress.
+    Draft(LogEntry, Option<(String, u32)>),
+    Retry(u64, RequestStatus),
+}
+
+/// This frame's rows, plus what drawing them needs to know.
+#[derive(Default)]
+struct FeedRows {
+    key: (String, u64),
+    rows: Vec<FeedRow>,
+    live_turn: Option<u64>,
+    /// The row of the current search hit.
+    current: Option<usize>,
+    /// The request whose cards are highlighted.
+    focus_rid: Option<u64>,
 }
 
 /// One line of the "처리 중 / 대기" panel above the composer.
@@ -1243,7 +1269,7 @@ impl GraphEditor {
 
     /// The reply being written right now: a dimmed assistant card labelled "작성 중…". It uses its
     /// own cache key (`draft-<node>`), so it never collides with a log entry's `msg-<seq>`.
-    fn render_draft_card(&self, entry: LogEntry, meta: Option<&(String, u32)>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_draft_card(&self, entry: &LogEntry, meta: Option<&(String, u32)>, cx: &mut Context<Self>) -> AnyElement {
         let (name, color) = meta.cloned().unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
         let key = format!("draft-{}", self.selected.unwrap_or(0));
         let md = render_markdown(&key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx);
@@ -1471,10 +1497,12 @@ impl GraphEditor {
         let current_item = matches.get(self.act.search.current).copied();
 
         // Scrolling: follow the bottom, or jump to a search hit / a request that was clicked.
-        let (near_bottom, offset_y) = scroll_position(&self.log_scroll);
+        let near_bottom = self.act.list.near_bottom();
+        let anchor = self.act.list.anchor();
+        let same_log = self.log_follow.is_showing(&p.key);
         let mut action =
             self.log_follow
-                .update(p.key.clone(), p.total, near_bottom, offset_y, self.last_log_len == 0, |prev| (p.added)(prev));
+                .update(p.key.clone(), p.total, near_bottom, anchor, self.last_log_len == 0, |prev| (p.added)(prev));
         self.last_log_len = p.total.max(1);
         let mut jump_to: Option<usize> = None;
         if self.act.search.jump {
@@ -1506,126 +1534,55 @@ impl GraphEditor {
                 action = FollowAction::StickToBottom;
             }
         }
-        // The "더 보기" and dropped-entries notes, when present, come before the first card.
-        let lead = usize::from(p.hidden_older > 0) + usize::from(p.dropped > 0);
-        match (jump_to, action) {
-            (Some(i), _) => self.log_scroll.scroll_to_top_of_item(i + lead),
-            (None, FollowAction::StickToBottom) => self.log_scroll.scroll_to_bottom(),
-            (None, FollowAction::Restore(y)) => self.log_scroll.set_offset(point(px(0.), px(y))),
-            (None, FollowAction::None) => {}
-        }
-        let new_count = self.log_follow.new_count;
-
         let toolbar = self.render_feed_toolbar(p.member_chips.take(), p.export_node, cx);
         let search_bar = self.act.search.open.then(|| self.render_search_bar(cx));
-        let log_empty = feed.is_empty();
-        let rendered_items: Vec<AnyElement> = feed
-            .into_iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let highlighted = current_item == Some(i) || (focus_rid.is_some() && item_req_id(&f.item) == focus_rid);
-                let sender = f.sender;
-                let el = self.render_activity_item(&f.item, f.meta.as_ref(), p.live_turn, cx);
-                if sender.is_none() && !highlighted {
-                    return el;
-                }
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when_some(sender, |d, (name, color)| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(px(FS_META))
-                                .text_color(rgb(FAINT))
-                                .child(dot(color, 6.))
-                                .child(name),
-                        )
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded_xl()
-                            .when(highlighted, |d| {
-                                d.border_2().border_color(alpha(ACCENT, 0xcc)).bg(alpha(ACCENT, 0x10))
-                            })
-                            .child(el),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        // The turn in progress: streaming text (own cache key, never a log seq) and the working card.
-        let draft_el = p.draft.take().map(|(entry, meta)| self.render_draft_card(entry, meta.as_ref(), cx));
-        let retry_el = p.retry.map(|(rid, status)| self.render_retry_row(rid, status, cx));
-        self.log_views.finish_frame();
 
-        let more_key = p.key.clone();
-        let log_view = div()
-            .id("log")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.log_scroll)
-            .px_4()
-            .py_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when(p.dropped > 0, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(FS_BODY_SM))
-                        .text_color(rgb(FAINT))
-                        .child(format!("보관 한도를 넘어 더 오래된 항목 {}개는 삭제됐어요", p.dropped)),
-                )
-            })
-            .when(p.hidden_older > 0, |d| {
-                d.child(
-                    ghost("log-more")
-                        .justify_center()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_size(px(FS_BODY_SM))
-                        .child(format!("이전 항목 {}개 숨김 · 더 보기", p.hidden_older))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.act.show_more(&more_key);
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(log_empty, |d| {
-                let (title, hint) = if !query.is_empty() || kind != KindFilter::Any {
-                    ("조건에 맞는 항목이 없어요", "검색어나 상단의 필터를 바꿔 보세요")
-                } else if p.stats.work_count > 0 && self.activity_filter == ActivityFilter::ChatOnly {
-                    ("표시할 대화 메시지가 없어요", "⋯ 메뉴에서 '대화만 보기'를 끄면 작업 과정도 보여요")
-                } else {
-                    ("아직 활동이 없어요", p.empty_hint)
-                };
-                d.child(
-                    div()
-                        .pt_10()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(px(FS_BODY))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(MUTED))
-                                .child(title),
-                        )
-                        .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(FAINT)).child(hint)),
-                )
-            })
-            .children(rendered_items)
-            .children(draft_el)
-            .children(retry_el);
+        // The "더 보기" and dropped-entries notes, when present, come before the first card.
+        let mut rows: Vec<FeedRow> = Vec::with_capacity(feed.len() + 4);
+        if p.dropped > 0 {
+            rows.push(FeedRow::Dropped(p.dropped));
+        }
+        if p.hidden_older > 0 {
+            rows.push(FeedRow::More(p.hidden_older));
+        }
+        let lead = rows.len();
+        if feed.is_empty() {
+            let (title, hint) = if !query.is_empty() || kind != KindFilter::Any {
+                ("조건에 맞는 항목이 없어요", "검색어나 상단의 필터를 바꿔 보세요")
+            } else if p.stats.work_count > 0 && self.activity_filter == ActivityFilter::ChatOnly {
+                ("표시할 대화 메시지가 없어요", "⋯ 메뉴에서 '대화만 보기'를 끄면 작업 과정도 보여요")
+            } else {
+                ("아직 활동이 없어요", p.empty_hint)
+            };
+            rows.push(FeedRow::Empty { title, hint });
+        }
+        rows.extend(feed.into_iter().map(FeedRow::Card));
+        rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(entry, meta)));
+        rows.extend(p.retry.map(|(rid, status)| FeedRow::Retry(rid, status)));
+
+        let keys = rows.iter().map(|r| self.row_key(r, p.live_turn)).collect();
+        self.act.list.sync(keys, same_log);
+        match (jump_to, action) {
+            (Some(i), _) => self.act.list.scroll_to_row(i + lead),
+            (None, FollowAction::StickToBottom) => self.act.list.scroll_to_bottom(),
+            (None, FollowAction::Restore(a)) => self.act.list.restore(a),
+            (None, FollowAction::None) => {}
+        }
+        self.act.rows = FeedRows {
+            key: p.key.clone(),
+            rows,
+            live_turn: p.live_turn,
+            current: current_item.map(|i| i + lead),
+            focus_rid,
+        };
+        let new_count = self.log_follow.new_count;
+
+        // Rows are built while the list lays itself out, so only the ones on screen cost anything.
+        let log_view =
+            list(self.act.list.state.clone(), cx.processor(|this, ix: usize, _, cx| this.render_feed_row(ix, cx)))
+                .flex_1()
+                .min_h_0()
+                .w_full();
 
         // The "↓ N개 새 항목" button floats over the bottom of the log.
         let log_area = div().flex_1().min_h_0().relative().flex().flex_col().child(log_view).when(new_count > 0, |d| {
@@ -1645,7 +1602,7 @@ impl GraphEditor {
                         .child(format!("↓ {new_count}개 새 항목"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.log_follow.jumped_to_bottom();
-                            this.log_scroll.scroll_to_bottom();
+                            this.act.list.scroll_to_bottom();
                             cx.notify();
                         })),
                 ),
@@ -1715,6 +1672,117 @@ impl GraphEditor {
             .child(log_area)
             .children(p.status_strip.take())
             .child(composer)
+            .into_any_element()
+    }
+
+    /// A row's identity and what its height depends on.
+    fn row_key(&self, row: &FeedRow, live_turn: Option<u64>) -> RowKey {
+        let (id, sig) = match row {
+            FeedRow::Dropped(_) => (RowId::Dropped, (0, 0)),
+            FeedRow::More(_) => (RowId::More, (0, 0)),
+            FeedRow::Empty { .. } => (RowId::Empty, (0, 0)),
+            FeedRow::Card(f) => {
+                let first = item_first(&f.item).seq;
+                let flags = match &*f.item {
+                    ActivityItem::Turn { group_id, .. } => {
+                        u8::from(self.expanded_tool_groups.contains(group_id))
+                            | (u8::from(self.expand_all_tools) << 1)
+                            | (u8::from(live_turn == Some(*group_id)) << 2)
+                    }
+                    _ => u8::from(self.expanded_log_items.contains(&first)),
+                };
+                (RowId::Card(first), (item_last_seq(&f.item), flags))
+            }
+            FeedRow::Draft(entry, _) => (RowId::Draft, (entry.text.len() as u64, 0)),
+            FeedRow::Retry(rid, _) => (RowId::Retry(*rid), (0, 0)),
+        };
+        RowKey { id, sig }
+    }
+
+    /// Draws row `ix` of the feed. Side padding and the gap below are part of the row, because the
+    /// list itself only stacks rows.
+    fn render_feed_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let this = &*self;
+        let feed = &this.act.rows;
+        let Some(row) = feed.rows.get(ix) else { return div().into_any_element() };
+        let el = match row {
+            FeedRow::Dropped(n) => div()
+                .text_size(px(FS_BODY_SM))
+                .text_color(rgb(FAINT))
+                .child(format!("보관 한도를 넘어 더 오래된 항목 {n}개는 삭제됐어요"))
+                .into_any_element(),
+            FeedRow::More(n) => {
+                let key = feed.key.clone();
+                ghost("log-more")
+                    .justify_center()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(FS_BODY_SM))
+                    .child(format!("이전 항목 {n}개 숨김 · 더 보기"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.act.show_more(&key);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            FeedRow::Empty { title, hint } => div()
+                .pt_10()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div().text_size(px(FS_BODY)).font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(*title),
+                )
+                .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(FAINT)).child(*hint))
+                .into_any_element(),
+            FeedRow::Card(f) => {
+                let highlighted =
+                    feed.current == Some(ix) || (feed.focus_rid.is_some() && item_req_id(&f.item) == feed.focus_rid);
+                this.render_feed_card(f, highlighted, feed.live_turn, cx)
+            }
+            FeedRow::Draft(entry, meta) => this.render_draft_card(entry, meta.as_ref(), cx),
+            FeedRow::Retry(rid, status) => this.render_retry_row(*rid, *status, cx),
+        };
+        div().w_full().min_w_0().px_4().when(ix == 0, |d| d.pt_4()).pb_3().child(el).into_any_element()
+    }
+
+    /// A card with its sender line (team feed) and the search / jump highlight.
+    fn render_feed_card(
+        &self,
+        f: &FeedItem,
+        highlighted: bool,
+        live_turn: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let el = self.render_activity_item(&f.item, f.meta.as_ref(), live_turn, cx);
+        if f.sender.is_none() && !highlighted {
+            return el;
+        }
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when_some(f.sender.clone(), |d, (name, color)| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(FS_META))
+                        .text_color(rgb(FAINT))
+                        .child(dot(color, 6.))
+                        .child(name),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .rounded_xl()
+                    .when(highlighted, |d| d.border_2().border_color(alpha(ACCENT, 0xcc)).bg(alpha(ACCENT, 0x10)))
+                    .child(el),
+            )
             .into_any_element()
     }
 
@@ -2834,13 +2902,8 @@ mod tests {
         assert_eq!(summarize_turn(&[mk(1, LogKind::Tool, "$ ls")]).span_ms, None);
     }
 
-    #[test]
-    fn near_bottom_detection_has_a_tolerance_and_handles_short_logs() {
-        assert!(is_near_bottom(0.0, 0.0, 32.0)); // nothing to scroll
-        assert!(is_near_bottom(-500.0, 500.0, 32.0)); // exactly at the end
-        assert!(is_near_bottom(-470.0, 500.0, 32.0)); // within 32 px
-        assert!(!is_near_bottom(-400.0, 500.0, 32.0)); // reading above
-        assert!(!is_near_bottom(0.0, 500.0, 32.0)); // at the top
+    fn anchor(seq: u64, offset: f32) -> Option<Anchor> {
+        Some(Anchor { id: RowId::Card(seq), offset })
     }
 
     #[test]
@@ -2848,23 +2911,23 @@ mod tests {
         let key = ("g".to_string(), 1u64);
         let mut f = LogFollow::default();
         // First look at a node: go to the bottom.
-        assert_eq!(f.update(key.clone(), 5, true, 0.0, false, |_| 0), FollowAction::StickToBottom);
+        assert_eq!(f.update(key.clone(), 5, true, None, false, |_| 0), FollowAction::StickToBottom);
         // New entries while at the bottom: keep following, nothing to count.
-        assert_eq!(f.update(key.clone(), 7, true, -100.0, false, |_| 2), FollowAction::StickToBottom);
+        assert_eq!(f.update(key.clone(), 7, true, anchor(3, 100.0), false, |_| 2), FollowAction::StickToBottom);
         assert_eq!(f.new_count, 0);
         // Reader scrolls up: the view stays put and the counter grows.
-        assert_eq!(f.update(key.clone(), 9, false, -40.0, false, |prev| 9 - prev), FollowAction::None);
+        assert_eq!(f.update(key.clone(), 9, false, anchor(3, 40.0), false, |prev| 9 - prev), FollowAction::None);
         assert_eq!(f.new_count, 2);
-        assert_eq!(f.update(key.clone(), 10, false, -40.0, false, |prev| 10 - prev), FollowAction::None);
+        assert_eq!(f.update(key.clone(), 10, false, anchor(3, 40.0), false, |prev| 10 - prev), FollowAction::None);
         assert_eq!(f.new_count, 3);
         // Nothing new: counter stays.
-        assert_eq!(f.update(key.clone(), 10, false, -40.0, false, |_| 0), FollowAction::None);
+        assert_eq!(f.update(key.clone(), 10, false, anchor(3, 40.0), false, |_| 0), FollowAction::None);
         assert_eq!(f.new_count, 3);
         // Back at the bottom: counter clears.
-        assert_eq!(f.update(key.clone(), 10, true, -300.0, false, |_| 0), FollowAction::None);
+        assert_eq!(f.update(key.clone(), 10, true, anchor(3, 300.0), false, |_| 0), FollowAction::None);
         assert_eq!(f.new_count, 0);
         // A cleared log goes back to the bottom.
-        assert_eq!(f.update(key, 0, false, -300.0, true, |_| 0), FollowAction::StickToBottom);
+        assert_eq!(f.update(key, 0, false, anchor(3, 300.0), true, |_| 0), FollowAction::StickToBottom);
     }
 
     #[test]
@@ -2872,14 +2935,17 @@ mod tests {
         let a = ("g".to_string(), 1u64);
         let b = ("g".to_string(), 2u64);
         let mut f = LogFollow::default();
-        f.update(a.clone(), 5, true, 0.0, false, |_| 0);
-        // Leave A while reading 120 px down; B has no history, so it starts at the bottom.
-        assert_eq!(f.update(b.clone(), 3, false, -120.0, false, |_| 0), FollowAction::StickToBottom);
+        f.update(a.clone(), 5, true, None, false, |_| 0);
+        // Leave A while reading card 3; B has no history, so it starts at the bottom.
+        assert_eq!(f.update(b.clone(), 3, false, anchor(3, 120.0), false, |_| 0), FollowAction::StickToBottom);
         // Leave B at its bottom, come back to A: its position is restored.
-        assert_eq!(f.update(a.clone(), 5, true, -50.0, false, |_| 0), FollowAction::Restore(-120.0));
+        assert_eq!(
+            f.update(a.clone(), 5, true, anchor(3, 50.0), false, |_| 0),
+            FollowAction::Restore(anchor(3, 120.0).unwrap())
+        );
         // A was left at the bottom this time, so it is forgotten.
-        assert_eq!(f.update(b, 3, true, -80.0, false, |_| 0), FollowAction::StickToBottom);
-        assert_eq!(f.update(a, 5, true, 0.0, false, |_| 0), FollowAction::StickToBottom);
+        assert_eq!(f.update(b, 3, true, anchor(3, 80.0), false, |_| 0), FollowAction::StickToBottom);
+        assert_eq!(f.update(a, 5, true, None, false, |_| 0), FollowAction::StickToBottom);
     }
 
     #[test]
