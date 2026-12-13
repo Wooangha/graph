@@ -2,8 +2,8 @@
 //! manager, and a tiny HTTP client for driving another machine's `ai-graph`.
 //!
 //! The server listens on 127.0.0.1 by default; reach it from elsewhere through
-//! `ssh -N -L <port>:127.0.0.1:<port> user@host`. Every `/api/*` call needs the bearer token
-//! (`Authorization: Bearer <token>` or `?token=<token>`).
+//! `ssh -N -L <port>:127.0.0.1:<port> user@host`. Every `/api/*` call needs the header
+//! `Authorization: Bearer <token>`; only the console page (`GET /`) takes `?token=<token>`.
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -286,7 +286,7 @@ mod tests {
 
         let query_auth = format!("{}&token={}", fs_endpoint(&f.dir), f.server.token());
         let anonymous = RemoteClient::new(f.server.port(), String::new());
-        assert_eq!(anonymous.request_raw("GET", &query_auth, None).unwrap().0, 200);
+        assert_eq!(anonymous.request_raw("GET", &query_auth, None).unwrap().0, 401);
     }
 
     #[test]
@@ -678,9 +678,14 @@ mod tests {
         assert_eq!(wrong.request_raw("GET", "/api/state", None).unwrap().0, 401);
         assert!(wrong.fetch_state().is_err());
         assert_eq!(wrong.request_raw("POST", "/api/stop_all", Some(&json!({}))).unwrap().0, 401);
-        // The query-string form works too.
-        let path = format!("/api/state?token={}", f.server.token());
-        assert_eq!(none.request_raw("GET", &path, None).unwrap().0, 200);
+        // The right token in an API URL doesn't count; only the console page takes it there.
+        for path in ["/api/ping", "/api/state", "/api/attachments/raw"] {
+            let path = format!("{path}?token={}", f.server.token());
+            assert_eq!(none.request_raw("GET", &path, None).unwrap().0, 401, "{path}");
+        }
+        let page = format!("/?token={}", f.server.token());
+        assert_eq!(none.request_raw("GET", &page, None).unwrap().0, 200);
+        assert_eq!(client(&f).request_raw("GET", "/api/ping", None).unwrap().0, 200);
     }
 
     #[test]

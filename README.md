@@ -99,6 +99,8 @@ ssh -N -L 7878:127.0.0.1:7878 user@remote-host
 # Then open http://127.0.0.1:7878/?token=<token>   (ai-graph status prints the token)
 ```
 
+Only the web console page takes `?token=`. Scripts that call `/api/*` must send the header `Authorization: Bearer <token>`.
+
 In the desktop app's **원격** tab:
 
 - **이 PC 공유** shows this backend's token, SSH command and web-console URL.

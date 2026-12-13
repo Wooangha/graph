@@ -123,7 +123,7 @@ pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
         }
         return;
     }
-    if !authorized(&req, &query, &ctx.token) {
+    if !authorized(&req, &ctx.token) {
         respond_json(req, 401, &json!({ "error": "unauthorized" }));
         return;
     }
@@ -148,17 +148,14 @@ pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
     }
 }
 
-pub(super) fn authorized(req: &tiny_http::Request, query: &[(String, String)], token: &str) -> bool {
+/// Only the header counts: a token in an API URL would end up in logs and browser history. (The
+/// console page reads `?token=` from its own URL once, then sends the header too.)
+pub(super) fn authorized(req: &tiny_http::Request, token: &str) -> bool {
     let header = req.headers().iter().find(|h| h.field.equiv("Authorization")).and_then(|h| {
         let v = h.value.as_str().trim();
         v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(str::trim)
     });
-    if let Some(given) = header
-        && ct_eq(given.as_bytes(), token.as_bytes())
-    {
-        return true;
-    }
-    query_get(query, "token").is_some_and(|given| ct_eq(given.as_bytes(), token.as_bytes()))
+    header.is_some_and(|given| ct_eq(given.as_bytes(), token.as_bytes()))
 }
 
 /// Constant-time comparison: the time taken doesn't depend on where the inputs differ.
