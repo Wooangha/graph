@@ -8,6 +8,9 @@ use super::types::{
     InboxItem, LogKind, LogMeta, MAX_NOTICES, NodeState, Notice, Party, PeerList, ReqId, Request, RequestStatus, Status,
 };
 
+/// A parent that doesn't exist: ids start at 1.
+const GONE: ReqId = 0;
+
 pub struct State {
     pub graph: Graph,
     pub graph_rev: u64,
@@ -83,7 +86,10 @@ impl State {
         }
     }
 
+    /// `parent` is the request the sender is handling. If that one was already answered in the
+    /// same turn, the new request stands on its own: its reply wakes the sender by itself.
     pub(super) fn new_request(&mut self, from: Party, to: u64, content: String, parent: Option<ReqId>) -> ReqId {
+        let parent = parent.filter(|p| self.requests.get(p).is_some_and(|p| p.open));
         self.next_req += 1;
         let id = self.next_req;
         let now = chrono::Local::now();
@@ -162,10 +168,11 @@ impl State {
         content: String,
         error: bool,
     ) {
-        let parent_open = parent.and_then(|p| self.requests.get(&p)).is_some_and(|p| p.open);
-        if parent_open {
-            let p = self.requests.get_mut(&parent.unwrap()).unwrap();
-            p.pending = p.pending.saturating_sub(1);
+        let open_parent = parent.and_then(|p| self.requests.get_mut(&p)).filter(|p| p.open);
+        if parent.is_none() || open_parent.is_some() {
+            if let Some(p) = open_parent {
+                p.pending = p.pending.saturating_sub(1);
+            }
             if let Some(n) = self.nodes.get_mut(&sender) {
                 n.inbox.push_back(InboxItem::Reply { child, from, content, error });
             }
@@ -183,9 +190,22 @@ impl State {
         );
     }
 
+    /// The user stopped `node`: answers to what it asked on its own (without a parent request)
+    /// must not wake it again. They are logged as late, like those for a request that was stopped.
+    pub(super) fn detach_own_requests(&mut self, node: u64) {
+        for r in self.requests.values_mut() {
+            if r.open && r.from == Party::Node(node) && r.parent.is_none() {
+                r.parent = Some(GONE);
+            }
+        }
+    }
+
     pub(super) fn refresh_status(&mut self, node: u64) {
         let archived = self.graph.node(node).is_some_and(|n| n.archived);
-        let waiting = self.requests.values().any(|r| r.to == node && r.open && r.pending > 0);
+        let waiting = self
+            .requests
+            .values()
+            .any(|r| r.open && (r.to == node && r.pending > 0 || r.from == Party::Node(node) && r.parent.is_none()));
         if let Some(n) = self.nodes.get_mut(&node)
             && n.status != Status::Running
             && n.status != Status::Error

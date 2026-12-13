@@ -949,9 +949,15 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     "[{tag} your request {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\n"
                 ));
             }
-            prompt.push_str(&format!(
-                "Replies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
-            ));
+            if parent.is_some() {
+                prompt.push_str(&format!(
+                    "Replies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
+                ));
+            } else {
+                prompt.push_str(
+                    "You sent it after answering the request you were handling then, so nobody is waiting for a final answer from this turn. Continue the work if there is any left; use send_message or notify to tell someone.",
+                );
+            }
             (parent, prompt)
         }
     }

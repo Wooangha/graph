@@ -2806,3 +2806,73 @@ fn a_late_reply_to_a_pruned_request_is_logged() {
     drop(s);
     assert!(rt.tool_reply(2, 999, "?").unwrap_err().contains("unknown request"));
 }
+
+/// Node 1 answers its task and then, in the same turn, asks node 2 something.
+fn asked_after_answering() -> (AgentRuntime, u64, u64) {
+    let rt = offline(state().graph);
+    let task = rt.user_message(1, "task".into()).unwrap().request_id;
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.current = n.inbox.pop_front();
+        n.active = Some(task);
+        n.status = Status::Running;
+    }
+    rt.tool_reply(1, task, "done").unwrap();
+    let sent = rt.tool_send(1, "2", "and one more thing").unwrap();
+    let seq = rt.turn_seq_of(1);
+    rt.finish_turn(1, seq, TurnOutcome { final_text: "bye".into(), error: None });
+    (rt, task, sent["request_id"].as_u64().unwrap())
+}
+
+#[test]
+fn a_reply_to_a_message_sent_after_answering_wakes_the_sender() {
+    let (rt, task, ask) = asked_after_answering();
+    {
+        let s = rt.lock();
+        assert_eq!(s.requests[&ask].parent, None, "the task was already closed");
+        assert_eq!(s.nodes[&1].status, Status::Waiting);
+    }
+    rt.tool_reply(2, ask, "here you go").unwrap();
+    let mut s = rt.lock();
+    let reply = InboxItem::Reply { child: ask, from: 2, content: "here you go".into(), error: false };
+    assert_eq!(s.nodes[&1].inbox.iter().cloned().collect::<Vec<_>>(), vec![reply.clone()]);
+    assert_eq!(s.requests[&task].late_replies, 0);
+    assert!(!s.nodes[&1].log.iter().any(|l| l.text.contains("늦은 답장")));
+    assert_eq!(s.nodes[&1].status, Status::Idle);
+    // The turn it starts works on no request.
+    let (active, prompt) = super::scheduler::prepare_turn_prompt(&mut s, 1, &reply);
+    assert_eq!(active, None);
+    assert!(prompt.contains("here you go") && prompt.contains("nobody is waiting"), "{prompt}");
+    s.prune_closed_requests(0);
+    assert!(s.requests.contains_key(&ask), "its request stays while the reply is queued");
+}
+
+#[test]
+fn a_reply_without_a_parent_survives_a_restart_and_failures() {
+    let (rt, _, ask) = asked_after_answering();
+    rt.tool_reply(2, ask, "here you go").unwrap();
+    let graph = rt.lock().graph.clone();
+    let restored = offline(Graph::default());
+    restored.resume_project(&rt.snapshot(&graph), true);
+    assert_eq!(restored.lock().nodes[&1].inbox.len(), 1, "queued once, with nothing added");
+    // Over its turn limit: the reply is dropped with a reason, without closing anything else.
+    restored.lock().graph.node_mut(1).unwrap().max_turns = 0;
+    restored.lock().graph.node_mut(2).unwrap().max_turns = 0;
+    restored.tick();
+    let s = restored.lock();
+    assert!(s.nodes[&1].inbox.is_empty());
+    assert_eq!(s.nodes[&1].status, Status::Idle);
+    assert!(s.nodes[&1].log.iter().any(|l| l.kind == LogKind::Error && l.text.contains("턴 상한")));
+}
+
+#[test]
+fn a_stopped_sender_is_not_woken_by_the_reply() {
+    let (rt, _, ask) = asked_after_answering();
+    rt.stop_node(1);
+    assert_eq!(rt.lock().nodes[&1].status, Status::Idle);
+    rt.tool_reply(2, ask, "here you go").unwrap();
+    let s = rt.lock();
+    assert!(s.nodes[&1].inbox.is_empty());
+    assert!(s.nodes[&1].log.last().unwrap().text.contains("늦은 답장"));
+}

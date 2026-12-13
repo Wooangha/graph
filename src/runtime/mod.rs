@@ -821,6 +821,9 @@ fn stop_node_locked(s: &mut State, node: u64) {
     targets.extend(s.graph.spawned_descendants(node));
     let cascade_count = targets.len().saturating_sub(1);
     for &target in &targets {
+        s.detach_own_requests(target);
+    }
+    for &target in &targets {
         if let Some(n) = s.nodes.get_mut(&target) {
             n.inbox.clear();
             n.quota_retry_at_ms = None;
