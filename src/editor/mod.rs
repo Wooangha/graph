@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, ScrollHandle, Subscription, Window, actions, div, point, prelude::*, px, rgb,
+    PathPromptOptions, Pixels, Point, Subscription, Window, actions, div, point, prelude::*, px, rgb,
 };
 
 use crate::client::{Backend, StoreClient};
@@ -284,7 +284,6 @@ pub struct GraphEditor {
     pub(super) pending_images: Vec<PathBuf>,
     /// Unsent text + images of the nodes/groups that aren't open right now, per (machine, graph id, id).
     pub(super) chat_drafts: HashMap<(MachineId, String, u64), activity::ChatDraft>,
-    pub(super) log_scroll: ScrollHandle,
     pub(super) last_log_len: usize,
     /// Follow-the-bottom / unseen-entry state of the activity log.
     pub(super) log_follow: activity::LogFollow,
@@ -524,7 +523,6 @@ impl GraphEditor {
             _chat_image_sub: chat_image_sub,
             pending_images: Vec::new(),
             chat_drafts: HashMap::new(),
-            log_scroll: ScrollHandle::new(),
             last_log_len: 0,
             log_follow: activity::LogFollow::default(),
             act: activity::ActivityUi::new(cx),
