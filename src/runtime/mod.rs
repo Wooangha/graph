@@ -28,12 +28,12 @@ mod tests;
 pub use state::State;
 #[cfg(any(feature = "gui", test))]
 pub use timeline::{build_request_tree, format_duration_ms, subtree_usage};
-#[allow(unused_imports)]
-pub use types::Usage;
 pub use types::{
     InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, PeerList, ReqId, Request,
     RequestStatus, RetryState, SavedQueue, Status,
 };
+#[allow(unused_imports)]
+pub use types::{TOOL_FAILED, Usage};
 
 pub use slots::{RuntimeLimits, RuntimeSlots};
 

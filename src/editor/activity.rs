@@ -3,20 +3,21 @@
 
 mod feed_list;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseDownEvent, ScrollHandle,
-    SharedString, Subscription, Window, anchored, deferred, div, img, list, point, prelude::*, px, relative, rgb,
+    ScrollWheelEvent, SharedString, Subscription, Window, anchored, deferred, div, img, list, point, prelude::*, px,
+    relative, rgb,
 };
 
-use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status};
+use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status, TOOL_FAILED};
 use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
-use super::components::{chip, copy_button, dot, ghost, tip};
+use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
 use super::markdown::render_markdown;
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GREEN,
@@ -136,6 +137,65 @@ fn file_name_of(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// One row of an unfolded turn: a step, and for a tool call what it returned.
+#[derive(Clone, Copy, Debug)]
+struct Step<'a> {
+    entry: &'a LogEntry,
+    result: Option<&'a LogEntry>,
+}
+
+/// Puts every tool result on the row of its call. Entries carry the call's id; older logs do not,
+/// and there a result is only matched when a single call can be meant. With several calls open at
+/// once the results stay on their own rows rather than show up under the wrong call.
+fn pair_steps(steps: &[LogEntry]) -> Vec<Step<'_>> {
+    let mut out: Vec<Step> = Vec::with_capacity(steps.len());
+    let mut open: Vec<usize> = Vec::new();
+    // Results still to come for calls that could not be told apart.
+    let mut unclear = 0usize;
+    for e in steps {
+        if e.kind == LogKind::ToolResult {
+            let call = match &e.call_id {
+                Some(id) => open.iter().rposition(|&i| out[i].entry.call_id.as_ref() == Some(id)),
+                None if unclear > 0 => {
+                    unclear -= 1;
+                    None
+                }
+                None if open.len() > 1 => {
+                    unclear = open.len() - 1;
+                    open.clear();
+                    None
+                }
+                None => (open.len() == 1).then_some(0),
+            };
+            if let Some(i) = call {
+                out[open.remove(i)].result = Some(e);
+                continue;
+            }
+            // Nothing to show, and no call to show it on.
+            if e.text.trim().is_empty() {
+                continue;
+            }
+        } else if e.kind == LogKind::Tool {
+            open.push(out.len());
+        }
+        out.push(Step { entry: e, result: None });
+    }
+    out
+}
+
+/// Whether the `Error` entry `log[i]` is a failed tool call from a log written when those were
+/// not `ToolResult`s yet: a call is waiting for its result and the agent carried on afterwards.
+fn is_tool_failure(log: &[LogEntry], i: usize, run: &[LogEntry]) -> bool {
+    let count = |kind| run.iter().filter(|e| e.kind == kind).count();
+    log[i].peer.is_none()
+        && !log[i].text.starts_with('■')
+        && count(LogKind::Tool) > count(LogKind::ToolResult)
+        && log[i + 1..]
+            .iter()
+            .find(|e| e.kind != LogKind::Error)
+            .is_some_and(|e| is_work_kind(e.kind) || e.kind == LogKind::Assistant)
+}
+
 /// Counts the steps of a turn by what they did. Tool lines come from the runtime's `tool_brief`
 /// ("$ cmd", "Read path", "Edit path", "파일 변경: a, b"); messaging tools ("→ …", "↩ …") are left
 /// out because their request/reply cards already show in the log.
@@ -156,7 +216,7 @@ pub fn summarize_turn(steps: &[LogEntry]) -> TurnSummary {
     for e in steps {
         match e.kind {
             LogKind::Thinking => thoughts += 1,
-            LogKind::ToolResult if e.text.starts_with("실패: ") => failed += 1,
+            LogKind::ToolResult if e.text.starts_with(TOOL_FAILED) => failed += 1,
             LogKind::Tool => {
                 let line = e.text.lines().next().unwrap_or("");
                 if line.starts_with("$ ") {
@@ -215,6 +275,9 @@ pub struct ActivityStats {
     pub chat_count: usize,
     pub work_count: usize,
 }
+
+/// Tallest an opened step's output gets (px) before it scrolls.
+const STEP_BOX_H: f32 = 280.0;
 
 /// Hover group of a message card: its copy button shows while the card is hovered.
 const MSG_GROUP: &str = "msg-card";
@@ -338,12 +401,16 @@ pub enum KindFilter {
     Peers,
 }
 
-/// Whether `item` survives the kind filter. Folded turns only show under `Any`.
+/// Whether `item` survives the kind filter. Folded turns show under `Any`, and under `Errors` when
+/// a tool failed in them.
 pub fn passes_kind(item: &ActivityItem, filter: KindFilter) -> bool {
     let kind = match item {
         ActivityItem::Message(e) => e.kind,
         ActivityItem::ReplyDelivered { .. } => LogKind::ReplyOut,
-        ActivityItem::Turn { .. } => return filter == KindFilter::Any,
+        ActivityItem::Turn { steps, .. } => {
+            let failed = || steps.iter().any(|e| e.kind == LogKind::ToolResult && e.text.starts_with(TOOL_FAILED));
+            return filter == KindFilter::Any || (filter == KindFilter::Errors && failed());
+        }
     };
     match filter {
         KindFilter::Any => true,
@@ -556,6 +623,8 @@ pub struct ActivityUi {
     prepared: Option<PreparedLog>,
     /// Scroll state of the feed, and this frame's rows (drawn lazily, only those on screen).
     list: FeedList,
+    /// Where the output box of each opened step is scrolled to, by the step's seq.
+    step_scrolls: RefCell<HashMap<u64, ScrollHandle>>,
     rows: FeedRows,
 }
 
@@ -581,6 +650,7 @@ impl ActivityUi {
             menu_open: false,
             prepared: None,
             list: FeedList::new(),
+            step_scrolls: RefCell::default(),
             rows: FeedRows::default(),
         }
     }
@@ -971,9 +1041,27 @@ pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<
     // The newest folded turn since the last incoming message: where a turn-end note goes.
     let mut turn_at: Option<usize> = None;
 
-    for entry in log {
+    for (i, entry) in log.iter().enumerate() {
+        if entry.kind == LogKind::Error && is_tool_failure(log, i, &run) {
+            stats.work_count += 1;
+            let text = format!("{TOOL_FAILED}{}", entry.text);
+            run.push(LogEntry { kind: LogKind::ToolResult, text, ..entry.clone() });
+            continue;
+        }
         if is_work_kind(entry.kind) {
             stats.work_count += 1;
+            // Sending a message logs its card between the call and the result, which cuts the run
+            // there: such a result still goes to its call.
+            if entry.kind == LogKind::ToolResult
+                && run.is_empty()
+                && let Some(ActivityItem::Turn { steps, .. }) = turn_at.and_then(|i| items.get_mut(i))
+            {
+                steps.push(entry.clone());
+                if pair_steps(steps).iter().all(|s| s.entry.seq != entry.seq) {
+                    continue;
+                }
+                steps.pop();
+            }
             run.push(entry.clone());
             continue;
         }
@@ -1578,6 +1666,9 @@ impl GraphEditor {
         let near_bottom = self.act.list.near_bottom();
         let anchor = self.act.list.anchor();
         let same_log = self.log_follow.is_showing(&p.key);
+        if !same_log {
+            self.act.step_scrolls.borrow_mut().clear();
+        }
         let mut action =
             self.log_follow
                 .update(p.key.clone(), p.total, near_bottom, anchor, self.last_log_len == 0, |prev| (p.added)(prev));
@@ -2025,7 +2116,11 @@ impl GraphEditor {
                 }
             }
             ActivityItem::Turn { group_id, steps: entries, .. } => {
-                let hits: Vec<u64> = entries.iter().filter(|e| hit(&e.text)).map(|e| e.seq).collect();
+                let hits: Vec<u64> = pair_steps(entries)
+                    .iter()
+                    .filter(|s| hit(&s.entry.text) || s.result.is_some_and(|r| hit(&r.text)))
+                    .map(|s| s.entry.seq)
+                    .collect();
                 if !hits.is_empty() {
                     set_expanded(&mut self.expanded_tool_groups, *group_id, true, invert);
                     for seq in hits {
@@ -2284,7 +2379,7 @@ impl GraphEditor {
                             .px_2()
                             .when(self.act.menu_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                             .child("⋯")
-                            .tooltip(tip("필터 · 펼치기 · 내보내기"))
+                            .when(!self.act.menu_open, |d| d.tooltip(tip("필터 · 펼치기 · 내보내기")))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let just_closed = this.popup_dismissed.as_ref().is_some_and(|(k, at)| {
                                     k == "act-menu" && at.elapsed() < std::time::Duration::from_millis(250)
@@ -2433,13 +2528,10 @@ impl GraphEditor {
         let toggled = self.expanded_tool_groups.contains(&group_id);
         let expanded = self.expand_all_tools != toggled;
         let summary = summarize_turn(steps);
-        let shown: &[LogEntry] = if expanded {
-            steps
-        } else if live {
-            &steps[steps.len().saturating_sub(3)..]
-        } else {
-            &[]
-        };
+        let mut shown = if expanded || live { pair_steps(steps) } else { Vec::new() };
+        if !expanded {
+            shown.drain(..shown.len().saturating_sub(3));
+        }
         let mut meta = Vec::new();
         if let Some(ms) = summary.span_ms {
             meta.push(fmt_span(ms));
@@ -2449,7 +2541,8 @@ impl GraphEditor {
         }
         let rows: Vec<AnyElement> = shown
             .iter()
-            .map(|e| {
+            .map(|step| {
+                let e = step.entry;
                 if e.kind == LogKind::Assistant {
                     let key = format!("msg-{}", e.seq);
                     div()
@@ -2460,7 +2553,7 @@ impl GraphEditor {
                         .child(render_markdown(&key, &e.text, self.copied_key.as_deref(), &self.log_views, cx))
                         .into_any_element()
                 } else {
-                    self.render_compact_work_row(e, cx)
+                    self.render_work_row(*step, cx)
                 }
             })
             .collect();
@@ -2511,129 +2604,212 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    fn render_compact_work_row(&self, entry: &LogEntry, cx: &mut Context<Self>) -> AnyElement {
+    /// A step of a turn in one line. A tool call carries its result: the line turns red-marked when
+    /// it failed, and opens to the command with its output in a box that scrolls when it is long.
+    fn render_work_row(&self, step: Step<'_>, cx: &mut Context<Self>) -> AnyElement {
+        let Step { entry, result } = step;
         let seq = entry.seq;
-        let toggled = self.expanded_log_items.contains(&seq);
-        let expanded = if self.expand_all_tools { !toggled } else { toggled };
+        let expanded = self.expand_all_tools != self.expanded_log_items.contains(&seq);
 
-        let (icon, badge_label, accent_color, is_mono) = match entry.kind {
-            LogKind::Thinking => ("💭", "생각", AMBER, false),
-            LogKind::Tool => ("⚙", "도구", BLUE, true),
-            LogKind::ToolResult => ("↳", "결과", MUTED, true),
-            _ => ("•", "로그", FAINT, false),
+        let (icon, color, label) = match entry.kind {
+            LogKind::Thinking => ("💭", AMBER, Some("생각")),
+            LogKind::Tool => ("⚙", BLUE, None),
+            LogKind::ToolResult => ("↳", MUTED, Some("결과")),
+            _ => ("•", FAINT, Some("로그")),
+        };
+        let is_mono = entry.kind != LogKind::Thinking;
+        // What was asked (tool calls only) and what came back.
+        let output = match entry.kind {
+            LogKind::Tool => result,
+            _ => Some(entry),
+        };
+        let output_text = output.map(|e| e.text.strip_prefix(TOOL_FAILED).unwrap_or(&e.text));
+        let failed = output.is_some_and(|e| e.kind == LogKind::ToolResult && e.text.starts_with(TOOL_FAILED));
+        let line = match entry.kind {
+            LogKind::ToolResult => output_text.unwrap_or_default(),
+            _ => &entry.text,
         };
 
-        let line_preview = preview(&entry.text, 76);
-        let copy_key = format!("work-{seq}");
-        let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
-        let raw_text = entry.text.clone();
-        let key_clone = copy_key.clone();
+        let row = div()
+            .id(("work-row", seq))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .when(expanded, |d| d.bg(rgb(SURFACE)))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RAISED)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.expanded_log_items.remove(&seq) {
+                    this.expanded_log_items.insert(seq);
+                }
+                cx.notify();
+            }))
+            .child(div().flex_none().text_size(px(FS_BODY_SM)).text_color(rgb(color)).child(icon))
+            .when_some(label, |d, label| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(color))
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .one_line()
+                    .when(is_mono, |d| d.font_family("Consolas"))
+                    .text_size(px(FS_BODY_SM))
+                    .text_color(rgb(MUTED))
+                    .child(preview(line, 160)),
+            )
+            .when(failed, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(RED))
+                        .child("실패"),
+                )
+            })
+            .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(entry.time.clone()))
+            .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(if expanded {
+                "▾"
+            } else {
+                "▸"
+            }));
 
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap_1()
+            .child(row)
+            .when(expanded, |d| d.child(self.render_step_detail(entry, output_text, failed, cx)))
+            .into_any_element()
+    }
+
+    /// The opened part of a work row: the whole command (tool calls), then the output or thought.
+    fn render_step_detail(
+        &self,
+        entry: &LogEntry,
+        output: Option<&str>,
+        failed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let seq = entry.seq;
+        let key = format!("work-{seq}");
+        let is_tool = entry.kind == LogKind::Tool;
+        let is_copied = self.copied_key.as_deref() == Some(key.as_str());
+        let copy_text = match output {
+            Some(out) if is_tool => format!("{}\n\n{out}", entry.text),
+            Some(out) => out.to_string(),
+            None => entry.text.clone(),
+        };
+        let copy_key = key.clone();
+        let copy = copy_button(SharedString::from(format!("cp-{key}")), is_copied).on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.copy_text(copy_key.clone(), copy_text.clone(), cx);
+            },
+        ));
+
+        let body = match output {
+            Some(out) if entry.kind == LogKind::Thinking => div()
+                .italic()
+                .child(render_markdown(&key, out, self.copied_key.as_deref(), &self.log_views, cx))
+                .into_any_element(),
+            Some(out) if !out.trim().is_empty() => div()
+                .font_family("Consolas")
+                .child(self.log_views.plain(&format!("{key}-out"), out, cx))
+                .into_any_element(),
+            Some(_) => div().text_color(rgb(FAINT)).child("출력 없음").into_any_element(),
+            None => div().text_color(rgb(FAINT)).child("아직 결과가 없어요").into_any_element(),
+        };
+
+        div()
+            .ml_3()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(CODE_BG))
+            .border_1()
+            .border_color(if failed { alpha(RED, 0x48) } else { rgb(BORDER) })
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .text_size(px(FS_BODY_SM))
+            .line_height(relative(1.55))
+            .text_color(rgb(MUTED))
             .child(
                 div()
-                    .id(("work-row", seq))
-                    .w_full()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_2()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .when(expanded, |d| d.bg(rgb(SURFACE)))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.expanded_log_items.remove(&seq) {
-                            this.expanded_log_items.insert(seq);
+                    .child(div().flex_1().min_w_0().when(is_tool, |d| {
+                        d.font_family("Consolas").text_color(rgb(TEXT)).child(self.log_views.plain(
+                            &key,
+                            &entry.text,
+                            cx,
+                        ))
+                    }))
+                    .child(copy),
+            )
+            .child(self.step_scroll_box(seq, body, cx))
+            .into_any_element()
+    }
+
+    /// A box that is as tall as `body` up to `STEP_BOX_H`, then scrolls, with a thumb showing where.
+    /// It keeps the wheel to itself until it reaches an end; what is left over moves the log.
+    fn step_scroll_box(&self, seq: u64, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let handle = self.act.step_scrolls.borrow_mut().entry(seq).or_default().clone();
+        // As of the last frame.
+        let max = f32::from(handle.max_offset().height);
+        let view = f32::from(handle.bounds().size.height);
+        let scrolled = -f32::from(handle.offset().y);
+        let thumb = (max > 0. && view > 0.).then(|| {
+            let h = (view * view / (view + max)).max(18.);
+            let y = (scrolled / max).clamp(0., 1.) * (view - h);
+            div().absolute().top(px(y)).right(px(-6.)).w(px(3.)).h(px(h)).rounded_full().bg(rgb(BORDER_STRONG))
+        });
+        let wheel = handle.clone();
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .id(("step-box", seq))
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(STEP_BOX_H))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .when(max > 0., |d| d.occlude())
+                    .on_scroll_wheel(cx.listener(move |this, _: &ScrollWheelEvent, _, cx| {
+                        let max = wheel.max_offset().height;
+                        let off = wheel.offset();
+                        if max <= px(0.) {
+                            return;
+                        }
+                        // Runs after the box itself took the whole wheel step, so `off` can be past an end.
+                        let inside = off.y.clamp(-max, px(0.));
+                        if inside != off.y {
+                            wheel.set_offset(point(off.x, inside));
+                            this.act.list.state.scroll_by(inside - off.y);
                         }
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_size(px(FS_BODY_SM)).text_color(rgb(accent_color)).child(icon))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(FS_META))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(accent_color))
-                            .child(badge_label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .when(is_mono, |d| d.font_family("Consolas"))
-                            .text_size(px(FS_BODY_SM))
-                            .text_color(rgb(MUTED))
-                            .child(line_preview),
-                    )
-                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(entry.time.clone()))
-                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(if expanded {
-                        "▾"
-                    } else {
-                        "▸"
-                    })),
+                    .child(body),
             )
-            .when(expanded, |d| {
-                d.child(
-                    div()
-                        .ml_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(rgb(CODE_BG))
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(FS_META))
-                                        .text_color(rgb(FAINT))
-                                        .child(format!("{badge_label} 전문")),
-                                )
-                                .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text(key_clone.clone(), raw_text.clone(), cx);
-                                    }),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when(is_mono, |d| d.font_family("Consolas"))
-                                .when(entry.kind == LogKind::Thinking, |d| d.italic())
-                                .text_size(px(FS_BODY_SM))
-                                .line_height(relative(1.55))
-                                .text_color(rgb(MUTED))
-                                .child(if is_mono {
-                                    self.log_views.plain(&copy_key, &entry.text, cx).into_any_element()
-                                } else {
-                                    render_markdown(
-                                        &copy_key,
-                                        &entry.text,
-                                        self.copied_key.as_deref(),
-                                        &self.log_views,
-                                        cx,
-                                    )
-                                }),
-                        ),
-                )
-            })
+            .children(thumb)
             .into_any_element()
     }
 
@@ -2845,7 +3021,9 @@ impl GraphEditor {
                 div().w_full().min_w_0().py_0p5().flex().justify_center().child(pill).into_any_element()
             }
 
-            LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => self.render_compact_work_row(entry, cx),
+            LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => {
+                self.render_work_row(Step { entry, result: None }, cx)
+            }
         }
     }
 }
@@ -3004,6 +3182,64 @@ mod tests {
         let (chat, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly);
         let seqs: Vec<u64> = chat.iter().map(|i| item_first(i).seq).collect();
         assert_eq!(seqs, vec![1, 8, 9]);
+    }
+
+    #[test]
+    fn a_result_sits_on_the_row_of_its_call() {
+        let rows = |steps: &[LogEntry]| {
+            pair_steps(steps).iter().map(|s| (s.entry.seq, s.result.map(|r| r.seq))).collect::<Vec<_>>()
+        };
+        let with_id = |seq, kind, id: &str| LogEntry { call_id: Some(id.into()), ..mk(seq, kind, "x") };
+        // Calls made in parallel, answered in another order.
+        assert_eq!(
+            rows(&[
+                with_id(1, LogKind::Tool, "a"),
+                with_id(2, LogKind::Tool, "b"),
+                with_id(3, LogKind::ToolResult, "b"),
+                mk(4, LogKind::Thinking, "음"),
+                with_id(5, LogKind::ToolResult, "a"),
+            ]),
+            vec![(1, Some(5)), (2, Some(3)), (4, None)]
+        );
+        // No ids (older logs): one open call is unambiguous, several are left apart.
+        let (t, r) = (LogKind::Tool, LogKind::ToolResult);
+        assert_eq!(rows(&[mk(1, t, "a"), mk(2, r, ""), mk(3, t, "b"), mk(4, r, "")]), vec![(1, Some(2)), (3, Some(4))]);
+        assert_eq!(
+            rows(&[mk(1, t, "a"), mk(2, t, "b"), mk(3, r, "ok"), mk(4, r, ""), mk(5, t, "c"), mk(6, r, "ok")]),
+            vec![(1, None), (2, None), (3, None), (5, Some(6))]
+        );
+    }
+
+    #[test]
+    fn the_result_of_sending_a_message_joins_the_call_before_its_card() {
+        let log = vec![
+            mk(1, LogKind::Tool, "→ bob: hi"),
+            mk(2, LogKind::SendOut, "→ bob (req 3): hi"),
+            mk(3, LogKind::ToolResult, "sent"),
+            mk(4, LogKind::ToolResult, "stray"),
+        ];
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        assert_eq!(items.len(), 3, "turn, card, stray result: {items:?}");
+        let ActivityItem::Turn { steps, .. } = &items[0] else { panic!("expected a turn: {items:?}") };
+        assert_eq!(pair_steps(steps)[0].result.map(|r| r.seq), Some(3));
+    }
+
+    #[test]
+    fn an_old_tool_error_joins_its_turn_but_a_failed_turn_stays_a_card() {
+        let log = vec![
+            mk(1, LogKind::UserIn, "go"),
+            mk(2, LogKind::Tool, "$ false"),
+            mk(3, LogKind::Error, "Exit code 1"),
+            mk(4, LogKind::Tool, "$ sleep 99"),
+            mk(5, LogKind::Error, "응답이 없어 중단했어요"),
+        ];
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        assert_eq!(items.len(), 3, "user, turn, error: {items:?}");
+        let ActivityItem::Turn { steps, .. } = &items[1] else { panic!("expected a turn: {items:?}") };
+        assert_eq!(summarize_turn(steps).failed, 1);
+        assert_eq!(pair_steps(steps)[0].result.map(|r| r.text.as_str()), Some("실패: Exit code 1"));
+        assert!(passes_kind(&items[1], KindFilter::Errors), "failed steps show under the error filter");
+        assert!(matches!(&items[2], ActivityItem::Message(e) if e.seq == 5));
     }
 
     #[test]

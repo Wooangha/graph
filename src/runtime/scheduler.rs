@@ -12,8 +12,8 @@ use crate::model::{AgentNode, Runtime as Rt};
 use super::cli::spawn_cli;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
-use super::types::{LogMeta, Notice, ReplyItem};
-use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status, Usage};
+use super::types::{LogMeta, Notice, ReplyItem, TOOL_FAILED};
+use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status, Usage, retained};
 
 const SCHEDULER_POLL_MS: u64 = 100;
 const STDERR_TAIL_LIMIT: usize = 30;
@@ -97,10 +97,19 @@ pub(super) enum Ev {
 }
 
 impl Ev {
-    /// A tool call, shown as `line`.
-    pub(super) fn tool(name: &str, line: String) -> Self {
+    /// A tool call, shown as `line`. `call` is the CLI's id for it, if it gives one.
+    pub(super) fn tool(name: &str, line: String, call: Option<&str>) -> Self {
         let name = name.strip_prefix("mcp__graph__").unwrap_or(name);
-        Self::LogWith(LogKind::Tool, line, LogMeta { tool_name: Some(name.to_string()), ..LogMeta::default() })
+        let meta = LogMeta { tool_name: Some(name.to_string()), call_id: call.map(String::from), ..LogMeta::default() };
+        Self::LogWith(LogKind::Tool, line, meta)
+    }
+
+    /// What tool call `call` returned. A failure is marked in the text and is not an `Error`
+    /// entry: agents recover from those, so they belong to the step and not next to failed turns.
+    pub(super) fn tool_result(text: &str, failed: bool, call: Option<&str>) -> Self {
+        let mark = if failed { TOOL_FAILED } else { "" };
+        let meta = LogMeta { call_id: call.map(String::from), ..LogMeta::default() };
+        Self::LogWith(LogKind::ToolResult, format!("{mark}{}", retained(text, 6144)), meta)
     }
 
     /// The line that closes a turn, with what the turn used. It is only logged; `Ev::Usage` is

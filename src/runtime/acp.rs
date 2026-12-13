@@ -313,13 +313,13 @@ impl Acp {
                     _ => input["ToolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or(title),
                 };
                 let line = if input.is_null() { title.to_string() } else { tool_brief(tool, input) };
-                ev.push(Ev::tool(tool, line));
+                ev.push(Ev::tool(tool, line, update["toolCallId"].as_str()));
             }
             Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
                 let detail = tool_result_text(&update["content"]);
-                if !detail.trim().is_empty() {
-                    let prefix = if update["status"] == "failed" { "실패: " } else { "" };
-                    ev.push(Ev::Log(LogKind::ToolResult, format!("{prefix}{}", retained(&detail, 6144))));
+                let failed = update["status"] == "failed";
+                if failed || !detail.trim().is_empty() {
+                    ev.push(Ev::tool_result(&detail, failed, update["toolCallId"].as_str()));
                 }
             }
             _ => {}
@@ -541,7 +541,9 @@ mod tests {
             "sessionUpdate": "tool_call_update", "status": "completed",
             "content": [{"type": "content", "content": {"type": "text", "text": output}}]
         }}}));
-        assert!(events.iter().any(|e| matches!(e, super::Ev::Log(super::LogKind::ToolResult, t) if t == &output)));
+        assert!(
+            events.iter().any(|e| matches!(e, super::Ev::LogWith(super::LogKind::ToolResult, t, _) if t == &output))
+        );
         let (events, _, _) = acp.on_message(&json!({"method": "session/update", "params": {"update": {
             "sessionUpdate": "tool_call", "kind": "execute", "title": "run it", "rawInput": {"CommandLine": "ls"}
         }}}));

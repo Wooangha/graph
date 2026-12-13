@@ -1258,7 +1258,7 @@ fn cli_keeps_long_tool_results_and_thinking_without_splitting_utf8() {
     let text = "도구 출력".repeat(150);
     let result =
         parse_claude(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}));
-    assert!(result.iter().any(|ev| matches!(ev, Ev::Log(LogKind::ToolResult, t) if t == &text)));
+    assert!(result.iter().any(|ev| matches!(ev, Ev::LogWith(LogKind::ToolResult, t, _) if t == &text)));
     let thought = "thinking".repeat(250);
     let result = parse_codex(&json!({"type": "item.completed", "item": {"type": "reasoning", "text": thought}}));
     assert!(result.iter().any(|ev| matches!(ev, Ev::Log(LogKind::Thinking, t) if t == &thought)));
@@ -2369,6 +2369,29 @@ fn a_turn_fills_the_structured_log_fields() {
     let s = rt.lock();
     let e = s.nodes[&a].log.last().unwrap();
     assert_eq!((e.kind, e.req_id, e.peer.as_deref()), (LogKind::SendOut, Some(s.next_req), Some("bob")));
+}
+
+#[test]
+fn a_tool_result_carries_its_calls_id_and_whether_it_failed() {
+    let find = |events: Vec<Ev>, kind: LogKind| {
+        events.into_iter().find_map(|e| match e {
+            Ev::LogWith(k, text, meta) if k == kind => Some((text, meta.call_id)),
+            _ => None,
+        })
+    };
+    let call = parse_claude(&json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls nope"}}]}}));
+    assert_eq!(find(call, LogKind::Tool), Some(("$ ls nope".into(), Some("t1".into()))));
+    let result = parse_claude(&json!({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Exit code 2"}]}}));
+    assert_eq!(find(result, LogKind::ToolResult), Some(("실패: Exit code 2".into(), Some("t1".into()))));
+
+    // Codex reports a failed command by its exit code, even when it printed nothing.
+    let item = |item: serde_json::Value| parse_codex(&json!({"type": "item.completed", "item": item}));
+    let failed = item(json!({"type": "command_execution", "id": "i1", "command": "false", "exit_code": 1}));
+    assert_eq!(find(failed, LogKind::ToolResult), Some(("실패: ".into(), Some("i1".into()))));
+    let quiet = item(json!({"type": "command_execution", "id": "i2", "command": "true", "exit_code": 0}));
+    assert_eq!(find(quiet, LogKind::ToolResult), None);
 }
 
 #[test]

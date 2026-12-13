@@ -134,6 +134,9 @@ pub enum LogKind {
     Error,
 }
 
+/// Starts the text of a `ToolResult` whose call failed.
+pub const TOOL_FAILED: &str = "실패: ";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LogEntry {
     pub time: String,
@@ -154,6 +157,9 @@ pub struct LogEntry {
     pub peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Ties a tool's result to its call: the CLI's own id, on both entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     /// The turn (the node's `turn_seq`) this entry was written in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
@@ -168,6 +174,7 @@ pub(super) struct LogMeta {
     pub req_id: Option<ReqId>,
     pub peer: Option<String>,
     pub tool_name: Option<String>,
+    pub call_id: Option<String>,
     pub turn_id: Option<u64>,
     pub usage: Option<Usage>,
 }
@@ -462,6 +469,7 @@ impl NodeState {
             req_id: meta.req_id,
             peer: meta.peer,
             tool_name: meta.tool_name,
+            call_id: meta.call_id,
             turn_id: meta.turn_id.or_else(|| (self.status == Status::Running).then_some(self.turn_seq)),
             usage: meta.usage,
         });

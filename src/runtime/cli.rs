@@ -366,7 +366,7 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
     let pick = |keys: &[&str]| keys.iter().find_map(|key| input[*key].as_str());
     let path = pick(&["file_path", "path", "file", "target_file", "TargetFile", "AbsolutePath"]);
     match name.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "run_command" | "command" | "exec_command" => {
+        "bash" | "powershell" | "shell" | "run_command" | "command" | "exec_command" => {
             if let Some(cmd) = pick(&["command", "cmd", "CommandLine"]) {
                 return format!("$ {}", short(cmd, 160));
             }
@@ -442,7 +442,7 @@ fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
             }
             Some("tool_use") => {
                 let name = b["name"].as_str().unwrap_or("tool");
-                out.push(Ev::tool(name, tool_brief(name, &b["input"])));
+                out.push(Ev::tool(name, tool_brief(name, &b["input"]), b["id"].as_str()));
             }
             _ => {}
         }
@@ -459,8 +459,7 @@ fn parse_claude_user(v: &Value, out: &mut Vec<Ev>) {
             Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
             other => other.to_string(),
         };
-        let kind = if b["is_error"] == true { LogKind::Error } else { LogKind::ToolResult };
-        out.push(Ev::Log(kind, retained(&text, 6144)));
+        out.push(Ev::tool_result(&text, b["is_error"] == true, b["tool_use_id"].as_str()));
     }
 }
 
@@ -520,6 +519,7 @@ pub(super) fn parse_codex(v: &Value) -> Vec<Ev> {
 }
 
 fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
+    let call = it["id"].as_str();
     match it["type"].as_str() {
         Some("agent_message") => {
             let t = it["text"].as_str().unwrap_or_default();
@@ -535,24 +535,25 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
         }
         Some("command_execution") => {
             let cmd = it["command"].as_str().unwrap_or_default();
-            out.push(Ev::tool("Bash", format!("$ {}", short(cmd, 200))));
+            out.push(Ev::tool("Bash", format!("$ {}", short(cmd, 200)), call));
             let o = it["aggregated_output"].as_str().unwrap_or_default();
-            if !o.trim().is_empty() {
-                out.push(Ev::Log(LogKind::ToolResult, retained(o, 6144)));
+            let failed = it["exit_code"].as_i64().is_some_and(|c| c != 0);
+            if failed || !o.trim().is_empty() {
+                out.push(Ev::tool_result(o, failed, call));
             }
         }
         Some("mcp_tool_call") => {
             let tool = it["tool"].as_str().unwrap_or("tool");
-            out.push(Ev::tool(tool, tool_brief(tool, &it["arguments"])));
+            out.push(Ev::tool(tool, tool_brief(tool, &it["arguments"]), call));
             if it["status"] == "failed" {
-                out.push(Ev::Log(LogKind::Error, retained(&it["error"].to_string(), 6144)));
+                out.push(Ev::tool_result(&it["error"].to_string(), true, call));
             } else if let Some(result) = it.get("result").filter(|r| !r.is_null()) {
                 let text = match result["content"].as_array() {
                     Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                     None => result.as_str().map(String::from).unwrap_or_else(|| result.to_string()),
                 };
                 if !text.trim().is_empty() {
-                    out.push(Ev::Log(LogKind::ToolResult, retained(&text, 6144)));
+                    out.push(Ev::tool_result(&text, false, call));
                 }
             }
         }
@@ -563,7 +564,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
                 .flatten()
                 .map(|c| format!("{} {}", c["kind"].as_str().unwrap_or(""), c["path"].as_str().unwrap_or("")))
                 .collect();
-            out.push(Ev::tool("Edit", format!("파일 변경: {}", files.join(", "))));
+            out.push(Ev::tool("Edit", format!("파일 변경: {}", files.join(", ")), call));
         }
         Some("error") => {
             let m = it["message"].as_str().unwrap_or_default();

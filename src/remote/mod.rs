@@ -521,6 +521,7 @@ mod tests {
             req_id: Some(7),
             peer: Some("boss".into()),
             tool_name: Some("Bash".into()),
+            call_id: Some("call-1".into()),
             turn_id: Some(3),
             usage: Some(crate::runtime::Usage { input_tokens: 5, ..Default::default() }),
         };
@@ -545,6 +546,7 @@ mod tests {
                 && n.log[0].req_id == Some(7)
                 && n.log[0].peer.as_deref() == Some("boss")
                 && n.log[0].tool_name.as_deref() == Some("Bash")
+                && n.log[0].call_id.as_deref() == Some("call-1")
                 && n.log[0].turn_id == Some(3)
                 && n.log[0].usage.is_some_and(|u| u.input_tokens == 5)
                 && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
