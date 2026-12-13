@@ -1612,6 +1612,9 @@ impl GraphEditor {
                 div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
                     div()
                         .id("log-new-items")
+                        // The log text behind would otherwise take the press as a selection and swallow
+                        // the click.
+                        .block_mouse_except_scroll()
                         .px_3()
                         .py_1()
                         .rounded_full()
