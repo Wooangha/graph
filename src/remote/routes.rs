@@ -52,8 +52,13 @@ pub(super) fn route(
         (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),
         (Get, ["api", "settings"]) => return Ok(serde_json::to_value(hub.settings()).unwrap_or_default()),
         (Put, ["api", "settings"]) => {
-            let s: crate::daemon::Settings =
-                serde_json::from_value(body.clone()).map_err(|e| api_err(400, e.to_string()))?;
+            // Over the current ones: an older client doesn't send the settings it doesn't know.
+            let mut all = serde_json::to_value(hub.settings()).unwrap_or_default();
+            let new = body.as_object().ok_or_else(|| api_err(400, "settings must be an object"))?;
+            if let Some(all) = all.as_object_mut() {
+                all.extend(new.clone());
+            }
+            let s: crate::daemon::Settings = serde_json::from_value(all).map_err(|e| api_err(400, e.to_string()))?;
             hub.set_settings(s).map_err(internal)?;
             return Ok(serde_json::to_value(hub.settings()).unwrap_or_default());
         }

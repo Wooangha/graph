@@ -242,6 +242,7 @@ impl AgentRuntime {
             shutdown: Arc::new(AtomicBool::new(true)),
             server: None,
             remote: None,
+            slots: Arc::default(),
             #[cfg(test)]
             threads: Arc::new(Mutex::new(Vec::new())),
         }
@@ -284,6 +285,7 @@ impl AgentRuntime {
             shutdown: Arc::new(AtomicBool::new(false)),
             server: None,
             remote: Some(binding.clone()),
+            slots: Arc::default(),
             #[cfg(test)]
             threads: Arc::new(Mutex::new(Vec::new())),
         };

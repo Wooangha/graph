@@ -15,6 +15,7 @@ pub mod health;
 mod mirror;
 mod proc;
 mod scheduler;
+mod slots;
 mod state;
 #[cfg(any(feature = "gui", test))]
 mod timeline;
@@ -34,6 +35,8 @@ pub use types::{
     RequestStatus, RetryState, SavedQueue, Status,
 };
 
+pub use slots::{RuntimeLimits, RuntimeSlots};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -52,12 +55,19 @@ pub struct AgentRuntime {
     server: Option<Arc<tiny_http::Server>>,
     /// Set when this runtime mirrors a backend: actions are forwarded there.
     remote: Option<Arc<mirror::Binding>>,
+    /// The per-CLI limit on running turns, shared with the backend's other graphs.
+    slots: Arc<RuntimeSlots>,
     #[cfg(test)]
     threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl AgentRuntime {
     pub fn start() -> anyhow::Result<Self> {
+        Self::start_with(Arc::default())
+    }
+
+    /// Starts a runtime whose turns count toward `slots`.
+    pub fn start_with(slots: Arc<RuntimeSlots>) -> anyhow::Result<Self> {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!("{e}"))?);
         let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
         let rt = Self {
@@ -80,6 +90,7 @@ impl AgentRuntime {
             shutdown: Arc::new(AtomicBool::new(false)),
             server: Some(server.clone()),
             remote: None,
+            slots,
             #[cfg(test)]
             threads: Arc::new(Mutex::new(Vec::new())),
         };

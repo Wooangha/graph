@@ -346,6 +346,10 @@ pub struct NodeState {
     pub(super) killed_at: Option<Instant>,
     /// When the running turn started, for its wall-clock limit.
     pub(super) turn_started: Option<Instant>,
+    /// When the last turn started: agents that waited longest go first.
+    pub(super) last_turn_at: Option<Instant>,
+    /// The running turn's place under the per-CLI limit.
+    pub(super) slot: Option<super::slots::Slot>,
     /// The last tick that counted waiting time for this node's requests.
     pub(super) wait_tick: Option<Instant>,
     pub(super) last_activity: Instant,
@@ -391,6 +395,8 @@ impl NodeState {
             finished_seq: None,
             killed_at: None,
             turn_started: None,
+            last_turn_at: None,
+            slot: None,
             wait_tick: None,
             last_activity: Instant::now(),
             kill_reason: None,

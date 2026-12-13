@@ -49,6 +49,9 @@ pub struct Settings {
     /// Continue unfinished work automatically after a restart. Off: restored work waits, paused,
     /// until the user continues or discards it.
     pub auto_resume: bool,
+    /// The most turns each CLI may run at once, over all graphs (off by default). Further turns
+    /// wait in their agents' inboxes.
+    pub max_running: crate::runtime::RuntimeLimits,
 }
 
 pub fn info_path(root: &std::path::Path) -> PathBuf {
@@ -101,6 +104,8 @@ pub struct Hub {
     index: Mutex<StoreIndex>,
     graphs: Mutex<HashMap<String, Arc<Loaded>>>,
     settings: Mutex<Settings>,
+    /// Applies `Settings::max_running` to every graph's runtime.
+    slots: Arc<crate::runtime::RuntimeSlots>,
     pub terminal: TerminalRunner,
     pub started_ms: i64,
     quit: AtomicBool,
@@ -122,11 +127,14 @@ impl Hub {
             .unwrap_or_default();
         // No graph is created here: an empty store shows the first-run setup instead.
         let cwd = store.root().to_path_buf();
+        let slots = Arc::<crate::runtime::RuntimeSlots>::default();
+        slots.set_limits(settings.max_running);
         let hub = Arc::new(Self {
             store,
             index: Mutex::new(index),
             graphs: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings),
+            slots,
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
             quit: AtomicBool::new(false),
@@ -180,6 +188,7 @@ impl Hub {
         let bytes = serde_json::to_vec_pretty(&s)?;
         std::fs::create_dir_all(self.store.root()).ok();
         std::fs::write(self.store.root().join("settings.json"), bytes)?;
+        self.slots.set_limits(s.max_running);
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s;
         Ok(())
     }
@@ -194,7 +203,7 @@ impl Hub {
             bail!("unknown graph {id:?}");
         }
         let project = self.store.load_graph(id)?;
-        let rt = AgentRuntime::start()?;
+        let rt = AgentRuntime::start_with(self.slots.clone())?;
         rt.resume_project(&project, self.settings().auto_resume);
         let loaded = Arc::new(Loaded {
             id: id.to_string(),

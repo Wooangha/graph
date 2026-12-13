@@ -249,7 +249,9 @@ impl AgentRuntime {
     pub(super) fn tick_at(&self, now: Instant) -> bool {
         let mut changed = false;
         let mut s = self.lock();
-        let ids: Vec<u64> = s.nodes.keys().copied().collect();
+        let mut ids: Vec<u64> = s.nodes.keys().copied().collect();
+        // Under a per-CLI limit the order decides who gets the next free place.
+        ids.sort_unstable_by_key(|id| (s.nodes[id].last_turn_at, *id));
         let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             if let Some(n) = s.nodes.get_mut(&id) {
@@ -310,6 +312,8 @@ impl AgentRuntime {
                 continue;
             }
 
+            // At the limit the mail just stays in the inbox until a turn of that CLI ends.
+            let Some(slot) = self.slots.try_acquire(node_cfg.runtime) else { continue };
             let Some((item, was_first)) = take_next_item(&mut s, id, node_cfg.wait_all_replies) else {
                 continue; // only replies held back until the others arrive
             };
@@ -350,6 +354,8 @@ impl AgentRuntime {
                     n.push_log(LogKind::System, "↻ 재시작 전에 하던 작업을 이어서 진행해요");
                 }
                 n.current = Some(item.clone());
+                n.slot = Some(slot);
+                n.last_turn_at = Some(now);
             }
             let job = begin_turn(&mut s, id, node_cfg, active, prompt, now);
             let rt = self.clone();
@@ -491,6 +497,7 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
     n.killed_at = None;
     n.turn_started = None;
     n.process = None;
+    n.slot = None;
     let active = n.active.take();
     let killed = n.kill_reason.take();
     let current_item = n.current.take();
@@ -1038,6 +1045,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             server: None,
             remote: None,
+            slots: Arc::default(),
             threads: Arc::new(Mutex::new(Vec::new())),
         };
         (rt, id)
@@ -1662,6 +1670,43 @@ mod tests {
         rt.tick_at(t0);
         rt.tick_at(t0 + Duration::from_secs(24 * 3600));
         assert!(rt.lock().requests[&ask].open);
+    }
+
+    #[test]
+    fn at_the_cli_limit_mail_waits_in_the_inbox_and_the_longest_waiting_goes_next() {
+        use crate::runtime::{RuntimeLimits, RuntimeSlots};
+        let (rt, a) = runtime_with_node();
+        let b = add_node(&rt, "b");
+        let slots = rt.slots.clone();
+        slots.set_limits(RuntimeLimits { claude: Some(1), ..Default::default() });
+        let other_graph = RuntimeSlots::try_acquire(&slots, Runtime::ClaudeCli).unwrap();
+        let t0 = Instant::now();
+        let asked = {
+            let mut s = rt.lock();
+            s.nodes.get_mut(&a).unwrap().last_turn_at = Some(t0);
+            [a, b].map(|id| s.new_request(Party::User, id, "work".into(), None))
+        };
+        assert!(!rt.tick_at(t0), "nothing happens");
+        {
+            let s = rt.lock();
+            for (id, req) in [a, b].into_iter().zip(asked) {
+                let n = &s.nodes[&id];
+                assert_eq!((n.status, n.turns, n.inbox.len()), (Status::Idle, 0, 1), "waiting, not an error");
+                assert!(s.requests[&req].open && n.log.is_empty());
+            }
+        }
+        drop(other_graph);
+        // Turns that start from here on fail at once: the graph has no folder to work in.
+        rt.tick_at(t0);
+        let seq = {
+            let s = rt.lock();
+            assert_eq!((s.nodes[&a].turns, s.nodes[&b].turns), (0, 1), "b has waited longer");
+            s.nodes[&b].turn_seq
+        };
+        // However b's turn ends, its place is free again.
+        rt.finish_turn(b, seq, super::TurnOutcome { final_text: "ok".into(), error: None });
+        rt.tick_at(t0);
+        assert_eq!(rt.lock().nodes[&a].turns, 1);
     }
 
     /// boss has asked `n` peers while handling one task; nothing has been answered yet.

@@ -398,6 +398,21 @@ mod tests {
         assert!(Path::new(&listing.path).is_absolute());
     }
 
+    #[test]
+    fn the_running_limit_is_a_setting_that_older_clients_leave_alone() {
+        let f = fixture();
+        let c = client(&f);
+        assert_eq!(f.hub.settings().max_running, Default::default(), "off by default");
+        let got = c.call("PUT", "/api/settings", Some(&json!({ "max_running": { "claude": 2 } }))).unwrap();
+        assert_eq!(got["max_running"]["claude"], 2);
+        c.call("PUT", "/api/settings", Some(&json!({ "auto_resume": true }))).unwrap();
+        let s = f.hub.settings();
+        assert!(s.auto_resume && s.max_running.claude == Some(2) && s.max_running.codex.is_none());
+        c.call("PUT", "/api/settings", Some(&json!({ "max_running": {} }))).unwrap();
+        assert_eq!(f.hub.settings().max_running.claude, None);
+        assert!(c.call("PUT", "/api/settings", Some(&json!([]))).is_err());
+    }
+
     /// A client from before batches reads the state of a daemon that is running one.
     #[test]
     fn a_batched_inbox_reaches_older_clients_as_separate_replies() {

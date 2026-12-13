@@ -73,6 +73,7 @@ fn offline(graph: Graph) -> AgentRuntime {
         shutdown: Arc::new(AtomicBool::new(false)),
         server: None,
         remote: None,
+        slots: Arc::default(),
         threads: Arc::new(Mutex::new(Vec::new())),
     };
     rt.sync_graph(&graph);
