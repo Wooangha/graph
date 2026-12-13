@@ -13,6 +13,15 @@ use crate::runtime::AgentRuntime;
 /// Maximum JSON-RPC request body size (4 MiB).
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Protocol versions this server speaks, newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The version to answer `initialize` with: the client's if it is one of ours, else our newest
+/// (a client that can't speak that one disconnects).
+fn negotiated_version(asked: Option<&str>) -> &'static str {
+    PROTOCOL_VERSIONS.into_iter().find(|v| Some(*v) == asked).unwrap_or(PROTOCOL_VERSIONS[0])
+}
+
 pub fn serve(server: Arc<tiny_http::Server>, rt: AgentRuntime) {
     for req in server.incoming_requests() {
         if rt.is_shutdown() {
@@ -44,6 +53,12 @@ fn request_token(req: &tiny_http::Request) -> Option<String> {
 }
 
 fn handle_http(mut req: tiny_http::Request, rt: AgentRuntime) {
+    // Agents' CLIs never send `Origin`; a browser does, for a page that tries to reach this
+    // port (also through DNS rebinding).
+    if req.headers().iter().any(|h| h.field.equiv("Origin")) {
+        respond(req, 403, None);
+        return;
+    }
     let Some(token) = request_token(&req) else {
         respond(req, 401, None);
         return;
@@ -110,11 +125,11 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
     let method = msg["method"].as_str().unwrap_or_default();
     let result = match method {
         "initialize" => {
-            let version = msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18");
+            let version = negotiated_version(msg["params"]["protocolVersion"].as_str());
             json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "ai-graph", "version": "0.1.0" },
+                "serverInfo": { "name": "ai-graph", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "Tools for talking to other agents in the graph. You can only send to your peers."
             })
         }
@@ -404,7 +419,9 @@ mod tests {
     use crate::model::{Graph, Runtime};
     use crate::runtime::AgentRuntime;
 
-    use super::{agent_schema, group_schema, handle, log_limit, parse_token, tool_defs};
+    use super::{
+        PROTOCOL_VERSIONS, agent_schema, group_schema, handle, log_limit, negotiated_version, parse_token, tool_defs,
+    };
 
     struct RunningMcp(AgentRuntime);
 
@@ -564,12 +581,17 @@ mod tests {
 
     /// One JSON-RPC call over HTTP; returns the status code.
     fn post(port: u16, path: &str, auth: Option<&str>) -> u16 {
+        post_with(port, path, auth, "")
+    }
+
+    /// `post` with more header lines, each ending in CRLF.
+    fn post_with(port: u16, path: &str, auth: Option<&str>, headers: &str) -> u16 {
         use std::io::{Read, Write};
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
         let auth = auth.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: x\r\n{auth}{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         s.write_all(head.as_bytes()).unwrap();
@@ -585,6 +607,41 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&out).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn answers_with_a_version_it_speaks() {
+        for v in PROTOCOL_VERSIONS {
+            assert_eq!(negotiated_version(Some(v)), v);
+        }
+        for odd in [None, Some(""), Some("2099-01-01"), Some("<script>")] {
+            assert_eq!(negotiated_version(odd), "2025-06-18", "{odd:?}");
+        }
+        let rt = RunningMcp(AgentRuntime::start().unwrap());
+        let ask =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } });
+        let reply = handle(&rt.0, 1, ask).unwrap();
+        assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn requests_from_a_browser_page_are_refused_even_with_the_token() {
+        let mut g = Graph::default();
+        let node = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let rt = AgentRuntime::start().unwrap();
+        rt.sync_graph(&g);
+        let (port, token) = {
+            let s = rt.lock();
+            (s.port, s.nodes[&node].token.clone())
+        };
+        let _running = RunningMcp(rt);
+        for origin in ["https://evil.example", "http://127.0.0.1:7878", "null"] {
+            for name in ["Origin", "origin"] {
+                let header = format!("{name}: {origin}\r\n");
+                assert_eq!(post_with(port, "/mcp", Some(&token), &header), 403, "{header}");
+            }
+        }
+        assert_eq!(post_with(port, "/mcp", Some(&token), "User-Agent: cli\r\n"), 200);
     }
 
     #[test]
