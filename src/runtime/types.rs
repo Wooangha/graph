@@ -152,6 +152,9 @@ pub struct Request {
     pub created_ms: i64,
     pub finished_ms: Option<i64>,
     pub late_replies: u32,
+    /// How long the current wait for children's replies has lasted (ms), counted only while not
+    /// paused; `limits.max_wait_min` is checked against it.
+    pub waited_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,6 +216,10 @@ pub struct NodeState {
     pub(super) finished_seq: Option<u64>,
     /// When the running turn's process was killed (it is finished anyway if it doesn't exit).
     pub(super) killed_at: Option<Instant>,
+    /// When the running turn started, for its wall-clock limit.
+    pub(super) turn_started: Option<Instant>,
+    /// The last tick that counted waiting time for this node's requests.
+    pub(super) wait_tick: Option<Instant>,
     pub(super) last_activity: Instant,
     /// Why the running process was killed, if we killed it.
     pub(super) kill_reason: Option<KillReason>,
@@ -251,6 +258,8 @@ impl NodeState {
             turn_seq: 0,
             finished_seq: None,
             killed_at: None,
+            turn_started: None,
+            wait_tick: None,
             last_activity: Instant::now(),
             kill_reason: None,
             first_turn_done: false,

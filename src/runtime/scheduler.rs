@@ -240,7 +240,9 @@ impl AgentRuntime {
             };
 
             if running {
-                if enforce_timeout_at(&mut s, id, node_cfg.timeout_min, now) {
+                if enforce_wall_clock_at(&mut s, id, node_cfg.wall_limit_min(), now)
+                    || enforce_timeout_at(&mut s, id, node_cfg.timeout_min, now)
+                {
                     changed = true;
                 }
                 let n = &s.nodes[&id];
@@ -287,6 +289,9 @@ impl AgentRuntime {
                 && !s.requests.get(r).is_some_and(|req| req.open)
             {
                 s.log(id, LogKind::System, format!("req {r}은(는) 이미 닫혔거나 없어서 건너뛰었어요"));
+                if let Some(n) = s.nodes.get_mut(&id) {
+                    n.resumed = false; // it was about this item, not the next one
+                }
                 s.refresh_status(id);
                 continue;
             }
@@ -318,6 +323,8 @@ impl AgentRuntime {
             let rt = self.clone();
             std::thread::spawn(move || rt.run_turn(job));
         }
+        // Deadlines last: a synthetic reply queued here starts its turn on the next tick.
+        changed |= expire_wait_deadlines(&mut s, now);
         changed
     }
 
@@ -438,6 +445,7 @@ pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutc
     };
     n.finished_seq = Some(seq);
     n.killed_at = None;
+    n.turn_started = None;
     n.process = None;
     let active = n.active.take();
     let killed = n.kill_reason.take();
@@ -586,6 +594,103 @@ pub(super) fn enforce_timeout_at(s: &mut State, id: u64, timeout_min: u32, now: 
     false
 }
 
+/// Ends a turn that has run longer than `limit_min` in total, even if it keeps streaming.
+pub(super) fn enforce_wall_clock_at(s: &mut State, id: u64, limit_min: u32, now: Instant) -> bool {
+    let Some(n) = s.nodes.get_mut(&id) else { return false };
+    let limit = Duration::from_secs(u64::from(limit_min.max(1)) * 60);
+    let over = n.turn_started.is_some_and(|started| now.saturating_duration_since(started) >= limit);
+    if n.status == Status::Running && over && n.kill_reason.is_none() {
+        mark_killed_at(n, KillReason::WallClock, now);
+        if let Some(process) = &n.process {
+            process.lock().unwrap().kill().ok();
+        }
+        return true;
+    }
+    false
+}
+
+/// Counts waiting time on requests that wait for children (only while not paused) and, once a
+/// request has waited `limits.max_wait_min`, gives up on its children: every open child request
+/// and everything below it is interrupted, child turns still working on them are stopped, and
+/// the waiting agent gets one `[timeout]` reply so it can carry on. Returns whether anything
+/// changed.
+pub(super) fn expire_wait_deadlines(s: &mut State, now: Instant) -> bool {
+    let ids: Vec<u64> = s.nodes.keys().copied().collect();
+    for id in ids {
+        let Some(n) = s.nodes.get_mut(&id) else { continue };
+        let elapsed = n.wait_tick.map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64);
+        n.wait_tick = Some(now);
+        if s.paused || elapsed == 0 {
+            continue;
+        }
+        for r in s.requests.values_mut().filter(|r| r.to == id && r.open && r.pending > 0) {
+            r.waited_ms = r.waited_ms.saturating_add(elapsed);
+        }
+    }
+    let Some(limit_min) = s.graph.limits.max_wait_min.filter(|m| *m > 0) else { return false };
+    if s.paused {
+        return false;
+    }
+    let limit_ms = u64::from(limit_min) * 60_000;
+    let mut expired: Vec<ReqId> =
+        s.requests.values().filter(|r| r.open && r.pending > 0 && r.waited_ms >= limit_ms).map(|r| r.id).collect();
+    expired.sort_unstable();
+    for parent in &expired {
+        expire_children(s, *parent, limit_min, now);
+    }
+    !expired.is_empty()
+}
+
+fn expire_children(s: &mut State, parent: ReqId, limit_min: u32, now: Instant) {
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let mut children: Vec<ReqId> =
+        s.requests.values().filter(|r| r.parent == Some(parent) && r.open).map(|r| r.id).collect();
+    children.sort_unstable();
+    // Each child's whole subtree, found through the parent links.
+    let mut subtree = children.clone();
+    let mut i = 0;
+    while i < subtree.len() {
+        let id = subtree[i];
+        subtree.extend(s.requests.values().filter(|r| r.parent == Some(id) && r.open).map(|r| r.id));
+        i += 1;
+    }
+    for rid in &subtree {
+        let Some(r) = s.requests.get_mut(rid) else { continue };
+        super::interrupt_request(r, now_ms);
+        let to = r.to;
+        if let Some(n) = s.nodes.get_mut(&to)
+            && n.status == Status::Running
+            && n.active == Some(*rid)
+            && n.kill_reason.is_none()
+        {
+            mark_killed_at(n, KillReason::Deadline, now);
+            if let Some(process) = &n.process {
+                process.lock().unwrap().kill().ok();
+            }
+        }
+    }
+    let Some(p) = s.requests.get_mut(&parent) else { return };
+    p.pending = 0;
+    let waiting_node = p.to;
+    let Some(&first) = children.first() else { return };
+    let names: Vec<String> =
+        children.iter().filter_map(|c| s.requests.get(c).map(|r| format!("{} (req {c})", s.name(r.to)))).collect();
+    let content = format!("[timeout] child {} did not reply within {limit_min} minutes", names.join(", "));
+    let from = s.requests.get(&first).map_or(0, |r| r.to);
+    s.log(
+        waiting_node,
+        LogKind::System,
+        format!("⏱ 자식 응답 기한({limit_min}분)이 지나 기다리던 요청을 닫았어요: {}", names.join(", ")),
+    );
+    if let Some(n) = s.nodes.get_mut(&waiting_node) {
+        n.inbox.push_back(InboxItem::Reply { child: first, from, content, error: true });
+    }
+    let touched: Vec<u64> = subtree.iter().filter_map(|r| s.requests.get(r).map(|r| r.to)).collect();
+    for node in touched.into_iter().chain([waiting_node]) {
+        s.refresh_status(node);
+    }
+}
+
 /// Checks per-node, per-group, and global turn budgets; returns a human-readable error if exceeded.
 pub(super) fn check_turn_budget(s: &State, id: u64, node_cfg: &AgentNode) -> Option<String> {
     let limits = s.graph.limits;
@@ -700,6 +805,7 @@ fn begin_turn(
     n.status = Status::Running;
     n.turn_seq += 1;
     n.killed_at = None;
+    n.turn_started = Some(now);
     n.failure_kind = None;
     n.draft = None;
     n.active = active;
@@ -1035,6 +1141,7 @@ mod tests {
                     created_ms: 0,
                     finished_ms: Some(0),
                     late_replies: 0,
+                    waited_ms: 0,
                 },
             );
             s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));
@@ -1246,5 +1353,158 @@ mod tests {
         assert!(s.nodes[&id].retry.is_none());
         assert_eq!(s.nodes[&id].status, Status::Running);
         assert!(s.requests[&req].open);
+    }
+
+    #[test]
+    fn a_turn_that_keeps_streaming_is_cut_off_at_its_wall_clock_limit() {
+        let (rt, id) = runtime_with_node();
+        {
+            let mut s = rt.lock();
+            let n = s.graph.node_mut(id).unwrap();
+            assert_eq!(n.wall_limit_min(), 3 * n.timeout_min, "the default is three times the timeout");
+            n.max_turn_wall_min = 2;
+        }
+        prepare_test_turn(&rt, id);
+        let started = rt.lock().nodes[&id].turn_started.unwrap();
+        let limit = Duration::from_secs(2 * 60);
+        // Just before the limit, with fresh output, nothing happens.
+        let before = started + limit - Duration::from_secs(1);
+        rt.lock().nodes.get_mut(&id).unwrap().last_activity = before;
+        rt.tick_at(before);
+        assert!(rt.lock().nodes[&id].kill_reason.is_none());
+        // Still streaming at the limit: it is stopped for the wall clock, not for inactivity.
+        let at = started + limit;
+        rt.lock().nodes.get_mut(&id).unwrap().last_activity = at;
+        assert!(rt.tick_at(at));
+        assert_eq!(rt.lock().nodes[&id].kill_reason, Some(KillReason::WallClock));
+        rt.tick_at(at + super::KILL_GRACE);
+        let s = rt.lock();
+        let n = &s.nodes[&id];
+        assert_eq!(n.status, Status::Error);
+        assert!(n.turn_started.is_none());
+        assert!(n.log.iter().any(|e| e.text.contains("최대 턴 실행 시간")));
+    }
+
+    fn add_node(rt: &AgentRuntime, name: &str) -> u64 {
+        let mut s = rt.lock();
+        let id = s.graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let n = s.graph.node_mut(id).unwrap();
+        n.name = name.into();
+        n.timeout_min = 10_000; // only the wait deadline may stop anything in these tests
+        s.nodes.insert(id, NodeState::new("t".into()));
+        id
+    }
+
+    #[test]
+    fn a_wait_deadline_interrupts_the_silent_subtree_and_the_parent_carries_on() {
+        let (rt, boss) = runtime_with_node();
+        let child = add_node(&rt, "child");
+        let grandchild = add_node(&rt, "grandchild");
+        let (task, ask, deeper) = {
+            let mut s = rt.lock();
+            s.graph.limits.max_wait_min = Some(1);
+            let task = s.new_request(Party::User, boss, "the task".into(), None);
+            // boss asked child (while handling the task) and is waiting for it.
+            let ask = s.new_request(Party::Node(boss), child, "part of it".into(), Some(task));
+            s.requests.get_mut(&task).unwrap().pending = 1;
+            s.nodes.get_mut(&boss).unwrap().status = Status::Waiting;
+            // child is working on it and has asked grandchild in turn.
+            let deeper = s.new_request(Party::Node(child), grandchild, "a detail".into(), Some(ask));
+            s.requests.get_mut(&ask).unwrap().pending = 1;
+            let config = s.graph.node(child).unwrap().clone();
+            s.nodes.get_mut(&child).unwrap().current = Some(InboxItem::Request(ask));
+            // Every request is in flight already: nothing waits in an inbox.
+            for n in s.nodes.values_mut() {
+                n.inbox.clear();
+            }
+            super::begin_turn(&mut s, child, config, Some(ask), "work".into(), Instant::now());
+            (task, ask, deeper)
+        };
+        let t0 = Instant::now();
+        rt.tick_at(t0);
+        rt.tick_at(t0 + Duration::from_secs(30));
+        {
+            let s = rt.lock();
+            assert_eq!(s.requests[&task].waited_ms, 30_000);
+            assert!(s.requests[&ask].open, "not yet");
+        }
+        // Waiting while paused doesn't count.
+        rt.lock().paused = true;
+        rt.tick_at(t0 + Duration::from_secs(120));
+        assert_eq!(rt.lock().requests[&task].waited_ms, 30_000);
+        rt.lock().paused = false;
+        let late = t0 + Duration::from_secs(150);
+        assert!(rt.tick_at(late));
+        {
+            let s = rt.lock();
+            assert!(s.requests[&task].open, "the waiting request itself stays open");
+            assert_eq!(s.requests[&task].pending, 0);
+            for r in [ask, deeper] {
+                assert_eq!(s.requests[&r].status, RequestStatus::Interrupted, "req {r}");
+            }
+            assert_eq!(s.nodes[&child].kill_reason, Some(KillReason::Deadline));
+            let replies: Vec<_> = s.nodes[&boss].inbox.iter().collect();
+            assert_eq!(replies.len(), 1, "one synthetic reply");
+            let InboxItem::Reply { child: c, content, error, .. } = replies[0] else { panic!("a reply") };
+            assert_eq!(*c, ask);
+            assert!(*error && content.starts_with("[timeout] child child (req"));
+            assert!(content.contains("within 1 minutes"));
+        }
+        // The used-up time doesn't carry over to the next question boss asks.
+        {
+            let mut s = rt.lock();
+            let again = s.new_request(Party::Node(boss), grandchild, "try you instead".into(), Some(task));
+            s.nodes.get_mut(&grandchild).unwrap().inbox.clear();
+            assert_eq!(s.requests[&task].waited_ms, 0);
+            assert!(!super::expire_wait_deadlines(&mut s, late));
+            assert!(s.requests[&again].open);
+            s.requests.get_mut(&again).unwrap().open = false;
+            s.requests.get_mut(&task).unwrap().pending = 0;
+        }
+        // boss runs one turn on the timeout notice and answers the task normally.
+        {
+            let mut s = rt.lock();
+            let item = s.nodes.get_mut(&boss).unwrap().inbox.pop_front().unwrap();
+            let (active, prompt) = super::prepare_turn_prompt(&mut s, boss, &item);
+            assert_eq!(active, Some(task));
+            assert!(prompt.contains("[timeout]"));
+            s.nodes.get_mut(&boss).unwrap().current = Some(item);
+            let config = s.graph.node(boss).unwrap().clone();
+            let job = super::begin_turn(&mut s, boss, config, active, prompt, late);
+            let out = super::TurnOutcome { final_text: "done without the detail".into(), error: None };
+            assert!(super::finish_turn_locked(&mut s, boss, job.turn_seq, out));
+            assert_eq!(s.requests[&task].status, RequestStatus::Answered);
+            assert_eq!(s.requests[&task].reply.as_deref(), Some("done without the detail"));
+        }
+        // The stopped child turn ends quietly; a reply that comes later is only logged.
+        rt.tick_at(late + super::KILL_GRACE);
+        let mut s = rt.lock();
+        assert_eq!(s.nodes[&child].status, Status::Idle);
+        let late_lines = |s: &State| s.nodes[&child].log.iter().filter(|e| e.text.starts_with("late reply")).count();
+        assert_eq!(late_lines(&s), 0, "the stop notice is not a late reply");
+        s.deliver_reply(deeper, "here is the detail".into(), false);
+        assert_eq!(late_lines(&s), 1);
+        assert_eq!(s.requests[&deeper].status, RequestStatus::Interrupted);
+        assert_eq!(s.requests[&ask].late_replies, 0, "not counted twice");
+    }
+
+    #[test]
+    fn without_a_wait_limit_nothing_expires() {
+        let (rt, boss) = runtime_with_node();
+        let child = add_node(&rt, "child");
+        let ask = {
+            let mut s = rt.lock();
+            let task = s.new_request(Party::User, boss, "the task".into(), None);
+            s.requests.get_mut(&task).unwrap().pending = 1;
+            let ask = s.new_request(Party::Node(boss), child, "part".into(), Some(task));
+            for n in s.nodes.values_mut() {
+                n.inbox.clear();
+            }
+            ask
+        };
+        let t0 = Instant::now();
+        rt.tick_at(t0);
+        rt.tick_at(t0 + Duration::from_secs(24 * 3600));
+        assert!(rt.lock().requests[&ask].open);
     }
 }

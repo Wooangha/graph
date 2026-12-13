@@ -138,6 +138,9 @@ pub struct AgentNode {
     pub group: Option<u64>,
     pub max_turns: u32,
     pub timeout_min: u32,
+    /// Longest one turn may run in total, even while it keeps producing output (minutes).
+    /// 0 = three times `timeout_min`.
+    pub max_turn_wall_min: u32,
     pub x: f32,
     pub y: f32,
     /// CLI session to resume; kept across app restarts.
@@ -164,6 +167,7 @@ impl Default for AgentNode {
             group: None,
             max_turns: 30,
             timeout_min: 30,
+            max_turn_wall_min: 0,
             x: 0.0,
             y: 0.0,
             session_id: None,
@@ -247,11 +251,30 @@ pub struct Limits {
     /// Cumulative graph token/cost limits, checked before a turn; 0 disables each limit.
     pub max_tokens: u64,
     pub max_cost_usd: f64,
+    /// How long a request may wait for its children's replies (minutes, not counting while
+    /// paused). `None` = no deadline.
+    #[serde(default)]
+    pub max_wait_min: Option<u32>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_nodes: 16, max_children: 4, max_depth: 2, max_total_turns: 200, max_tokens: 0, max_cost_usd: 0.0 }
+        Self {
+            max_nodes: 16,
+            max_children: 4,
+            max_depth: 2,
+            max_total_turns: 200,
+            max_tokens: 0,
+            max_cost_usd: 0.0,
+            max_wait_min: None,
+        }
+    }
+}
+
+impl AgentNode {
+    /// The wall-clock limit of one turn, in minutes (`max_turn_wall_min`, else 3 × the timeout).
+    pub fn wall_limit_min(&self) -> u32 {
+        if self.max_turn_wall_min > 0 { self.max_turn_wall_min } else { self.timeout_min.max(1).saturating_mul(3) }
     }
 }
 
@@ -691,6 +714,7 @@ impl Graph {
             spawn_depth: depth,
             max_turns: parent.max_turns,
             timeout_min: parent.timeout_min,
+            max_turn_wall_min: parent.max_turn_wall_min,
             ..Default::default()
         }
     }

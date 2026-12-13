@@ -81,9 +81,13 @@ impl State {
                 created_ms: now.timestamp_millis(),
                 finished_ms: None,
                 late_replies: 0,
+                waited_ms: 0,
             },
         );
         if let Some(p) = parent.and_then(|p| self.requests.get_mut(&p)) {
+            if p.pending == 0 {
+                p.waited_ms = 0; // a new wait starts; the last one may have used up its deadline
+            }
             p.pending += 1;
         }
         if let Some(n) = self.nodes.get_mut(&to) {
@@ -96,6 +100,17 @@ impl State {
     pub(super) fn deliver_reply(&mut self, id: ReqId, content: String, error: bool) {
         let Some(req) = self.requests.get_mut(&id) else { return };
         if !req.open {
+            // An answer that came after the request was given up on (a wait deadline). Stop and
+            // timeout notices are errors and say nothing new; the forwarding path below counts
+            // late replies to a parent that already finished.
+            if !error && req.status == RequestStatus::Interrupted {
+                let (from, to) = (req.from, req.to);
+                let who = self.name(to);
+                let line =
+                    format!("late reply (req {id}, {who}) — 기한이 지나 이미 닫힌 요청이라 기록만 남겨요:\n{content}");
+                let at = if let Party::Node(sender) = from { sender } else { to };
+                self.log(at, LogKind::System, line);
+            }
             return;
         }
         req.open = false;
