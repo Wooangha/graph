@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::model::{AgentNode, Runtime as Rt};
 
 use super::cli::spawn_cli;
+use super::health::FailureKind;
 use super::proc::ProcessTree;
 use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status};
 
@@ -19,6 +20,15 @@ const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(200);
 const ACTIVITY_TOUCH_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a killed CLI gets to exit on its own before its turn is finished without it.
 pub(super) const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How many times a turn that failed on the network is run again before it fails for good.
+pub(super) const MAX_NET_RETRIES: u32 = 2;
+/// Wait before the first network retry; each further retry waits twice as long.
+const NET_RETRY_BASE_MS: i64 = 10_000;
+
+/// Exponential backoff: 10 s before retry 1, 20 s before retry 2, ….
+pub(super) fn net_retry_delay_ms(attempt: u32) -> i64 {
+    NET_RETRY_BASE_MS << attempt.saturating_sub(1).min(10)
+}
 
 pub(super) struct TurnJob {
     pub(super) node: AgentNode,
@@ -219,9 +229,14 @@ impl AgentRuntime {
         let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
-            let (running, has_mail, quota_retry_at_ms) = {
+            let (running, has_mail, retry_at_ms, retry_kind) = {
                 let n = &s.nodes[&id];
-                (n.status == Status::Running, !n.inbox.is_empty(), n.quota_retry_at_ms)
+                (
+                    n.status == Status::Running,
+                    !n.inbox.is_empty(),
+                    n.quota_retry_at_ms.or(n.retry.map(|r| r.at_ms)),
+                    n.retry.map_or(FailureKind::Quota, |r| r.kind),
+                )
             };
 
             if running {
@@ -240,17 +255,22 @@ impl AgentRuntime {
                 }
                 continue;
             }
-            if let Some(retry_at_ms) = quota_retry_at_ms {
+            if let Some(retry_at_ms) = retry_at_ms {
                 if s.paused || now_ms < retry_at_ms {
                     continue;
                 }
                 if let Some(n) = s.nodes.get_mut(&id) {
                     n.quota_retry_at_ms = None;
+                    n.retry = None;
                     n.failure_kind = None;
                     n.status = Status::Idle;
                     n.push_log(
                         LogKind::System,
-                        "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다.",
+                        if retry_kind == FailureKind::Quota {
+                            "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다."
+                        } else {
+                            "♻ 네트워크 오류 후 같은 작업을 자동으로 다시 시도해요."
+                        },
                     );
                 }
                 changed = true;
@@ -447,32 +467,56 @@ pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutc
         (None, Some(err)) => {
             let kind = super::health::classify_failure(&err);
             let err_display = format!("{}\n{err}", kind.hint());
-            if kind == super::health::FailureKind::Quota
-                && let Some(item) = current_item
-            {
-                let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
-                let now_secs = crate::quota::now_secs();
-                let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
-                let retry_at_secs = crate::quota::quota_retry_at_secs(runtime, &err, now_secs, prior_retries);
-                let eta = crate::quota::format_retry_eta(retry_at_secs, now_secs);
+            let now_secs = crate::quota::now_secs();
+            // Only transient failures come back on their own: a quota waits for its reset, a
+            // network error retries a few times with exponential backoff. Every retry is a new
+            // turn, so the turn caps still apply.
+            let retry_at_ms = match (kind, &current_item) {
+                (FailureKind::Quota, Some(_)) => {
+                    let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
+                    let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
+                    Some(crate::quota::quota_retry_at_secs(runtime, &err, now_secs, prior_retries) * 1000)
+                }
+                (FailureKind::Network, Some(_)) => {
+                    let done = s.nodes.get(&id).map_or(0, |n| n.net_retries);
+                    (done < MAX_NET_RETRIES).then(|| now_secs * 1000 + net_retry_delay_ms(done + 1))
+                }
+                _ => None,
+            };
+            if let (Some(at_ms), Some(item)) = (retry_at_ms, current_item.clone()) {
+                let mut attempt = 0;
                 if let Some(n) = s.nodes.get_mut(&id) {
+                    attempt = if kind == FailureKind::Quota {
+                        n.quota_retries = n.quota_retries.saturating_add(1);
+                        n.quota_retries
+                    } else {
+                        n.net_retries = n.net_retries.saturating_add(1);
+                        n.net_retries
+                    };
                     n.failure_kind = Some(kind);
-                    n.quota_retry_at_ms = Some(retry_at_secs * 1000);
-                    n.quota_retries = n.quota_retries.saturating_add(1);
+                    n.quota_retry_at_ms = (kind == FailureKind::Quota).then_some(at_ms);
+                    n.retry = Some(super::RetryState { kind, attempt, at_ms });
                     n.resumed = true;
                     n.inbox.push_front(item);
                     n.status = Status::Error;
                 }
                 s.log(id, LogKind::Error, err_display);
+                let eta = crate::quota::format_retry_eta(at_ms / 1000, now_secs);
                 s.log(
                     id,
                     LogKind::System,
-                    format!("⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다."),
+                    if kind == FailureKind::Quota {
+                        format!("⏳ 사용량 한도에 도달했어요. {eta}에 한도가 풀리면 자동으로 다시 깨워 작업을 이어갑니다.")
+                    } else {
+                        format!("⏳ 일시적인 네트워크 오류예요. {eta}에 자동으로 다시 시도해요 ({attempt}/{MAX_NET_RETRIES}).")
+                    },
                 );
             } else {
                 if let Some(n) = s.nodes.get_mut(&id) {
                     n.failure_kind = Some(kind);
                     n.quota_retry_at_ms = None;
+                    n.retry = None;
+                    n.net_retries = 0;
                 }
                 s.log(id, LogKind::Error, err_display.clone());
                 if let Some(r) = active {
@@ -487,6 +531,8 @@ pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutc
             if let Some(n) = s.nodes.get_mut(&id) {
                 n.quota_retries = 0;
                 n.quota_retry_at_ms = None;
+                n.net_retries = 0;
+                n.retry = None;
                 n.failure_kind = None;
             }
             if let Some(r) = active {
@@ -699,6 +745,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::model::{Graph, Runtime};
+    use crate::runtime::health::FailureKind;
 
     use super::super::{
         AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, Request, RequestStatus, State, Status,
@@ -1065,5 +1112,139 @@ mod tests {
         assert!(
             n.log.iter().any(|e| e.kind == crate::runtime::LogKind::System && e.text.contains("자동으로 다시 깨워"))
         );
+    }
+
+    /// A user request running as turn `seq` of the node.
+    fn running_request(rt: &AgentRuntime, id: u64, seq: u64) -> u64 {
+        let mut s = rt.lock();
+        let req_id = s.new_request(Party::User, id, "finish the task".into(), None);
+        let n = s.nodes.get_mut(&id).unwrap();
+        // The scheduler took it out of the inbox when the turn started.
+        n.inbox.retain(|item| *item != InboxItem::Request(req_id));
+        n.status = Status::Running;
+        n.turn_seq = seq;
+        n.turns += 1;
+        n.active = Some(req_id);
+        n.current = Some(InboxItem::Request(req_id));
+        req_id
+    }
+
+    fn fail_turn(rt: &AgentRuntime, id: u64, seq: u64, error: &str) {
+        rt.finish_turn(id, seq, super::TurnOutcome { final_text: String::new(), error: Some(error.into()) });
+    }
+
+    /// Makes the pending retry due now (the wait is wall-clock time, nothing to backdate).
+    fn retry_due(rt: &AgentRuntime, id: u64) {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&id).unwrap();
+        n.retry.as_mut().unwrap().at_ms = chrono::Utc::now().timestamp_millis() - 1;
+    }
+
+    #[test]
+    fn network_failures_retry_twice_with_backoff_then_fail() {
+        assert_eq!((super::net_retry_delay_ms(1), super::net_retry_delay_ms(2)), (10_000, 20_000));
+        let (rt, id) = runtime_with_node();
+        rt.lock().graph.node_mut(id).unwrap().max_turns = 0; // a woken retry never launches a CLI here
+        let req = running_request(&rt, id, 1);
+        for attempt in 1..=super::MAX_NET_RETRIES {
+            let seq = rt.turn_seq_of(id);
+            let before = chrono::Utc::now().timestamp_millis();
+            fail_turn(&rt, id, seq, "Error: connect ECONNREFUSED 127.0.0.1:443");
+            {
+                let s = rt.lock();
+                let n = &s.nodes[&id];
+                let retry = n.retry.expect("a network failure retries");
+                assert_eq!((retry.kind, retry.attempt), (FailureKind::Network, attempt));
+                assert!(retry.at_ms >= before + super::net_retry_delay_ms(attempt) - 1000);
+                assert!(n.quota_retry_at_ms.is_none());
+                assert_eq!(n.inbox.front(), Some(&InboxItem::Request(req)), "the same item runs again");
+                assert!(n.resumed && s.requests[&req].open);
+            }
+            // Not due yet: nothing starts.
+            assert!(!rt.tick());
+            retry_due(&rt, id);
+            // Due: the node wakes and the same item becomes the next turn.
+            let mut s = rt.lock();
+            let n = s.nodes.get_mut(&id).unwrap();
+            n.retry = None;
+            n.inbox.pop_front();
+            n.status = Status::Running;
+            n.turn_seq += 1;
+            n.active = Some(req);
+            n.current = Some(InboxItem::Request(req));
+        }
+        let seq = rt.turn_seq_of(id);
+        fail_turn(&rt, id, seq, "Error: connect ECONNREFUSED 127.0.0.1:443");
+        let s = rt.lock();
+        let n = &s.nodes[&id];
+        assert!(n.retry.is_none(), "two retries are the limit");
+        assert_eq!(n.status, Status::Error);
+        assert_eq!(s.requests[&req].status, RequestStatus::Error);
+    }
+
+    #[test]
+    fn a_due_retry_wakes_the_node_and_counts_toward_the_turn_cap() {
+        let (rt, id) = runtime_with_node();
+        let req = running_request(&rt, id, 1);
+        fail_turn(&rt, id, 1, "fetch failed: network connection lost");
+        assert!(rt.lock().nodes[&id].retry.is_some());
+        // The failed turn used the node's only turn.
+        rt.lock().graph.node_mut(id).unwrap().max_turns = 1;
+        retry_due(&rt, id);
+        assert!(rt.tick());
+        let s = rt.lock();
+        let n = &s.nodes[&id];
+        assert!(n.retry.is_none());
+        assert!(n.log.iter().any(|e| e.text.contains("자동으로 다시 시도")));
+        assert!(!s.requests[&req].open, "the retry hit the turn cap instead of running again");
+        assert!(s.requests[&req].reply.as_deref().is_some_and(|r| r.contains("턴 상한")));
+    }
+
+    #[test]
+    fn auth_install_and_folder_failures_never_retry() {
+        for error in ["401 Unauthorized", "program not found", "작업 폴더를 선택해 주세요"] {
+            let (rt, id) = runtime_with_node();
+            let req = running_request(&rt, id, 1);
+            fail_turn(&rt, id, 1, error);
+            let s = rt.lock();
+            assert!(s.nodes[&id].retry.is_none(), "{error}");
+            assert!(s.nodes[&id].inbox.is_empty(), "{error}");
+            assert_eq!(s.requests[&req].status, RequestStatus::Error, "{error}");
+        }
+    }
+
+    #[test]
+    fn stopping_during_the_backoff_cancels_the_retry() {
+        let (rt, id) = runtime_with_node();
+        let req = running_request(&rt, id, 1);
+        fail_turn(&rt, id, 1, "Error: connect ETIMEDOUT");
+        assert!(rt.lock().nodes[&id].retry.is_some());
+        rt.stop_node(id);
+        {
+            let s = rt.lock();
+            let n = &s.nodes[&id];
+            assert!(n.retry.is_none() && n.inbox.is_empty());
+            assert_ne!(n.status, Status::Error);
+            assert!(!s.requests[&req].open);
+        }
+        assert!(!rt.tick(), "nothing is left to run");
+        // stop_all cancels a pending retry too.
+        let (rt, id) = runtime_with_node();
+        running_request(&rt, id, 1);
+        fail_turn(&rt, id, 1, "Error: connect ETIMEDOUT");
+        rt.stop_all();
+        assert!(rt.lock().nodes[&id].retry.is_none());
+    }
+
+    #[test]
+    fn a_stale_completion_of_an_older_turn_is_ignored() {
+        let (rt, id) = runtime_with_node();
+        let req = running_request(&rt, id, 2);
+        // The ACP and CLI drivers both finish through `finish_turn` with their turn_seq.
+        fail_turn(&rt, id, 1, "Error: connect ETIMEDOUT");
+        let s = rt.lock();
+        assert!(s.nodes[&id].retry.is_none());
+        assert_eq!(s.nodes[&id].status, Status::Running);
+        assert!(s.requests[&req].open);
     }
 }

@@ -38,9 +38,24 @@ impl FailureKind {
 /// A turn of a node whose graph has no work folder yet (it never falls back to the current folder).
 pub const NO_FOLDER: &str = "작업 폴더를 선택해 주세요";
 
+/// Whether `needle` occurs in `text` as a whole word: an ASCII letter or digit at either end of
+/// the needle must not continue into the text around it (`401` is not in `54012`, `dns` is not in
+/// `dnsmasq`). `_`, quotes and punctuation are boundaries, so JSON fields such as
+/// `"type":"rate_limit_error"` or `insufficient_quota` still match. Korean needles match anywhere.
+fn has_word(text: &str, needle: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric();
+    let (starts_word, ends_word) =
+        (needle.chars().next().is_some_and(word), needle.chars().next_back().is_some_and(word));
+    text.match_indices(needle).any(|(i, m)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + m.len()..].chars().next();
+        (!starts_word || before.is_none_or(|c| !word(c))) && (!ends_word || after.is_none_or(|c| !word(c)))
+    })
+}
+
 pub fn classify_failure(text: &str) -> FailureKind {
     let text = text.to_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|s| text.contains(s));
+    let has = |needles: &[&str]| needles.iter().any(|s| has_word(&text, s));
     if has(&[NO_FOLDER, "작업 폴더가 없", "working directory", "workdir does not exist"]) {
         FailureKind::MissingFolder
     } else if has(&[
@@ -57,10 +72,12 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "unauthorized",
         "unauthenticated",
         "authentication",
+        "authentication_error",
         "not logged in",
         "login required",
         "please log in",
         "invalid api key",
+        "invalid_api_key",
         "401",
         "로그인",
     ]) {
@@ -68,6 +85,7 @@ pub fn classify_failure(text: &str) -> FailureKind {
     } else if has(&[
         "quota",
         "rate limit",
+        "rate limited",
         "rate_limit",
         "429",
         "usage limit",
@@ -79,11 +97,23 @@ pub fn classify_failure(text: &str) -> FailureKind {
         FailureKind::Quota
     } else if has(&[
         "connection",
+        "connection refused",
+        "connection reset",
         "network",
         "dns",
         "timed out",
         "timeout",
-        "econn",
+        "econnrefused",
+        "econnreset",
+        "econnaborted",
+        "etimedout",
+        "enotfound",
+        "eai_again",
+        "socket hang up",
+        "overloaded",
+        "overloaded_error",
+        "503",
+        "529",
         "proxy",
         "fetch failed",
         "네트워크",
@@ -437,6 +467,28 @@ mod tests {
         ] {
             assert_eq!(classify_failure(text), kind);
             assert!(!kind.hint().is_empty());
+        }
+    }
+
+    #[test]
+    fn classification_matches_whole_words_and_json_fields_not_substrings() {
+        for (text, kind) in [
+            // Numbers and words inside longer tokens are not failure codes.
+            ("listening on port 54012", FailureKind::Other),
+            ("session 1429ab finished", FailureKind::Other),
+            ("dnsmasq restarted", FailureKind::Other),
+            ("disconnectionless", FailureKind::Other),
+            // Error payloads still classify through their JSON fields.
+            (r#"{"type":"error","error":{"type":"rate_limit_error"}}"#, FailureKind::Quota),
+            (r#"{"error":{"code":"insufficient_quota"}}"#, FailureKind::Quota),
+            (r#"{"error":{"type":"authentication_error"}}"#, FailureKind::Auth),
+            (r#"{"error":{"type":"overloaded_error"}}"#, FailureKind::Network),
+            ("Error: connect ECONNREFUSED 127.0.0.1:443", FailureKind::Network),
+            ("HTTP 401: Unauthorized", FailureKind::Auth),
+            ("status=429", FailureKind::Quota),
+            ("사용량 한도에 도달했어요", FailureKind::Quota),
+        ] {
+            assert_eq!(classify_failure(text), kind, "{text}");
         }
     }
 

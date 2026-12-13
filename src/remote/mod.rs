@@ -106,6 +106,29 @@ mod tests {
     }
 
     #[test]
+    fn graph_status_counts_retrying_nodes_apart_from_errors() {
+        let f = fixture();
+        let id = f.hub.active().unwrap().id.clone();
+        {
+            let mut s = f.rt.lock();
+            let n = s.nodes.get_mut(&f.node).unwrap();
+            n.status = crate::runtime::Status::Error;
+            n.retry = Some(crate::runtime::RetryState {
+                kind: crate::runtime::health::FailureKind::Network,
+                attempt: 1,
+                at_ms: i64::MAX,
+            });
+        }
+        let status = f.hub.graphs_status();
+        assert_eq!(status[&id]["retrying"], 1);
+        assert_eq!(status[&id]["errors"], 0);
+        assert_eq!(client(&f).fetch_state().unwrap()["nodes"][0]["retry"]["attempt"], 1);
+        f.rt.lock().nodes.get_mut(&f.node).unwrap().retry = None;
+        let status = f.hub.graphs_status();
+        assert_eq!((status[&id]["retrying"].as_u64(), status[&id]["errors"].as_u64()), (Some(0), Some(1)));
+    }
+
+    #[test]
     fn reset_usage_is_authenticated_graph_scoped_and_forwarded_by_mirrors() {
         let f = fixture();
         let first = f.hub.active().unwrap().id.clone();

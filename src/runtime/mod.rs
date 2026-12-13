@@ -31,7 +31,7 @@ pub use timeline::{build_request_tree, format_duration_ms};
 pub use types::Usage;
 pub use types::{
     InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus,
-    SavedQueue, Status,
+    RetryState, SavedQueue, Status,
 };
 
 use std::collections::HashMap;
@@ -555,6 +555,8 @@ impl AgentRuntime {
         let mut need_retry_req = None;
         if let Some(n) = s.nodes.get_mut(&node) {
             n.quota_retry_at_ms = None;
+            n.retry = None;
+            n.net_retries = 0;
             n.failure_kind = None;
             if n.status == Status::Error {
                 n.status = Status::Idle;
@@ -589,7 +591,10 @@ impl AgentRuntime {
             n.inbox.clear();
             n.quota_retry_at_ms = None;
             n.quota_retries = 0;
-            if n.failure_kind == Some(health::FailureKind::Quota) && n.status == Status::Error {
+            // A stop during a retry wait cancels the retry.
+            let retrying = n.retry.take().is_some();
+            n.net_retries = 0;
+            if (retrying || n.failure_kind == Some(health::FailureKind::Quota)) && n.status == Status::Error {
                 n.failure_kind = None;
                 n.status = Status::Idle;
             }
@@ -807,7 +812,10 @@ fn stop_node_locked(s: &mut State, node: u64) {
             n.inbox.clear();
             n.quota_retry_at_ms = None;
             n.quota_retries = 0;
-            if n.failure_kind == Some(health::FailureKind::Quota) && n.status == Status::Error {
+            // A stop during a retry wait cancels the retry.
+            let retrying = n.retry.take().is_some();
+            n.net_retries = 0;
+            if (retrying || n.failure_kind == Some(health::FailureKind::Quota)) && n.status == Status::Error {
                 n.failure_kind = None;
                 n.status = Status::Idle;
             }

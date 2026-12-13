@@ -312,6 +312,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "resumed": st.resumed,
                 "failure_kind": st.failure_kind,
                 "quota_retry_at_ms": st.quota_retry_at_ms,
+                "retry": st.retry,
                 "first_seq": first,
                 "next_seq": next,
                 "idle_ms": st.idle_ms(),
@@ -381,6 +382,7 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
                     v["current"] = json!(st.current);
                     v["dropped_entries"] = json!(st.dropped_entries);
                     v["failure_kind"] = json!(st.failure_kind);
+                    v["retry"] = json!(st.retry);
                     v["turns"] = json!(st.turns);
                     v["usage"] = json!({
                         "input_tokens": st.usage.input_tokens,

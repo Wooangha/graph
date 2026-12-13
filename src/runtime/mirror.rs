@@ -501,6 +501,7 @@ impl AgentRuntime {
             st.resumed = n["resumed"].as_bool().unwrap_or(false);
             st.failure_kind = serde_json::from_value(n["failure_kind"].clone()).unwrap_or_default();
             st.quota_retry_at_ms = n["quota_retry_at_ms"].as_i64();
+            st.retry = serde_json::from_value(n["retry"].clone()).unwrap_or_default();
             st.draft = serde_json::from_value(n["draft"].clone()).unwrap_or_default();
             if let Some(first) = n["first_seq"].as_u64() {
                 st.log.retain(|e| e.seq >= first);

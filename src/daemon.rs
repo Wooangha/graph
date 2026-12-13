@@ -294,7 +294,9 @@ impl Hub {
         let mut out = serde_json::Map::new();
         for (id, g) in graphs.iter() {
             let s = g.rt.lock();
-            let count = |st: Status| s.nodes.values().filter(|n| n.status == st).count();
+            // A node waiting to retry on its own is "retrying", never an error.
+            let count = |st: Status| s.nodes.values().filter(|n| n.status == st && n.retry.is_none()).count();
+            let retrying = s.nodes.values().filter(|n| n.retry.is_some()).count();
             out.insert(
                 id.clone(),
                 json!({
@@ -302,6 +304,7 @@ impl Hub {
                     "running": count(Status::Running),
                     "waiting": count(Status::Waiting),
                     "errors": count(Status::Error),
+                    "retrying": retrying,
                     "open_requests": s.requests.values().filter(|r| r.open).count(),
                     "queued": s.nodes.values().map(|n| n.queued()).sum::<usize>(),
                     "paused": s.paused,

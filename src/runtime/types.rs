@@ -192,6 +192,10 @@ pub struct NodeState {
     pub quota_retry_at_ms: Option<i64>,
     /// Consecutive quota retry attempts (reset on success or manual stop).
     pub(super) quota_retries: u32,
+    /// A transient failure (network or quota) the node will retry on its own; `None` otherwise.
+    pub retry: Option<RetryState>,
+    /// Consecutive network retries of the current item (reset on success or manual stop).
+    pub(super) net_retries: u32,
     pub turns: u32,
     pub usage: Usage,
     pub active: Option<ReqId>,
@@ -233,6 +237,8 @@ impl NodeState {
             failure_kind: None,
             quota_retry_at_ms: None,
             quota_retries: 0,
+            retry: None,
+            net_retries: 0,
             turns: 0,
             usage: Usage::default(),
             active: None,
@@ -308,4 +314,15 @@ impl Status {
             _ => Status::Idle,
         }
     }
+}
+
+/// An automatic retry the node is waiting for (R4). The node's status stays as it was when the
+/// turn failed; status counts list it as "retrying", never as an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryState {
+    pub kind: super::health::FailureKind,
+    /// 1 for the first retry.
+    pub attempt: u32,
+    /// Unix epoch milliseconds when the turn runs again.
+    pub at_ms: i64,
 }
