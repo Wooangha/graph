@@ -77,6 +77,34 @@ pub fn parse_routed_message(kind: LogKind, text: &str) -> Option<RoutedMessage<'
     Some(RoutedMessage { peer, req_id, body })
 }
 
+/// Who `e` went to or came from, its request and its body. The fields the runtime filled in win
+/// over the text, where a name containing ": " or " (req 1)" would be misread; entries logged
+/// before those fields existed are parsed ([`parse_routed_message`]).
+pub fn routed_message(e: &LogEntry) -> Option<RoutedMessage<'_>> {
+    let parsed = parse_routed_message(e.kind, &e.text);
+    let Some(peer) = e.peer.as_deref() else {
+        return parsed.map(|r| RoutedMessage { req_id: e.req_id.or(r.req_id), ..r });
+    };
+    let rest = match e.kind {
+        LogKind::ReplyOut | LogKind::SendOut => e.text.strip_prefix("→ "),
+        LogKind::RequestIn | LogKind::ReplyIn => e.text.strip_prefix("← "),
+        _ => return None,
+    };
+    // After the name comes " (req 4): ", " 답장 (req 4): ", " (알림): " or just ": ".
+    let split = rest.and_then(|r| r.strip_prefix(peer)?.split_once(": ").map(|(mark, body)| (r, mark, body)));
+    Some(match split {
+        // A notice keeps its mark: it is what tells it from a request.
+        Some((rest, NOTICE_MARK, body)) => {
+            RoutedMessage { peer: &rest[..peer.len() + NOTICE_MARK.len()], req_id: e.req_id, body }
+        }
+        Some((_, _, body)) => RoutedMessage { peer, req_id: e.req_id, body },
+        None => RoutedMessage { peer, req_id: e.req_id, body: parsed.map_or(&e.text, |r| r.body) },
+    })
+}
+
+/// Follows the receiver's name in the line of a sent notice.
+const NOTICE_MARK: &str = " (알림)";
+
 #[derive(Clone, Debug)]
 pub enum ActivityItem {
     /// Normal chat / request / reply / error / system message.
@@ -336,10 +364,10 @@ pub fn item_contains(item: &ActivityItem, query_lower: &str) -> bool {
     }
 }
 
-/// The request id a card was routed under (`→ peer (req 7): …`), if any.
+/// The request a card belongs to, if any: also an error or a late reply, when the entry says so.
 pub fn item_req_id(item: &ActivityItem) -> Option<u64> {
     match item {
-        ActivityItem::Message(e) => parse_routed_message(e.kind, &e.text).and_then(|r| r.req_id),
+        ActivityItem::Message(e) => e.req_id.or_else(|| routed_message(e)?.req_id),
         ActivityItem::ReplyDelivered { req_id, .. } => *req_id,
         _ => None,
     }
@@ -675,7 +703,10 @@ pub fn retryable_request<'a>(node: u64, requests: impl Iterator<Item = &'a Reque
 
 /// First line of the newest tool entry: what a running node is doing right now.
 pub fn last_tool_line(log: &[LogEntry]) -> Option<String> {
-    log.iter().rev().find(|e| e.kind == LogKind::Tool).map(|e| preview(e.text.lines().next().unwrap_or(""), 70))
+    let e = log.iter().rev().find(|e| e.kind == LogKind::Tool)?;
+    let line = e.text.lines().next().unwrap_or("").trim();
+    // A call without a description still has a name.
+    Some(preview(if line.is_empty() { e.tool_name.as_deref().unwrap_or("") } else { line }, 70))
 }
 
 /// A node's log as Markdown, oldest first. `dropped` entries fell off the retained log.
@@ -894,7 +925,7 @@ fn is_work_kind(kind: LogKind) -> bool {
 }
 
 fn is_turn_summary_system(e: &LogEntry) -> bool {
-    e.kind == LogKind::System && e.text.starts_with("턴 종료 ·")
+    e.kind == LogKind::System && (e.usage.is_some() || e.text.starts_with("턴 종료 ·"))
 }
 
 fn normalize_body(s: &str) -> String {
@@ -961,7 +992,7 @@ pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<
                 items.push(ActivityItem::Message(entry.clone()));
             }
             LogKind::ReplyOut => {
-                let routed = parse_routed_message(LogKind::ReplyOut, &entry.text);
+                let routed = routed_message(entry);
                 let body = normalize_body(routed.as_ref().map(|r| r.body).unwrap_or(&entry.text));
                 let is_dup = last_assistant.as_deref().is_some_and(|prev| !prev.is_empty() && prev == body);
                 last_assistant = None;
@@ -2310,9 +2341,7 @@ impl GraphEditor {
 
         let copy_key = format!("log-{seq}");
         let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
-        let body = parse_routed_message(LogKind::ReplyOut, &entry.text)
-            .map(|r| r.body.to_string())
-            .unwrap_or_else(|| entry.text.clone());
+        let body = routed_message(entry).map(|r| r.body.to_string()).unwrap_or_else(|| entry.text.clone());
         let copy_payload = body.clone();
         let key_clone = copy_key.clone();
 
@@ -2709,7 +2738,7 @@ impl GraphEditor {
                 let short = if is_error { error_preview(&entry.text) } else { None };
                 let expanded = self.expanded_log_items.contains(&seq);
 
-                let routed = parse_routed_message(entry.kind, &entry.text);
+                let routed = routed_message(entry);
                 let peer_name = routed.as_ref().map(|r| r.peer.to_string());
                 let req_id = routed.as_ref().and_then(|r| r.req_id);
                 let body_str = routed.as_ref().map(|r| r.body).unwrap_or(&entry.text);
@@ -2839,6 +2868,54 @@ mod tests {
         let cut = error_preview(&wide).unwrap();
         assert!(cut.starts_with("Exit code 127\n가") && cut.ends_with('…') && cut.chars().count() < 200);
         assert!(error_preview(&"x".repeat(5000)).unwrap().chars().count() < 200);
+    }
+
+    /// The same line with and without the fields the runtime fills in draws the same card.
+    #[test]
+    fn structured_fields_and_the_text_parser_agree() {
+        let with = |kind, text: &str, req_id: Option<u64>, peer: &str| LogEntry {
+            req_id,
+            peer: Some(peer.into()),
+            ..mk(1, kind, text)
+        };
+        for e in [
+            with(LogKind::ReplyOut, "→ user (req 4): 안녕: 하세요", Some(4), "user"),
+            with(LogKind::RequestIn, "← lead (req 12): 작업 요청", Some(12), "lead"),
+            with(LogKind::ReplyIn, "← reviewer 답장 (req 7): 검토 끝", Some(7), "reviewer"),
+            with(LogKind::SendOut, "→ bob (req 9): 여러\n줄", Some(9), "bob"),
+            with(LogKind::SendOut, "→ 그룹 team [m1, m2]: 시작하세요", None, "그룹 team [m1, m2]"),
+            with(LogKind::SendOut, "→ bob (알림): 참고하세요", None, "bob"),
+        ] {
+            let old = mk(1, e.kind, &e.text);
+            assert_eq!(routed_message(&e), routed_message(&old), "{}", e.text);
+            assert_eq!(routed_message(&old), parse_routed_message(old.kind, &old.text));
+            assert_eq!(item_req_id(&ActivityItem::Message(e)), item_req_id(&ActivityItem::Message(old)));
+        }
+        let none = LogEntry { peer: Some("lead".into()), ..mk(1, LogKind::System, "알림 · lead: x") };
+        assert_eq!(routed_message(&none), None);
+    }
+
+    #[test]
+    fn structured_fields_win_where_the_text_is_ambiguous() {
+        let odd = LogEntry {
+            req_id: Some(5),
+            peer: Some("QA: web (req 1)".into()),
+            ..mk(1, LogKind::SendOut, "→ QA: web (req 1) (req 5): 확인해 주세요")
+        };
+        let r = routed_message(&odd).unwrap();
+        assert_eq!((r.peer, r.req_id, r.body), ("QA: web (req 1)", Some(5), "확인해 주세요"));
+
+        // An error's text was never parsed, so only the field links it to its request.
+        let failed = LogEntry { req_id: Some(8), ..mk(2, LogKind::Error, "→ user (req 8): [system_error] 중지") };
+        assert_eq!(item_req_id(&ActivityItem::Message(failed)), Some(8));
+
+        let usage = Some(crate::runtime::Usage::default());
+        assert!(is_turn_summary_system(&LogEntry { usage, ..mk(3, LogKind::System, "turn ended") }));
+        assert!(is_turn_summary_system(&mk(3, LogKind::System, "턴 종료 · 비용 $0.01")));
+        assert!(!is_turn_summary_system(&mk(3, LogKind::System, "알림 · lead: 턴 종료 · 아님")));
+
+        let unnamed = LogEntry { tool_name: Some("list_peers".into()), ..mk(4, LogKind::Tool, "") };
+        assert_eq!(last_tool_line(&[unnamed]).as_deref(), Some("list_peers"));
     }
 
     #[test]
