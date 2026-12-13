@@ -319,6 +319,8 @@ impl AgentRuntime {
             st.first_turn_done = n.session_id.is_some();
             st.status = if n.archived { Status::Archived } else { Status::Idle };
             st.log = project.logs.get(&n.id).cloned().unwrap_or_default();
+            // Turn ids stay unique in a log that outlives the process.
+            st.turn_seq = st.log.iter().filter_map(|e| e.turn_id).max().unwrap_or(0);
             st.usage = project.usage.get(&n.id).copied().unwrap_or_default();
             st.dropped_entries = project.dropped_entries.get(&n.id).copied().unwrap_or(0);
             for (i, e) in st.log.iter_mut().enumerate() {

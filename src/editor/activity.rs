@@ -2801,7 +2801,7 @@ mod tests {
     use super::*;
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
-        LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq }
+        LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq, ..Default::default() }
     }
 
     #[test]
@@ -3188,6 +3188,7 @@ mod tests {
                 text: String::new(),
                 seq: 1,
                 ms,
+                ..Default::default()
             })
         };
         // 23:59 on day 1 (ms 100) comes before 00:01 on day 2 (ms 200) even though its label is "later".

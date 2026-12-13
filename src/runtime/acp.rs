@@ -313,7 +313,7 @@ impl Acp {
                     _ => input["ToolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or(title),
                 };
                 let line = if input.is_null() { title.to_string() } else { tool_brief(tool, input) };
-                ev.push(Ev::Log(LogKind::Tool, line));
+                ev.push(Ev::tool(tool, line));
             }
             Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
                 let detail = tool_result_text(&update["content"]);
@@ -409,7 +409,7 @@ impl Acp {
         if input.is_some() || output.is_some() {
             let i = input.unwrap_or(0);
             let o = output.unwrap_or(0);
-            ev.push(Ev::Log(LogKind::System, format!("턴 종료 · 입력 {i} / 출력 {o} 토큰")));
+            ev.push(Ev::summary(format!("턴 종료 · 입력 {i} / 출력 {o} 토큰"), i, o, None));
             ev.push(Ev::Usage { input: i, output: o, cost: None });
         }
         if v["result"]["stopReason"] == "refusal" {
@@ -542,6 +542,13 @@ mod tests {
             "content": [{"type": "content", "content": {"type": "text", "text": output}}]
         }}}));
         assert!(events.iter().any(|e| matches!(e, super::Ev::Log(super::LogKind::ToolResult, t) if t == &output)));
+        let (events, _, _) = acp.on_message(&json!({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "kind": "execute", "title": "run it", "rawInput": {"CommandLine": "ls"}
+        }}}));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::Ev::LogWith(super::LogKind::Tool, _, meta) if meta.tool_name.as_deref() == Some("Bash")
+        )));
     }
 
     #[test]

@@ -106,7 +106,7 @@ impl Usage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogKind {
     UserIn,
     RequestIn,
@@ -117,11 +117,12 @@ pub enum LogKind {
     ToolResult,
     SendOut,
     ReplyOut,
+    #[default]
     System,
     Error,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LogEntry {
     pub time: String,
     /// Epoch milliseconds for merging logs across nodes; 0 in legacy saved logs.
@@ -132,6 +133,37 @@ pub struct LogEntry {
     /// Position in the node's log, unique per node; the UI keys its views on it.
     #[serde(default)]
     pub seq: u64,
+    /// The request a sent or received message belongs to. This and the fields below are absent
+    /// in logs saved before they existed; the text then carries the same facts for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<ReqId>,
+    /// Who a message went to or came from, as the text names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// The turn (the node's `turn_seq`) this entry was written in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    /// What the turn used, on its closing summary line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// The structured part of a [`LogEntry`]. `turn_id` is filled in while a turn runs.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LogMeta {
+    pub req_id: Option<ReqId>,
+    pub peer: Option<String>,
+    pub tool_name: Option<String>,
+    pub turn_id: Option<u64>,
+    pub usage: Option<Usage>,
+}
+
+impl LogMeta {
+    pub(super) fn message(req_id: ReqId, peer: impl Into<String>) -> Self {
+        Self { req_id: Some(req_id), peer: Some(peer.into()), ..Self::default() }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -285,6 +317,10 @@ impl NodeState {
     }
 
     pub(super) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
+        self.push_log_with(kind, text, LogMeta::default());
+    }
+
+    pub(super) fn push_log_with(&mut self, kind: LogKind, text: impl Into<String>, meta: LogMeta) {
         let seq = self.log_next_seq();
         self.next_seq = seq.saturating_add(1);
         let now = chrono::Local::now();
@@ -294,6 +330,11 @@ impl NodeState {
             kind,
             text: text.into(),
             seq,
+            req_id: meta.req_id,
+            peer: meta.peer,
+            tool_name: meta.tool_name,
+            turn_id: meta.turn_id.or_else(|| (self.status == Status::Running).then_some(self.turn_seq)),
+            usage: meta.usage,
         });
         if let Some(draft) = &mut self.draft {
             draft.seq = self.next_seq;

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::model::{Graph, Group, GroupKind, NewAgent, NewGroup, Runtime as Rt};
 
+use super::types::LogMeta;
 use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, Status, new_token, stop_node_locked};
 
 impl AgentRuntime {
@@ -101,7 +102,8 @@ impl AgentRuntime {
         let parent = s.nodes.get(&node).and_then(|n| n.active);
         let id = s.new_request(Party::Node(node), to, content.to_string(), parent);
         let to_name = s.name(to);
-        s.log(node, LogKind::SendOut, format!("→ {to_name} (req {id}): {content}"));
+        let line = format!("→ {to_name} (req {id}): {content}");
+        s.log_with(node, LogKind::SendOut, line, LogMeta::message(id, to_name));
         drop(s);
         self.bump();
         Ok(json!({
@@ -315,7 +317,10 @@ impl AgentRuntime {
             ids.push(json!({ "to": s.name(t), "request_id": id }));
         }
         let names: Vec<String> = targets.iter().map(|t| s.name(*t)).collect();
-        s.log(caller, LogKind::SendOut, format!("→ 그룹 {} [{}]: {content}", g.name, names.join(", ")));
+        // One line for every copy, so there is no single request id to record.
+        let peer = format!("그룹 {} [{}]", g.name, names.join(", "));
+        let line = format!("→ {peer}: {content}");
+        s.log_with(caller, LogKind::SendOut, line, LogMeta { peer: Some(peer), ..LogMeta::default() });
         drop(s);
         self.bump();
         Ok(json!({

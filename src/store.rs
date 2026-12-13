@@ -731,7 +731,14 @@ mod tests {
         p.graph.nodes[0].session_id = Some("sess-123".into());
         p.logs.insert(
             node,
-            vec![LogEntry { time: "10:00".into(), ms: 0, kind: LogKind::Assistant, text: "안녕".into(), seq: 0 }],
+            vec![LogEntry {
+                time: "10:00".into(),
+                ms: 0,
+                kind: LogKind::Assistant,
+                text: "안녕".into(),
+                seq: 0,
+                ..Default::default()
+            }],
         );
         p.requests.push(Request { to: node, content: "do it".into(), ..Default::default() });
         let a = s.create_graph(&mut idx, &ws_a, "", &p).unwrap();

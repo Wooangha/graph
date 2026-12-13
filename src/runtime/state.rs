@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::model::{AgentNode, Graph, Group, GroupKind};
 
-use super::types::{InboxItem, LogKind, NodeState, Party, ReqId, Request, RequestStatus, Status};
+use super::types::{InboxItem, LogKind, LogMeta, NodeState, Party, ReqId, Request, RequestStatus, Status};
 
 pub struct State {
     pub graph: Graph,
@@ -61,6 +61,12 @@ impl State {
         }
     }
 
+    pub(super) fn log_with(&mut self, node: u64, kind: LogKind, text: impl Into<String>, meta: LogMeta) {
+        if let Some(n) = self.nodes.get_mut(&node) {
+            n.push_log_with(kind, text, meta);
+        }
+    }
+
     pub(super) fn new_request(&mut self, from: Party, to: u64, content: String, parent: Option<ReqId>) -> ReqId {
         self.next_req += 1;
         let id = self.next_req;
@@ -109,7 +115,7 @@ impl State {
                 let line =
                     format!("late reply (req {id}, {who}) — 기한이 지나 이미 닫힌 요청이라 기록만 남겨요:\n{content}");
                 let at = if let Party::Node(sender) = from { sender } else { to };
-                self.log(at, LogKind::System, line);
+                self.log_with(at, LogKind::System, line, LogMeta::message(id, who));
             }
             return;
         }
@@ -121,7 +127,8 @@ impl State {
         let (from, to, parent) = (req.from, req.to, req.parent);
         let kind = if error { LogKind::Error } else { LogKind::ReplyOut };
         let target = self.party_name(from);
-        self.log(to, kind, format!("→ {target} (req {id}): {content}"));
+        let line = format!("→ {target} (req {id}): {content}");
+        self.log_with(to, kind, line, LogMeta::message(id, target));
 
         if let Party::Node(sender) = from {
             self.route_reply_to_sender(sender, id, to, parent, content, error);
@@ -151,10 +158,11 @@ impl State {
             p.late_replies += 1;
         }
         let who = self.name(from);
-        self.log(
+        self.log_with(
             sender,
             LogKind::System,
             format!("늦은 답장 (req {child}, {who}) — 원래 요청이 이미 끝나서 기록만 남겨요:\n{content}"),
+            LogMeta::message(child, who),
         );
     }
 

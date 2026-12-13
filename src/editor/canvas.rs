@@ -1631,7 +1631,7 @@ mod tests {
     use super::*;
 
     fn entry(kind: LogKind, text: &str) -> LogEntry {
-        LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq: 0 }
+        LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq: 0, ..Default::default() }
     }
 
     #[test]

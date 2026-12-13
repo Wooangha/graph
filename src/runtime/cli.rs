@@ -437,7 +437,7 @@ fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
             }
             Some("tool_use") => {
                 let name = b["name"].as_str().unwrap_or("tool");
-                out.push(Ev::Log(LogKind::Tool, tool_brief(name, &b["input"])));
+                out.push(Ev::tool(name, tool_brief(name, &b["input"])));
             }
             _ => {}
         }
@@ -464,13 +464,13 @@ fn parse_claude_result(v: &Value, out: &mut Vec<Ev>) {
         out.push(Ev::Session(sid.to_string()));
     }
     let cost = v["total_cost_usd"].as_f64();
-    if let Some(c) = cost {
-        out.push(Ev::Log(LogKind::System, format!("턴 종료 · 비용 ${c:.4}")));
-    }
     let u = &v["usage"];
     let tok = |k: &str| u[k].as_u64().unwrap_or(0);
     let input = tok("input_tokens") + tok("cache_read_input_tokens") + tok("cache_creation_input_tokens");
     let output = tok("output_tokens");
+    if let Some(c) = cost {
+        out.push(Ev::summary(format!("턴 종료 · 비용 ${c:.4}"), input, output, cost));
+    }
     if input > 0 || output > 0 || cost.is_some() {
         out.push(Ev::Usage { input, output, cost });
     }
@@ -498,7 +498,7 @@ pub(super) fn parse_codex(v: &Value) -> Vec<Ev> {
             if input.is_some() || output.is_some() {
                 let i = input.unwrap_or(0);
                 let o = output.unwrap_or(0);
-                out.push(Ev::Log(LogKind::System, format!("턴 종료 · 입력 {i} / 출력 {o} 토큰")));
+                out.push(Ev::summary(format!("턴 종료 · 입력 {i} / 출력 {o} 토큰"), i, o, None));
                 out.push(Ev::Usage { input: i, output: o, cost: None });
             }
         }
@@ -530,7 +530,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
         }
         Some("command_execution") => {
             let cmd = it["command"].as_str().unwrap_or_default();
-            out.push(Ev::Log(LogKind::Tool, format!("$ {}", short(cmd, 200))));
+            out.push(Ev::tool("Bash", format!("$ {}", short(cmd, 200))));
             let o = it["aggregated_output"].as_str().unwrap_or_default();
             if !o.trim().is_empty() {
                 out.push(Ev::Log(LogKind::ToolResult, retained(o, 6144)));
@@ -538,7 +538,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
         }
         Some("mcp_tool_call") => {
             let tool = it["tool"].as_str().unwrap_or("tool");
-            out.push(Ev::Log(LogKind::Tool, tool_brief(tool, &it["arguments"])));
+            out.push(Ev::tool(tool, tool_brief(tool, &it["arguments"])));
             if it["status"] == "failed" {
                 out.push(Ev::Log(LogKind::Error, retained(&it["error"].to_string(), 6144)));
             } else if let Some(result) = it.get("result").filter(|r| !r.is_null()) {
@@ -558,7 +558,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
                 .flatten()
                 .map(|c| format!("{} {}", c["kind"].as_str().unwrap_or(""), c["path"].as_str().unwrap_or("")))
                 .collect();
-            out.push(Ev::Log(LogKind::Tool, format!("파일 변경: {}", files.join(", "))));
+            out.push(Ev::tool("Edit", format!("파일 변경: {}", files.join(", "))));
         }
         Some("error") => {
             let m = it["message"].as_str().unwrap_or_default();

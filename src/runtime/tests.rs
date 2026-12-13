@@ -2195,3 +2195,96 @@ fn a_node_without_any_folder_fails_its_turn_asking_for_one() {
     drop(s);
     rt.shutdown();
 }
+
+#[test]
+fn a_log_entry_saved_before_the_structured_fields_still_loads() {
+    let old = r#"{"time":"10:00:00","kind":"SendOut","text":"→ bob (req 4): hi"}"#;
+    let e: crate::runtime::LogEntry = serde_json::from_str(old).unwrap();
+    assert_eq!((e.ms, e.seq, e.kind, e.text.as_str()), (0, 0, LogKind::SendOut, "→ bob (req 4): hi"));
+    assert!(e.req_id.is_none() && e.peer.is_none() && e.tool_name.is_none());
+    assert!(e.turn_id.is_none() && e.usage.is_none());
+    // Absent fields aren't written either, so a plain line costs what it did before.
+    let plain = serde_json::to_value(&e).unwrap();
+    assert!(plain.get("req_id").is_none() && plain.get("usage").is_none());
+}
+
+#[test]
+fn a_turn_fills_the_structured_log_fields() {
+    let (rt, a, b) = {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let b = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        g.node_mut(a).unwrap().name = "ann".into();
+        g.node_mut(b).unwrap().name = "bob".into();
+        g.add_edge(a, b).unwrap();
+        (offline(g), a, b)
+    };
+    let mut s = rt.lock();
+    let task = s.new_request(Party::User, a, "go".into(), None);
+    let ask = s.new_request(Party::Node(a), b, "part".into(), Some(task));
+    {
+        let n = s.nodes.get_mut(&b).unwrap();
+        n.turn_seq = 4;
+        n.inbox.clear();
+    }
+    // Receiving the request opens turn 5.
+    super::scheduler::prepare_turn_prompt(&mut s, b, &InboxItem::Request(ask));
+    {
+        let n = s.nodes.get_mut(&b).unwrap();
+        n.turn_seq = 5;
+        n.status = Status::Running;
+        n.active = Some(ask);
+    }
+    drop(s);
+
+    let tool = parse_claude(&json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "mcp__graph__list_peers", "input": null}
+    ]}}));
+    let result = parse_claude(&json!({"type": "result", "result": "done", "total_cost_usd": 0.5,
+        "usage": {"input_tokens": 10, "output_tokens": 3}}));
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    for events in [tool, result] {
+        assert!(rt.apply_turn_events(b, 5, events, &mut out, &mut Instant::now()));
+    }
+    rt.finish_turn(b, 5, out);
+
+    let mut s = rt.lock();
+    let log = s.nodes[&b].log.clone();
+    assert!(log.iter().all(|e| e.turn_id == Some(5)), "every line of the turn carries its id: {log:?}");
+    let find = |kind: LogKind| log.iter().find(|e| e.kind == kind).unwrap();
+    for kind in [LogKind::RequestIn, LogKind::ReplyOut] {
+        assert_eq!((find(kind).req_id, find(kind).peer.as_deref()), (Some(ask), Some("ann")), "{kind:?}");
+    }
+    assert_eq!(find(LogKind::Tool).tool_name.as_deref(), Some("list_peers"));
+    let usage = find(LogKind::System).usage.expect("the closing line has the turn's usage");
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cost_usd), (10, 3, 0.5));
+    assert_eq!(s.nodes[&b].usage.input_tokens, 10, "counted once");
+
+    let reply = s.nodes.get_mut(&a).unwrap().inbox.pop_back().unwrap();
+    super::scheduler::prepare_turn_prompt(&mut s, a, &reply);
+    let e = s.nodes[&a].log.last().unwrap();
+    assert_eq!((e.kind, e.req_id, e.peer.as_deref()), (LogKind::ReplyIn, Some(ask), Some("bob")));
+    drop(s);
+
+    rt.tool_send(a, "bob", "more").unwrap();
+    let s = rt.lock();
+    let e = s.nodes[&a].log.last().unwrap();
+    assert_eq!((e.kind, e.req_id, e.peer.as_deref()), (LogKind::SendOut, Some(s.next_req), Some("bob")));
+}
+
+#[test]
+fn codex_tool_lines_name_their_tool() {
+    let name = |events: &[Ev]| {
+        events.iter().find_map(|e| match e {
+            Ev::LogWith(LogKind::Tool, _, meta) => meta.tool_name.clone(),
+            _ => None,
+        })
+    };
+    let item = |item: serde_json::Value| parse_codex(&json!({"type": "item.completed", "item": item}));
+    let shell = item(json!({"type": "command_execution", "command": "ls"}));
+    assert_eq!(name(&shell).as_deref(), Some("Bash"));
+    let mcp = item(json!({"type": "mcp_tool_call", "tool": "send_message", "arguments": {}}));
+    assert_eq!(name(&mcp).as_deref(), Some("send_message"));
+    let edit = item(json!({"type": "file_change", "changes": []}));
+    assert_eq!(name(&edit).as_deref(), Some("Edit"));
+}

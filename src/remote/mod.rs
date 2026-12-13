@@ -424,6 +424,11 @@ mod tests {
             ms: 1_712_345_678_901,
             kind: LogKind::Assistant,
             text: "kept".into(),
+            req_id: Some(7),
+            peer: Some("boss".into()),
+            tool_name: Some("Bash".into()),
+            turn_id: Some(3),
+            usage: Some(crate::runtime::Usage { input_tokens: 5, ..Default::default() }),
         };
         {
             let mut s = f.rt.lock();
@@ -443,6 +448,11 @@ mod tests {
                 && n.log.len() == 1
                 && n.log[0].seq == 500
                 && n.log[0].ms == 1_712_345_678_901
+                && n.log[0].req_id == Some(7)
+                && n.log[0].peer.as_deref() == Some("boss")
+                && n.log[0].tool_name.as_deref() == Some("Bash")
+                && n.log[0].turn_id == Some(3)
+                && n.log[0].usage.is_some_and(|u| u.input_tokens == 5)
                 && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
         }));
         f.rt.set_archived(f.node, true);

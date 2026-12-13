@@ -12,7 +12,8 @@ use crate::model::{AgentNode, Runtime as Rt};
 use super::cli::spawn_cli;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
-use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status};
+use super::types::LogMeta;
+use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status, Usage};
 
 const SCHEDULER_POLL_MS: u64 = 100;
 const STDERR_TAIL_LIMIT: usize = 30;
@@ -80,6 +81,8 @@ pub(super) struct TurnOutcome {
 pub(super) enum Ev {
     Session(String),
     Log(LogKind, String),
+    /// A log line with the facts behind its text.
+    LogWith(LogKind, String, LogMeta),
     /// Assistant text; the last one is the turn's answer.
     Text(String),
     Draft(String),
@@ -91,6 +94,22 @@ pub(super) enum Ev {
         output: u64,
         cost: Option<f64>,
     },
+}
+
+impl Ev {
+    /// A tool call, shown as `line`.
+    pub(super) fn tool(name: &str, line: String) -> Self {
+        let name = name.strip_prefix("mcp__graph__").unwrap_or(name);
+        Self::LogWith(LogKind::Tool, line, LogMeta { tool_name: Some(name.to_string()), ..LogMeta::default() })
+    }
+
+    /// The line that closes a turn, with what the turn used. It is only logged; `Ev::Usage` is
+    /// what adds to the totals.
+    pub(super) fn summary(line: String, input: u64, output: u64, cost: Option<f64>) -> Self {
+        let mut usage = Usage::default();
+        usage.add(input, output, cost);
+        Self::LogWith(LogKind::System, line, LogMeta { usage: Some(usage), ..LogMeta::default() })
+    }
 }
 
 /// Captures the trailing lines of a child process's `stderr` on a background thread.
@@ -164,6 +183,8 @@ pub(super) fn configure_no_window(cmd: &mut Command) {
 
 /// Applies parsed runtime events to a node's state and updates the turn outcome.
 pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &mut TurnOutcome) {
+    let turn = node.turn_seq;
+    let in_turn = |meta: LogMeta| LogMeta { turn_id: Some(turn), ..meta };
     for event in events {
         match event {
             Ev::Session(sid) => {
@@ -172,10 +193,11 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                     node.first_turn_done = true;
                 }
             }
-            Ev::Log(kind, text) => node.push_log(kind, text),
+            Ev::Log(kind, text) => node.push_log_with(kind, text, in_turn(LogMeta::default())),
+            Ev::LogWith(kind, text, meta) => node.push_log_with(kind, text, in_turn(meta)),
             Ev::Text(text) => {
                 node.draft = None;
-                node.push_log(LogKind::Assistant, text.clone());
+                node.push_log_with(LogKind::Assistant, text.clone(), in_turn(LogMeta::default()));
                 out.final_text = text;
             }
             Ev::Draft(text) => {
@@ -188,6 +210,8 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                         text: String::new(),
                         time: now.format("%H:%M:%S").to_string(),
                         ms: now.timestamp_millis().max(0) as u64,
+                        turn_id: Some(turn),
+                        ..Default::default()
                     }
                 });
                 draft.text = text;
@@ -440,6 +464,18 @@ impl AgentRuntime {
 
 /// Completes a turn while the caller holds the runtime state lock. Returns whether it changed.
 pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
+    let Some(first) = s.nodes.get(&id).map(NodeState::log_next_seq) else { return false };
+    let finished = end_turn(s, id, seq, out);
+    if finished && let Some(n) = s.nodes.get_mut(&id) {
+        // The node is no longer running, but its closing lines still belong to this turn.
+        for e in n.log.iter_mut().rev().take_while(|e| e.seq >= first) {
+            e.turn_id.get_or_insert(seq);
+        }
+    }
+    finished
+}
+
+fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
     let Some(n) = s.nodes.get_mut(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) else {
         return false;
     };
@@ -742,6 +778,8 @@ fn turn_nonce() -> String {
 
 pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
     let nonce = turn_nonce();
+    // The message opens the turn `begin_turn` is about to start.
+    let turn_id = s.nodes.get(&id).map(|n| n.turn_seq + 1);
     match item {
         InboxItem::Request(r) => {
             let Some(req) = s.requests.get(r).cloned() else {
@@ -749,7 +787,8 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
             };
             let sender = s.party_name(req.from);
             if req.from != Party::User {
-                s.log(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content));
+                let meta = LogMeta { turn_id, ..LogMeta::message(*r, &sender) };
+                s.log_with(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content), meta);
             }
             let prompt = format!(
                 "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer with reply_message(request_id={r}) or end your turn with the answer as your final message.",
@@ -761,10 +800,11 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
             let parent = s.requests.get(child).and_then(|c| c.parent);
             let who = s.name(*from);
             let pending = parent.and_then(|p| s.requests.get(&p)).map(|p| p.pending).unwrap_or(0);
-            s.log(
+            s.log_with(
                 id,
                 if *error { LogKind::Error } else { LogKind::ReplyIn },
                 format!("← {who} 답장 (req {child}): {content}"),
+                LogMeta { turn_id, ..LogMeta::message(*child, &who) },
             );
             let tag = if *error { "error for" } else { "reply to" };
             let parent_txt = parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
