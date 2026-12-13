@@ -12,13 +12,14 @@ use gpui::{
 use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H, MEMBER_STEP, NODE_H, NODE_W};
 use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
+use super::clip::move_endpoints;
 use super::components::{OneLine, dot, ghost, port_dot, status_pill, tip};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
     PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
 };
 use super::toast::ToastAction;
-use super::{Drag, DuplicateSelected, FitView, GraphEditor};
+use super::{Drag, FitView, GraphEditor, NudgeDown, NudgeLeft, NudgeRight, NudgeUp};
 
 /// Target awaiting a two-step delete confirmation in the navigator or on the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +85,12 @@ impl GraphEditor {
             return g.members.iter().filter_map(|m| self.graph.node(*m)).all(|n| n.archived);
         }
         self.graph.node(id).is_some_and(|n| n.archived)
+    }
+
+    /// Everything a selection can hold: the loose agents and groups shown on the canvas.
+    pub(super) fn visible_endpoints(&self) -> impl Iterator<Item = u64> + '_ {
+        let loose = self.graph.nodes.iter().filter(|n| n.group.is_none()).map(|n| n.id);
+        loose.chain(self.graph.groups.iter().map(|g| g.id)).filter(|id| !self.is_endpoint_hidden(*id))
     }
 
     /// A group's visible members in order (the leader first).
@@ -230,42 +237,22 @@ impl GraphEditor {
     /// Starts two-step delete confirmation for the current canvas selection (node, group, or multi),
     /// or deletes a selected edge directly.
     pub(super) fn request_delete_selected(&mut self, cx: &mut Context<Self>) {
-        let mut ids: Vec<u64> = if !self.multi.is_empty() {
-            self.multi.iter().copied().collect()
-        } else if let Some(id) = self.selected {
-            vec![id]
-        } else if let Some(edge) = self.edge_ui.selected.take() {
+        let mut ids: Vec<u64> = self.selection().into_iter().collect();
+        if ids.is_empty() {
+            let Some(edge) = self.edge_ui.selected.take() else { return };
             if self.edge_ui.hovered == Some(edge) {
                 self.edge_ui.hovered = None;
             }
             self.delete_edge(edge, cx);
             cx.notify();
             return;
-        } else {
-            return;
-        };
+        }
         ids.sort_unstable();
         ids.retain(|id| self.graph.node(*id).is_some() || self.graph.group(*id).is_some());
         if ids.is_empty() {
             return;
         }
         self.pending_delete = Some(PendingDelete::Canvas(ids));
-        cx.notify();
-    }
-
-    /// Duplicates the currently selected agent node (Ctrl+D) using `Graph::duplicate_node`
-    /// and syncs through the standard graph-edit path.
-    pub(super) fn duplicate_selected(&mut self, _: &DuplicateSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected else { return };
-        if self.graph.node(id).is_none() {
-            return;
-        }
-        let before = self.begin_edit(cx);
-        let Some(new_id) = self.graph.duplicate_node(id) else { return };
-        let new_name = self.graph.node(new_id).map(|n| n.name.clone()).unwrap_or_default();
-        self.commit_edit(before, "복제를");
-        self.select(Some(new_id), cx);
-        self.notice(format!("'{new_name}' 에이전트를 복제했어요."));
         cx.notify();
     }
 
@@ -429,19 +416,8 @@ impl GraphEditor {
                 self.edge_ui.hovered = None;
                 let p = self.graph_point(e.position);
                 let (dx, dy) = (f32::from(p.x - last.x), f32::from(p.y - last.y));
-                let mut ids: Vec<u64> = Vec::new();
-                for id in &self.multi {
-                    match self.graph.group(*id) {
-                        Some(g) => ids.extend(g.members.iter().copied()),
-                        None => ids.push(*id),
-                    }
-                }
-                for m in ids {
-                    if let Some(n) = self.graph.node_mut(m) {
-                        n.x += dx;
-                        n.y += dy;
-                    }
-                }
+                let ends: Vec<u64> = self.multi.iter().copied().collect();
+                move_endpoints(&mut self.graph, &ends, dx, dy);
                 self.drag = Drag::Multi { last: p };
             }
             Drag::Marquee { .. } | Drag::Connect { .. } => {
@@ -458,16 +434,8 @@ impl GraphEditor {
         if let Drag::Marquee { start } = self.drag {
             let (x, y, w, h) = self.marquee_rect(start, self.mouse);
             if w > 4. || h > 4. {
-                let ids: Vec<u64> = self
-                    .graph
-                    .nodes
-                    .iter()
-                    .filter(|n| n.group.is_none())
-                    .map(|n| n.id)
-                    .chain(self.graph.groups.iter().map(|g| g.id))
-                    .collect();
-                self.multi = ids
-                    .into_iter()
+                self.multi = self
+                    .visible_endpoints()
                     .filter(|id| {
                         self.endpoint_rect(*id)
                             .is_some_and(|(rx, ry, rw, rh)| rx < x + w && x < rx + rw && ry < y + h && y < ry + rh)
@@ -569,6 +537,10 @@ impl GraphEditor {
                     cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         window.focus(&this.focus);
+                        if e.modifiers.shift {
+                            this.toggle_selected(gid, cx);
+                            return;
+                        }
                         this.drag_before = Some(this.begin_edit(cx));
                         if this.start_multi_move(gid, e.position) {
                             return;
@@ -1086,6 +1058,13 @@ impl GraphEditor {
             .key_context("GraphCanvas")
             .on_action(cx.listener(Self::delete_selected))
             .on_action(cx.listener(Self::duplicate_selected))
+            .on_action(cx.listener(Self::select_all_nodes))
+            .on_action(cx.listener(Self::copy_selected))
+            .on_action(cx.listener(Self::paste_clip))
+            .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-1., 0., cx)))
+            .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(1., 0., cx)))
+            .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0., -1., cx)))
+            .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0., 1., cx)))
             .on_action(cx.listener(Self::clear_selection))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
             .on_mouse_move(cx.listener(Self::canvas_mouse_move))
@@ -1302,6 +1281,10 @@ impl GraphEditor {
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.focus);
+                    if e.modifiers.shift {
+                        this.toggle_selected(id, cx);
+                        return;
+                    }
                     this.drag_before = Some(this.begin_edit(cx));
                     if this.start_multi_move(id, e.position) {
                         return;

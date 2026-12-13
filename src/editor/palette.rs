@@ -42,6 +42,8 @@ pub fn pretty_key(k: &str) -> String {
             "delete" => "Delete".to_string(),
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
             "/" => "/".to_string(),
             other if other.len() == 1 => other.to_uppercase(),
             other => {

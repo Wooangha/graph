@@ -125,9 +125,13 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | Ctrl+O | Open |
 | Ctrl+N | New project |
 | Delete / Backspace (canvas) | Delete the selected node or group (asks first) |
-| Ctrl+Z (canvas) | Undo the last canvas edit: auto layout, move/drag, connect, edge delete, duplicate, node/group delete (up to 50 per graph) |
+| Ctrl+Z (canvas) | Undo the last canvas edit: auto layout, move/drag, connect, edge delete, duplicate, paste, node/group delete (up to 50 per graph) |
 | Ctrl+Shift+Z / Ctrl+Y (canvas) | Redo |
-| Ctrl+D (canvas) | Duplicate the selected node |
+| Shift+click (canvas) | Add a node or group to the selection, or take it out |
+| Ctrl+A (canvas) | Select everything on the canvas |
+| ← ↑ → ↓ (canvas) | Move the selection; quick presses in a row are one undo step |
+| Ctrl+D (canvas) | Duplicate the selected nodes and groups, with the edges between them |
+| Ctrl+C / Ctrl+V (canvas) | Copy the selected nodes and groups as JSON, with the edges between them / paste at the pointer, into this or another graph. Copies start fresh (no session, log or spawn link), get free names and keep their own working folder; a missing folder is reported |
 | Ctrl+K | Command palette: find agents, groups, graphs and commands |
 | Ctrl+F | Search the activity log or timeline |
 | F2 | Rename the selection (or the graph) |

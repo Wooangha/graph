@@ -5,9 +5,10 @@
 use gpui::{App, KeyBinding};
 
 use super::{
-    CancelRename, ClearSelection, ClosePalette, DeleteSelected, DuplicateSelected, FindInLog, FitView, NewProject,
-    OpenPalette, OpenProject, PaletteDown, PaletteUp, Redo, RenameSelected, SaveProject, SaveProjectAs, ShowShortcuts,
-    StopAll, ToggleNav, ToggleTerminal, Undo,
+    CancelRename, ClearSelection, ClosePalette, CopySelected, DeleteSelected, DuplicateSelected, FindInLog, FitView,
+    NewProject, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenPalette, OpenProject, PaletteDown, PaletteUp, PasteClip,
+    Redo, RenameSelected, SaveProject, SaveProjectAs, SelectAllNodes, ShowShortcuts, StopAll, ToggleNav,
+    ToggleTerminal, Undo,
 };
 
 /// One GPUI binding: keystroke, key context, and the binding itself.
@@ -70,12 +71,32 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut { desc: "화면에 맞추기", bindings: &[bind!("secondary-0", FitView, None)], in_terminal: false },
     Shortcut {
-        desc: "선택한 에이전트 복제 (캔버스)",
+        desc: "모두 선택 (캔버스, Shift+클릭으로 하나씩)",
+        bindings: &[bind!("secondary-a", SelectAllNodes, CANVAS)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "선택한 에이전트·그룹 복사 / 붙여넣기 (캔버스)",
+        bindings: &[bind!("secondary-c", CopySelected, CANVAS), bind!("secondary-v", PasteClip, CANVAS)],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "선택한 에이전트·그룹 복제 (캔버스)",
         bindings: &[bind!("secondary-d", DuplicateSelected, CANVAS)],
         in_terminal: false,
     },
     Shortcut {
-        desc: "캔버스 편집 되돌리기 (정렬·이동·연결·복제·삭제)",
+        desc: "선택한 에이전트·그룹 옮기기 (캔버스)",
+        bindings: &[
+            bind!("left", NudgeLeft, CANVAS),
+            bind!("right", NudgeRight, CANVAS),
+            bind!("up", NudgeUp, CANVAS),
+            bind!("down", NudgeDown, CANVAS),
+        ],
+        in_terminal: false,
+    },
+    Shortcut {
+        desc: "캔버스 편집 되돌리기 (정렬·이동·연결·복제·붙여넣기·삭제)",
         bindings: &[bind!("secondary-z", Undo, CANVAS)],
         in_terminal: false,
     },
@@ -166,8 +187,22 @@ mod tests {
         for k in ["secondary-d", "secondary-z", "escape", "up", "down", "delete", "f1", "secondary-k"] {
             assert!(mask.contains(&k), "{k} is missing from the terminal mask");
         }
-        let all: usize = SHORTCUTS.iter().map(|s| keys(s).len()).sum();
-        assert_eq!(mask.len(), all - 1, "one key per binding, minus the terminal toggle");
+        // ↑/↓ are on two lines: the canvas and the palette.
+        let all: std::collections::HashSet<&str> = SHORTCUTS.iter().flat_map(keys).collect();
+        assert_eq!(mask.len(), all.len() - 1, "every key once, minus the terminal toggle");
+    }
+
+    #[test]
+    fn keys_a_text_field_uses_are_never_bound_window_wide() {
+        // A text field's own bindings win only over ones without a narrower context.
+        let text_keys =
+            ["secondary-a", "secondary-c", "secondary-v", "secondary-x", "secondary-z", "secondary-shift-z"];
+        let text_keys = text_keys.into_iter().chain(["secondary-y", "left", "right", "up", "down", "delete"]);
+        for k in text_keys.chain(["backspace", "home", "end", "enter"]) {
+            for b in SHORTCUTS.iter().flat_map(|s| s.bindings).filter(|b| b.key == k) {
+                assert!(matches!(b.context, Some("GraphCanvas" | "Palette > TextInput")), "{k} in {:?}", b.context);
+            }
+        }
     }
 
     #[test]

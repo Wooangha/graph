@@ -1,5 +1,5 @@
 //! Undo/redo for canvas edits (E1). Each user edit (layout, move, connect, edge delete,
-//! duplicate, delete) is kept as a (before, after) diff of only the nodes, edges and groups it
+//! duplicate, paste, delete) is kept as a (before, after) diff of only the nodes, edges and groups it
 //! touched. Undo applies the inverse on top of the current graph, so agents an agent created in
 //! the meantime stay. A restored agent starts fresh: its session and the backend's log are not
 //! brought back.
@@ -15,6 +15,7 @@ use crate::machines::MachineId;
 use crate::model::{AgentNode, Edge, Graph, Group};
 
 use super::canvas::PendingDelete;
+use super::clip::NudgeRun;
 use super::toast::Severity;
 use super::{GraphEditor, Redo, Undo};
 
@@ -42,7 +43,7 @@ fn patch<T: Serialize + DeserializeOwned>(cur: &mut T, from: &T, to: &T) {
 }
 
 /// `None` when `name` is free in `g`; otherwise the first free `name-2`, `name-3`, ….
-fn free_name(g: &Graph, name: &str) -> Option<String> {
+pub(super) fn free_name(g: &Graph, name: &str) -> Option<String> {
     if g.validate_name(name, None).is_ok() {
         return None;
     }
@@ -129,6 +130,22 @@ impl GraphDiff {
             groups: self.groups.iter().map(|(id, b, a)| (*id, a.clone(), b.clone())).collect(),
             edges: self.edges.iter().map(|(e, b, a)| (*e, *a, *b)).collect(),
         }
+    }
+
+    /// Takes in a later edit that only changed agents (moves). `None` when the two cancel out.
+    fn then(mut self, next: Self) -> Option<Self> {
+        for (id, b2, a2) in next.nodes {
+            match self.nodes.iter_mut().find(|n| n.0 == id) {
+                Some((_, _, Some(a1))) => {
+                    if let (Some(b2), Some(a2)) = (&b2, &a2) {
+                        patch(a1, b2, a2);
+                    }
+                }
+                _ => self.nodes.push((id, b2, a2)),
+            }
+        }
+        self.nodes.retain(|(_, b, a)| json(b) != json(a));
+        (!self.nodes.is_empty() || !self.groups.is_empty() || !self.edges.is_empty()).then_some(self)
     }
 
     /// Agents in `g` that applying this diff would delete (directly or with their group).
@@ -313,6 +330,33 @@ impl Histories {
         Some(id)
     }
 
+    /// Like `commit`, but joins the edit to `entry` when that is still the next one to undo.
+    /// Returns the entry that holds the edit; `None` also when the two cancelled out and
+    /// nothing is left to undo.
+    pub fn commit_into(
+        &mut self,
+        key: &GraphKey,
+        entry: Option<u64>,
+        accepted: bool,
+        before: &Graph,
+        after: &Graph,
+        label: &str,
+    ) -> Option<u64> {
+        if entry.is_none() || self.top(key) != entry {
+            return self.commit(key, accepted, before, after, label);
+        }
+        if !accepted {
+            return None;
+        }
+        let next = GraphDiff::between(before, after)?;
+        let h = self.by_graph.get_mut(key)?;
+        h.redo.clear();
+        let mut top = h.undo.pop()?;
+        top.diff = top.diff.then(next)?;
+        h.undo.push(top);
+        entry
+    }
+
     /// The id of the entry the next undo would take back.
     pub fn top(&self, key: &GraphKey) -> Option<u64> {
         self.by_graph.get(key)?.undo.last().map(|e| e.id)
@@ -388,6 +432,16 @@ impl GraphEditor {
         let id = self.histories.commit(&key, accepted, &before, &self.graph, label);
         self.prune_undo_toasts();
         id
+    }
+
+    /// `commit_edit` for an arrow-key move of `ids`: moves in quick succession are one entry.
+    pub(super) fn commit_nudge(&mut self, before: Graph, ids: Vec<u64>, now: std::time::Instant) {
+        let accepted = self.sync();
+        let key = self.undo_key();
+        let run = self.nudge_run.take().filter(|r| r.continues(&key, &ids, now)).map(|r| r.entry);
+        let entry = self.histories.commit_into(&key, run, accepted, &before, &self.graph, "이동을");
+        self.nudge_run = entry.map(|e| NudgeRun::new(key, ids, now, e));
+        self.prune_undo_toasts();
     }
 
     /// A delete's "되돌리기" only works while that delete is the next thing to undo.
@@ -568,6 +622,49 @@ mod tests {
         assert!(!h.can_undo(&key()));
     }
 
+    #[test]
+    fn quick_nudges_join_one_entry_and_leave_agents_made_meanwhile_alone() {
+        let (mut g, loose, other, _) = graph_with_group_and_loose_nodes();
+        let mut h = Histories::default();
+        let nudge = |h: &mut Histories, g: &mut Graph, id: u64, entry| {
+            let before = g.clone();
+            g.node_mut(id).unwrap().x += 10.;
+            h.commit_into(&key(), entry, true, &before, g, "이동")
+        };
+        let first = nudge(&mut h, &mut g, loose, None);
+        let spawned = g.add_agent(Runtime::CodexCli, 50., 50.);
+        assert_eq!(nudge(&mut h, &mut g, loose, first), first);
+        // Not joined: a new entry.
+        let second = nudge(&mut h, &mut g, other, None);
+        assert_ne!(second, first);
+        undo(&mut h, &mut g);
+        assert_eq!((g.node(loose).unwrap().x, g.node(other).unwrap().x), (20., 300.));
+        undo(&mut h, &mut g);
+        assert_eq!(g.node(loose).unwrap().x, 0.);
+        assert!(g.node(spawned).is_some());
+        assert!(!h.can_undo(&key()));
+        h.step(&key(), true, &mut g, |_| false, None);
+        assert_eq!(g.node(loose).unwrap().x, 20., "redo brings back the whole run");
+    }
+
+    #[test]
+    fn nudging_back_leaves_nothing_to_undo_and_an_undone_run_is_not_continued() {
+        let (mut g, loose, ..) = graph_with_group_and_loose_nodes();
+        let mut h = Histories::default();
+        let nudge = |h: &mut Histories, g: &mut Graph, dx: f32, entry| {
+            let before = g.clone();
+            g.node_mut(loose).unwrap().x += dx;
+            h.commit_into(&key(), entry, true, &before, g, "이동")
+        };
+        let first = nudge(&mut h, &mut g, 10., None);
+        assert_eq!(nudge(&mut h, &mut g, -10., first), None);
+        assert!(!h.can_undo(&key()));
+        let run = nudge(&mut h, &mut g, 10., None);
+        undo(&mut h, &mut g);
+        assert_ne!(nudge(&mut h, &mut g, 10., run), run);
+        assert!(h.can_undo(&key()) && !h.can_redo(&key()));
+    }
+
     // (5)
     #[test]
     fn typing_in_the_sidebar_is_never_recorded() {
@@ -598,9 +695,9 @@ mod tests {
     // (7)
     #[test]
     fn undoing_a_duplicate_whose_copy_is_running_asks_first_and_keeps_it_until_accepted() {
-        let (mut g, loose, ..) = graph_with_group_and_loose_nodes();
+        let (mut g, ..) = graph_with_group_and_loose_nodes();
         let before = g.clone();
-        let copy = g.duplicate_node(loose).unwrap();
+        let copy = g.add_agent(Runtime::ClaudeCli, 32., 32.);
         let mut h = Histories::default();
         let entry = h.commit(&key(), true, &before, &g, "복제").unwrap();
         // The copy starts working.

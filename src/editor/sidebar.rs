@@ -431,7 +431,7 @@ impl GraphEditor {
                         div()
                             .text_xs()
                             .text_color(rgb(FAINT))
-                            .child("선택한 것 중 아무거나 끌면 함께 움직여요. Delete로 함께 삭제해요."),
+                            .child("선택한 것 중 아무거나 끌면 함께 움직여요. Shift+클릭으로 넣거나 빼요."),
                     )
                     .child(
                         div()

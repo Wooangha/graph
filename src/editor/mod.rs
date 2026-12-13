@@ -6,6 +6,7 @@ mod askpass_ui;
 mod attention;
 mod budget_ui;
 mod canvas;
+mod clip;
 mod components;
 mod health_ui;
 mod machine_dialog;
@@ -62,6 +63,13 @@ actions!(
     [
         DeleteSelected,
         DuplicateSelected,
+        SelectAllNodes,
+        CopySelected,
+        PasteClip,
+        NudgeLeft,
+        NudgeRight,
+        NudgeUp,
+        NudgeDown,
         ClearSelection,
         FitView,
         SaveProject,
@@ -249,7 +257,7 @@ pub struct GraphEditor {
     pub(super) unread: nav::UnreadTracker,
     pub(super) shutting_down: bool,
     pub(super) selected: Option<u64>,
-    /// Endpoints (ungrouped agents, groups) picked with a rubber band; moved and deleted together.
+    /// Endpoints (ungrouped agents, groups) picked with a rubber band or shift-click; moved and deleted together.
     pub(super) multi: HashSet<u64>,
     /// When true, archived nodes (and their edges) are hidden from the canvas and `fit_view()`.
     pub(super) hide_archived: bool,
@@ -328,6 +336,8 @@ pub struct GraphEditor {
     graph_rejections_seen: u64,
     /// The graph when the current node/group drag started: the drag becomes one undo entry.
     drag_before: Option<Graph>,
+    /// The last arrow-key move: the next one soon after joins its undo entry.
+    nudge_run: Option<clip::NudgeRun>,
     /// A destructive sidebar action waiting for its second click.
     pub(super) confirm: Option<sidebar::Confirm>,
     pub(super) path: Option<PathBuf>,
@@ -554,6 +564,7 @@ impl GraphEditor {
             histories: undo::Histories::default(),
             graph_rejections_seen: 0,
             drag_before: None,
+            nudge_run: None,
             toasts: {
                 let mut t = toast::ToastStack::default();
                 for n in &notices {

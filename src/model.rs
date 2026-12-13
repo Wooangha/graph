@@ -410,25 +410,6 @@ impl Graph {
         Ok(())
     }
 
-    /// Copies settings into a fresh ungrouped agent without a CLI session.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    pub fn duplicate_node(&mut self, id: u64) -> Option<u64> {
-        let mut node = self.node(id)?.clone();
-        node.id = self.next_id();
-        self.next_id_hint = node.id + 1;
-        node.name = self.unique_name(&format!("{}-copy", node.name.trim()));
-        node.x += 32.0;
-        node.y += 32.0;
-        node.session_id = None;
-        node.group = None;
-        node.spawned_by = None;
-        node.spawn_depth = 0;
-        node.archived = false;
-        let id = node.id;
-        self.nodes.push(node);
-        Some(id)
-    }
-
     /// The folder a node works in: its own override, else the project workspace. `None` when
     /// neither is set — never the process's current folder.
     pub fn workdir_for(&self, node: &AgentNode) -> Option<std::path::PathBuf> {
@@ -1090,29 +1071,6 @@ mod tests {
         assert!(graph.validate_name("team", Some(id)).is_err());
         graph.node_mut(id).unwrap().name = "team".into();
         assert!(graph.validate_names().is_err());
-    }
-
-    #[test]
-    fn duplicate_copies_settings_without_session_or_membership() {
-        let mut graph = Graph::default();
-        let group = graph.add_group(GroupKind::Array, 1, Runtime::CodexCli, 10., 20.);
-        let id = graph.group(group).unwrap().leader().unwrap();
-        let original = graph.node_mut(id).unwrap();
-        original.session_id = Some("session".into());
-        original.system_prompt = "prompt".into();
-        original.model = "model".into();
-        original.allow_shell = false;
-        let first = graph.duplicate_node(id).unwrap();
-        let second = graph.duplicate_node(id).unwrap();
-        let copy = graph.node(first).unwrap();
-        assert_eq!(copy.system_prompt, "prompt");
-        assert_eq!(copy.model, "model");
-        assert!(!copy.allow_shell);
-        assert_eq!((copy.x, copy.y), (42., 52.));
-        assert!(copy.session_id.is_none() && copy.group.is_none() && copy.spawned_by.is_none());
-        assert_ne!(copy.name, graph.node(second).unwrap().name);
-        assert_eq!(graph.group(group).unwrap().members, vec![id]);
-        assert!(graph.duplicate_node(u64::MAX).is_none());
     }
 
     #[test]
