@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::model::Graph;
 use crate::remote::{RemoteApiError, RemoteClient};
 
-use super::types::{LogEntry, NodeState, Request, Status};
+use super::types::{InboxItem, LogEntry, NodeState, Request, Status};
 use super::{AgentRuntime, State};
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -547,8 +547,8 @@ struct MirrorNode {
     active: Option<u64>,
     session_id: Option<String>,
     queued: usize,
-    inbox: VecDeque<super::InboxItem>,
-    current: Option<super::InboxItem>,
+    inbox: VecDeque<InboxItem>,
+    current: Option<InboxItem>,
     dropped_entries: u64,
     resumed: bool,
     failure_kind: Option<super::health::FailureKind>,
@@ -583,7 +583,15 @@ impl MirrorNode {
             // A backend that sends the inbox itself counts it there.
             queued: if n["inbox"].is_array() { 0 } else { n["queued"].as_u64().unwrap_or(0) as usize },
             inbox: decode(&n["inbox"]),
-            current: decode(&n["current"]),
+            current: {
+                let first: Option<InboxItem> = decode(&n["current"]);
+                let more: Vec<InboxItem> = decode(&n["current_more"]);
+                if more.is_empty() {
+                    first
+                } else {
+                    InboxItem::from_replies(first.iter().chain(&more).flat_map(InboxItem::replies).collect())
+                }
+            },
             dropped_entries: n["dropped_entries"].as_u64().unwrap_or(0),
             resumed: n["resumed"].as_bool().unwrap_or(false),
             failure_kind: decode(&n["failure_kind"]),

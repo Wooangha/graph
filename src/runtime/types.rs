@@ -199,6 +199,71 @@ pub enum InboxItem {
         content: String,
         error: bool,
     },
+    /// Replies to requests sent while handling one parent request, taken in a single turn. Only
+    /// made when a turn starts (and kept for its retry): saved files and the wire carry the
+    /// separate replies (see [`InboxItem::flat`]), so older versions can read both.
+    Replies(Vec<ReplyItem>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplyItem {
+    pub child: ReqId,
+    pub from: u64,
+    pub content: String,
+    pub error: bool,
+}
+
+impl InboxItem {
+    /// The replies this item carries (none for a request).
+    pub fn replies(&self) -> Vec<ReplyItem> {
+        match self {
+            Self::Request(_) => Vec::new(),
+            Self::Reply { child, from, content, error } => {
+                vec![ReplyItem { child: *child, from: *from, content: content.clone(), error: *error }]
+            }
+            Self::Replies(all) => all.clone(),
+        }
+    }
+
+    /// The first request whose reply this is; every reply of a batch has the same parent.
+    pub(super) fn reply_child(&self) -> Option<ReqId> {
+        match self {
+            Self::Request(_) => None,
+            Self::Reply { child, .. } => Some(*child),
+            Self::Replies(all) => all.first().map(|r| r.child),
+        }
+    }
+
+    pub(super) fn has_error(&self) -> bool {
+        match self {
+            Self::Request(_) => false,
+            Self::Reply { error, .. } => *error,
+            Self::Replies(all) => all.iter().any(|r| r.error),
+        }
+    }
+
+    /// This item with a batch split into its separate replies.
+    pub fn flat(&self) -> Vec<InboxItem> {
+        match self {
+            Self::Replies(all) => all.iter().cloned().map(InboxItem::from).collect(),
+            item => vec![item.clone()],
+        }
+    }
+
+    /// A batch from `replies`, or a plain reply when there is only one.
+    pub(super) fn from_replies(mut replies: Vec<ReplyItem>) -> Option<Self> {
+        match replies.len() {
+            0 => None,
+            1 => replies.pop().map(InboxItem::from),
+            _ => Some(Self::Replies(replies)),
+        }
+    }
+}
+
+impl From<ReplyItem> for InboxItem {
+    fn from(r: ReplyItem) -> Self {
+        Self::Reply { child: r.child, from: r.from, content: r.content, error: r.error }
+    }
 }
 
 /// A node's unfinished work, saved so a restarted backend can continue it.
@@ -302,7 +367,12 @@ impl NodeState {
     }
 
     pub fn queued(&self) -> usize {
-        self.inbox.len() + self.mirror_queued
+        self.flat_inbox().len() + self.mirror_queued
+    }
+
+    /// The inbox as older versions know it: no batches.
+    pub fn flat_inbox(&self) -> Vec<InboxItem> {
+        self.inbox.iter().flat_map(InboxItem::flat).collect()
     }
 
     pub fn log_next_seq(&self) -> u64 {

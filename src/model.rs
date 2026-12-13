@@ -145,6 +145,9 @@ pub struct AgentNode {
     /// Longest one turn may run in total, even while it keeps producing output (minutes).
     /// 0 = three times `timeout_min`.
     pub max_turn_wall_min: u32,
+    /// Wait for every reply to a request's questions and read them in one turn, instead of
+    /// starting a turn for each. An error reply still starts one right away. Off by default.
+    pub wait_all_replies: bool,
     pub x: f32,
     pub y: f32,
     /// CLI session to resume; kept across app restarts.
@@ -172,6 +175,7 @@ impl Default for AgentNode {
             max_turns: 30,
             timeout_min: 30,
             max_turn_wall_min: 0,
+            wait_all_replies: false,
             x: 0.0,
             y: 0.0,
             session_id: None,
@@ -256,7 +260,8 @@ pub struct Limits {
     pub max_tokens: u64,
     pub max_cost_usd: f64,
     /// How long a request may wait for its children's replies (minutes, not counting while
-    /// paused). `None` = no deadline.
+    /// paused). `None` = no deadline, except [`WAIT_ALL_DEADLINE_MIN`] for an agent with
+    /// `wait_all_replies`.
     #[serde(default)]
     pub max_wait_min: Option<u32>,
 }
@@ -274,6 +279,10 @@ impl Default for Limits {
         }
     }
 }
+
+/// The wait deadline of an agent with `wait_all_replies` when the graph sets none: one silent
+/// peer must not hold back everyone else's answers forever.
+pub const WAIT_ALL_DEADLINE_MIN: u32 = 120;
 
 impl AgentNode {
     /// The wall-clock limit of one turn, in minutes (`max_turn_wall_min`, else 3 × the timeout).

@@ -2288,3 +2288,52 @@ fn codex_tool_lines_name_their_tool() {
     let edit = item(json!({"type": "file_change", "changes": []}));
     assert_eq!(name(&edit).as_deref(), Some("Edit"));
 }
+
+/// A batch exists only inside a running backend: the saved file has separate replies, which an
+/// older version reads too, and a restart puts them back together.
+#[test]
+fn a_batch_of_replies_survives_a_restart_as_separate_replies() {
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let b = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    let rt = offline(g.clone());
+    let (task, reply) = {
+        let mut s = rt.lock();
+        let task = s.new_request(Party::User, a, "go".into(), None);
+        let asks: Vec<u64> =
+            (0..3).map(|i| s.new_request(Party::Node(a), b, format!("part {i}"), Some(task))).collect();
+        for n in s.nodes.values_mut() {
+            n.inbox.clear();
+        }
+        for r in &asks {
+            let r = s.requests.get_mut(r).unwrap();
+            (r.open, r.status) = (false, RequestStatus::Answered);
+        }
+        s.requests.get_mut(&task).unwrap().pending = 0;
+        let reply = |i: usize| super::types::ReplyItem {
+            child: asks[i],
+            from: b,
+            content: format!("answer {i}"),
+            error: false,
+        };
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.status = Status::Running;
+        n.current = Some(InboxItem::Replies(vec![reply(0), reply(1)]));
+        n.inbox.push_back(InboxItem::from(reply(2)));
+        (task, [reply(0), reply(1), reply(2)])
+    };
+    let saved = rt.snapshot(&g);
+    let text = serde_json::to_string(&saved).unwrap();
+    assert!(!text.contains("\"Replies\""), "{text}");
+    let queue = &saved.queues[&a];
+    assert_eq!(queue.running, Some(InboxItem::from(reply[0].clone())));
+    assert_eq!(queue.inbox.len(), 2);
+
+    let again = offline(Graph::default());
+    again.resume_project(&serde_json::from_str(&text).unwrap(), false);
+    let s = again.lock();
+    let n = &s.nodes[&a];
+    assert!(n.resumed);
+    assert_eq!(n.inbox.iter().flat_map(InboxItem::replies).collect::<Vec<_>>(), reply);
+    assert!(!n.inbox.contains(&InboxItem::Request(task)), "the task is in hand, not an orphan");
+}

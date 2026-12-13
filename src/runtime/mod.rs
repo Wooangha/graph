@@ -411,11 +411,14 @@ impl AgentRuntime {
                 dropped_entries.insert(n.id, st.dropped_entries);
                 let running = st.current.clone().filter(|_| st.status == Status::Running);
                 if running.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
+                    // A batch is saved as separate replies; they are batched again on resume.
+                    let mut running = running.iter().flat_map(InboxItem::flat);
+                    let first = running.next();
                     queues.insert(
                         n.id,
                         SavedQueue {
-                            running,
-                            inbox: st.inbox.iter().cloned().collect(),
+                            running: first,
+                            inbox: running.chain(st.flat_inbox()).collect(),
                             quota_retry_at_ms: st.quota_retry_at_ms,
                         },
                     );
@@ -873,7 +876,7 @@ fn requeue_orphans(s: &mut State) {
         .flat_map(|n| n.inbox.iter())
         .filter_map(|i| match i {
             InboxItem::Request(r) => Some(*r),
-            InboxItem::Reply { child, .. } => s.requests.get(child).and_then(|c| c.parent),
+            reply => reply.reply_child().and_then(|c| s.requests.get(&c)).and_then(|c| c.parent),
         })
         .collect();
     let mut orphans: Vec<(ReqId, u64)> = s

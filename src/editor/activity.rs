@@ -626,10 +626,17 @@ pub fn queue_rows(
     resumed: bool,
     name_of: &dyn Fn(u64) -> String,
 ) -> Vec<QueueRow> {
-    let row = |item: &InboxItem, running: bool| match item {
+    let reply = |child: u64, from: u64, content: &str, error: bool, running: bool| QueueRow {
+        running,
+        who: format!("{} {} · 요청 #{child}", name_of(from), if error { "오류" } else { "답장" }),
+        preview: preview(content, 80),
+        time: String::new(),
+        cancel: None,
+    };
+    let rows_of = |item: &InboxItem, running: bool| match item {
         InboxItem::Request(rid) => {
             let req = requests.get(rid);
-            QueueRow {
+            vec![QueueRow {
                 running,
                 who: match req.map(|r| r.from) {
                     Some(Party::Node(n)) => format!("{} · 요청 #{rid}", name_of(n)),
@@ -642,18 +649,13 @@ pub fn queue_rows(
                     .flatten()
                     .filter(|r| r.from == Party::User && r.open && r.status == RequestStatus::Open && r.pending == 0)
                     .map(|r| r.id),
-            }
+            }]
         }
-        InboxItem::Reply { child, from, content, error } => QueueRow {
-            running,
-            who: format!("{} {} · 요청 #{child}", name_of(*from), if *error { "오류" } else { "답장" }),
-            preview: preview(content, 80),
-            time: String::new(),
-            cancel: None,
-        },
+        InboxItem::Reply { child, from, content, error } => vec![reply(*child, *from, content, *error, running)],
+        InboxItem::Replies(all) => all.iter().map(|r| reply(r.child, r.from, &r.content, r.error, running)).collect(),
     };
     let mut rows: Vec<QueueRow> =
-        current.iter().map(|i| row(i, true)).chain(inbox.iter().map(|i| row(i, false))).collect();
+        current.iter().flat_map(|i| rows_of(i, true)).chain(inbox.iter().flat_map(|i| rows_of(i, false))).collect();
     // After a restart the first waiting item is already being re-run: only "중지" applies to it.
     if resumed && let Some(first) = rows.iter_mut().find(|r| !r.running) {
         first.cancel = None;

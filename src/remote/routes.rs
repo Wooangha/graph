@@ -292,6 +292,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 Some(h) if h >= first && h <= next => (false, st.log.iter().filter(|e| e.seq >= h).collect()),
                 _ => (true, st.log.iter().collect()),
             };
+            let (current, current_more) = flat_current(st);
             json!({
                 "id": id,
                 "status": st.status.label(),
@@ -306,8 +307,9 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "active": st.active,
                 "session_id": st.session_id,
                 "queued": st.queued(),
-                "inbox": st.inbox,
-                "current": st.current,
+                "inbox": st.flat_inbox(),
+                "current": current,
+                "current_more": current_more,
                 "dropped_entries": st.dropped_entries,
                 "resumed": st.resumed,
                 "failure_kind": st.failure_kind,
@@ -360,6 +362,13 @@ pub(super) fn nudge(rt: &AgentRuntime) {
     rt.clear_log(u64::MAX);
 }
 
+/// What a node is working on, as older clients know it: one item. The other replies of a batch
+/// go in a field of their own.
+fn flat_current(st: &crate::runtime::NodeState) -> (Option<InboxItem>, Vec<InboxItem>) {
+    let mut items = st.current.iter().flat_map(InboxItem::flat);
+    (items.next(), items.collect())
+}
+
 pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> Value {
     let version = rt.version();
     let s = rt.lock();
@@ -378,8 +387,10 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
                 Some(st) => {
                     v["status"] = json!(st.status.label());
                     v["queued"] = json!(st.queued());
-                    v["inbox"] = json!(st.inbox);
-                    v["current"] = json!(st.current);
+                    let (current, current_more) = flat_current(st);
+                    v["inbox"] = json!(st.flat_inbox());
+                    v["current"] = json!(current);
+                    v["current_more"] = json!(current_more);
                     v["dropped_entries"] = json!(st.dropped_entries);
                     v["failure_kind"] = json!(st.failure_kind);
                     v["retry"] = json!(st.retry);

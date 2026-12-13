@@ -12,7 +12,7 @@ use crate::model::{AgentNode, Runtime as Rt};
 use super::cli::spawn_cli;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
-use super::types::LogMeta;
+use super::types::{LogMeta, ReplyItem};
 use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status, Usage};
 
 const SCHEDULER_POLL_MS: u64 = 100;
@@ -305,7 +305,9 @@ impl AgentRuntime {
                 continue;
             }
 
-            let item = s.nodes.get_mut(&id).unwrap().inbox.pop_front().unwrap();
+            let Some((item, was_first)) = take_next_item(&mut s, id, node_cfg.wait_all_replies) else {
+                continue; // only replies held back until the others arrive
+            };
             changed = true;
 
             // A queued request may have been closed (interrupted/answered) or cleared since it arrived.
@@ -313,7 +315,7 @@ impl AgentRuntime {
                 && !s.requests.get(r).is_some_and(|req| req.open)
             {
                 s.log(id, LogKind::System, format!("req {r}은(는) 이미 닫혔거나 없어서 건너뛰었어요"));
-                if let Some(n) = s.nodes.get_mut(&id) {
+                if was_first && let Some(n) = s.nodes.get_mut(&id) {
                     n.resumed = false; // it was about this item, not the next one
                 }
                 s.refresh_status(id);
@@ -337,7 +339,8 @@ impl AgentRuntime {
 
             let (active, mut prompt) = prepare_turn_prompt(&mut s, id, &item);
             if let Some(n) = s.nodes.get_mut(&id) {
-                if std::mem::take(&mut n.resumed) {
+                // `resumed` is about the first item in the inbox.
+                if was_first && std::mem::take(&mut n.resumed) {
                     prompt = format!("{RESUME_NOTE}\n\n{prompt}");
                     n.push_log(LogKind::System, "↻ 재시작 전에 하던 작업을 이어서 진행해요");
                 }
@@ -646,7 +649,7 @@ pub(super) fn enforce_wall_clock_at(s: &mut State, id: u64, limit_min: u32, now:
 }
 
 /// Counts waiting time on requests that wait for children (only while not paused) and, once a
-/// request has waited `limits.max_wait_min`, gives up on its children: every open child request
+/// request has waited `limits.max_wait_min` (or the default of a `wait_all_replies` agent), gives up on its children: every open child request
 /// and everything below it is interrupted, child turns still working on them are stopped, and
 /// the waiting agent gets one `[timeout]` reply so it can carry on. Returns whether anything
 /// changed.
@@ -663,16 +666,23 @@ pub(super) fn expire_wait_deadlines(s: &mut State, now: Instant) -> bool {
             r.waited_ms = r.waited_ms.saturating_add(elapsed);
         }
     }
-    let Some(limit_min) = s.graph.limits.max_wait_min.filter(|m| *m > 0) else { return false };
     if s.paused {
         return false;
     }
-    let limit_ms = u64::from(limit_min) * 60_000;
-    let mut expired: Vec<ReqId> =
-        s.requests.values().filter(|r| r.open && r.pending > 0 && r.waited_ms >= limit_ms).map(|r| r.id).collect();
+    let graph_limit = s.graph.limits.max_wait_min.filter(|m| *m > 0);
+    let limit_of = |node: u64| {
+        let wait_all = s.graph.node(node).is_some_and(|n| n.wait_all_replies);
+        graph_limit.or(wait_all.then_some(crate::model::WAIT_ALL_DEADLINE_MIN))
+    };
+    let mut expired: Vec<(ReqId, u32)> = s
+        .requests
+        .values()
+        .filter(|r| r.open && r.pending > 0)
+        .filter_map(|r| limit_of(r.to).filter(|min| r.waited_ms >= u64::from(*min) * 60_000).map(|min| (r.id, min)))
+        .collect();
     expired.sort_unstable();
-    for parent in &expired {
-        expire_children(s, *parent, limit_min, now);
+    for &(parent, limit_min) in &expired {
+        expire_children(s, parent, limit_min, now);
     }
     !expired.is_empty()
 }
@@ -752,13 +762,49 @@ pub(super) fn check_turn_budget(s: &State, id: u64, node_cfg: &AgentNode) -> Opt
     None
 }
 
+/// The request whose handling asked the questions that `item` answers.
+fn reply_parent(s: &State, item: &InboxItem) -> Option<ReqId> {
+    item.reply_child().and_then(|c| s.requests.get(&c)).and_then(|c| c.parent)
+}
+
+/// Takes the next item `id` should handle, and whether it was first in line. Replies belonging to
+/// the same parent request come out together as one batch, wherever they are in the inbox;
+/// requests are never merged. With `wait_all`, replies stay in the inbox while their parent still
+/// waits for others (later items go ahead), unless one of them is an error.
+fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, bool)> {
+    let inbox = &s.nodes.get(&id)?.inbox;
+    let parents: Vec<Option<ReqId>> = inbox.iter().map(|i| reply_parent(s, i)).collect();
+    let held = |parent: ReqId| {
+        wait_all
+            && s.requests.get(&parent).is_some_and(|p| p.open && p.pending > 0)
+            && !inbox.iter().zip(&parents).any(|(i, p)| *p == Some(parent) && i.has_error())
+    };
+    let pos = parents.iter().position(|p| !p.is_some_and(held))?;
+    let parent = parents[pos];
+    let inbox = &mut s.nodes.get_mut(&id)?.inbox;
+    if parent.is_none() {
+        return inbox.remove(pos).map(|item| (item, pos == 0));
+    }
+    let mut batch = Vec::new();
+    let mut rest = std::collections::VecDeque::new();
+    for (item, p) in std::mem::take(inbox).into_iter().zip(parents) {
+        if p == parent {
+            batch.extend(item.replies());
+        } else {
+            rest.push_back(item);
+        }
+    }
+    *inbox = rest;
+    InboxItem::from_replies(batch).map(|item| (item, pos == 0))
+}
+
 fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
     match item {
         InboxItem::Request(r) => {
             s.deliver_reply(r, format!("[system_error] {reason}"), true);
         }
-        InboxItem::Reply { child, .. } => {
-            if let Some(parent) = s.requests.get(&child).and_then(|c| c.parent)
+        replies => {
+            if let Some(parent) = reply_parent(s, &replies)
                 && s.requests.get(&parent).is_some_and(|p| p.open)
             {
                 s.deliver_reply(parent, format!("[system_error] {reason}"), true);
@@ -796,21 +842,31 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
             );
             (Some(*r), prompt)
         }
-        InboxItem::Reply { child, from, content, error } => {
-            let parent = s.requests.get(child).and_then(|c| c.parent);
-            let who = s.name(*from);
+        replies => {
+            let parent = reply_parent(s, replies);
             let pending = parent.and_then(|p| s.requests.get(&p)).map(|p| p.pending).unwrap_or(0);
-            s.log_with(
-                id,
-                if *error { LogKind::Error } else { LogKind::ReplyIn },
-                format!("← {who} 답장 (req {child}): {content}"),
-                LogMeta { turn_id, ..LogMeta::message(*child, &who) },
-            );
-            let tag = if *error { "error for" } else { "reply to" };
             let parent_txt = parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
-            let prompt = format!(
-                "[{tag} your request {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\nReplies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
-            );
+            let replies = replies.replies();
+            let mut prompt = String::new();
+            if replies.len() > 1 {
+                prompt.push_str(&format!("{} replies arrived; here they are together.\n\n", replies.len()));
+            }
+            for ReplyItem { child, from, content, error } in &replies {
+                let who = s.name(*from);
+                s.log_with(
+                    id,
+                    if *error { LogKind::Error } else { LogKind::ReplyIn },
+                    format!("← {who} 답장 (req {child}): {content}"),
+                    LogMeta { turn_id, ..LogMeta::message(*child, &who) },
+                );
+                let tag = if *error { "error for" } else { "reply to" };
+                prompt.push_str(&format!(
+                    "[{tag} your request {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\n"
+                ));
+            }
+            prompt.push_str(&format!(
+                "Replies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
+            ));
             (parent, prompt)
         }
     }
@@ -875,12 +931,7 @@ fn begin_turn(
 /// Checks if a child reply for `req_id` arrived while the parent turn was still running,
 /// meaning the turn's text is interim and must not auto-close `req_id`.
 fn has_unread_reply_for(s: &State, node_id: u64, req_id: ReqId) -> bool {
-    s.nodes.get(&node_id).is_some_and(|n| {
-        n.inbox.iter().any(|item| match item {
-            InboxItem::Reply { child, .. } => s.requests.get(child).and_then(|c| c.parent) == Some(req_id),
-            InboxItem::Request(_) => false,
-        })
-    })
+    s.nodes.get(&node_id).is_some_and(|n| n.inbox.iter().any(|item| reply_parent(s, item) == Some(req_id)))
 }
 
 #[cfg(test)]
@@ -1546,5 +1597,143 @@ mod tests {
         rt.tick_at(t0);
         rt.tick_at(t0 + Duration::from_secs(24 * 3600));
         assert!(rt.lock().requests[&ask].open);
+    }
+
+    /// boss has asked `n` peers while handling one task; nothing has been answered yet.
+    fn boss_waiting_for(n: usize) -> (AgentRuntime, u64, u64, Vec<u64>) {
+        let (rt, boss) = runtime_with_node();
+        let peers: Vec<u64> = (0..n).map(|i| add_node(&rt, &format!("peer{i}"))).collect();
+        let mut s = rt.lock();
+        let task = s.new_request(Party::User, boss, "the task".into(), None);
+        let asks =
+            peers.iter().map(|p| s.new_request(Party::Node(boss), *p, "part".into(), Some(task))).collect::<Vec<_>>();
+        for node in s.nodes.values_mut() {
+            node.inbox.clear();
+        }
+        s.refresh_status(boss);
+        drop(s);
+        (rt, boss, task, asks)
+    }
+
+    fn inbox(s: &State, id: u64) -> Vec<InboxItem> {
+        s.nodes[&id].inbox.iter().cloned().collect()
+    }
+
+    #[test]
+    fn replies_to_one_parent_are_taken_in_one_turn_and_requests_are_not() {
+        let (rt, boss, task, asks) = boss_waiting_for(3);
+        let mut s = rt.lock();
+        let other = s.new_request(Party::User, boss, "something else".into(), None);
+        s.deliver_reply(asks[0], "first answer".into(), false);
+        let third = s.new_request(Party::User, boss, "and this".into(), None);
+        s.deliver_reply(asks[1], "it broke".into(), true);
+
+        assert_eq!(super::take_next_item(&mut s, boss, false), Some((InboxItem::Request(other), true)));
+        let (batch, was_first) = super::take_next_item(&mut s, boss, false).unwrap();
+        assert!(was_first);
+        assert_eq!(batch.replies().iter().map(|r| r.child).collect::<Vec<_>>(), asks[..2]);
+        assert_eq!(inbox(&s, boss), vec![InboxItem::Request(third)], "requests stay separate");
+
+        let (active, prompt) = super::prepare_turn_prompt(&mut s, boss, &batch);
+        assert_eq!(active, Some(task));
+        assert!(prompt.contains("first answer") && prompt.contains("it broke"), "{prompt}");
+        assert!(prompt.contains(&format!("[reply to your request {}", asks[0])));
+        assert!(prompt.contains(&format!("[error for your request {}", asks[1])));
+        assert!(prompt.contains("pending for that request: 1."), "only what is left: {prompt}");
+        assert_eq!(prompt.matches("--- end #").count(), 2, "each reply keeps its own header and footer");
+        let kinds: Vec<_> = s.nodes[&boss].log.iter().map(|e| (e.kind, e.req_id)).collect();
+        assert!(kinds.contains(&(LogKind::ReplyIn, Some(asks[0]))) && kinds.contains(&(LogKind::Error, Some(asks[1]))));
+    }
+
+    #[test]
+    fn replies_to_different_parents_are_not_mixed() {
+        let (rt, boss, _, asks) = boss_waiting_for(2);
+        let mut s = rt.lock();
+        let task2 = s.new_request(Party::User, boss, "another task".into(), None);
+        s.nodes.get_mut(&boss).unwrap().inbox.clear();
+        s.requests.get_mut(&asks[1]).unwrap().parent = Some(task2);
+        s.requests.get_mut(&task2).unwrap().pending = 1;
+        for ask in &asks {
+            s.deliver_reply(*ask, "ok".into(), false);
+        }
+        for ask in &asks {
+            let (item, _) = super::take_next_item(&mut s, boss, false).unwrap();
+            assert!(matches!(item, InboxItem::Reply { child, .. } if child == *ask), "a lone reply stays a Reply");
+        }
+        assert_eq!(super::take_next_item(&mut s, boss, false), None);
+    }
+
+    #[test]
+    fn a_retry_requeues_the_whole_batch_and_later_replies_join_it() {
+        let (rt, boss, task, asks) = boss_waiting_for(3);
+        let mut s = rt.lock();
+        s.deliver_reply(asks[0], "one".into(), false);
+        s.deliver_reply(asks[1], "two".into(), false);
+        let (batch, _) = super::take_next_item(&mut s, boss, false).unwrap();
+        let (active, prompt) = super::prepare_turn_prompt(&mut s, boss, &batch);
+        s.nodes.get_mut(&boss).unwrap().current = Some(batch.clone());
+        let config = s.graph.node(boss).unwrap().clone();
+        let job = super::begin_turn(&mut s, boss, config, active, prompt, Instant::now());
+        let out = super::TurnOutcome { final_text: String::new(), error: Some("connection reset by peer".into()) };
+        assert!(super::finish_turn_locked(&mut s, boss, job.turn_seq, out));
+        assert_eq!(inbox(&s, boss), vec![batch], "every reply comes back");
+        assert!(super::has_unread_reply_for(&s, boss, task));
+        assert_eq!(s.nodes[&boss].queued(), 2, "counted as replies, not as one item");
+
+        s.deliver_reply(asks[2], "three".into(), false);
+        let (batch, _) = super::take_next_item(&mut s, boss, false).unwrap();
+        assert_eq!(batch.replies().len(), 3);
+        assert!(inbox(&s, boss).is_empty());
+        // A turn that can't start fails the parent once.
+        super::fail_inbox_item(&mut s, batch, "no budget");
+        assert_eq!(s.requests[&task].status, RequestStatus::Error);
+    }
+
+    #[test]
+    fn wait_all_holds_replies_until_the_last_one_but_not_other_work() {
+        let (rt, boss, _, asks) = boss_waiting_for(2);
+        rt.lock().graph.node_mut(boss).unwrap().wait_all_replies = true;
+        rt.lock().deliver_reply(asks[0], "one".into(), false);
+        // A real tick starts nothing: the answer is held.
+        rt.tick_at(Instant::now());
+        let mut s = rt.lock();
+        assert_eq!((s.nodes[&boss].status, s.nodes[&boss].turns), (Status::Waiting, 0));
+        assert_eq!(inbox(&s, boss).len(), 1);
+        let other = s.new_request(Party::User, boss, "meanwhile".into(), None);
+        assert_eq!(super::take_next_item(&mut s, boss, true), Some((InboxItem::Request(other), false)));
+        assert_eq!(super::take_next_item(&mut s, boss, true), None);
+        s.deliver_reply(asks[1], "two".into(), false);
+        assert_eq!(super::take_next_item(&mut s, boss, true).unwrap().0.replies().len(), 2);
+    }
+
+    #[test]
+    fn wait_all_lets_an_error_through_at_once_with_what_has_arrived() {
+        let (rt, boss, _, asks) = boss_waiting_for(3);
+        let mut s = rt.lock();
+        s.deliver_reply(asks[0], "one".into(), false);
+        assert_eq!(super::take_next_item(&mut s, boss, true), None);
+        s.deliver_reply(asks[1], "failed".into(), true);
+        assert_eq!(super::take_next_item(&mut s, boss, true).unwrap().0.replies().len(), 2);
+    }
+
+    #[test]
+    fn wait_all_has_a_default_deadline_that_flushes_the_held_replies() {
+        let (rt, boss, task, asks) = boss_waiting_for(2);
+        let mut s = rt.lock();
+        assert!(s.graph.limits.max_wait_min.is_none());
+        s.deliver_reply(asks[0], "one".into(), false);
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(u64::from(crate::model::WAIT_ALL_DEADLINE_MIN) * 60);
+        super::expire_wait_deadlines(&mut s, t0);
+        s.graph.node_mut(boss).unwrap().wait_all_replies = true;
+        assert!(!super::expire_wait_deadlines(&mut s, late - Duration::from_secs(1)));
+        assert_eq!(super::take_next_item(&mut s, boss, true), None, "still held");
+        assert!(super::expire_wait_deadlines(&mut s, late));
+        assert_eq!(s.requests[&asks[1]].status, RequestStatus::Interrupted);
+        let (batch, _) = super::take_next_item(&mut s, boss, true).unwrap();
+        let replies = batch.replies();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].content == "one" && replies[1].content.starts_with("[timeout]"));
+        assert!(s.requests[&task].open);
     }
 }

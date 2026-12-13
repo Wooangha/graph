@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::client::{DirEntry, DirListing};
 use crate::daemon::Hub;
 use crate::model::{NODE_H, Runtime};
-use crate::runtime::{AgentRuntime, Party};
+use crate::runtime::{AgentRuntime, InboxItem, Party};
 use crate::terminal::{TermLineKind, TerminalRunner};
 
 /// Default bind address: loopback only, so the API is reached through an SSH tunnel.
@@ -396,6 +396,46 @@ mod tests {
         let listing = backend.list_dir(Some(&root), false).unwrap();
         assert!(listing.parent.is_none());
         assert!(Path::new(&listing.path).is_absolute());
+    }
+
+    /// A client from before batches reads the state of a daemon that is running one.
+    #[test]
+    fn a_batched_inbox_reaches_older_clients_as_separate_replies() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum OldItem {
+            Request(u64),
+            Reply { child: u64, from: u64, content: String, error: bool },
+        }
+        let f = fixture();
+        f.rt.lock().paused = true;
+        let gid = f.hub.active().unwrap().id.clone();
+        let batch = |children: [u64; 2]| -> InboxItem {
+            let reply = |c: u64| json!({ "child": c, "from": 1, "content": format!("answer {c}"), "error": c == 8 });
+            serde_json::from_value(json!({ "Replies": children.map(reply) })).unwrap()
+        };
+        let running = batch([5, 6]);
+        {
+            let mut s = f.rt.lock();
+            let n = s.nodes.get_mut(&f.node).unwrap();
+            n.current = Some(running.clone());
+            n.inbox = [batch([7, 8]), InboxItem::Request(9)].into();
+        }
+        let old = |child: u64| OldItem::Reply { child, from: 1, content: format!("answer {child}"), error: child == 8 };
+        let c = client(&f);
+        let state = c.call("GET", "/api/state", None).unwrap();
+        let mirror = c.call("POST", &format!("/api/g/{gid}/mirror"), Some(&json!({}))).unwrap();
+        for v in [state, mirror] {
+            let n = v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == f.node).unwrap();
+            let inbox: Vec<OldItem> = serde_json::from_value(n["inbox"].clone()).unwrap();
+            assert_eq!(inbox, [old(7), old(8), OldItem::Request(9)]);
+            let current: Option<OldItem> = serde_json::from_value(n["current"].clone()).unwrap();
+            assert_eq!(current, Some(old(5)));
+            assert_eq!(n["queued"], 3);
+        }
+        // A current client still sees the whole batch being worked on.
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        assert!(wait_for(|| mirror.lock().nodes[&f.node].current.as_ref() == Some(&running)));
+        mirror.shutdown();
     }
 
     #[test]
