@@ -12,8 +12,8 @@ use crate::quota::{self, QuotaInfo};
 use crate::runtime::{Status, Usage};
 
 use super::components::{
-    card, chip, dot, ghost, icon_button, limit_meter, meta_text, meter_color, section_label, setting, status_pill,
-    tab_button, tip, toggle_line, toggle_row,
+    OneLine, card, chip, dot, ghost, icon_button, limit_meter, meta_text, meter_color, section_label, setting,
+    status_pill, tab_button, tip, toggle_line, toggle_row,
 };
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, FAINT, FS_BODY_SM, FS_META, FS_TITLE, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
@@ -2325,15 +2325,7 @@ impl GraphEditor {
                         .flex()
                         .flex_col()
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(r.name))
-                        .child(
-                            div()
-                                .text_xs()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_color(rgb(r.line_color))
-                                .child(r.line),
-                        ),
+                        .child(div().text_xs().one_line().text_color(rgb(r.line_color)).child(r.line)),
                 )
                 .when(r.status != Status::Idle, |d| d.child(status_pill(r.status)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(id), cx)))
@@ -2431,17 +2423,7 @@ impl GraphEditor {
                     .border_color(if open { alpha(ACCENT, 0x99) } else { rgb(BORDER) })
                     .cursor_pointer()
                     .hover(|s| s.border_color(alpha(ACCENT, 0x66)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .child(label),
-                    )
+                    .child(div().flex_1().min_w_0().one_line().text_sm().text_color(rgb(TEXT)).child(label))
                     .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child("▾"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.just_dismissed(&key) {

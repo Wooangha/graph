@@ -11,7 +11,7 @@ use crate::remote::RemoteApiError;
 use crate::text_input::{Submit, TextInput};
 
 use super::GraphEditor;
-use super::components::{dot, ghost};
+use super::components::{OneLine, dot, ghost};
 use super::theme::{ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, PANEL, RAISED, RED, SURFACE, TEXT, alpha};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,9 +732,7 @@ impl GraphEditor {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
+                            .one_line()
                             .text_sm()
                             .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                             .text_color(rgb(TEXT))
@@ -780,22 +778,13 @@ impl GraphEditor {
             .border_t_1()
             .border_color(rgb(BORDER))
             .bg(rgb(SURFACE))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .font_family("Consolas")
-                    .text_color(rgb(MUTED))
-                    .child(if effective_path.is_empty() {
-                        "선택: (없음)".to_string()
-                    } else {
-                        format!("선택: {effective_path}")
-                    }),
-            )
+            .child(div().flex_1().min_w_0().one_line().text_xs().font_family("Consolas").text_color(rgb(MUTED)).child(
+                if effective_path.is_empty() {
+                    "선택: (없음)".to_string()
+                } else {
+                    format!("선택: {effective_path}")
+                },
+            ))
             .child(
                 div()
                     .id("remote-fs-cancel")

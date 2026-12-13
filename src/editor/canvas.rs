@@ -12,7 +12,7 @@ use gpui::{
 use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H, MEMBER_STEP, NODE_H, NODE_W};
 use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
-use super::components::{dot, ghost, port_dot, status_pill, tip};
+use super::components::{OneLine, dot, ghost, port_dot, status_pill, tip};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
     PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
@@ -511,7 +511,6 @@ impl GraphEditor {
     fn render_group(&self, gid: u64, live: &CanvasLive, cx: &mut Context<Self>) -> Option<AnyElement> {
         let g = self.graph.group(gid)?;
         let (x, y, w, h) = self.endpoint_rect(gid)?;
-        let running = g.members.iter().any(|m| live.cards.get(m).is_some_and(|c| c.status == Status::Running));
         let used = live.group_turns.get(&gid).copied().unwrap_or(0);
         let selected = self.selected == Some(gid) || self.multi.contains(&gid);
         // Turns only matter near the cap (or when the user is looking at this group).
@@ -527,14 +526,13 @@ impl GraphEditor {
         let max_turns = g.max_turns;
         let border = if selected {
             rgb(ACCENT)
-        } else if running {
-            alpha(ACCENT, 0xaa)
         } else {
+            // The running member shows itself; orange around the whole group would read as "selected".
             alpha(PURPLE, 0x66)
         };
         let kind = match g.kind {
-            GroupKind::Array => format!("array {}", g.members.len()),
-            GroupKind::Vector => format!("vector {}/{}", g.members.len(), g.max_members),
+            GroupKind::Array => format!("{}명", g.members.len()),
+            GroupKind::Vector => format!("{}/{}명", g.members.len(), g.max_members),
         };
         let hover_group: SharedString = format!("group-{gid}").into();
         let connecting = matches!(self.drag, Drag::Connect { .. });
@@ -585,9 +583,7 @@ impl GraphEditor {
                         .child(
                             div()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
+                                .one_line()
                                 .text_size(px(FS_BODY_SM))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(TEXT))
@@ -1118,9 +1114,7 @@ impl GraphEditor {
                             d.child(
                                 div()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
+                                    .one_line()
                                     .px_2p5()
                                     .py_1()
                                     .rounded_md()
@@ -1245,14 +1239,21 @@ impl GraphEditor {
             format!("{} · {}", n.runtime.label(), effective)
         };
         let description = n.description.trim();
-        let tooltip = match &live_line {
+        let parent = n.spawned_by.and_then(|p| self.graph.node(p));
+        let mut tooltip = match &live_line {
             Some((text, _, _)) if member => format!("{text}\n{model}"),
             _ if description.is_empty() => model.clone(),
             _ => format!("{model}\n{}", preview(description, 240)),
         };
         let leader = self.graph.is_leader(id);
         let is_unread = self.unread.is_node_unread(&self.active_graph_id, id);
-        let spawned_by = n.spawned_by.and_then(|p| self.graph.node(p)).map(|p| p.name.clone());
+        if let Some(p) = parent {
+            tooltip.push_str(&format!("\n↳ {}이(가) 만듦", p.name));
+        }
+        // The arrow from the parent already says this; spell it out only when there is none.
+        let spawned_by = parent
+            .filter(|p| !self.graph.edges.contains(&Edge { from: self.graph.endpoint_of(p.id), to: id }))
+            .map(|p| p.name.clone());
         // Second row: what it is doing now, else its role, else (faintly) its model.
         let (desc_text, desc_right, desc_color) = match live_line {
             Some((text, right, color)) => (text, right, color),
@@ -1314,9 +1315,7 @@ impl GraphEditor {
             });
         let name_el = div()
             .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
+            .one_line()
             .text_size(px(if member { FS_BODY_SM } else { FS_BODY }))
             .font_weight(if member { FontWeight::SEMIBOLD } else { FontWeight::BOLD })
             .text_color(rgb(TEXT))
@@ -1382,16 +1381,7 @@ impl GraphEditor {
                         .items_center()
                         .gap_1p5()
                         .text_size(px(FS_META))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_color(rgb(desc_color))
-                                .child(desc_text),
-                        )
+                        .child(div().flex_1().min_w_0().one_line().text_color(rgb(desc_color)).child(desc_text))
                         .when_some(desc_right, |d, right| {
                             d.child(div().flex_none().whitespace_nowrap().text_color(rgb(desc_color)).child(right))
                         })

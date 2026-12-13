@@ -6,7 +6,7 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, PathPromptOptions, div, 
 use crate::machines::MachineId;
 
 use super::GraphEditor;
-use super::components::{card, ghost};
+use super::components::{OneLine, card, ghost};
 use super::machines_ui::ViewState;
 use super::picker_cards::{PickerMode, PickerOpts, Starter};
 use super::remote_fs_modal::FolderPurpose;
@@ -107,7 +107,7 @@ impl GraphEditor {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .one_line()
                             .text_xs()
                             .text_color(rgb(if folder.is_some() { TEXT } else { FAINT }))
                             .child(folder.clone().unwrap_or_else(|| "아직 선택하지 않았어요".to_string())),

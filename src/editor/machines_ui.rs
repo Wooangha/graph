@@ -21,6 +21,7 @@ use crate::store::StoreIndex;
 use crate::terminal::SshShell;
 
 use super::canvas::PendingDelete;
+use super::components::OneLine;
 use super::nav::UnreadTracker;
 use super::term_view::TerminalView;
 use super::theme::{ACCENT, AMBER, BG, BORDER, FAINT, GREEN, MUTED, PANEL, RAISED, RED, TEXT, alpha};
@@ -1202,17 +1203,7 @@ impl GraphEditor {
                 .border_b_1()
                 .border_color(alpha(color, 0x55))
                 .child(div().flex_none().text_color(rgb(color)).child(icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_xs()
-                        .text_color(rgb(TEXT))
-                        .child(text),
-                )
+                .child(div().flex_1().min_w_0().one_line().text_xs().text_color(rgb(TEXT)).child(text))
                 .child(div().flex_none().text_size(px(10.5)).text_color(rgb(FAINT)).child(
                     if self.runtime.binding().is_some_and(|b| b.unsent()) {
                         "보내지 못한 변경은 다시 연결되면 보내요 · 편집은 잠시 막혀 있어요"

@@ -52,6 +52,20 @@ pub fn meta_text(s: impl Into<SharedString>) -> gpui::Div {
     div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(s.into())
 }
 
+/// One line that ends in "…" when it does not fit. gpui's own `text_ellipsis` under
+/// `whitespace_nowrap` keeps the first, unconstrained measurement, so it just cuts the text off;
+/// clamping wrapped text to one line measures again at the real width.
+pub trait OneLine: Styled + Sized {
+    fn one_line(self) -> Self {
+        let mut el = self.whitespace_normal().text_ellipsis().line_clamp(1);
+        el.style().overflow.x = Some(gpui::Overflow::Hidden);
+        el.style().overflow.y = Some(gpui::Overflow::Hidden);
+        el
+    }
+}
+
+impl<E: Styled> OneLine for E {}
+
 /// A plain text tooltip: `.tooltip(tip("…"))` on any element with an id.
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();

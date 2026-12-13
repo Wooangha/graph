@@ -11,7 +11,7 @@ use gpui::{
 use crate::machines::{MachineCfg, parse_ssh_target};
 use crate::terminal::{SshShell, open_external_ssh_terminal, open_external_terminal, posix_shell_quote};
 
-use super::components::{copy_button, icon_button};
+use super::components::{OneLine, copy_button, icon_button};
 use super::nav::short_path;
 use super::term_view::TerminalView;
 use super::theme::{ACCENT, BORDER, CODE_BG, FAINT, MUTED, PANEL, TEXT, alpha};
@@ -173,9 +173,7 @@ impl GraphEditor {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
+                            .one_line()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(TEXT))
@@ -256,18 +254,7 @@ impl GraphEditor {
                             .text_color(rgb(TEXT))
                             .child("터미널"),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .ml_2()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_xs()
-                            .text_color(rgb(FAINT))
-                            .child(label),
-                    )
+                    .child(div().flex_1().min_w_0().ml_2().one_line().text_xs().text_color(rgb(FAINT)).child(label))
                     .when_some(cd_cmd, |d, cmd| {
                         d.child(icon_button("term-ssh-cd", "📁", "cd").on_click(cx.listener(
                             move |this, _: &ClickEvent, window, cx| {

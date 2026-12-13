@@ -10,7 +10,7 @@
 5. Type scale (theme.rs): `FS_META=11 · FS_BODY_SM=12 · FS_BODY=13.5 · FS_TITLE=15`; nothing under 11px. ACCENT is only for the primary action, selection and the running state; status colors are only for status; the runtime color is only for the small dot.
 
 ## Never remove
-Stop all (visible while running + Ctrl+.), the per-node ■ stop, status pills **with text**, the unread dot, the idle-timeout warning (at ≥75%), queue cancel, errors/retry/quota reset time, the req badge and timeline jump, Ctrl+F, the streaming draft, "N new ↓", the leader ★, ↳ parent, the SSH badge, abnormal machine states, delete confirmations, the visible state of permission toggles, image attachments.
+Stop all (visible while running + Ctrl+.), the per-node ■ stop, status pills **with text**, the unread dot, the idle-timeout warning (at ≥75%), queue cancel, errors/retry/quota reset time, the req badge and timeline jump, Ctrl+F, the streaming draft, "N new ↓", the leader ★, ↳ parent (in the card tooltip; on the card only when no arrow from the parent is drawn), the SSH badge, abnormal machine states, delete confirmations, the visible state of permission toggles, image attachments.
 
 ## Owners and decisions (file ownership is exclusive; ask the owner before touching another owner's file)
 

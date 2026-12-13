@@ -19,7 +19,7 @@ use crate::machines::{
 use crate::text_input::{Changed, Submit, TextInput};
 
 use super::GraphEditor;
-use super::components::{copy_button, ghost};
+use super::components::{OneLine, copy_button, ghost};
 use super::theme::{ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PANEL, RED, TEXT, alpha};
 
 /// The dialog's text fields as typed, before they become a [`MachineCfg`].
@@ -446,9 +446,7 @@ impl GraphEditor {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
+                                .one_line()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
