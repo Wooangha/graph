@@ -1489,7 +1489,8 @@ impl GraphEditor {
         }
         self.pull_runtime_graph(cx);
         let size = if kind == GroupKind::Array { 3 } else { 2 };
-        let h = GROUP_HEAD + size as f32 * NODE_H + (size - 1) as f32 * crate::model::GROUP_GAP + GROUP_PAD;
+        let h =
+            GROUP_HEAD + size as f32 * crate::model::MEMBER_H + (size - 1) as f32 * crate::model::GROUP_GAP + GROUP_PAD;
         let (fx, fy) = self.free_spot(NODE_W + GROUP_PAD * 2., h);
         let (x, y) = (fx + GROUP_PAD, fy + GROUP_HEAD);
         let gid = self.graph.add_group(kind, size, Runtime::ClaudeCli, x, y);
