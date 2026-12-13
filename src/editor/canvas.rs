@@ -6,21 +6,22 @@ use std::collections::{HashMap, HashSet};
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, Point, ScrollWheelEvent, SharedString, Window, canvas, div, point, prelude::*,
-    px, rgb,
+    px, relative, rgb,
 };
 
 use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H, MEMBER_STEP, NODE_H, NODE_W};
 use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
 use super::clip::move_endpoints;
-use super::components::{OneLine, dot, ghost, port_dot, status_pill, tip};
+use super::components::{OneLine, dot, ghost, port_dot, status_icon, status_label, status_pill_at, tip};
 use super::picker_cards::NewNodeSpot;
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
-    PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
+    PORT, PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
 };
 use super::toast::ToastAction;
-use super::{Drag, FitView, GraphEditor, NudgeDown, NudgeLeft, NudgeRight, NudgeUp};
+use super::viewport::Viewport;
+use super::{Drag, FitView, GraphEditor, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, ZoomIn, ZoomOut};
 
 /// Target awaiting a two-step delete confirmation in the navigator or on the canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +86,7 @@ impl GraphEditor {
     // ---- geometry & layout ----
 
     pub(super) fn graph_point(&self, window_pos: Point<Pixels>) -> Point<Pixels> {
-        sub(sub(window_pos, self.canvas_origin.get()), self.pan)
+        self.viewport.to_graph(sub(window_pos, self.canvas_origin.get()))
     }
 
     fn is_endpoint_hidden(&self, id: u64) -> bool {
@@ -143,12 +144,12 @@ impl GraphEditor {
 
     fn in_port(&self, id: u64) -> Option<Point<Pixels>> {
         let (x, y, _, h) = self.endpoint_rect(id)?;
-        Some(add(point(px(x), px(y + h / 2.)), self.pan))
+        Some(self.viewport.to_screen(x, y + h / 2.))
     }
 
     fn out_port(&self, id: u64) -> Option<Point<Pixels>> {
         let (x, y, w, h) = self.endpoint_rect(id)?;
-        Some(add(point(px(x + w), px(y + h / 2.)), self.pan))
+        Some(self.viewport.to_screen(x + w, y + h / 2.))
     }
 
     /// Top-left of the first empty w×h area in view (graph coords), scanning down then right.
@@ -163,7 +164,8 @@ impl GraphEditor {
             .chain(self.graph.groups.iter().map(|g| g.id))
             .filter_map(|id| self.endpoint_rect(id))
             .collect();
-        let (x0, y0) = (f32::from(-self.pan.x) + 40.0, f32::from(-self.pan.y) + 40.0);
+        let corner = self.viewport.to_graph(point(px(40.), px(40.)));
+        let (x0, y0) = (f32::from(corner.x), f32::from(corner.y));
         for c in 0..8 {
             for r in 0..16 {
                 let (x, y) = (x0 + c as f32 * (NODE_W + 60.0), y0 + r as f32 * 40.0);
@@ -189,7 +191,7 @@ impl GraphEditor {
             .filter_map(|id| self.endpoint_rect(id))
             .collect();
         if rects.is_empty() {
-            self.pan = point(px(60.), px(60.));
+            self.viewport = Viewport::default();
             cx.notify();
             return;
         }
@@ -197,19 +199,45 @@ impl GraphEditor {
         let min_y = rects.iter().map(|r| r.1).fold(f32::MAX, f32::min);
         let max_x = rects.iter().map(|r| r.0 + r.2).fold(f32::MIN, f32::max);
         let max_y = rects.iter().map(|r| r.1 + r.3).fold(f32::MIN, f32::max);
-        let view = self.canvas_size.get();
-        let vw = f32::from(view.width).max(320.0);
-        let vh = f32::from(view.height).max(240.0);
-        let gw = max_x - min_x;
-        let gh = max_y - min_y;
-        let px_x = if gw + 80.0 <= vw { (vw - gw) / 2.0 - min_x } else { 40.0 - min_x };
-        let px_y = if gh + 80.0 <= vh { (vh - gh) / 2.0 - min_y } else { 40.0 - min_y };
-        self.pan = point(px(px_x.round()), px(px_y.round()));
+        self.viewport = Viewport::fitting((min_x, min_y), (max_x, max_y), self.canvas_size.get());
         cx.notify();
     }
 
     pub(super) fn fit_view_action(&mut self, _: &FitView, _: &mut Window, cx: &mut Context<Self>) {
         self.fit_view(cx);
+    }
+
+    pub(super) fn zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_viewport(self.viewport.stepped(true, self.canvas_center()), cx);
+    }
+
+    pub(super) fn zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_viewport(self.viewport.stepped(false, self.canvas_center()), cx);
+    }
+
+    fn canvas_center(&self) -> Point<Pixels> {
+        let size = self.canvas_size.get();
+        point(size.width / 2., size.height / 2.)
+    }
+
+    /// Zooms, unless the view is being dragged (that would jump back to where the drag began).
+    fn set_viewport(&mut self, viewport: Viewport, cx: &mut Context<Self>) {
+        if !matches!(self.drag, Drag::Pan { .. }) {
+            self.viewport = viewport;
+            cx.notify();
+        }
+    }
+
+    /// The wheel scrolls the canvas; with Ctrl (Cmd) it zooms around the pointer.
+    fn canvas_wheel(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = e.delta.pixel_delta(window.line_height());
+        if e.modifiers.control || e.modifiers.platform {
+            let at = sub(e.position, self.canvas_origin.get());
+            self.set_viewport(self.viewport.wheeled(f32::from(delta.y), at), cx);
+            return;
+        }
+        self.viewport.pan = add(self.viewport.pan, delta);
+        cx.notify();
     }
 
     pub(super) fn auto_layout(&mut self, cx: &mut Context<Self>) {
@@ -268,7 +296,8 @@ impl GraphEditor {
     }
 
     fn is_point_on_node(&self, local: Point<Pixels>) -> bool {
-        let (x, y) = (f32::from(local.x - self.pan.x), f32::from(local.y - self.pan.y));
+        let p = self.viewport.to_graph(local);
+        let (x, y) = (f32::from(p.x), f32::from(p.y));
         self.graph
             .nodes
             .iter()
@@ -290,8 +319,9 @@ impl GraphEditor {
         let mut best: Option<(f32, Edge)> = None;
         for &e in &self.graph.edges {
             let (Some(a), Some(b)) = (self.out_port(e.from), self.in_port(e.to)) else { continue };
-            let (a, b) = edge_span(a, b);
-            let dist = distance_to_bezier(local, a, b);
+            let zoom = self.viewport.zoom();
+            let (a, b) = edge_span(a, b, zoom);
+            let dist = distance_to_bezier(local, a, b, zoom);
             if dist <= EDGE_HIT_RADIUS && best.is_none_or(|(d, _)| dist < d) {
                 best = Some((dist, e));
             }
@@ -370,7 +400,7 @@ impl GraphEditor {
 
     /// Right or middle drag anywhere on the canvas: pan.
     fn canvas_pan_down(&mut self, e: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.drag = Drag::Pan { start: e.position, pan0: self.pan };
+        self.drag = Drag::Pan { start: e.position, pan0: self.viewport.pan };
     }
 
     /// Starts a move: of the whole rubber-band selection if `id` is in it, else returns false.
@@ -385,10 +415,8 @@ impl GraphEditor {
 
     /// Graph-space rectangle between two window points.
     fn marquee_rect(&self, a: Point<Pixels>, b: Point<Pixels>) -> (f32, f32, f32, f32) {
-        let (p, q) = (self.graph_point(a), self.graph_point(b));
-        let (x0, x1) = (f32::from(p.x).min(f32::from(q.x)), f32::from(p.x).max(f32::from(q.x)));
-        let (y0, y1) = (f32::from(p.y).min(f32::from(q.y)), f32::from(p.y).max(f32::from(q.y)));
-        (x0, y0, x1 - x0, y1 - y0)
+        let origin = self.canvas_origin.get();
+        self.viewport.graph_rect(sub(a, origin), sub(b, origin))
     }
 
     fn canvas_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -406,7 +434,7 @@ impl GraphEditor {
             Drag::ResizeSidebar { .. } | Drag::ResizeTerminal { .. } => return,
             Drag::Pan { start, pan0 } => {
                 self.edge_ui.hovered = None;
-                self.pan = add(pan0, sub(e.position, start));
+                self.viewport.pan = add(pan0, sub(e.position, start));
             }
             Drag::Node { id, grab } => {
                 self.edge_ui.hovered = None;
@@ -452,7 +480,7 @@ impl GraphEditor {
         }
         let p = self.graph_point(pos);
         let rects: Vec<_> = self.visible_endpoints().filter_map(|id| self.endpoint_rect(id)).collect();
-        clear_of(&rects, (f32::from(p.x), f32::from(p.y)), DROP_MARGIN)
+        clear_of(&rects, (f32::from(p.x), f32::from(p.y)), DROP_MARGIN / self.viewport.zoom())
     }
 
     fn canvas_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -550,8 +578,11 @@ impl GraphEditor {
         let hover_group: SharedString = format!("group-{gid}").into();
         let connecting = matches!(self.drag, Drag::Connect { .. });
         let (has_in, has_out) = self.connected_sides(gid);
+        let view = self.viewport;
+        let (at, s) = (view.to_screen(x, y), |v: f32| view.scale(v));
+        let overview = view.is_overview();
         let port = |pid: &'static str, px_x: f32, connected: bool| {
-            port_dot((pid, gid), px_x, h / 2.).when(!connecting, |d| {
+            port_dot((pid, gid), s(px_x), s(h / 2.), port_size(view.zoom())).when(!connecting, |d| {
                 d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
             })
         };
@@ -560,11 +591,11 @@ impl GraphEditor {
                 .id(("group", gid))
                 .group(hover_group.clone())
                 .absolute()
-                .left(px(x) + self.pan.x)
-                .top(px(y) + self.pan.y)
-                .w(px(w))
-                .h(px(h))
-                .rounded(px(18.))
+                .left(at.x)
+                .top(at.y)
+                .w(s(w))
+                .h(s(h))
+                .rounded(s(18.))
                 .bg(alpha(PURPLE, 0x10))
                 .when(selected, |d| d.border_2())
                 .when(!selected, |d| d.border_1())
@@ -593,27 +624,34 @@ impl GraphEditor {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .h(px(GROUP_HEAD))
-                        .px_3()
+                        .h(s(GROUP_HEAD))
+                        .px(s(12.))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(s(8.))
                         .child(
                             div()
                                 .min_w_0()
                                 .one_line()
-                                .text_size(px(FS_BODY_SM))
+                                .text_size(if overview {
+                                    overview_text(GROUP_HEAD * view.zoom(), FS_BODY_SM)
+                                } else {
+                                    s(FS_BODY_SM)
+                                })
+                                .when(overview, |d| d.line_height(relative(1.3)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(TEXT))
                                 .child(name),
                         )
-                        .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(PURPLE)).child(kind))
+                        .when(!overview, |d| {
+                            d.child(div().flex_none().text_size(s(FS_META)).text_color(rgb(PURPLE)).child(kind))
+                        })
                         .child(div().flex_1())
-                        .when(show_turns, |d| {
+                        .when(show_turns && !overview, |d| {
                             d.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(FS_META))
+                                    .text_size(s(FS_META))
                                     .text_color(rgb(turns_color))
                                     .child(format!("턴 {used}/{max_turns}")),
                             )
@@ -695,6 +733,7 @@ impl GraphEditor {
         let active_edges = &live.active_edges;
         let mut edges: Vec<(Point<Pixels>, Point<Pixels>, f32, Hsla)> = Vec::new();
         let mut edge_buttons = Vec::new();
+        let zoom = self.viewport.zoom();
         for (i, e) in self.graph.edges.iter().enumerate() {
             let (Some(a), Some(b)) = (self.out_port(e.from), self.in_port(e.to)) else { continue };
             let is_selected = self.edge_ui.selected == Some(*e);
@@ -706,11 +745,11 @@ impl GraphEditor {
             } else {
                 rgb(EDGE)
             };
-            let (a, b) = edge_span(a, b);
-            let width = if is_selected || is_hovered { 2.0 } else { 1.5 };
+            let (a, b) = edge_span(a, b, zoom);
+            let width = if is_selected || is_hovered { 2.0 } else { 1.5 } * line_scale(zoom);
             edges.push((a, b, width, color.into()));
             if is_hovered || is_selected {
-                let mid = bezier_mid(a, b);
+                let mid = bezier_mid(a, b, zoom);
                 let edge = *e;
                 edge_buttons.push(
                     div()
@@ -754,21 +793,25 @@ impl GraphEditor {
             Drag::Connect { from } => self.out_port(from).map(|a| (a, sub(self.mouse, self.canvas_origin.get()))),
             // The dropped line stays until an agent is picked for its other end.
             _ => self.node_picker.and_then(|s| {
-                let end = add(point(px(s.x), px(s.y + NODE_H / 2.)), self.pan);
+                let end = self.viewport.to_screen(s.x, s.y + NODE_H / 2.);
                 Some((self.out_port(s.from?)?, end))
             }),
         };
 
         let origin_cell = self.canvas_origin.clone();
         let size_cell = self.canvas_size.clone();
-        let pan = self.pan;
+        let pan = self.viewport.pan;
         let painter = canvas(
             move |bounds, _, _| {
                 origin_cell.set(bounds.origin);
                 size_cell.set(bounds.size);
             },
             move |bounds, _, window, _| {
-                let step = 22.0;
+                // Zoomed out, only every 2nd (4th, …) dot is drawn.
+                let mut step = 22.0 * zoom;
+                while step < 14.0 {
+                    step *= 2.0;
+                }
                 let ox = f32::from(pan.x).rem_euclid(step);
                 let oy = f32::from(pan.y).rem_euclid(step);
                 let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
@@ -786,11 +829,11 @@ impl GraphEditor {
                 }
                 for (a, b, width, color) in edges {
                     let (a, b) = (add(bounds.origin, a), add(bounds.origin, b));
-                    paint_bezier(window, a, b, width, color);
-                    paint_arrow(window, b, color);
+                    paint_bezier(window, a, b, zoom, width, color);
+                    paint_arrow(window, b, zoom, color);
                 }
                 if let Some((a, b)) = pending {
-                    paint_bezier(window, add(bounds.origin, a), add(bounds.origin, b), 1.5, rgb(ACCENT).into());
+                    paint_bezier(window, add(bounds.origin, a), add(bounds.origin, b), zoom, 1.5, rgb(ACCENT).into());
                 }
             },
         )
@@ -969,13 +1012,14 @@ impl GraphEditor {
         let marquee = match self.drag {
             Drag::Marquee { start } => {
                 let (x, y, w, h) = self.marquee_rect(start, self.mouse);
+                let at = self.viewport.to_screen(x, y);
                 Some(
                     div()
                         .absolute()
-                        .left(px(x) + self.pan.x)
-                        .top(px(y) + self.pan.y)
-                        .w(px(w))
-                        .h(px(h))
+                        .left(at.x)
+                        .top(at.y)
+                        .w(self.viewport.scale(w))
+                        .h(self.viewport.scale(h))
                         .rounded_sm()
                         .bg(alpha(ACCENT, 0x18))
                         .border_1()
@@ -1118,10 +1162,7 @@ impl GraphEditor {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::canvas_mouse_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::canvas_mouse_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::canvas_mouse_up))
-            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, window, cx| {
-                this.pan = add(this.pan, e.delta.pixel_delta(window.line_height()));
-                cx.notify();
-            }))
+            .on_scroll_wheel(cx.listener(Self::canvas_wheel))
             .child(painter)
             .children(empty_hint)
             .children(groups)
@@ -1224,6 +1265,21 @@ impl GraphEditor {
                     .tooltip(tip("자동 정렬"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.auto_layout(cx))),
             )
+            // The zoom is shown only when it isn't 100 %; a click goes back there.
+            .when((self.viewport.zoom() - 1.0).abs() >= 0.005, |d| {
+                d.child(
+                    ghost("canvas-zoom")
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .text_size(px(FS_META))
+                        .child(format!("{:.0}%", self.viewport.zoom() * 100.))
+                        .tooltip(tip("100%로 보기"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.set_viewport(this.viewport.zoomed(1.0, this.canvas_center()), cx)
+                        })),
+                )
+            })
             .child(
                 ghost("canvas-fit")
                     .flex_none()
@@ -1298,6 +1354,13 @@ impl GraphEditor {
             None if !description.is_empty() => (preview(description, 40), None, MUTED),
             None => (model, None, FAINT),
         };
+        let view = self.viewport;
+        let (at, s) = (view.to_screen(x, y), |v: f32| view.scale(v));
+        let overview = view.is_overview();
+        if overview && status != Status::Idle {
+            // The card has only the status's icon then.
+            tooltip = format!("{} · {tooltip}", status_label(status));
+        }
         let hover_group: SharedString = format!("node-{id}").into();
         let connecting = matches!(self.drag, Drag::Connect { .. });
         let runtime_color = n.runtime.color();
@@ -1309,10 +1372,10 @@ impl GraphEditor {
             .group(hover_group.clone())
             .when(archived, |d| d.opacity(0.45))
             .absolute()
-            .left(px(x) + self.pan.x)
-            .top(px(y) + self.pan.y)
-            .w(px(w))
-            .h(px(h))
+            .left(at.x)
+            .top(at.y)
+            .w(s(w))
+            .h(s(h))
             .bg(if selected { rgb(0x302e2a) } else { rgb(SURFACE) })
             .when(selected, |d| d.border_2())
             .when(!selected, |d| d.border_1())
@@ -1358,65 +1421,118 @@ impl GraphEditor {
         let name_el = div()
             .min_w_0()
             .one_line()
-            .text_size(px(if member { FS_BODY_SM } else { FS_BODY }))
+            .text_size(if overview {
+                overview_text(h * view.zoom(), FS_BODY)
+            } else {
+                s(if member { FS_BODY_SM } else { FS_BODY })
+            })
+            .when(overview, |d| d.line_height(relative(1.3)))
             .font_weight(if member { FontWeight::SEMIBOLD } else { FontWeight::BOLD })
             .text_color(rgb(TEXT))
             .child(name);
-        let star = leader.then(|| div().flex_none().text_size(px(FS_META)).text_color(rgb(PURPLE)).child("★"));
+        let star = leader.then(|| div().flex_none().text_size(s(FS_META)).text_color(rgb(PURPLE)).child("★"));
         let queued_el = (queued > 0).then(|| {
             div()
                 .flex_none()
-                .text_size(px(FS_META))
+                .text_size(s(FS_META))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(BLUE))
                 .child(format!("대기 {queued}"))
         });
         // Idle is the normal state: only other states get a pill.
-        let pill = (status != Status::Idle).then(|| status_pill(status));
+        let pill = (status != Status::Idle).then(|| status_pill_at(status, view.zoom()));
+
+        let (has_in, has_out) = self.connected_sides(id);
+        let port = |pid: &'static str, px_x: f32, connected: bool| {
+            port_dot((pid, id), s(px_x), s(NODE_H / 2.), port_size(view.zoom())).when(!connecting, |d| {
+                d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
+            })
+        };
+        let ports = (!member).then(|| {
+            let input =
+                port("in", 0., has_in).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
+                );
+            let output = port("out", NODE_W, has_out).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.mouse = e.position;
+                    this.drag = Drag::Connect { from: id };
+                    cx.notify();
+                }),
+            );
+            [input, output]
+        });
+
+        if overview {
+            // Too small for two rows: the name, and the status unless it is idle.
+            let icon = if idle_warn {
+                Some(("⚠", AMBER))
+            } else {
+                (status != Status::Idle).then(|| (status_icon(status), status_color(status)))
+            };
+            return Some(
+                el.px(s(10.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(s(if member { 8. } else { 12. }))
+                    .child(name_el)
+                    .child(div().flex_1())
+                    .when_some(icon, |d, (icon, color)| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(overview_text(h * view.zoom(), FS_BODY))
+                                .line_height(relative(1.3))
+                                .text_color(rgb(color))
+                                .child(icon),
+                        )
+                    })
+                    .children(ports.into_iter().flatten())
+                    .into_any_element(),
+            );
+        }
 
         if member {
             // One line: dot · name · ★ … queue · status. What it is doing is in the tooltip.
             return Some(
-                el.px_2p5()
+                el.px(s(10.))
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .rounded_lg()
-                    .child(dot(runtime_color, 7.))
+                    .gap(s(6.))
+                    .rounded(s(8.))
+                    .child(dot(runtime_color, 7. * view.zoom()))
                     .child(name_el)
                     .children(star)
                     .child(div().flex_1())
                     .children(queued_el)
                     // The amber border in words: what exactly is in the tooltip.
                     .when(idle_warn, |d| {
-                        d.child(div().flex_none().text_size(px(FS_META)).text_color(rgb(AMBER)).child("⚠"))
+                        d.child(div().flex_none().text_size(s(FS_META)).text_color(rgb(AMBER)).child("⚠"))
                     })
                     .children(pill)
                     .into_any_element(),
             );
         }
 
-        let (has_in, has_out) = self.connected_sides(id);
-        let port = |pid: &'static str, px_x: f32, connected: bool| {
-            port_dot((pid, id), px_x, NODE_H / 2.).when(!connecting, |d| {
-                d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
-            })
-        };
         Some(
-            el.px_3()
-                .py_2()
+            el.px(s(12.))
+                .py(s(8.))
                 .flex()
                 .flex_col()
                 .justify_between()
-                .rounded_xl()
+                .rounded(s(12.))
                 .shadow_md()
                 // Name row: dot · name · ★ … status (not when idle)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(dot(runtime_color, 8.))
+                        .gap(s(6.))
+                        .child(dot(runtime_color, 8. * view.zoom()))
                         .child(name_el)
                         .children(star)
                         .child(div().flex_1())
@@ -1427,8 +1543,8 @@ impl GraphEditor {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .text_size(px(FS_META))
+                        .gap(s(6.))
+                        .text_size(s(FS_META))
                         .child(div().flex_1().min_w_0().one_line().text_color(rgb(desc_color)).child(desc_text))
                         .when_some(desc_right, |d, right| {
                             d.child(div().flex_none().whitespace_nowrap().text_color(rgb(desc_color)).child(right))
@@ -1438,23 +1554,7 @@ impl GraphEditor {
                         })
                         .children(queued_el),
                 )
-                .child(
-                    port("in", 0., has_in)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
-                        ),
-                )
-                .child(port("out", NODE_W, has_out).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.mouse = e.position;
-                        this.drag = Drag::Connect { from: id };
-                        cx.notify();
-                    }),
-                ))
+                .children(ports.into_iter().flatten())
                 .into_any_element(),
         )
     }
@@ -1473,26 +1573,42 @@ fn idle_port_opacity(connected: bool) -> f32 {
     if connected { 0. } else { 0.4 }
 }
 
-/// The curve of an edge between two ports: it stops at the base of the arrowhead, whose rounded
-/// tip then just touches the target's border.
-fn edge_span(out: Point<Pixels>, input: Point<Pixels>) -> (Point<Pixels>, Point<Pixels>) {
-    (out, point(input.x - px(ARROW_LEN - 1.), input.y))
+/// How much thinner or thicker lines and arrowheads get with the zoom: less than the cards, so
+/// they stay visible far out.
+fn line_scale(zoom: f32) -> f32 {
+    zoom.clamp(0.6, 1.5)
 }
 
-fn controls(a: Point<Pixels>, b: Point<Pixels>) -> (Point<Pixels>, Point<Pixels>) {
+/// Ports stay large enough to grab far out.
+fn port_size(zoom: f32) -> f32 {
+    PORT * zoom.clamp(0.6, 1.5)
+}
+
+/// Text on an overview card `height` pixels high: as large as fits, up to `max`.
+fn overview_text(height: f32, max: f32) -> Pixels {
+    px((height * 0.7).min(max))
+}
+
+/// The curve of an edge between two ports: it stops at the base of the arrowhead, whose rounded
+/// tip then just touches the target's border.
+fn edge_span(out: Point<Pixels>, input: Point<Pixels>, zoom: f32) -> (Point<Pixels>, Point<Pixels>) {
+    (out, point(input.x - px(ARROW_LEN * line_scale(zoom) - 1.), input.y))
+}
+
+fn controls(a: Point<Pixels>, b: Point<Pixels>, zoom: f32) -> (Point<Pixels>, Point<Pixels>) {
     // Reach further when the target is far above or below, so both ends stay flat.
     let (w, h) = (f32::from(b.x - a.x).abs(), f32::from(b.y - a.y).abs());
-    let dx = (w * 0.5 + (h * 0.1).min(w * 0.25)).max(40.0);
+    let dx = (w * 0.5 + (h * 0.1).min(w * 0.25)).max(40.0 * zoom);
     (point(a.x + px(dx), a.y), point(b.x - px(dx), b.y))
 }
 
-fn bezier_mid(a: Point<Pixels>, b: Point<Pixels>) -> Point<Pixels> {
-    let (c1, c2) = controls(a, b);
+fn bezier_mid(a: Point<Pixels>, b: Point<Pixels>, zoom: f32) -> Point<Pixels> {
+    let (c1, c2) = controls(a, b, zoom);
     point((a.x + c1.x * 3. + c2.x * 3. + b.x) / 8., (a.y + c1.y * 3. + c2.y * 3. + b.y) / 8.)
 }
 
-fn bezier_point(a: Point<Pixels>, b: Point<Pixels>, t: f32) -> (f32, f32) {
-    let (c1, c2) = controls(a, b);
+fn bezier_point(a: Point<Pixels>, b: Point<Pixels>, zoom: f32, t: f32) -> (f32, f32) {
+    let (c1, c2) = controls(a, b, zoom);
     let u = 1.0 - t;
     let uu = u * u;
     let tt = t * t;
@@ -1516,21 +1632,21 @@ fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f
 }
 
 /// Minimum distance (pixels) from `p` to the cubic bezier edge `a -> b`.
-fn distance_to_bezier(p: Point<Pixels>, a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+fn distance_to_bezier(p: Point<Pixels>, a: Point<Pixels>, b: Point<Pixels>, zoom: f32) -> f32 {
     const STEPS: usize = 16;
     let (px, py) = (f32::from(p.x), f32::from(p.y));
-    let mut prev = bezier_point(a, b, 0.0);
+    let mut prev = bezier_point(a, b, zoom, 0.0);
     let mut best_sq = f32::MAX;
     for i in 1..=STEPS {
-        let cur = bezier_point(a, b, i as f32 / STEPS as f32);
+        let cur = bezier_point(a, b, zoom, i as f32 / STEPS as f32);
         best_sq = best_sq.min(dist_sq_to_segment(px, py, prev.0, prev.1, cur.0, cur.1));
         prev = cur;
     }
     best_sq.sqrt()
 }
 
-fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, width: f32, color: Hsla) {
-    let (c1, c2) = controls(a, b);
+fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, zoom: f32, width: f32, color: Hsla) {
+    let (c1, c2) = controls(a, b, zoom);
     let mut builder = PathBuilder::stroke(px(width));
     builder.move_to(a);
     builder.cubic_bezier_to(b, c1, c2);
@@ -1540,10 +1656,11 @@ fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, width: 
 }
 
 /// Rounded arrowhead pointing right whose base is at `base`, where the line ends.
-fn paint_arrow(window: &mut Window, base: Point<Pixels>, color: Hsla) {
+fn paint_arrow(window: &mut Window, base: Point<Pixels>, zoom: f32, color: Hsla) {
+    let (len, half) = (ARROW_LEN * line_scale(zoom), ARROW_HALF * line_scale(zoom));
     let at = |x: f32, y: f32| point(base.x + px(x), base.y + px(y));
     // Clockwise; every corner is rounded with a curve from 1/4 before it to 1/4 after it.
-    let corners = [(ARROW_LEN, 0.), (0., ARROW_HALF), (0., -ARROW_HALF)];
+    let corners = [(len, 0.), (0., half), (0., -half)];
     let toward = |a: (f32, f32), b: (f32, f32)| at(a.0 + (b.0 - a.0) * 0.25, a.1 + (b.1 - a.1) * 0.25);
     let mut builder = PathBuilder::fill();
     for i in 0..3 {
@@ -1824,13 +1941,16 @@ mod tests {
     fn bezier_hit_testing_matches_curve_and_rejects_far_points() {
         let a = point(px(100.), px(100.));
         let b = point(px(340.), px(220.));
-        let mid = bezier_mid(a, b);
-        assert!(distance_to_bezier(mid, a, b) < 1.0);
-        assert!(distance_to_bezier(a, a, b) < 0.01);
-        assert!(distance_to_bezier(b, a, b) < 0.01);
+        for zoom in [0.25, 1.0, 2.0] {
+            let mid = bezier_mid(a, b, zoom);
+            assert!(distance_to_bezier(mid, a, b, zoom) < 1.0);
+            assert!(distance_to_bezier(a, a, b, zoom) < 0.01);
+            assert!(distance_to_bezier(b, a, b, zoom) < 0.01);
+        }
+        let mid = bezier_mid(a, b, 1.0);
         // Point slightly offset from midpoint still hits within EDGE_HIT_RADIUS.
-        assert!(distance_to_bezier(point(mid.x, mid.y + px(8.)), a, b) <= EDGE_HIT_RADIUS);
+        assert!(distance_to_bezier(point(mid.x, mid.y + px(8.)), a, b, 1.0) <= EDGE_HIT_RADIUS);
         // Point far off the curve does not hit.
-        assert!(distance_to_bezier(point(px(100.), px(300.)), a, b) > EDGE_HIT_RADIUS);
+        assert!(distance_to_bezier(point(px(100.), px(300.)), a, b, 1.0) > EDGE_HIT_RADIUS);
     }
 }

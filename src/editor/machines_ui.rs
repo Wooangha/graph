@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, point, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, prelude::*, px, rgb};
 
 use crate::client::{Backend, StoreClient};
 use crate::machines::conn::{PollAction, Reconnect};
@@ -817,7 +817,7 @@ impl GraphEditor {
         self.machines.retain(|m| m.id != id || m.is_local());
         self.attention.forget_machine(&id);
         // A machine added later under the same name starts clean.
-        self.pans.retain(|(m, _), _| *m != id);
+        self.viewports.retain(|(m, _), _| *m != id);
         self.chat_drafts.retain(|(m, _, _), _| *m != id);
         self.machine_confirm_delete = None;
         self.save_machine_cfgs();
@@ -1048,7 +1048,7 @@ impl GraphEditor {
         let prev_graph = std::mem::replace(&mut self.active_graph_id, target.clone());
         let prev_graph_id = prev_graph.clone();
         if !prev_graph.is_empty() {
-            self.pans.insert((prev_machine.clone(), prev_graph.clone()), self.pan);
+            self.viewports.insert((prev_machine.clone(), prev_graph.clone()), self.viewport);
         }
         if !same_machine {
             // The machine we leave keeps its live state; the one we enter hands its copy over.
@@ -1099,8 +1099,8 @@ impl GraphEditor {
             self.reset_health(cx);
         }
         let key = (machine, target);
-        self.fit_pending = !self.pans.contains_key(&key);
-        self.pan = self.pans.get(&key).copied().unwrap_or(point(px(60.), px(60.)));
+        self.fit_pending = !self.viewports.contains_key(&key);
+        self.viewport = self.viewports.get(&key).copied().unwrap_or_default();
         {
             let s = self.runtime.lock();
             self.graph = s.graph.clone();

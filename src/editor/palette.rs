@@ -28,7 +28,10 @@ pub fn sheet_rows() -> Vec<(String, &'static str)> {
 
 /// "secondary-shift-s" → "Ctrl+Shift+S" ("Cmd+Shift+S" on macOS).
 pub fn pretty_key(k: &str) -> String {
-    k.split('-')
+    // In "secondary--" the last dash is the key itself.
+    let (mods, minus) = k.strip_suffix("--").map_or((k, None), |m| (m, Some("-")));
+    mods.split('-')
+        .chain(minus)
         .filter(|p| !p.is_empty())
         .map(|p| match p {
             "secondary" if cfg!(target_os = "macos") => "Cmd".to_string(),
@@ -559,6 +562,8 @@ mod tests {
         let mod_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         assert_eq!(pretty_key("secondary-shift-s"), format!("{mod_key}+Shift+S"));
         assert_eq!(pretty_key("ctrl-."), "Ctrl+.");
+        assert_eq!(pretty_key("ctrl--"), "Ctrl+-");
+        assert_eq!(pretty_key("ctrl-="), "Ctrl+=");
         assert_eq!(pretty_key("f2"), "F2");
         assert_eq!(pretty_key("escape"), "Esc");
         assert_eq!(pretty_key("shift-/"), "Shift+/");

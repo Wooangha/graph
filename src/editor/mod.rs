@@ -31,6 +31,7 @@ mod timeline;
 mod toast;
 mod undo;
 mod update_check;
+mod viewport;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -73,6 +74,8 @@ actions!(
         NudgeDown,
         ClearSelection,
         FitView,
+        ZoomIn,
+        ZoomOut,
         SaveProject,
         SaveProjectAs,
         OpenProject,
@@ -194,7 +197,8 @@ pub struct GraphEditor {
     pub(super) graph_rev: u64,
     /// Mirror of the active graph as the backend runs it.
     pub(super) runtime: AgentRuntime,
-    pub(super) pan: Point<Pixels>,
+    /// What part of the canvas is shown, and how large.
+    viewport: viewport::Viewport,
     /// This PC first, then the saved SSH machines.
     machines: Vec<machines_ui::MachineConn>,
     /// The machine whose graph is on screen (`backend()`, `store` and `store_index` are its).
@@ -246,7 +250,7 @@ pub struct GraphEditor {
     /// Per-graph activity from the backend (`/api/graphs`), refreshed every ~2 s.
     pub(super) graph_status: HashMap<String, serde_json::Value>,
     /// Pan position per graph, so switching back keeps the view.
-    pans: HashMap<(MachineId, String), Point<Pixels>>,
+    viewports: HashMap<(MachineId, String), viewport::Viewport>,
     /// Fit the view on the next poll (first time a graph is shown).
     fit_pending: bool,
     pub(super) nav_open: bool,
@@ -481,7 +485,7 @@ impl GraphEditor {
             graph,
             graph_rev,
             runtime,
-            pan: point(px(60.), px(60.)),
+            viewport: viewport::Viewport::default(),
             machines,
             active_machine,
             store_root,
@@ -511,7 +515,7 @@ impl GraphEditor {
             active_graph_id,
             active_seen_version,
             graph_status: HashMap::new(),
-            pans: HashMap::new(),
+            viewports: HashMap::new(),
             fit_pending: true,
             nav_open: true,
             renaming_graph: None,
@@ -2095,6 +2099,8 @@ impl Render for GraphEditor {
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(Self::stop_all))
             .on_action(cx.listener(Self::fit_view_action))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
             .on_action(cx.listener(Self::toggle_nav))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::find_in_log))

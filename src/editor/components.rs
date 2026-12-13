@@ -8,8 +8,8 @@ use gpui::{
 use crate::runtime::Status;
 
 use super::theme::{
-    ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, GREEN, MUTED, PANEL, PORT, RAISED, RED,
-    SURFACE, TEXT, alpha, status_color,
+    ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, GREEN, MUTED, PANEL, RAISED, RED, SURFACE,
+    TEXT, alpha, status_color,
 };
 
 pub fn dot(color: u32, size: f32) -> gpui::Div {
@@ -17,7 +17,7 @@ pub fn dot(color: u32, size: f32) -> gpui::Div {
 }
 
 /// A shape per status, so the color is never the only difference.
-fn status_icon(s: Status) -> &'static str {
+pub fn status_icon(s: Status) -> &'static str {
     match s {
         Status::Idle => "○",
         Status::Running => "▶",
@@ -27,31 +27,39 @@ fn status_icon(s: Status) -> &'static str {
     }
 }
 
-pub fn status_pill(s: Status) -> impl IntoElement {
-    let c = status_color(s);
-    let label = match s {
+pub fn status_label(s: Status) -> &'static str {
+    match s {
         Status::Idle => "대기",
         Status::Running => "실행 중",
         Status::Waiting => "응답 대기",
         Status::Error => "오류",
         Status::Archived => "보관",
-    };
+    }
+}
+
+pub fn status_pill(s: Status) -> impl IntoElement {
+    status_pill_at(s, 1.0)
+}
+
+/// `status_pill` on a canvas card at `zoom`.
+pub fn status_pill_at(s: Status, zoom: f32) -> impl IntoElement {
+    let c = status_color(s);
     div()
         .flex_none()
         .flex()
         .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
+        .gap(px(4. * zoom))
+        .px(px(8. * zoom))
+        .py(px(2. * zoom))
         .rounded_full()
         .bg(alpha(c, if s == Status::Idle { 0x20 } else { 0x24 }))
         .border_1()
         .border_color(alpha(c, if s == Status::Idle { 0x38 } else { 0x55 }))
-        .text_size(px(FS_META))
+        .text_size(px(FS_META * zoom))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if s == Status::Idle { rgb(MUTED) } else { rgb(c) })
         .child(status_icon(s))
-        .child(label)
+        .child(status_label(s))
 }
 
 pub fn section_label(s: impl Into<SharedString>) -> impl IntoElement {
@@ -350,13 +358,14 @@ pub fn limit_meter(label: impl Into<SharedString>, used: u64, max: u64) -> gpui:
     meter_row(label, limit_text(used, max), frac)
 }
 
-pub fn port_dot(id: impl Into<ElementId>, x: f32, y: f32) -> Stateful<gpui::Div> {
+/// A connection port of `size` pixels centered on (x, y).
+pub fn port_dot(id: impl Into<ElementId>, x: gpui::Pixels, y: gpui::Pixels, size: f32) -> Stateful<gpui::Div> {
     div()
         .id(id.into())
         .absolute()
-        .left(px(x - PORT / 2. - 1.))
-        .top(px(y - PORT / 2. - 1.))
-        .size(px(PORT))
+        .left(x - px(size / 2. + 1.))
+        .top(y - px(size / 2. + 1.))
+        .size(px(size))
         .rounded_full()
         .bg(rgb(SURFACE))
         .border_2()

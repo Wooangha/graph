@@ -8,7 +8,7 @@ use super::{
     CancelRename, ClearSelection, ClosePalette, CopySelected, DeleteSelected, DuplicateSelected, FindInLog, FitView,
     NewProject, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenPalette, OpenProject, PaletteDown, PaletteUp, PasteClip,
     Redo, RenameSelected, SaveProject, SaveProjectAs, SelectAllNodes, ShowShortcuts, StopAll, ToggleNav,
-    ToggleTerminal, Undo,
+    ToggleTerminal, Undo, ZoomIn, ZoomOut,
 };
 
 /// One GPUI binding: keystroke, key context, and the binding itself.
@@ -70,6 +70,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
         desc: "그래프 목록 열기/닫기", bindings: &[bind!("secondary-b", ToggleNav, None)], in_terminal: false
     },
     Shortcut { desc: "화면에 맞추기", bindings: &[bind!("secondary-0", FitView, None)], in_terminal: false },
+    Shortcut {
+        desc: "캔버스 확대 / 축소 (Ctrl+휠도 가능)",
+        bindings: &[bind!("secondary-=", ZoomIn, None), bind!("secondary--", ZoomOut, None)],
+        in_terminal: false,
+    },
     Shortcut {
         desc: "모두 선택 (캔버스, Shift+클릭으로 하나씩)",
         bindings: &[bind!("secondary-a", SelectAllNodes, CANVAS)],
