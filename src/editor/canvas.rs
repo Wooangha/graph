@@ -583,7 +583,9 @@ impl GraphEditor {
         let overview = view.is_overview();
         let port = |pid: &'static str, px_x: f32, connected: bool| {
             port_dot((pid, gid), s(px_x), s(h / 2.), port_size(view.zoom())).when(!connecting, |d| {
-                d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
+                // Lines only start from "out": a ring on "in" would just cover the arrowhead there.
+                let d = d.opacity(idle_port_opacity(connected));
+                if pid.ends_with("in") && connected { d } else { d.group_hover(hover_group.clone(), |s| s.opacity(1.)) }
             })
         };
         Some(
@@ -1445,7 +1447,9 @@ impl GraphEditor {
         let (has_in, has_out) = self.connected_sides(id);
         let port = |pid: &'static str, px_x: f32, connected: bool| {
             port_dot((pid, id), s(px_x), s(NODE_H / 2.), port_size(view.zoom())).when(!connecting, |d| {
-                d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
+                // Lines only start from "out": a ring on "in" would just cover the arrowhead there.
+                let d = d.opacity(idle_port_opacity(connected));
+                if pid.ends_with("in") && connected { d } else { d.group_hover(hover_group.clone(), |s| s.opacity(1.)) }
             })
         };
         let ports = (!member).then(|| {
@@ -1566,6 +1570,8 @@ impl GraphEditor {
 const EDGE: u32 = 0x6d6860;
 const ARROW_LEN: f32 = 9.0;
 const ARROW_HALF: f32 = 4.5;
+/// Tightest bend of a line where it leaves or enters a card.
+const EDGE_BEND: f32 = 44.0;
 
 /// How visible a port is until its card is hovered or a connection is being dragged: where a line
 /// already meets the card, a ring on top of it is only clutter.
@@ -1596,9 +1602,11 @@ fn edge_span(out: Point<Pixels>, input: Point<Pixels>, zoom: f32) -> (Point<Pixe
 }
 
 fn controls(a: Point<Pixels>, b: Point<Pixels>, zoom: f32) -> (Point<Pixels>, Point<Pixels>) {
-    // Reach further when the target is far above or below, so both ends stay flat.
+    // Reach further when the target is far above or below. A curve bends at its ends with radius
+    // 1.5 * dx² / h; a tighter bend than `EDGE_BEND` would meet the arrowhead almost at a right angle.
     let (w, h) = (f32::from(b.x - a.x).abs(), f32::from(b.y - a.y).abs());
-    let dx = (w * 0.5 + (h * 0.1).min(w * 0.25)).max(40.0 * zoom);
+    let bend = (h * EDGE_BEND * zoom / 1.5).sqrt();
+    let dx = (w * 0.5 + (h * 0.1).min(w * 0.25)).max(40.0 * zoom).max(bend);
     (point(a.x + px(dx), a.y), point(b.x - px(dx), b.y))
 }
 
@@ -1935,6 +1943,18 @@ mod tests {
         let msg = canvas_delete_confirm_text(&g, &running_both, &[a, gid]);
         assert!(msg.contains("선택한 항목 2개(에이전트 3명)"));
         assert!(msg.contains("researcher, leader"));
+    }
+
+    #[test]
+    fn a_steep_line_still_enters_its_arrowhead_flat() {
+        for (zoom, w, h) in [(1.0, 20., 300.), (1.0, 60., 900.), (0.5, 30., 400.), (2.0, 80., -700.)] {
+            let (a, b) = (point(px(0.), px(0.)), point(px(w), px(h)));
+            // One arrowhead's length before the end, the line is still close to the arrow's axis.
+            let len = ARROW_LEN * line_scale(zoom);
+            let t = (0..1000).map(|i| 1. - i as f32 / 1000.).find(|t| bezier_point(a, b, zoom, *t).0 <= w - len);
+            let off = (bezier_point(a, b, zoom, t.unwrap()).1 - h).abs();
+            assert!(off <= ARROW_HALF * line_scale(zoom), "zoom {zoom}, {w}x{h}: {off}");
+        }
     }
 
     #[test]
