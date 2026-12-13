@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::model::{AgentNode, Graph, Group, GroupKind};
 
 use super::types::{
-    InboxItem, LogKind, LogMeta, MAX_NOTICES, NodeState, Notice, Party, ReqId, Request, RequestStatus, Status,
+    InboxItem, LogKind, LogMeta, MAX_NOTICES, NodeState, Notice, Party, PeerList, ReqId, Request, RequestStatus, Status,
 };
 
 pub struct State {
@@ -234,22 +234,22 @@ impl State {
         )
     }
 
-    fn format_peers_list(&self, node_id: u64) -> String {
-        let peers: Vec<String> = self
-            .graph
+    /// The agents `node_id` can send to, each as one line for its prompt. Depends only on the
+    /// graph, never on live status, so it can be compared between turns.
+    pub(super) fn peer_list(&self, node_id: u64) -> PeerList {
+        self.graph
             .peers(node_id)
             .iter()
             .filter(|p| !p.archived)
             .map(|p| {
-                format!(
-                    "- {} (id {}): {}\n  profile: {}",
-                    p.name,
-                    p.id,
-                    p.description,
-                    crate::capabilities::node_profile(&self.graph, p).one_line()
-                )
+                let profile = crate::capabilities::node_profile(&self.graph, p).one_line();
+                (p.id, format!("{} (id {}): {}\n  profile: {profile}", p.name, p.id, p.description))
             })
-            .collect();
+            .collect()
+    }
+
+    fn format_peers_list(&self, node_id: u64) -> String {
+        let peers: Vec<String> = self.peer_list(node_id).values().map(|line| format!("- {line}")).collect();
         if peers.is_empty() { "(none)".to_string() } else { peers.join("\n") }
     }
 

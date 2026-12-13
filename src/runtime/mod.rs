@@ -30,8 +30,8 @@ pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
 pub use types::{
-    InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, ReqId, Request, RequestStatus,
-    RetryState, SavedQueue, Status,
+    InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, PeerList, ReqId, Request,
+    RequestStatus, RetryState, SavedQueue, Status,
 };
 
 use std::collections::HashMap;
@@ -328,6 +328,7 @@ impl AgentRuntime {
             }
             st.next_seq = st.log.len() as u64;
             st.notices = project.notices.get(&n.id).cloned().unwrap_or_default();
+            st.peers_seen = project.peers_seen.get(&n.id).cloned();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
                     if let Some(item) = q.running.clone() {
@@ -403,6 +404,7 @@ impl AgentRuntime {
         let mut logs = HashMap::new();
         let mut queues = HashMap::new();
         let mut notices = HashMap::new();
+        let mut peers_seen = HashMap::new();
         let mut usage = HashMap::new();
         let mut dropped_entries = HashMap::new();
         for n in &mut graph.nodes {
@@ -411,6 +413,10 @@ impl AgentRuntime {
                 logs.insert(n.id, st.log.clone());
                 usage.insert(n.id, st.usage);
                 dropped_entries.insert(n.id, st.dropped_entries);
+                // A turn cut off here runs again, so what it announced counts as not yet said.
+                if let Some(peers) = st.peers_before.as_ref().or(st.peers_seen.as_ref()) {
+                    peers_seen.insert(n.id, peers.clone());
+                }
                 let unread = st.unread_notices();
                 if !unread.is_empty() {
                     notices.insert(n.id, unread);
@@ -439,6 +445,7 @@ impl AgentRuntime {
             requests,
             queues,
             notices,
+            peers_seen,
             total_turns: s.total_turns,
             group_turns: s.group_turns.clone(),
             total_usage: s.total_usage,

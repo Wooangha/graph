@@ -504,9 +504,13 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
     }
 
     let sent = std::mem::take(&mut n.sent_notices);
+    let peers_before = n.peers_before.take();
     if killed.is_none() && out.error.is_some() {
         // The agent may never have read them.
         n.notices.splice(0..0, sent);
+        if peers_before.is_some() {
+            n.peers_seen = peers_before;
+        }
     }
 
     match (killed, out.error) {
@@ -833,6 +837,35 @@ fn turn_nonce() -> String {
     crate::remote::random_token()[..6].to_string()
 }
 
+/// How `id`'s peers differ from what its session was told, and marks them as told. A session is
+/// only given the system prompt's list when it starts (Codex, Antigravity) or may overlook that
+/// it changed, so a change is also said in the turn's message. `None` when there is nothing new.
+fn peer_changes(s: &mut State, id: u64) -> Option<String> {
+    let now = s.peer_list(id);
+    let n = s.nodes.get_mut(&id)?;
+    let before = n.peers_seen.replace(now.clone())?;
+    // A new session reads the current list in its system prompt.
+    if before == now || !n.first_turn_done {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for (peer, line) in &now {
+        match before.get(peer) {
+            None => lines.push(format!("+ new: {line}")),
+            Some(old) if old != line => lines.push(format!("~ changed: {line}")),
+            Some(_) => {}
+        }
+    }
+    for (peer, line) in &before {
+        if !now.contains_key(peer) {
+            let who = line.split_once(&format!(" (id {peer}): ")).map_or("", |(name, _)| name);
+            lines.push(format!("- gone: {who} (id {peer}); you can no longer send to it"));
+        }
+    }
+    n.peers_before = Some(before);
+    Some(lines.join("\n"))
+}
+
 /// The prompt for `item`, after the notices waiting for `id`, which this turn uses up.
 pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
     let nonce = turn_nonce();
@@ -847,6 +880,9 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
             ));
         }
         n.sent_notices = notices;
+    }
+    if let Some(changes) = peer_changes(s, id) {
+        prompt.push_str(&format!("[peers changed] since your last turn · #{nonce}\n{changes}\n--- end #{nonce}\n\n"));
     }
     let (active, message) = message_prompt(s, id, item, &nonce);
     (active, prompt + &message)

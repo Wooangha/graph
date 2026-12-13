@@ -1032,6 +1032,9 @@ pub struct Project {
     /// Unread notices per node. Not unfinished work, so not in `queues`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub notices: HashMap<u64, Vec<crate::runtime::Notice>>,
+    /// The peers each node's session knows about.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peers_seen: HashMap<u64, crate::runtime::PeerList>,
     /// Graph-wide turn count of the task in progress.
     #[serde(default)]
     pub total_turns: u32,

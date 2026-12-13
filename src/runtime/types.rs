@@ -298,6 +298,9 @@ pub struct SavedQueue {
     pub quota_retry_at_ms: Option<i64>,
 }
 
+/// A node's peers by id, each as the line its system prompt has for it.
+pub type PeerList = std::collections::BTreeMap<u64, String>;
+
 pub struct NodeState {
     pub status: Status,
     pub inbox: VecDeque<InboxItem>,
@@ -305,6 +308,10 @@ pub struct NodeState {
     pub notices: Vec<Notice>,
     /// The notices the running turn was given; a failed turn puts them back.
     pub(super) sent_notices: Vec<Notice>,
+    /// The peers the agent has been told about; `None` before its first turn.
+    pub(super) peers_seen: Option<PeerList>,
+    /// What `peers_seen` was before the running turn announced a change; a failed turn goes back.
+    pub(super) peers_before: Option<PeerList>,
     pub log: Vec<LogEntry>,
     /// Log cursor survives clearing; a clear reserves a sequence number as a reset marker.
     pub(super) next_seq: u64,
@@ -360,6 +367,8 @@ impl NodeState {
             inbox: VecDeque::new(),
             notices: Vec::new(),
             sent_notices: Vec::new(),
+            peers_seen: None,
+            peers_before: None,
             log: Vec::new(),
             next_seq: 0,
             draft: None,

@@ -2469,3 +2469,104 @@ fn a_failed_turn_and_a_restart_keep_unread_notices() {
     again.load_project(&saved);
     assert_eq!(contents(&again), ["kept"]);
 }
+
+/// ann can send to bob and cat; the first turn of ann's session is done.
+fn ann_with_peers() -> (AgentRuntime, u64, u64, u64) {
+    let mut g = Graph::default();
+    let ids: Vec<u64> = (0..3).map(|_| g.add_agent(Runtime::CodexCli, 0., 0.)).collect();
+    for (id, name) in ids.iter().zip(["ann", "bob", "cat"]) {
+        g.node_mut(*id).unwrap().name = name.into();
+    }
+    g.add_edge(ids[0], ids[1]).unwrap();
+    g.add_edge(ids[0], ids[2]).unwrap();
+    let rt = offline(g);
+    assert!(!next_prompt(&rt, ids[0]).contains("[peers changed]"), "the system prompt has the list");
+    rt.lock().nodes.get_mut(&ids[0]).unwrap().first_turn_done = true;
+    (rt, ids[0], ids[1], ids[2])
+}
+
+fn next_prompt(rt: &AgentRuntime, id: u64) -> String {
+    let mut s = rt.lock();
+    let r = s.new_request(Party::User, id, "work".into(), None);
+    s.nodes.get_mut(&id).unwrap().inbox.clear();
+    super::scheduler::prepare_turn_prompt(&mut s, id, &InboxItem::Request(r)).1
+}
+
+#[test]
+fn a_changed_peer_list_is_announced_once_before_the_next_message() {
+    let (rt, ann, bob, cat) = ann_with_peers();
+    assert!(next_prompt(&rt, ann).starts_with("[request "), "nothing changed");
+    let dan = {
+        let mut s = rt.lock();
+        let dan = s.graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        s.graph.node_mut(dan).unwrap().name = "dan".into();
+        s.graph.node_mut(dan).unwrap().description = "reviews code".into();
+        s.graph.add_edge(ann, dan).unwrap();
+        s.graph.node_mut(bob).unwrap().description = "now writes docs".into();
+        s.graph.node_mut(cat).unwrap().archived = true;
+        dan
+    };
+    let prompt = next_prompt(&rt, ann);
+    assert!(prompt.starts_with("[peers changed] since your last turn · #"), "{prompt}");
+    let (head, message) = prompt.split_once("[request ").unwrap();
+    assert!(head.contains(&format!("+ new: dan (id {dan}): reviews code")), "{head}");
+    assert!(head.contains("~ changed: bob") && head.contains("now writes docs"), "{head}");
+    assert!(head.contains(&format!("- gone: cat (id {cat})")), "{head}");
+    assert!(!message.contains("[peers changed]"));
+    assert!(next_prompt(&rt, ann).starts_with("[request "), "said once");
+
+    // What a peer is doing right now is not a change.
+    rt.lock().nodes.get_mut(&bob).unwrap().status = Status::Running;
+    assert!(next_prompt(&rt, ann).starts_with("[request "));
+    // A new session reads the list in its system prompt instead.
+    rt.lock().graph.node_mut(cat).unwrap().archived = false;
+    rt.lock().nodes.get_mut(&ann).unwrap().first_turn_done = false;
+    assert!(next_prompt(&rt, ann).starts_with("[request "));
+}
+
+#[test]
+fn a_peer_change_is_said_again_after_a_failed_turn_or_a_restart() {
+    let (rt, ann, _, cat) = ann_with_peers();
+    rt.lock().graph.node_mut(cat).unwrap().archived = true;
+    assert!(next_prompt(&rt, ann).contains("- gone: cat"));
+    let graph = rt.lock().graph.clone();
+    let saved: crate::model::Project =
+        serde_json::from_str(&serde_json::to_string(&rt.snapshot(&graph)).unwrap()).unwrap();
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&ann).unwrap();
+        (n.status, n.turn_seq) = (Status::Running, 1);
+    }
+    rt.finish_turn(ann, 1, TurnOutcome { final_text: String::new(), error: Some("login required".into()) });
+    assert!(next_prompt(&rt, ann).contains("- gone: cat"));
+
+    let again = offline(Graph::default());
+    again.resume_project(&saved, false);
+    again.lock().nodes.get_mut(&ann).unwrap().first_turn_done = true;
+    assert!(next_prompt(&again, ann).contains("- gone: cat"));
+}
+
+/// The system prompt depends on the configuration only: anything that changes between turns
+/// (status, usage, logs, the clock) would break the CLIs' prompt caches.
+#[test]
+fn the_system_text_is_the_same_on_every_turn_of_the_same_graph() {
+    let (rt, ann, bob, _) = ann_with_peers();
+    let text = || {
+        let s = rt.lock();
+        s.system_text(s.graph.node(ann).unwrap())
+    };
+    let first = text();
+    {
+        let mut s = rt.lock();
+        s.total_turns = 40;
+        s.new_request(Party::Node(ann), bob, "ask".into(), None);
+        for id in [ann, bob] {
+            let n = s.nodes.get_mut(&id).unwrap();
+            (n.status, n.turns, n.turn_seq) = (Status::Running, 12, 12);
+            n.usage.add(1000, 200, Some(1.5));
+            n.push_log(LogKind::Tool, "$ cargo test");
+        }
+    }
+    next_prompt(&rt, ann);
+    assert_eq!(text(), first);
+}
