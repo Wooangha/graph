@@ -556,8 +556,9 @@ impl GraphEditor {
                         .items_center()
                         .gap_1p5()
                         .cursor_pointer()
-                        // The full path is in the tooltip, not on a second line.
-                        .when(!ws_hint.is_empty(), |d| d.tooltip(tip(ws_hint.clone())))
+                        // The full path is in the tooltip, not on a second line. It would cover an open
+                        // right-click menu.
+                        .when(!ws_hint.is_empty() && self.nav_menu.is_none(), |d| d.tooltip(tip(ws_hint.clone())))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toggle_workspace_collapsed(m_toggle.clone(), ws_path_toggle.clone(), cx);
                         }))
