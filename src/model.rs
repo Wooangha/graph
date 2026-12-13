@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 pub const NODE_W: f32 = 232.0;
-pub const NODE_H: f32 = 92.0;
+pub const NODE_H: f32 = 64.0;
+/// Height of one group member row (members are drawn as compact rows inside the group frame).
+pub const MEMBER_H: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Runtime {
@@ -491,7 +493,7 @@ impl Graph {
         let name = self.numbered_name(kind.label());
         self.groups.push(Group { id: gid, kind, name, ..Default::default() });
         for i in 0..size.max(1) {
-            self.add_member(gid, runtime, x, y + i as f32 * (NODE_H + GROUP_GAP));
+            self.add_member(gid, runtime, x, y + i as f32 * MEMBER_STEP);
         }
         gid
     }
@@ -513,7 +515,7 @@ impl Graph {
         let members = g.map(|g| g.members.as_slice()).unwrap_or_default();
         let x = members.first().and_then(|m| self.node(*m)).map_or(0.0, |n| n.x);
         let y = members.iter().filter_map(|m| self.node(*m)).map(|n| n.y).fold(f32::MIN, f32::max);
-        (x, if y == f32::MIN { 0.0 } else { y + NODE_H + GROUP_GAP })
+        (x, if y == f32::MIN { 0.0 } else { y + MEMBER_STEP })
     }
 
     /// Removes an agent, or a whole group with its members.
@@ -796,7 +798,7 @@ impl Graph {
             child.allow_spawn = false;
             child.group = Some(gid);
             child.x = p.x + NODE_W + 90.0;
-            child.y = p.y + (kids + i) as f32 * (NODE_H + GROUP_GAP);
+            child.y = p.y + (kids + i) as f32 * MEMBER_STEP;
             member_ids.push(child.id);
             self.next_id_hint = child.id + 1;
             self.nodes.push(child);
@@ -910,7 +912,7 @@ impl Graph {
             match graph.group(id) {
                 Some(g) => {
                     let count = g.members.len().max(1) as f32;
-                    count * NODE_H + (count - 1.0) * GROUP_GAP + GROUP_EXTRA_H
+                    count * MEMBER_H + (count - 1.0) * GROUP_GAP + GROUP_EXTRA_H
                 }
                 None => NODE_H,
             }
@@ -938,7 +940,7 @@ impl Graph {
                     for (i, m) in members.into_iter().enumerate() {
                         if let Some(n) = self.node_mut(m) {
                             n.x = x.round();
-                            n.y = (y + 32.0 + i as f32 * (NODE_H + GROUP_GAP)).round();
+                            n.y = (y + 32.0 + i as f32 * MEMBER_STEP).round();
                         }
                     }
                 } else if let Some(n) = self.node_mut(id) {
@@ -974,7 +976,9 @@ impl Graph {
 }
 
 /// Vertical gap between members inside a group frame.
-pub const GROUP_GAP: f32 = 16.0;
+pub const GROUP_GAP: f32 = 4.0;
+/// Distance from one member row to the next.
+pub const MEMBER_STEP: f32 = MEMBER_H + GROUP_GAP;
 
 /// What gets written to disk: the graph plus each node's log and the request timeline.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1192,7 +1196,7 @@ mod tests {
             assert_eq!(member.workdir, "workdir");
             assert_eq!((member.max_turns, member.timeout_min), (12, 7));
             assert_eq!(member.x, 25. + NODE_W + 90.);
-            assert_eq!(member.y, 40. + i as f32 * (NODE_H + GROUP_GAP));
+            assert_eq!(member.y, 40. + i as f32 * MEMBER_STEP);
         }
         assert_eq!(g.node(members[0]).unwrap().model, "parent-model");
         assert_eq!(g.node(members[1]).unwrap().model, "");
@@ -1389,6 +1393,6 @@ mod tests {
         let xg1 = g.node(gm[1]).unwrap().x;
         let xb = g.node(b).unwrap().x;
         assert!(xa < xg0 && xg0 == xg1 && xg0 < xb, "columns follow DAG depth");
-        assert!(g.node(gm[1]).unwrap().y >= g.node(gm[0]).unwrap().y + NODE_H + GROUP_GAP - 1.0);
+        assert!(g.node(gm[1]).unwrap().y >= g.node(gm[0]).unwrap().y + MEMBER_STEP - 1.0);
     }
 }

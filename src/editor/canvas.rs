@@ -1,20 +1,21 @@
 //! Graph canvas: dot grid, bezier edges, group frames, agent node cards, marquee selection,
 //! panning, node dragging, and DAG auto-layout.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, ScrollWheelEvent, Window, canvas, div, point, prelude::*, px, rgb,
+    MouseUpEvent, PathBuilder, Pixels, Point, ScrollWheelEvent, SharedString, Window, canvas, div, point, prelude::*,
+    px, rgb,
 };
 
-use crate::model::{Edge, Graph, GroupKind, NODE_H, NODE_W};
+use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H, MEMBER_STEP, NODE_H, NODE_W};
 use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
-use super::components::{dot, ghost, port_dot, status_pill};
+use super::components::{dot, ghost, port_dot, status_pill, tip};
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GROUP_HEAD, GROUP_PAD, MUTED, PURPLE, RAISED, RED, SURFACE,
-    TEXT, add, alpha, preview, status_color, sub,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
+    PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
 };
 use super::toast::ToastAction;
 use super::{Drag, DuplicateSelected, FitView, GraphEditor};
@@ -48,6 +49,26 @@ pub(crate) struct EdgeUi {
 
 const EDGE_HIT_RADIUS: f32 = 12.0;
 
+/// One agent's runtime state as its card shows it.
+struct CardLive {
+    status: Status,
+    queued: usize,
+    /// Running/waiting/error telemetry: (text, right-aligned text, color).
+    live_line: Option<(String, Option<String>, u32)>,
+    idle_warn: bool,
+}
+
+/// The runtime state one canvas frame needs, read under a single lock (`canvas_live`).
+#[derive(Default)]
+struct CanvasLive {
+    cards: HashMap<u64, CardLive>,
+    group_turns: HashMap<u64, u32>,
+    active_edges: HashSet<(u64, u64)>,
+    paused: bool,
+    queued_total: usize,
+    open_requests: usize,
+}
+
 impl GraphEditor {
     // ---- geometry & layout ----
 
@@ -65,26 +86,41 @@ impl GraphEditor {
         self.graph.node(id).is_some_and(|n| n.archived)
     }
 
+    /// A group's visible members in order (the leader first).
+    fn visible_members<'a>(&'a self, g: &'a Group) -> impl Iterator<Item = &'a AgentNode> + 'a {
+        g.members.iter().filter_map(|m| self.graph.node(*m)).filter(|n| !(self.hide_archived && n.archived))
+    }
+
+    /// Top-left of a group's first member row: the smallest stored member position. Members are
+    /// drawn as rows stacked from here in member order, whatever their own stored positions say,
+    /// so graphs laid out with the older, taller cards come out compact without being rewritten.
+    fn member_origin(&self, g: &Group) -> Option<(f32, f32)> {
+        let mut it = self.visible_members(g).peekable();
+        it.peek()?;
+        Some(it.fold((f32::MAX, f32::MAX), |(x, y), n| (x.min(n.x), y.min(n.y))))
+    }
+
+    /// A visible agent's box in graph coordinates: a card, or a compact row inside its group.
+    pub(super) fn card_rect(&self, id: u64) -> Option<(f32, f32, f32, f32)> {
+        let n = self.graph.node(id).filter(|n| !(self.hide_archived && n.archived))?;
+        let row = n.group.and_then(|gid| self.graph.group(gid)).and_then(|g| {
+            let (x, y) = self.member_origin(g)?;
+            let i = self.visible_members(g).position(|m| m.id == id)?;
+            Some((x, y + i as f32 * MEMBER_STEP, NODE_W, MEMBER_H))
+        });
+        Some(row.unwrap_or((n.x, n.y, NODE_W, if n.group.is_some() { MEMBER_H } else { NODE_H })))
+    }
+
     /// An edge endpoint's box in graph coordinates: an agent card or a group frame.
     /// Returns `None` for nodes/groups hidden by `hide_archived`.
     pub(super) fn endpoint_rect(&self, id: u64) -> Option<(f32, f32, f32, f32)> {
         if let Some(g) = self.graph.group(id) {
-            let ms: Vec<_> = g
-                .members
-                .iter()
-                .filter_map(|m| self.graph.node(*m))
-                .filter(|n| !(self.hide_archived && n.archived))
-                .collect();
-            if ms.is_empty() {
-                return None;
-            }
-            let x0 = ms.iter().map(|n| n.x).fold(f32::MAX, f32::min);
-            let y0 = ms.iter().map(|n| n.y).fold(f32::MAX, f32::min);
-            let x1 = ms.iter().map(|n| n.x + NODE_W).fold(f32::MIN, f32::max);
-            let y1 = ms.iter().map(|n| n.y + NODE_H).fold(f32::MIN, f32::max);
-            return Some((x0 - GROUP_PAD, y0 - GROUP_HEAD, x1 - x0 + GROUP_PAD * 2., y1 - y0 + GROUP_HEAD + GROUP_PAD));
+            let (x0, y0) = self.member_origin(g)?;
+            let rows = self.visible_members(g).count() as f32;
+            let h = rows * MEMBER_H + (rows - 1.) * GROUP_GAP;
+            return Some((x0 - GROUP_PAD, y0 - GROUP_HEAD, NODE_W + GROUP_PAD * 2., h + GROUP_HEAD + GROUP_PAD));
         }
-        self.graph.node(id).filter(|n| !(self.hide_archived && n.archived)).map(|n| (n.x, n.y, NODE_W, NODE_H))
+        self.graph.node(id).filter(|n| n.group.is_none()).and_then(|_| self.card_rect(id))
     }
 
     fn in_port(&self, id: u64) -> Option<Point<Pixels>> {
@@ -235,9 +271,11 @@ impl GraphEditor {
 
     fn is_point_on_node(&self, local: Point<Pixels>) -> bool {
         let (x, y) = (f32::from(local.x - self.pan.x), f32::from(local.y - self.pan.y));
-        self.graph.nodes.iter().any(|n| {
-            !(self.hide_archived && n.archived) && x >= n.x && x <= n.x + NODE_W && y >= n.y && y <= n.y + NODE_H
-        })
+        self.graph
+            .nodes
+            .iter()
+            .filter_map(|n| self.card_rect(n.id))
+            .any(|(rx, ry, rw, rh)| x >= rx && x <= rx + rw && y >= ry && y <= ry + rh)
     }
 
     /// Closest visible edge within `EDGE_HIT_RADIUS` of `local` (canvas-local coords).
@@ -470,15 +508,23 @@ impl GraphEditor {
 
     // ---- rendering ----
 
-    fn render_group(&self, gid: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let g = self.graph.group(gid)?.clone();
+    fn render_group(&self, gid: u64, live: &CanvasLive, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let g = self.graph.group(gid)?;
         let (x, y, w, h) = self.endpoint_rect(gid)?;
-        let (running, used) = {
-            let s = self.runtime.lock();
-            let running = g.members.iter().any(|m| s.nodes.get(m).is_some_and(|n| n.status == Status::Running));
-            (running, s.group_turns.get(&gid).copied().unwrap_or(0))
-        };
+        let running = g.members.iter().any(|m| live.cards.get(m).is_some_and(|c| c.status == Status::Running));
+        let used = live.group_turns.get(&gid).copied().unwrap_or(0);
         let selected = self.selected == Some(gid) || self.multi.contains(&gid);
+        // Turns only matter near the cap (or when the user is looking at this group).
+        let show_turns = used > 0 && (selected || u64::from(used) * 5 >= u64::from(g.max_turns) * 4);
+        let turns_color = if used >= g.max_turns {
+            RED
+        } else if u64::from(used) * 5 >= u64::from(g.max_turns) * 4 {
+            AMBER
+        } else {
+            FAINT
+        };
+        let name = g.name.clone();
+        let max_turns = g.max_turns;
         let border = if selected {
             rgb(ACCENT)
         } else if running {
@@ -487,12 +533,20 @@ impl GraphEditor {
             alpha(PURPLE, 0x66)
         };
         let kind = match g.kind {
-            GroupKind::Array => format!("array · {}", g.members.len()),
-            GroupKind::Vector => format!("vector · {}/{}", g.members.len(), g.max_members),
+            GroupKind::Array => format!("array {}", g.members.len()),
+            GroupKind::Vector => format!("vector {}/{}", g.members.len(), g.max_members),
+        };
+        let hover_group: SharedString = format!("group-{gid}").into();
+        let connecting = matches!(self.drag, Drag::Connect { .. });
+        // Ports stay faint until the frame is hovered or a connection is being dragged.
+        let port = |pid: &'static str, px_x: f32| {
+            port_dot((pid, gid), px_x, h / 2.)
+                .when(!connecting, |d| d.opacity(0.4).group_hover(hover_group.clone(), |s| s.opacity(1.)))
         };
         Some(
             div()
                 .id(("group", gid))
+                .group(hover_group.clone())
                 .absolute()
                 .left(px(x) + self.pan.x)
                 .top(px(y) + self.pan.y)
@@ -529,38 +583,37 @@ impl GraphEditor {
                         .items_center()
                         .gap_2()
                         .child(
-                            div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(g.name.clone()),
-                        )
-                        .child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(alpha(PURPLE, 0x28))
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(PURPLE))
-                                .child(kind),
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(FS_BODY_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .child(name),
                         )
+                        .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(PURPLE)).child(kind))
                         .child(div().flex_1())
-                        .when(used > 0, |d| {
+                        .when(show_turns, |d| {
                             d.child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("턴 {used}/{}", g.max_turns)),
+                                    .flex_none()
+                                    .text_size(px(FS_META))
+                                    .text_color(rgb(turns_color))
+                                    .child(format!("턴 {used}/{max_turns}")),
                             )
                         }),
                 )
                 .child(
-                    port_dot(("gin", gid), 0., h / 2.)
+                    port("gin", 0.)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(gid, cx)),
                         ),
                 )
-                .child(port_dot(("gout", gid), w, h / 2.).on_mouse_down(
+                .child(port("gout", w).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -573,19 +626,59 @@ impl GraphEditor {
         )
     }
 
+    /// Everything the canvas reads from the runtime this frame, under one lock and with one pass
+    /// over the requests (cards used to lock and scan per node).
+    fn canvas_live(&self) -> CanvasLive {
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let s = self.runtime.lock();
+        let mut live = CanvasLive { paused: s.paused, group_turns: s.group_turns.clone(), ..Default::default() };
+        // Per target: summed pending child replies and the newest open request's creation time.
+        let mut pending: HashMap<u64, usize> = HashMap::new();
+        let mut newest_open: HashMap<u64, i64> = HashMap::new();
+        for r in s.requests.values().filter(|r| r.open) {
+            live.open_requests += 1;
+            *pending.entry(r.to).or_default() += r.pending;
+            let t = newest_open.entry(r.to).or_insert(r.created_ms);
+            *t = (*t).max(r.created_ms);
+            if let Party::Node(f) = r.from {
+                live.active_edges.insert((self.graph.endpoint_of(f), self.graph.endpoint_of(r.to)));
+            }
+        }
+        for (&id, st) in &s.nodes {
+            live.queued_total += st.queued();
+            let Some(n) = self.graph.node(id) else { continue };
+            let (live_line, idle_warn) = match st.status {
+                Status::Running => {
+                    let active_created_ms = st
+                        .active
+                        .and_then(|rid| s.requests.get(&rid).map(|r| r.created_ms))
+                        .or_else(|| newest_open.get(&id).copied());
+                    let (left, right, color, warn) =
+                        running_card_telemetry(&st.log, active_created_ms, now_ms, st.idle_ms(), n.timeout_min);
+                    (Some((left, right, color)), warn)
+                }
+                Status::Waiting => {
+                    let n = pending.get(&id).copied().unwrap_or(0);
+                    (Some((waiting_telemetry_text(n), None, BLUE)), false)
+                }
+                Status::Error => match st.quota_retry_at_ms {
+                    Some(at_ms) => {
+                        let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
+                        (Some((format!("⏳ {eta} 복구"), None, AMBER)), false)
+                    }
+                    None => (Some((error_telemetry_text(&st.log), None, RED)), false),
+                },
+                _ => (None, false),
+            };
+            live.cards.insert(id, CardLive { status: st.status, queued: st.queued(), live_line, idle_warn });
+        }
+        live
+    }
+
     pub(super) fn render_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let live = self.canvas_live();
         // Edges with an open request on them are highlighted.
-        let active_edges: HashSet<(u64, u64)> = {
-            let s = self.runtime.lock();
-            s.requests
-                .values()
-                .filter(|r| r.open)
-                .filter_map(|r| match r.from {
-                    Party::Node(f) => Some((self.graph.endpoint_of(f), self.graph.endpoint_of(r.to))),
-                    Party::User => None,
-                })
-                .collect()
-        };
+        let active_edges = &live.active_edges;
         let mut edges: Vec<(Point<Pixels>, Point<Pixels>, Hsla)> = Vec::new();
         let mut edge_buttons = Vec::new();
         for (i, e) in self.graph.edges.iter().enumerate() {
@@ -694,21 +787,15 @@ impl GraphEditor {
         order.extend(
             self.selected.filter(|id| self.graph.node(*id).is_some_and(|n| !(self.hide_archived && n.archived))),
         );
-        let nodes: Vec<_> = order.into_iter().map(|id| self.render_node(id, cx)).collect();
+        let nodes: Vec<_> = order.into_iter().filter_map(|id| self.render_node(id, &live, cx)).collect();
         let gids: Vec<u64> = self.graph.groups.iter().map(|g| g.id).collect();
-        let groups: Vec<AnyElement> = gids.into_iter().filter_map(|g| self.render_group(g, cx)).collect();
+        let groups: Vec<AnyElement> = gids.into_iter().filter_map(|g| self.render_group(g, &live, cx)).collect();
 
         // Toast stack (info closes on its own, errors stay).
         let notice = self.render_toasts(cx);
 
         // Backend state the user must see: restored work waiting for a decision, or a lost link.
-        let (paused, queued_after_restart) = {
-            let s = self.runtime.lock();
-            (
-                s.paused,
-                s.nodes.values().map(|n| n.queued()).sum::<usize>() + s.requests.values().filter(|r| r.open).count(),
-            )
-        };
+        let (paused, queued_after_restart) = (live.paused, live.queued_total + live.open_requests);
         let link_error = self
             .runtime
             .binding()
@@ -791,10 +878,11 @@ impl GraphEditor {
 
         let delete_confirm = match &self.pending_delete {
             Some(pending @ (PendingDelete::Canvas(ids) | PendingDelete::Undo { ids, .. })) => {
-                let running_ids: HashSet<u64> = {
-                    let s = self.runtime.lock();
-                    s.nodes.iter().filter_map(|(&id, st)| (st.status == Status::Running).then_some(id)).collect()
-                };
+                let running_ids: HashSet<u64> = live
+                    .cards
+                    .iter()
+                    .filter_map(|(&id, c)| (c.status == Status::Running).then_some(id))
+                    .collect();
                 let msg = match pending {
                     PendingDelete::Undo { redo, .. } => format!(
                         "{} 실행 중이거나 세션이 있는 에이전트가 삭제돼요. {}",
@@ -979,6 +1067,8 @@ impl GraphEditor {
                 )
             });
 
+        let show_hint = !self.graph.nodes.is_empty() && self.graph.edges.is_empty() && self.graph.nodes.len() < 4;
+
         div()
             .id("canvas")
             .relative()
@@ -1029,20 +1119,24 @@ impl GraphEditor {
                     .justify_between()
                     .gap_2()
                     .child(
-                        div().flex_1().min_w_0().flex().child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_md()
-                                .bg(alpha(BG, 0xcc))
-                                .text_xs()
-                                .text_color(rgb(FAINT))
-                                .child("오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
-                        ),
+                        // How to connect and pan, only while the graph is still small and unwired;
+                        // after that the "?" button keeps the shortcuts one click away.
+                        div().flex_1().min_w_0().flex().when(show_hint, |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(alpha(BG, 0xcc))
+                                    .text_size(px(FS_META))
+                                    .text_color(rgb(FAINT))
+                                    .child("오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
+                            )
+                        }),
                     )
                     .child(self.render_canvas_controls(cx)),
             )
@@ -1098,67 +1192,49 @@ impl GraphEditor {
             .child(
                 ghost("canvas-layout")
                     .flex_none()
-                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
-                    .text_xs()
-                    .child("자동 정렬")
+                    .text_size(px(FS_BODY_SM))
+                    .child("⊞")
+                    .tooltip(tip("자동 정렬"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.auto_layout(cx))),
             )
-            .child(sep())
             .child(
                 ghost("canvas-fit")
                     .flex_none()
-                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
-                    .text_xs()
-                    .child("화면 맞추기")
+                    .text_size(px(FS_BODY_SM))
+                    .child("⛶")
+                    .tooltip(tip("화면 맞추기 (Ctrl+0)"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit_view(cx))),
+            )
+            .child(
+                ghost("canvas-help")
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .text_size(px(FS_BODY_SM))
+                    .child("?")
+                    .tooltip(tip("단축키 (F1)"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.show_shortcuts(&super::ShowShortcuts, window, cx)
+                    })),
             )
     }
 
-    fn render_node(&self, id: u64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let n = self.graph.node(id).expect("node exists").clone();
-        let now_ms = chrono::Local::now().timestamp_millis();
-        let (status, queued, turns, live_line, idle_warn) = {
-            let s = self.runtime.lock();
-            match s.nodes.get(&id) {
-                Some(st) => {
-                    let (live_line, idle_warn) = match st.status {
-                        Status::Running => {
-                            let active_created_ms =
-                                st.active.and_then(|rid| s.requests.get(&rid).map(|r| r.created_ms)).or_else(|| {
-                                    s.requests.values().filter(|r| r.to == id && r.open).map(|r| r.created_ms).max()
-                                });
-                            let (left, right, color, warn) =
-                                running_card_telemetry(&st.log, active_created_ms, now_ms, st.idle_ms(), n.timeout_min);
-                            (Some((left, right, color)), warn)
-                        }
-                        Status::Waiting => {
-                            let pending: usize = s
-                                .requests
-                                .values()
-                                .filter(|r| r.to == id && r.open && r.pending > 0)
-                                .map(|r| r.pending)
-                                .sum();
-                            (Some((waiting_telemetry_text(pending), None, BLUE)), false)
-                        }
-                        Status::Error => {
-                            if let Some(at_ms) = st.quota_retry_at_ms {
-                                let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
-                                (Some((format!("⏳ {eta} 복구"), None, AMBER)), false)
-                            } else {
-                                (Some((error_telemetry_text(&st.log), None, RED)), false)
-                            }
-                        }
-                        _ => (None, false),
-                    };
-                    (st.status, st.queued(), st.turns, live_line, idle_warn)
-                }
-                None => (Status::Idle, 0, 0, None, false),
-            }
-        };
+    /// An agent on the canvas: a two-row card, or a one-line row inside its group frame. Idle and
+    /// empty values stay off the card; the model and full description are in its tooltip.
+    fn render_node(&self, id: u64, live: &CanvasLive, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.graph.node(id)?;
+        let (x, y, w, h) = self.card_rect(id)?;
+        let card = live.cards.get(&id);
+        let status = card.map_or(Status::Idle, |c| c.status);
+        let queued = card.map_or(0, |c| c.queued);
+        let idle_warn = card.is_some_and(|c| c.idle_warn);
+        let live_line = card.and_then(|c| c.live_line.clone());
+        let member = n.group.is_some();
+        let gid = n.group;
         let selected = self.selected == Some(id) || self.multi.contains(&id);
         let border = if selected {
             rgb(ACCENT)
@@ -1169,49 +1245,45 @@ impl GraphEditor {
         } else {
             alpha(status_color(status), 0xbb)
         };
-        let effective = self.graph.model_for(&n);
-        let model = if effective.is_empty() {
-            n.runtime.label().to_string()
-        } else {
-            format!("{} · {}", n.runtime.label(), effective)
+        let effective = self.graph.model_for(n);
+        let model =
+            if effective.is_empty() { n.runtime.label().to_string() } else { format!("{} · {}", n.runtime.label(), effective) };
+        let description = n.description.trim();
+        let tooltip = match &live_line {
+            Some((text, _, _)) if member => format!("{text}\n{model}"),
+            _ if description.is_empty() => model.clone(),
+            _ => format!("{model}\n{}", preview(description, 240)),
         };
-        let ports = n.group.is_none();
         let leader = self.graph.is_leader(id);
         let is_unread = self.unread.is_node_unread(&self.active_graph_id, id);
         let spawned_by = n.spawned_by.and_then(|p| self.graph.node(p)).map(|p| p.name.clone());
+        // Second row: what it is doing now, else its role, else (faintly) its model.
         let (desc_text, desc_right, desc_color) = match live_line {
             Some((text, right, color)) => (text, right, color),
-            None => {
-                let has_desc = !n.description.trim().is_empty();
-                if has_desc {
-                    (preview(&n.description, 32), None, MUTED)
-                } else {
-                    ("역할 설명 없음".to_string(), None, FAINT)
-                }
-            }
+            None if !description.is_empty() => (preview(description, 40), None, MUTED),
+            None => (model, None, FAINT),
         };
+        let hover_group: SharedString = format!("node-{id}").into();
+        let connecting = matches!(self.drag, Drag::Connect { .. });
+        let runtime_color = n.runtime.color();
+        let name = n.name.clone();
+        let archived = n.archived;
 
-        div()
+        let el = div()
             .id(("node", id))
-            .when(n.archived, |d| d.opacity(0.45))
+            .group(hover_group.clone())
+            .when(archived, |d| d.opacity(0.45))
             .absolute()
-            .left(px(n.x) + self.pan.x)
-            .top(px(n.y) + self.pan.y)
-            .w(px(NODE_W))
-            .h(px(NODE_H))
-            .px_3()
-            .pt_2p5()
-            .pb_2()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .rounded_xl()
+            .left(px(x) + self.pan.x)
+            .top(px(y) + self.pan.y)
+            .w(px(w))
+            .h(px(h))
             .bg(if selected { rgb(0x302e2a) } else { rgb(SURFACE) })
             .when(selected, |d| d.border_2())
             .when(!selected, |d| d.border_1())
             .border_color(border)
-            .shadow_md()
             .cursor(CursorStyle::OpenHand)
+            .tooltip(tip(tooltip))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
@@ -1222,22 +1294,14 @@ impl GraphEditor {
                         return;
                     }
                     this.select(Some(id), cx);
-                    if let Some(n) = this.graph.node(id) {
+                    // Member rows are laid out by the group: dragging one moves the group.
+                    if let Some(gid) = gid {
+                        this.drag = Drag::Group { id: gid, last: this.graph_point(e.position) };
+                    } else if let Some(n) = this.graph.node(id) {
                         let grab = sub(this.graph_point(e.position), point(px(n.x), px(n.y)));
                         this.drag = Drag::Node { id, grab };
                     }
                 }),
-            )
-            // Subtle top runtime color accent bar (positioned away from side ports)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(18.))
-                    .right(px(18.))
-                    .h(px(2.5))
-                    .rounded_b_full()
-                    .bg(alpha(n.runtime.color(), if selected { 0xff } else { 0xcc })),
             )
             .when(is_unread, |d| {
                 d.child(
@@ -1251,100 +1315,104 @@ impl GraphEditor {
                         .border_2()
                         .border_color(rgb(BG)),
                 )
-            })
-            // Header row: runtime dot + name + leader + status pill
-            .child(
-                div()
+            });
+        let name_el = div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(if member { FS_BODY_SM } else { FS_BODY }))
+            .font_weight(if member { FontWeight::SEMIBOLD } else { FontWeight::BOLD })
+            .text_color(rgb(TEXT))
+            .child(name);
+        let star = leader.then(|| div().flex_none().text_size(px(FS_META)).text_color(rgb(PURPLE)).child("★"));
+        let queued_el = (queued > 0).then(|| {
+            div()
+                .flex_none()
+                .text_size(px(FS_META))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(BLUE))
+                .child(format!("대기 {queued}"))
+        });
+        // Idle is the normal state: only other states get a pill.
+        let pill = (status != Status::Idle).then(|| status_pill(status));
+
+        if member {
+            // One line: dot · name · ★ … queue · status. What it is doing is in the tooltip.
+            return Some(
+                el.px_2p5()
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(dot(n.runtime.color(), 8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
-                            .child(n.name.clone()),
-                    )
-                    .when(leader, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(alpha(PURPLE, 0x26))
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(PURPLE))
-                                .child("★"),
-                        )
-                    })
+                    .rounded_lg()
+                    .child(dot(runtime_color, 7.))
+                    .child(name_el)
+                    .children(star)
                     .child(div().flex_1())
-                    .child(status_pill(status)),
-            )
-            // Role description / live telemetry row
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(17.))
-                    .text_xs()
-                    .text_color(rgb(desc_color))
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(desc_text),
-                    )
-                    .when_some(desc_right, |d, right| d.child(div().flex_none().whitespace_nowrap().child(right))),
-            )
-            // Metadata footer row: model pill, parent badge, queue/turn counts
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(rgb(BG))
-                            .text_color(rgb(MUTED))
-                            .child(preview(&model, 20)),
-                    )
-                    .when_some(spawned_by, |d, p| {
-                        d.child(div().flex_none().text_color(rgb(PURPLE)).child(format!("↳ {}", preview(&p, 9))))
-                    })
-                    .child(div().flex_1())
-                    .when(queued > 0, |d| {
-                        d.child(
+                    .children(queued_el)
+                    .children(pill)
+                    .into_any_element(),
+            );
+        }
+
+        let port = |pid: &'static str, px_x: f32| {
+            port_dot((pid, id), px_x, NODE_H / 2.)
+                .when(!connecting, |d| d.opacity(0.4).group_hover(hover_group.clone(), |s| s.opacity(1.)))
+        };
+        Some(
+            el.px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .rounded_xl()
+                .shadow_md()
+                // Name row: dot · name · ★ … status (not when idle)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(dot(runtime_color, 8.))
+                        .child(name_el)
+                        .children(star)
+                        .child(div().flex_1())
+                        .children(pill),
+                )
+                // Live telemetry / role / model, with the parent and queue on the right
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(FS_META))
+                        .child(
                             div()
-                                .flex_none()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(BLUE))
-                                .child(format!("대기 {queued}")),
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(rgb(desc_color))
+                                .child(desc_text),
                         )
-                    })
-                    .when(turns > 0, |d| {
-                        d.child(div().flex_none().text_color(rgb(FAINT)).child(format!("턴 {turns}")))
-                    }),
-            )
-            .when(ports, |d| {
-                d.child(
-                    port_dot(("in", id), 0., NODE_H / 2.)
+                        .when_some(desc_right, |d, right| {
+                            d.child(div().flex_none().whitespace_nowrap().text_color(rgb(desc_color)).child(right))
+                        })
+                        .when_some(spawned_by, |d, p| {
+                            d.child(div().flex_none().text_color(rgb(PURPLE)).child(format!("↳ {}", preview(&p, 9))))
+                        })
+                        .children(queued_el),
+                )
+                .child(
+                    port("in", 0.)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
                         ),
                 )
-                .child(port_dot(("out", id), NODE_W, NODE_H / 2.).on_mouse_down(
+                .child(port("out", NODE_W).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -1353,7 +1421,8 @@ impl GraphEditor {
                         cx.notify();
                     }),
                 ))
-            })
+                .into_any_element(),
+        )
     }
 }
 
