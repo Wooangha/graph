@@ -57,11 +57,15 @@ impl Runtime {
                 static CODEX: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
                 CODEX.get_or_init(codex_models).clone()
             }
-            Runtime::Agy => {
-                static AGY: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-                AGY.get_or_init(agy_models).clone()
-            }
+            Runtime::Agy => AGY_MODELS.get_or_init(agy_models).clone(),
         }
+    }
+
+    /// `model_options` for code that must not wait, like rendering: `None` while the Antigravity
+    /// list is still being fetched (`agy models` takes seconds). The others are local.
+    #[cfg(feature = "gui")]
+    pub fn model_options_ready(self) -> Option<Vec<(String, String)>> {
+        if self == Runtime::Agy { AGY_MODELS.get().cloned() } else { Some(self.model_options()) }
     }
 }
 
@@ -1028,6 +1032,9 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub dropped_entries: HashMap<u64, u64>,
 }
+
+/// Filled by the first `model_options` call for Antigravity; that call blocks until it is.
+static AGY_MODELS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
 /// Models from `agy models` (one "id<TAB>name" per line). Run once, lazily.
 fn agy_models() -> Vec<(String, String)> {

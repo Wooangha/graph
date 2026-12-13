@@ -27,6 +27,8 @@ use super::{
 thread_local! {
     /// The node settings tab's "고급" section is expanded. UI-only, shared by every node, not saved.
     static SETTINGS_ADVANCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A redraw is already scheduled for when Antigravity's model list arrives.
+    static AGY_WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl GraphEditor {
@@ -2455,6 +2457,18 @@ impl GraphEditor {
 }
 
 impl GraphEditor {
+    /// Redraws once Antigravity's model list is there. Drawing must not wait for it.
+    fn redraw_when_agy_models_arrive(&self, cx: &mut Context<Self>) {
+        if AGY_WAITING.replace(true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().spawn(async { Runtime::Agy.model_options() }).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
     /// The model and effort dropdowns for one runtime. Antigravity bakes effort into the model id
     /// (`gemini-4-neon-high`), so its model list shows families and its effort list shows only the
     /// efforts that family comes in.
@@ -2472,42 +2486,55 @@ impl GraphEditor {
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let default = (String::new(), default_model_label);
-        let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) =
-            if rt == Runtime::Agy {
-                let families = crate::capabilities::agy_families(&rt.model_options());
-                let (base, suffix) = crate::capabilities::agy_split(model);
-                if let Some(s) = suffix {
-                    default_effort_label = format!("기본 · {s}");
-                }
-                let efforts = if model.is_empty() {
-                    crate::capabilities::effort_options(rt).to_vec()
-                } else {
-                    families.iter().find(|f| f.base == base).map(|f| f.efforts.clone()).unwrap_or_default()
-                };
-                let opts = std::iter::once(default)
-                    .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
-                    .collect::<Vec<_>>();
-                let pick: Pick = Rc::new(move |this, base: String, cx| {
-                    let id = match families.iter().find(|f| f.base == base) {
-                        Some(f) if !f.efforts.is_empty() => {
-                            let e = suffix
-                                .filter(|s| f.efforts.contains(s))
-                                .or_else(|| f.efforts.iter().copied().find(|e| *e == "medium"))
-                                .unwrap_or(f.efforts[0]);
-                            format!("{base}-{e}")
-                        }
-                        _ => base,
-                    };
-                    set_model(this, id, cx)
-                });
-                (opts, base.to_string(), efforts, pick)
+        let known = rt.model_options_ready();
+        if known.is_none() {
+            self.redraw_when_agy_models_arrive(cx);
+        }
+        let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) = if known.is_none() {
+            // Only the current choice, whole: without the list its effort can't be split off safely.
+            let loading = |label: &str| format!("{label} · 모델 목록 불러오는 중…");
+            let opts = if model.is_empty() {
+                vec![(String::new(), loading(&default.1))]
             } else {
-                let mut opts = rt.model_options();
-                if let Some(first) = opts.iter_mut().find(|(v, _)| v.is_empty()) {
-                    first.1 = default.1;
-                }
-                (opts, model.to_string(), crate::capabilities::effort_options(rt).to_vec(), set_model)
+                vec![default, (model.to_string(), loading(model))]
             };
+            let efforts = if model.is_empty() { crate::capabilities::effort_options(rt).to_vec() } else { Vec::new() };
+            (opts, model.to_string(), efforts, set_model)
+        } else if let Some(known) = known.as_ref().filter(|_| rt == Runtime::Agy) {
+            let families = crate::capabilities::agy_families(known);
+            let (base, suffix) = crate::capabilities::agy_split(model);
+            if let Some(s) = suffix {
+                default_effort_label = format!("기본 · {s}");
+            }
+            let efforts = if model.is_empty() {
+                crate::capabilities::effort_options(rt).to_vec()
+            } else {
+                families.iter().find(|f| f.base == base).map(|f| f.efforts.clone()).unwrap_or_default()
+            };
+            let opts = std::iter::once(default)
+                .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
+                .collect::<Vec<_>>();
+            let pick: Pick = Rc::new(move |this, base: String, cx| {
+                let id = match families.iter().find(|f| f.base == base) {
+                    Some(f) if !f.efforts.is_empty() => {
+                        let e = suffix
+                            .filter(|s| f.efforts.contains(s))
+                            .or_else(|| f.efforts.iter().copied().find(|e| *e == "medium"))
+                            .unwrap_or(f.efforts[0]);
+                        format!("{base}-{e}")
+                    }
+                    _ => base,
+                };
+                set_model(this, id, cx)
+            });
+            (opts, base.to_string(), efforts, pick)
+        } else {
+            let mut opts = known.unwrap_or_default();
+            if let Some(first) = opts.iter_mut().find(|(v, _)| v.is_empty()) {
+                first.1 = default.1;
+            }
+            (opts, model.to_string(), crate::capabilities::effort_options(rt).to_vec(), set_model)
+        };
         let effort_opts: Vec<(String, String)> = std::iter::once((String::new(), default_effort_label))
             .chain(efforts.into_iter().map(|e| (e.to_string(), e.to_string())))
             .collect();
