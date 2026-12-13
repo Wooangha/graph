@@ -17,8 +17,8 @@ use crate::text_input::{TextInput, TextStyleSpan};
 use super::GraphEditor;
 use super::components::copy_button;
 use super::theme::{
-    ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, INLINE_CODE_BG, MUTED, RAISED, TEXT,
-    alpha,
+    ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, FS_TITLE,
+    INLINE_CODE_BG, MUTED, RAISED, TEXT, alpha,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -896,7 +896,11 @@ pub fn render_markdown(
 ) -> AnyElement {
     let blocks = cache.blocks(id_prefix, text);
     if blocks.is_empty() {
-        return div().text_sm().text_color(rgb(MUTED)).child(cache.plain(id_prefix, text, cx)).into_any_element();
+        return div()
+            .text_size(px(FS_BODY))
+            .text_color(rgb(MUTED))
+            .child(cache.plain(id_prefix, text, cx))
+            .into_any_element();
     }
 
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
@@ -915,16 +919,16 @@ pub fn render_markdown(
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(TEXT)),
-                    2 => h.pt_1p5().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)),
-                    3 => h.pt_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ACCENT_SOFT)),
-                    _ => h.pt_0p5().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)),
+                    2 => h.pt_1p5().text_size(px(FS_TITLE)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)),
+                    3 => h.pt_1().text_size(px(FS_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ACCENT_SOFT)),
+                    _ => h.pt_0p5().text_size(px(FS_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)),
                 };
                 h.child(rich_text_element(&key, text, cache, cx)).into_any_element()
             }
             MdBlock::Paragraph(rt) => div()
                 .w_full()
                 .min_w_0()
-                .text_sm()
+                .text_size(px(FS_BODY))
                 .line_height(relative(1.6))
                 .text_color(rgb(TEXT))
                 .child(rich_text_element(&key, rt, cache, cx))
@@ -958,7 +962,7 @@ pub fn render_markdown(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(FS_META))
                                     .font_family("Consolas")
                                     .text_color(rgb(MUTED))
                                     .child(header_label),
@@ -977,7 +981,7 @@ pub fn render_markdown(
                             .px_3()
                             .py_2p5()
                             .font_family("Consolas")
-                            .text_size(px(12.5))
+                            .text_size(px(FS_BODY_SM))
                             .line_height(relative(1.5))
                             .text_color(rgb(TEXT))
                             .child(cache.plain(&key, code, cx)),
@@ -1010,13 +1014,13 @@ pub fn render_markdown(
                                 .with_fallback(move || {
                                     div()
                                         .p_2()
-                                        .text_xs()
+                                        .text_size(px(FS_BODY_SM))
                                         .text_color(rgb(MUTED))
                                         .child(missing.clone())
                                         .into_any_element()
                                 }),
                         )
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(cache.plain(
+                        .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child(cache.plain(
                             &format!("{key}-caption"),
                             &caption,
                             cx,
@@ -1029,7 +1033,7 @@ pub fn render_markdown(
                         .bg(rgb(CODE_BG))
                         .border_1()
                         .border_color(rgb(BORDER))
-                        .text_xs()
+                        .text_size(px(FS_BODY_SM))
                         .text_color(rgb(MUTED))
                         .child(cache.plain(&key, &missing, cx))
                         .into_any_element()
@@ -1053,7 +1057,7 @@ pub fn render_markdown(
                         div()
                             .flex_none()
                             .w(px(12.))
-                            .text_sm()
+                            .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
                             .text_color(marker_color)
                             .child(*marker),
@@ -1062,7 +1066,7 @@ pub fn render_markdown(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
                             .text_color(rgb(TEXT))
                             .child(rich_text_element(&key, text, cache, cx)),
@@ -1082,7 +1086,7 @@ pub fn render_markdown(
                         div()
                             .flex_none()
                             .min_w(px(18.))
-                            .text_xs()
+                            .text_size(px(FS_BODY_SM))
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_height(relative(1.7))
                             .text_color(rgb(MUTED))
@@ -1092,7 +1096,7 @@ pub fn render_markdown(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
                             .text_color(rgb(TEXT))
                             .child(rich_text_element(&key, text, cache, cx)),
@@ -1109,7 +1113,7 @@ pub fn render_markdown(
                 .bg(alpha(RAISED, 0x44))
                 .border_l_2()
                 .border_color(alpha(ACCENT, 0x99))
-                .text_sm()
+                .text_size(px(FS_BODY))
                 .line_height(relative(1.55))
                 .text_color(rgb(MUTED))
                 .child(rich_text_element(&key, rt, cache, cx))
@@ -1124,7 +1128,7 @@ pub fn render_markdown(
                                 .min_w_0()
                                 .px_2p5()
                                 .py_1p5()
-                                .text_xs()
+                                .text_size(px(FS_BODY_SM))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(TEXT))
                                 .child(rich_text_element(&format!("{key}-header-{col}"), h, cache, cx))
@@ -1144,7 +1148,7 @@ pub fn render_markdown(
                                 .min_w_0()
                                 .px_2p5()
                                 .py_1p5()
-                                .text_xs()
+                                .text_size(px(FS_BODY_SM))
                                 .line_height(relative(1.45))
                                 .text_color(rgb(MUTED))
                                 .child(rich_text_element(&format!("{key}-row-{r_idx}-cell-{col}"), cell, cache, cx))

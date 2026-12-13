@@ -16,8 +16,8 @@ use crate::text_input::{Changed, Submit, TextInput};
 use super::components::{chip, copy_button, dot, ghost, tip};
 use super::markdown::render_markdown;
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_META, GREEN, LOG_RENDER_MAX, MUTED, PANEL,
-    PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GREEN,
+    LOG_RENDER_MAX, MUTED, PANEL, PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
 };
 use super::timeline::TimelineFilter;
 use super::{GraphEditor, OverviewTab, Tab};
@@ -772,7 +772,7 @@ fn search_row(
                 .border_color(rgb(BORDER_STRONG))
                 .child(sb.input.clone()),
         )
-        .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child(counter))
+        .child(div().flex_none().text_size(px(FS_BODY_SM)).text_color(rgb(FAINT)).child(counter))
         .child(ghost(SharedString::from(format!("{id}-search-prev"))).flex_none().px_2().child("▲").on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| {
                 which(this).step(false);
@@ -805,7 +805,7 @@ fn req_badge(id: impl Into<ElementId>, rid: u64, cx: &mut Context<GraphEditor>) 
         .flex_none()
         .px_1p5()
         .rounded_md()
-        .text_size(px(11.))
+        .text_size(px(FS_META))
         .font_family("Consolas")
         .text_color(rgb(BLUE))
         .bg(alpha(BLUE, 0x18))
@@ -1128,7 +1128,7 @@ impl GraphEditor {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .child(
                         div()
                             .flex_none()
@@ -1161,7 +1161,7 @@ impl GraphEditor {
                                 .flex_none()
                                 .px_1p5()
                                 .py_0p5()
-                                .text_xs()
+                                .text_size(px(FS_BODY_SM))
                                 .text_color(rgb(RED))
                                 .child("취소")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1179,7 +1179,7 @@ impl GraphEditor {
             .flex()
             .items_center()
             .gap_2()
-            .text_xs()
+            .text_size(px(FS_BODY_SM))
             .child(dot(if run.is_some() { ACCENT } else { FAINT }, 6.))
             .child(div().flex_none().text_color(rgb(MUTED)).child(head))
             .child(
@@ -1202,7 +1202,7 @@ impl GraphEditor {
                         .flex_none()
                         .px_1p5()
                         .py_0p5()
-                        .text_xs()
+                        .text_size(px(FS_BODY_SM))
                         .text_color(rgb(MUTED))
                         .child(format!("{label} {}", if open { "▾" } else { "▸" }))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1217,7 +1217,7 @@ impl GraphEditor {
                         .flex_none()
                         .px_1p5()
                         .py_0p5()
-                        .text_xs()
+                        .text_size(px(FS_BODY_SM))
                         .text_color(rgb(RED))
                         .child("■ 중지")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1268,8 +1268,14 @@ impl GraphEditor {
                     .border_b_1()
                     .border_color(alpha(BORDER, 0x88))
                     .child(dot(color, 7.5))
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(name))
-                    .child(div().text_size(px(11.)).text_color(rgb(ACCENT)).child("작성 중…")),
+                    .child(
+                        div()
+                            .text_size(px(FS_BODY_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child(name),
+                    )
+                    .child(div().text_size(px(FS_META)).text_color(rgb(ACCENT)).child("작성 중…")),
             )
             .child(md)
             .into_any_element()
@@ -1291,13 +1297,20 @@ impl GraphEditor {
             .bg(alpha(RED, 0x12))
             .border_1()
             .border_color(alpha(RED, 0x44))
-            .child(div().flex_1().min_w_0().text_xs().text_color(rgb(RED)).child(format!("요청 #{rid} {what}")))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(FS_BODY_SM))
+                    .text_color(rgb(RED))
+                    .child(format!("요청 #{rid} {what}")),
+            )
             .child(
                 ghost(("retry-req", rid))
                     .flex_none()
                     .px_2()
                     .py_0p5()
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .text_color(rgb(ACCENT))
                     .child("↻ 다시 보내기")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.retry_request(rid, cx))),
@@ -1527,7 +1540,7 @@ impl GraphEditor {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .text_size(px(11.))
+                                .text_size(px(FS_META))
                                 .text_color(rgb(FAINT))
                                 .child(dot(color, 6.))
                                 .child(name),
@@ -1566,7 +1579,7 @@ impl GraphEditor {
                 d.child(
                     div()
                         .flex_none()
-                        .text_xs()
+                        .text_size(px(FS_BODY_SM))
                         .text_color(rgb(FAINT))
                         .child(format!("보관 한도를 넘어 더 오래된 항목 {}개는 삭제됐어요", p.dropped)),
                 )
@@ -1577,7 +1590,7 @@ impl GraphEditor {
                         .justify_center()
                         .border_1()
                         .border_color(rgb(BORDER))
-                        .text_xs()
+                        .text_size(px(FS_BODY_SM))
                         .child(format!("이전 항목 {}개 숨김 · 더 보기", p.hidden_older))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.act.show_more(&more_key);
@@ -1600,8 +1613,14 @@ impl GraphEditor {
                         .flex_col()
                         .items_center()
                         .gap_1p5()
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(title))
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(hint)),
+                        .child(
+                            div()
+                                .text_size(px(FS_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(MUTED))
+                                .child(title),
+                        )
+                        .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(FAINT)).child(hint)),
                 )
             })
             .children(rendered_items)
@@ -1619,7 +1638,7 @@ impl GraphEditor {
                         .rounded_full()
                         .bg(rgb(ACCENT))
                         .text_color(rgb(BG))
-                        .text_xs()
+                        .text_size(px(FS_BODY_SM))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(0xec9578)))
@@ -1646,7 +1665,7 @@ impl GraphEditor {
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .bg(alpha(AMBER, 0x18))
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .text_color(rgb(AMBER))
                     .child(div().flex_1().child(format!("⏳ 한도 복구 대기 · {eta} 자동 재개")))
                     .child(
@@ -1678,7 +1697,7 @@ impl GraphEditor {
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .bg(alpha(RED, 0x12))
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .text_color(rgb(RED))
                     .child(format!("⚠ {hint}"))
             })
@@ -1718,7 +1737,7 @@ impl GraphEditor {
                     .bg(alpha(color, 0x16))
                     .border_1()
                     .border_color(alpha(color, 0x55))
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .line_height(relative(1.45))
                     .text_color(rgb(color))
                     .child(format!("{} {}", if fb.error { "⚠" } else { "⏳" }, fb.message))
@@ -1728,7 +1747,7 @@ impl GraphEditor {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .text_xs()
+                .text_size(px(FS_BODY_SM))
                 .child(div().flex_none().text_color(rgb(FAINT)).child("To:"))
                 .child(dot(color, 7.))
                 .child(
@@ -1785,13 +1804,13 @@ impl GraphEditor {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_xs()
+                            .text_size(px(FS_BODY_SM))
                             .text_color(rgb(FAINT))
                             .child(
                                 ghost("attach-chat-image")
                                     .flex_none()
                                     .px_2()
-                                    .text_xs()
+                                    .text_size(px(FS_BODY_SM))
                                     .child("📎 이미지")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_chat_images(cx))),
                             )
@@ -1944,7 +1963,7 @@ impl GraphEditor {
                             .w(px(112.))
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_xs()
+                            .text_size(px(FS_BODY_SM))
                             .text_color(rgb(MUTED))
                             .child(filename),
                     )
@@ -2026,7 +2045,7 @@ impl GraphEditor {
                 .border_1()
                 .border_color(rgb(BORDER))
                 .shadow_lg()
-                .text_sm()
+                .text_size(px(FS_BODY))
                 .text_color(rgb(TEXT))
                 .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     this.act.menu_open = false;
@@ -2206,11 +2225,21 @@ impl GraphEditor {
                         }
                         cx.notify();
                     }))
-                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(GREEN)).child(label))
+                    .child(
+                        div()
+                            .text_size(px(FS_BODY_SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(GREEN))
+                            .child(label),
+                    )
                     .when_some(req_id, |d, rid| d.child(req_badge(("req-jump", seq), rid, cx)))
                     .child(div().flex_1())
-                    .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time.clone()))
-                    .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(if expanded { "▾" } else { "▸" })),
+                    .child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(entry.time.clone()))
+                    .child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(if expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    })),
             )
             .when(expanded, |d| {
                 let md = render_markdown(&copy_key, &body, self.copied_key.as_deref(), &self.log_views, cx);
@@ -2231,7 +2260,7 @@ impl GraphEditor {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("전송된 답장 전문"))
+                                .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child("전송된 답장 전문"))
                                 .child(copy_button(SharedString::from(format!("cp-{copy_key}")), is_copied).on_click(
                                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
@@ -2304,7 +2333,7 @@ impl GraphEditor {
                     .items_center()
                     .gap_1p5()
                     .py_0p5()
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .text_color(rgb(FAINT))
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(MUTED)))
@@ -2379,11 +2408,11 @@ impl GraphEditor {
                         }
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_xs().text_color(rgb(accent_color)).child(icon))
+                    .child(div().flex_none().text_size(px(FS_BODY_SM)).text_color(rgb(accent_color)).child(icon))
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(11.))
+                            .text_size(px(FS_META))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(accent_color))
                             .child(badge_label),
@@ -2395,12 +2424,12 @@ impl GraphEditor {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .when(is_mono, |d| d.font_family("Consolas"))
-                            .text_xs()
+                            .text_size(px(FS_BODY_SM))
                             .text_color(rgb(MUTED))
                             .child(line_preview),
                     )
-                    .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(entry.time.clone()))
-                    .child(div().flex_none().text_size(px(10.)).text_color(rgb(FAINT)).child(if expanded {
+                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(entry.time.clone()))
+                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(if expanded {
                         "▾"
                     } else {
                         "▸"
@@ -2426,7 +2455,7 @@ impl GraphEditor {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(FS_META))
                                         .text_color(rgb(FAINT))
                                         .child(format!("{badge_label} 전문")),
                                 )
@@ -2443,7 +2472,7 @@ impl GraphEditor {
                                 .min_w_0()
                                 .when(is_mono, |d| d.font_family("Consolas"))
                                 .when(entry.kind == LogKind::Thinking, |d| d.italic())
-                                .text_xs()
+                                .text_size(px(FS_BODY_SM))
                                 .line_height(relative(1.55))
                                 .text_color(rgb(MUTED))
                                 .child(if is_mono {
@@ -2512,7 +2541,7 @@ impl GraphEditor {
                                 .child(div().flex_1())
                                 .child(copy(raw_text, cx)),
                         )
-                        .child(div().text_sm().line_height(relative(1.55)).text_color(rgb(TEXT)).child(
+                        .child(div().text_size(px(FS_BODY)).line_height(relative(1.55)).text_color(rgb(TEXT)).child(
                             render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx),
                         )),
                 )
@@ -2570,7 +2599,7 @@ impl GraphEditor {
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_sm()
+                        .text_size(px(FS_BODY))
                         .line_height(relative(1.55))
                         .text_color(rgb(TEXT))
                         .child(self.log_views.plain(&copy_key, body_str, cx))
@@ -2641,7 +2670,7 @@ impl GraphEditor {
                     .bg(alpha(SURFACE, 0xcc))
                     .border_1()
                     .border_color(alpha(BORDER, 0x88))
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
                     .line_height(relative(1.45))
                     .text_color(rgb(FAINT))
                     .child(self.log_views.plain(&copy_key, &full, cx));
