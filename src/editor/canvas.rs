@@ -605,14 +605,10 @@ impl GraphEditor {
                             )
                         }),
                 )
-                .child(
-                    port("gin", 0.)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(gid, cx)),
-                        ),
-                )
+                .child(port("gin", 0.).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(gid, cx)),
+                ))
                 .child(port("gout", w).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -878,11 +874,8 @@ impl GraphEditor {
 
         let delete_confirm = match &self.pending_delete {
             Some(pending @ (PendingDelete::Canvas(ids) | PendingDelete::Undo { ids, .. })) => {
-                let running_ids: HashSet<u64> = live
-                    .cards
-                    .iter()
-                    .filter_map(|(&id, c)| (c.status == Status::Running).then_some(id))
-                    .collect();
+                let running_ids: HashSet<u64> =
+                    live.cards.iter().filter_map(|(&id, c)| (c.status == Status::Running).then_some(id)).collect();
                 let msg = match pending {
                     PendingDelete::Undo { redo, .. } => format!(
                         "{} 실행 중이거나 세션이 있는 에이전트가 삭제돼요. {}",
@@ -1246,8 +1239,11 @@ impl GraphEditor {
             alpha(status_color(status), 0xbb)
         };
         let effective = self.graph.model_for(n);
-        let model =
-            if effective.is_empty() { n.runtime.label().to_string() } else { format!("{} · {}", n.runtime.label(), effective) };
+        let model = if effective.is_empty() {
+            n.runtime.label().to_string()
+        } else {
+            format!("{} · {}", n.runtime.label(), effective)
+        };
         let description = n.description.trim();
         let tooltip = match &live_line {
             Some((text, _, _)) if member => format!("{text}\n{model}"),
@@ -1404,14 +1400,10 @@ impl GraphEditor {
                         })
                         .children(queued_el),
                 )
-                .child(
-                    port("in", 0.)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
-                        ),
-                )
+                .child(port("in", 0.).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
+                ))
                 .child(port("out", NODE_W).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
