@@ -1,14 +1,16 @@
-//! Reusable template and runtime starter card component (O3), shared by the empty canvas
-//! and upcoming first-run onboarding (O1).
+//! Reusable template and runtime starter card component (O3), shared by the empty canvas,
+//! first-run onboarding (O1) and the picker that adds an agent right on the canvas (E4).
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Stateful, Window, anchored, deferred, div, prelude::*, px, relative, rgb,
 };
 
-use crate::model::Runtime;
+use crate::model::{Graph, NODE_H, Runtime};
 
-use super::components::dot;
-use super::templates::{self, TEMPLATES, Template};
+use super::components::{OneLine, dot};
+use super::sidebar::toolbar_menu_panel;
+use super::templates::{self, Preset, TEMPLATES, Template};
 use super::theme::{ACCENT, BG, BORDER, BORDER_STRONG, CODE_BG, FAINT, MUTED, RAISED, RED, SURFACE, TEXT, alpha};
 use super::{GraphEditor, Tab};
 
@@ -39,6 +41,83 @@ pub(super) struct PickerOpts {
     pub(super) show_runtimes: bool,
     /// Prefix for GPUI element IDs so multiple pickers do not collide.
     pub(super) id_prefix: &'static str,
+}
+
+/// Where the canvas picker puts the agent it adds (E4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct NewNodeSpot {
+    /// Top-left of the new card, in graph coordinates.
+    pub(super) x: f32,
+    pub(super) y: f32,
+    /// The endpoint a connection was dragged from: it gets an edge to the new agent.
+    pub(super) from: Option<u64>,
+    /// Where the picker opens (window coordinates).
+    menu: Point<Pixels>,
+}
+
+impl NewNodeSpot {
+    /// Double-click at `at`: the card's corner goes there.
+    pub(super) fn at(at: Point<Pixels>, menu: Point<Pixels>) -> Self {
+        Self { x: f32::from(at.x).round(), y: f32::from(at.y).round(), from: None, menu }
+    }
+
+    /// A connection from `from` dropped at `at`: the card's input port goes there.
+    pub(super) fn connected(from: u64, at: Point<Pixels>, menu: Point<Pixels>) -> Self {
+        let y = f32::from(at.y) - NODE_H / 2.;
+        Self { x: f32::from(at.x).round(), y: y.round(), from: Some(from), menu }
+    }
+
+    /// Adds the agent there, with its edge. A new agent has no edges out, so the edge can only
+    /// fail when `from` is gone by now; the agent is still what the user asked for.
+    fn add(&self, g: &mut Graph, kind: &NewNode) -> u64 {
+        let id = match kind {
+            NewNode::Runtime(rt) => g.add_agent(*rt, self.x, self.y),
+            NewNode::Preset(p) => p.add_to(g, self.x, self.y),
+        };
+        if let Some(from) = self.from {
+            let _ = g.add_edge(from, id);
+        }
+        id
+    }
+}
+
+/// What the canvas picker adds.
+enum NewNode {
+    Runtime(Runtime),
+    Preset(Preset),
+}
+
+/// A clickable row for one runtime or preset: dot, label, and whether its CLI is missing.
+fn runtime_card(id: impl Into<ElementId>, rt: Runtime, label: String, unavail: bool) -> Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(if unavail { alpha(RED, 0x55) } else { rgb(BORDER) })
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(BORDER_STRONG)).bg(rgb(RAISED)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(dot(rt.color(), 8.))
+        .child(div().min_w_0().one_line().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(label))
+        .when(unavail, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(alpha(RED, 0x20))
+                    .text_size(px(11.))
+                    .text_color(rgb(RED))
+                    .child("미설치"),
+            )
+        })
 }
 
 /// Returns the runtimes required by `template` that are currently unavailable.
@@ -81,6 +160,80 @@ pub(super) fn swap_chip_label(missing: &[Runtime], replacement: Runtime) -> Stri
 }
 
 impl GraphEditor {
+    /// Opens the picker that adds an agent at `spot`. The canvas takes the focus, so Esc closes it.
+    pub(super) fn open_node_picker(&mut self, spot: NewNodeSpot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard_edit(cx) {
+            window.focus(&self.focus);
+            self.node_picker = Some(spot);
+            cx.notify();
+        }
+    }
+
+    fn add_picked_node(&mut self, kind: NewNode, cx: &mut Context<Self>) {
+        let Some(spot) = self.node_picker.take() else { return };
+        if !self.guard_edit(cx) {
+            return;
+        }
+        // The agent and its edge go out, and are undone, together.
+        let before = self.begin_edit(cx);
+        let id = spot.add(&mut self.graph, &kind);
+        self.commit_edit(before, "추가를");
+        if self.graph.node(id).is_some() {
+            self.select(Some(id), cx);
+            self.tab = Tab::Settings;
+        }
+        cx.notify();
+    }
+
+    /// The runtimes and saved presets, at the spot that was double-clicked or dropped on.
+    pub(super) fn render_node_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let spot = self.node_picker?;
+        let unavail = |rt: Runtime| self.unavailable_runtime(rt).is_some();
+        let runtimes: Vec<_> = Runtime::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &rt)| {
+                runtime_card(("node-picker-rt", i), rt, rt.label().to_string(), unavail(rt)).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.add_picked_node(NewNode::Runtime(rt), cx)),
+                )
+            })
+            .collect();
+        let presets: Vec<_> = self
+            .presets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let preset = p.clone();
+                runtime_card(("node-picker-preset", i), p.runtime, p.name.clone(), unavail(p.runtime)).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.add_picked_node(NewNode::Preset(preset.clone()), cx)
+                    }),
+                )
+            })
+            .collect();
+        let title = |t: &'static str| {
+            div().px_1().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(t)
+        };
+        let panel = toolbar_menu_panel("node-picker", cx)
+            .w(px(240.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p_2()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.node_picker = None;
+                cx.notify();
+            }))
+            .child(title(if spot.from.is_some() { "연결할 에이전트 추가" } else { "에이전트 추가" }))
+            .children(runtimes)
+            .when(!presets.is_empty(), |d| d.child(title("내 프리셋")).children(presets));
+        Some(
+            deferred(anchored().anchor(Corner::TopLeft).position(spot.menu).snap_to_window().child(panel))
+                .into_any_element(),
+        )
+    }
+
     /// Applies `TEMPLATES[index]` (with optional runtime swaps) directly into the current empty graph,
     /// selects its primary/leader node, and pre-fills the chat input with `first_message`.
     pub(super) fn apply_template_to_current_graph(
@@ -240,45 +393,13 @@ impl GraphEditor {
                 .enumerate()
                 .filter(|&(_, rt)| !opts.only_installed || !is_unavailable(rt))
                 .map(|(ri, rt)| {
-                    let unavail = is_unavailable(rt);
-                    div()
-                        .id(SharedString::from(format!("{}-rt-{ri}", opts.id_prefix)))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(rgb(SURFACE))
-                        .border_1()
-                        .border_color(if unavail { alpha(RED, 0x55) } else { rgb(BORDER) })
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(BORDER_STRONG)).bg(rgb(RAISED)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match mode {
+                    let id = SharedString::from(format!("{}-rt-{ri}", opts.id_prefix));
+                    runtime_card(id, rt, format!("{} 에이전트", rt.label()), is_unavailable(rt)).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| match mode {
                             PickerMode::EmptyCanvas => this.add_agent(rt, cx),
                             PickerMode::NewGraph => this.new_graph_from_starter(Starter::Agent(rt), cx),
-                        }))
-                        .child(dot(rt.color(), 8.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT))
-                                .child(format!("{} 에이전트", rt.label())),
-                        )
-                        .when(unavail, |d| {
-                            d.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(alpha(RED, 0x20))
-                                    .text_size(px(10.))
-                                    .text_color(rgb(RED))
-                                    .child("미설치"),
-                            )
-                        })
+                        },
+                    ))
                 });
             div()
                 .flex()
@@ -342,6 +463,43 @@ impl GraphEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Edge;
+    use gpui::point;
+
+    #[test]
+    fn a_dropped_connection_adds_a_wired_agent_at_the_drop() {
+        let mut g = Graph::default();
+        let from = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let drop = point(px(400.4), px(200.));
+        let spot = NewNodeSpot::connected(from, drop, drop);
+        let id = spot.add(&mut g, &NewNode::Runtime(Runtime::CodexCli));
+        let n = g.node(id).unwrap();
+        assert_eq!(n.runtime, Runtime::CodexCli);
+        assert_eq!((n.x, n.y + NODE_H / 2.), (400., 200.), "the input port is where the line was dropped");
+        assert_eq!(g.edges, vec![Edge { from, to: id }]);
+    }
+
+    #[test]
+    fn a_double_click_adds_a_preset_agent_at_the_cursor() {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let mut source = g.node(a).unwrap().clone();
+        source.name = "reviewer".into();
+        source.system_prompt = "review".into();
+        let at = point(px(-50.), px(75.));
+        let id = NewNodeSpot::at(at, at).add(&mut g, &NewNode::Preset(Preset::from_node(&source)));
+        let n = g.node(id).unwrap();
+        assert_eq!((n.x, n.y, n.name.as_str(), n.system_prompt.as_str()), (-50., 75., "reviewer", "review"));
+        assert!(g.edges.is_empty());
+    }
+
+    #[test]
+    fn the_agent_is_still_added_when_the_other_end_is_gone() {
+        let mut g = Graph::default();
+        let at = point(px(0.), px(0.));
+        let id = NewNodeSpot::connected(99, at, at).add(&mut g, &NewNode::Runtime(Runtime::Agy));
+        assert!(g.node(id).is_some() && g.edges.is_empty());
+    }
 
     #[test]
     fn collects_missing_runtimes_and_filters_only_installed() {

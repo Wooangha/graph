@@ -125,8 +125,10 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | Ctrl+O | Open |
 | Ctrl+N | New project |
 | Delete / Backspace (canvas) | Delete the selected node or group (asks first) |
-| Ctrl+Z (canvas) | Undo the last canvas edit: auto layout, move/drag, connect, edge delete, duplicate, paste, node/group delete (up to 50 per graph) |
+| Ctrl+Z (canvas) | Undo the last canvas edit: auto layout, move/drag, add by double-click or dropped connection, connect, edge delete, duplicate, paste, node/group delete (up to 50 per graph) |
 | Ctrl+Shift+Z / Ctrl+Y (canvas) | Redo |
+| Double-click (empty canvas) | Pick a runtime or preset and add an agent there (Esc or a click elsewhere cancels) |
+| Drag from a right port to empty canvas | The same picker; the new agent is connected right away |
 | Shift+click (canvas) | Add a node or group to the selection, or take it out |
 | Ctrl+A (canvas) | Select everything on the canvas |
 | ← ↑ → ↓ (canvas) | Move the selection; quick presses in a row are one undo step |

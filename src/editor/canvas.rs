@@ -14,6 +14,7 @@ use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
 use super::clip::move_endpoints;
 use super::components::{OneLine, dot, ghost, port_dot, status_pill, tip};
+use super::picker_cards::NewNodeSpot;
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
     PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
@@ -49,6 +50,16 @@ pub(crate) struct EdgeUi {
 }
 
 const EDGE_HIT_RADIUS: f32 = 12.0;
+
+/// A connection let go this close to a card just missed it (or never left): nothing is added.
+const DROP_MARGIN: f32 = 14.0;
+
+/// Whether `(x, y)` is more than `margin` away from every rectangle.
+fn clear_of(rects: &[(f32, f32, f32, f32)], (x, y): (f32, f32), margin: f32) -> bool {
+    !rects
+        .iter()
+        .any(|(rx, ry, rw, rh)| x >= rx - margin && x <= rx + rw + margin && y >= ry - margin && y <= ry + rh + margin)
+}
 
 /// One agent's runtime state as its card shows it.
 struct CardLive {
@@ -347,6 +358,12 @@ impl GraphEditor {
             return;
         }
         self.edge_ui.selected = None;
+        if e.click_count == 2 {
+            self.drag = Drag::None;
+            let spot = NewNodeSpot::at(self.graph_point(e.position), e.position);
+            self.open_node_picker(spot, window, cx);
+            return;
+        }
         self.drag = Drag::Marquee { start: e.position };
         cx.notify();
     }
@@ -427,8 +444,29 @@ impl GraphEditor {
         cx.notify();
     }
 
-    fn canvas_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Whether a connection dropped at `pos` landed on empty canvas, clear of every card, frame
+    /// and port.
+    fn is_drop_on_empty(&self, pos: Point<Pixels>) -> bool {
+        if !gpui::Bounds::new(self.canvas_origin.get(), self.canvas_size.get()).contains(&pos) {
+            return false;
+        }
+        let p = self.graph_point(pos);
+        let rects: Vec<_> = self.visible_endpoints().filter_map(|id| self.endpoint_rect(id)).collect();
+        clear_of(&rects, (f32::from(p.x), f32::from(p.y)), DROP_MARGIN)
+    }
+
+    fn canvas_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.drag, Drag::ResizeSidebar { .. } | Drag::ResizeTerminal { .. }) {
+            return;
+        }
+        if let Drag::Connect { from } = self.drag
+            && e.button == MouseButton::Left
+            && self.is_drop_on_empty(e.position)
+        {
+            self.drag = Drag::None;
+            let spot = NewNodeSpot::connected(from, self.graph_point(e.position), e.position);
+            self.open_node_picker(spot, window, cx);
+            cx.notify();
             return;
         }
         if let Drag::Marquee { start } = self.drag {
@@ -714,7 +752,11 @@ impl GraphEditor {
         edges.sort_by_key(|e| e.3 == rgb(ACCENT).into());
         let pending = match self.drag {
             Drag::Connect { from } => self.out_port(from).map(|a| (a, sub(self.mouse, self.canvas_origin.get()))),
-            _ => None,
+            // The dropped line stays until an agent is picked for its other end.
+            _ => self.node_picker.and_then(|s| {
+                let end = add(point(px(s.x), px(s.y + NODE_H / 2.)), self.pan);
+                Some((self.out_port(s.from?)?, end))
+            }),
         };
 
         let origin_cell = self.canvas_origin.clone();
@@ -1090,6 +1132,7 @@ impl GraphEditor {
             .children(banner)
             .children(budget_badge)
             .children(delete_confirm)
+            .children(self.render_node_picker(cx))
             .child(
                 // One bottom row: the hint gives up width (clipped) before it can collide with
                 // the floating layout bar.
@@ -1116,7 +1159,7 @@ impl GraphEditor {
                                     .bg(alpha(BG, 0xcc))
                                     .text_size(px(FS_META))
                                     .text_color(rgb(FAINT))
-                                    .child("오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
+                                    .child("더블클릭으로 추가 · 오른쪽 점 → 왼쪽 점으로 연결 · 우클릭 드래그로 이동 · ? 단축키"),
                             )
                         }),
                     )
@@ -1653,6 +1696,15 @@ fn canvas_delete_confirm_text(graph: &Graph, running_ids: &HashSet<u64>, ids: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drop_near_a_card_does_not_count_as_empty_canvas() {
+        let cards = [(0., 0., 200., 60.)];
+        assert!(!clear_of(&cards, (100., 30.), DROP_MARGIN), "on the card");
+        assert!(!clear_of(&cards, (205., 30.), DROP_MARGIN), "still on its own port");
+        assert!(clear_of(&cards, (240., 30.), DROP_MARGIN));
+        assert!(clear_of(&[], (0., 0.), DROP_MARGIN));
+    }
 
     fn entry(kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq: 0, ..Default::default() }

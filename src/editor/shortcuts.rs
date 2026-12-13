@@ -96,7 +96,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         in_terminal: false,
     },
     Shortcut {
-        desc: "캔버스 편집 되돌리기 (정렬·이동·연결·복제·붙여넣기·삭제)",
+        desc: "캔버스 편집 되돌리기 (정렬·이동·추가·연결·복제·붙여넣기·삭제)",
         bindings: &[bind!("secondary-z", Undo, CANVAS)],
         in_terminal: false,
     },

@@ -1,4 +1,4 @@
-//! Undo/redo for canvas edits (E1). Each user edit (layout, move, connect, edge delete,
+//! Undo/redo for canvas edits (E1). Each user edit (layout, move, add on the canvas, connect, edge delete,
 //! duplicate, paste, delete) is kept as a (before, after) diff of only the nodes, edges and groups it
 //! touched. Undo applies the inverse on top of the current graph, so agents an agent created in
 //! the meantime stay. A restored agent starts fresh: its session and the backend's log are not

@@ -336,6 +336,8 @@ pub struct GraphEditor {
     graph_rejections_seen: u64,
     /// The graph when the current node/group drag started: the drag becomes one undo entry.
     drag_before: Option<Graph>,
+    /// The open picker that adds an agent on the canvas (double-click, dropped connection).
+    node_picker: Option<picker_cards::NewNodeSpot>,
     /// The last arrow-key move: the next one soon after joins its undo entry.
     nudge_run: Option<clip::NudgeRun>,
     /// A destructive sidebar action waiting for its second click.
@@ -564,6 +566,7 @@ impl GraphEditor {
             histories: undo::Histories::default(),
             graph_rejections_seen: 0,
             drag_before: None,
+            node_picker: None,
             nudge_run: None,
             toasts: {
                 let mut t = toast::ToastStack::default();
@@ -714,6 +717,7 @@ impl GraphEditor {
     fn reset_view_state(&mut self) {
         self.confirm = None;
         self.drag = Drag::None;
+        self.node_picker = None;
         self.pending_delete = None;
         self.edge_ui = canvas::EdgeUi::default();
         self.multi.clear();
@@ -1552,7 +1556,7 @@ impl GraphEditor {
     }
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.nav_menu.take().is_some() || self.toolbar_menu.take().is_some() {
+        if self.nav_menu.take().is_some() || self.toolbar_menu.take().is_some() || self.node_picker.take().is_some() {
             cx.notify();
             return;
         }
