@@ -1002,10 +1002,17 @@ pub const MEMBER_STEP: f32 = MEMBER_H + GROUP_GAP;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub graph: Graph,
-    #[serde(default)]
+    /// Empty in a backend's state files: there each node's log has a file of its own.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub logs: HashMap<u64, Vec<crate::runtime::LogEntry>>,
+    /// The seq each node's next log entry gets, so clients can go on reading after a restart.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub next_seq: HashMap<u64, u64>,
     #[serde(default)]
     pub requests: Vec<crate::runtime::Request>,
+    /// The last request id given out, which a pruned request may have had.
+    #[serde(default)]
+    pub next_req: u64,
     /// Unfinished work per node (inbox and the item a running turn was handling), so a
     /// restarted backend continues where it stopped.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1027,6 +1034,9 @@ pub struct Project {
     pub usage: HashMap<u64, crate::runtime::Usage>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub dropped_entries: HashMap<u64, u64>,
+    /// What the node log files held when this was read from a store.
+    #[serde(skip)]
+    pub log_files: HashMap<u64, crate::runtime::LogFileInfo>,
 }
 
 /// Filled by the first `model_options` call for Antigravity; that call blocks until it is.

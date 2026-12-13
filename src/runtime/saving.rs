@@ -1,0 +1,261 @@
+//! What an autosave takes out of a running graph: everything is copied under the state lock, and
+//! the files are written after it is released (see `daemon.rs` and `graph_logs.rs`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use crate::model::{Graph, Project};
+
+use super::types::{InboxItem, LogEntry, NodeState, ReqId, Request, SavedQueue, Status};
+use super::{AgentRuntime, State};
+
+/// Closed requests a graph keeps; past this, finished request trees move to `requests.jsonl`.
+pub const MAX_CLOSED_REQUESTS: usize = 500;
+
+/// Where a graph's history goes, and what still has to be written there.
+#[derive(Default)]
+pub struct SaveState {
+    /// The folder with the graph's log files, when a backend keeps them.
+    pub log_dir: Option<PathBuf>,
+    /// Requests that were pruned but are not in `requests.jsonl` yet.
+    pruned: Vec<Request>,
+}
+
+/// What a node's log file holds when the graph is loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogFileInfo {
+    /// Entries from this seq on are not in the file yet.
+    pub next_seq: u64,
+    /// Entries that are only in the file, not loaded.
+    pub older: u64,
+}
+
+/// The entries of one node that its log file doesn't have.
+pub struct NodeLogBatch {
+    pub node: u64,
+    /// The log was cleared since the last save: the file starts over.
+    pub clear: bool,
+    pub entries: Vec<LogEntry>,
+    /// Which node state this came from: a deleted node's id can come back as another agent.
+    token: String,
+    clears: u32,
+}
+
+pub struct SaveBatch {
+    /// Without logs.
+    pub project: Project,
+    pub graph_rev: u64,
+    pub logs: Vec<NodeLogBatch>,
+    pub pruned: Vec<Request>,
+}
+
+/// Logs saved before entries had a position carry 0 everywhere: number those. Any other log keeps
+/// its numbers, because clients remember how far they have read.
+pub fn number_legacy_log(log: &mut [LogEntry]) {
+    if log.iter().all(|e| e.seq == 0) {
+        for (i, e) in log.iter_mut().enumerate() {
+            e.seq = i as u64;
+        }
+    }
+}
+
+impl NodeState {
+    /// Entries that are not in the node's log file yet, oldest first.
+    fn unsaved_entries(&self) -> Vec<LogEntry> {
+        let from = self.log_saved.unwrap_or(0);
+        let start = self.log.partition_point(|e| e.seq < from);
+        self.unsaved_log.iter().chain(&self.log[start..]).cloned().collect()
+    }
+}
+
+impl State {
+    /// The file with `node`'s whole log, for people to open.
+    pub fn log_file(&self, node: u64) -> Option<String> {
+        let dir = self.saving.log_dir.as_ref()?;
+        Some(dir.join(crate::graph_logs::node_file(node)).display().to_string())
+    }
+
+    /// Requests some node is working on or will still hear about.
+    pub(super) fn referenced_requests(&self) -> HashSet<ReqId> {
+        let mut out = HashSet::new();
+        for n in self.nodes.values() {
+            out.extend(n.active);
+            for item in n.inbox.iter().chain(&n.current) {
+                match item {
+                    InboxItem::Request(r) => {
+                        out.insert(*r);
+                    }
+                    replies => out.extend(replies.replies().iter().map(|r| r.child)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Takes closed requests beyond `cap` out, oldest first and only as whole trees: one that has
+    /// an open request, or one that anything still refers to, stays complete. Returns whether any
+    /// left; they wait in `saving` to be written to `requests.jsonl`.
+    pub(super) fn prune_closed_requests(&mut self, cap: usize) -> bool {
+        let closed = self.requests.values().filter(|r| !r.open).count();
+        let Some(mut excess) = closed.checked_sub(cap).filter(|n| *n > 0) else { return false };
+        let referenced = self.referenced_requests();
+        // By root id, which is also by age. A parent that is gone makes its child a root.
+        let mut trees: BTreeMap<ReqId, (Vec<ReqId>, bool)> = BTreeMap::new();
+        for r in self.requests.values() {
+            let mut root = r;
+            for _ in 0..self.requests.len() {
+                match root.parent.and_then(|p| self.requests.get(&p)) {
+                    Some(parent) => root = parent,
+                    None => break,
+                }
+            }
+            let tree = trees.entry(root.id).or_insert_with(|| (Vec::new(), true));
+            tree.0.push(r.id);
+            tree.1 &= !r.open && !referenced.contains(&r.id);
+        }
+        let before = self.saving.pruned.len();
+        for (mut ids, done) in trees.into_values() {
+            if excess == 0 {
+                break;
+            }
+            if !done {
+                continue;
+            }
+            excess = excess.saturating_sub(ids.len());
+            ids.sort_unstable();
+            self.saving.pruned.extend(ids.iter().filter_map(|id| self.requests.remove(id)));
+        }
+        self.saving.pruned.len() > before
+    }
+}
+
+impl AgentRuntime {
+    /// The graph with session ids filled in, plus logs, request timeline and unfinished work.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn snapshot(&self, graph: &Graph) -> Project {
+        snapshot_locked(&self.lock(), graph, true)
+    }
+
+    /// Copies what the next save writes. Nothing counts as written until [`Self::log_written`] and
+    /// [`Self::pruned_written`] say so, so a failed save loses nothing.
+    pub fn take_save(&self) -> SaveBatch {
+        let mut s = self.lock();
+        let pruned_now = s.prune_closed_requests(MAX_CLOSED_REQUESTS);
+        let mut logs = Vec::new();
+        for (id, n) in &mut s.nodes {
+            n.log_saved.get_or_insert(0);
+            let (clear, entries) = (n.log_clears != n.log_clears_saved, n.unsaved_entries());
+            if clear || !entries.is_empty() {
+                logs.push(NodeLogBatch { node: *id, clear, entries, token: n.token.clone(), clears: n.log_clears });
+            }
+        }
+        let batch = SaveBatch {
+            project: snapshot_locked(&s, &s.graph, false),
+            graph_rev: s.graph_rev,
+            logs,
+            pruned: s.saving.pruned.clone(),
+        };
+        drop(s);
+        if pruned_now {
+            self.bump();
+        }
+        batch
+    }
+
+    /// `batch` is in its log file.
+    pub fn log_written(&self, batch: &NodeLogBatch) {
+        let mut s = self.lock();
+        let Some(n) = s.nodes.get_mut(&batch.node).filter(|n| n.token == batch.token) else { return };
+        n.log_clears_saved = batch.clears;
+        if let Some(last) = batch.entries.last() {
+            n.log_saved = Some(last.seq + 1);
+            n.unsaved_log.retain(|e| e.seq > last.seq);
+        }
+    }
+
+    /// The first `count` pruned requests are in `requests.jsonl`.
+    pub fn pruned_written(&self, count: usize) {
+        let pruned = &mut self.lock().saving.pruned;
+        pruned.drain(..count.min(pruned.len()));
+    }
+
+    /// `node`'s whole log: `saved` (what its file holds) with what has not been written yet, and
+    /// how many entries were lost before logs had files. `None` for an unknown node.
+    pub fn with_unsaved_log(&self, node: u64, mut saved: Vec<LogEntry>) -> Option<(Vec<LogEntry>, u64)> {
+        let s = self.lock();
+        let n = s.nodes.get(&node)?;
+        let unsaved = n.unsaved_entries();
+        let next = saved.last().map_or(0, |e| e.seq + 1);
+        // A cleared log, or a file left by a deleted agent that had this id.
+        if n.log_clears != n.log_clears_saved || unsaved.first().is_some_and(|e| e.seq < next) {
+            saved.clear();
+        }
+        saved.extend(unsaved);
+        Some((saved, n.lost_entries))
+    }
+}
+
+fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
+    let mut graph = graph.clone();
+    let mut logs = HashMap::new();
+    let mut next_seq = HashMap::new();
+    let mut queues = HashMap::new();
+    let mut notices = HashMap::new();
+    let mut peers_seen = HashMap::new();
+    let mut usage = HashMap::new();
+    let mut dropped_entries = HashMap::new();
+    for n in &mut graph.nodes {
+        if let Some(st) = s.nodes.get(&n.id) {
+            n.session_id = st.session_id.clone();
+            next_seq.insert(n.id, st.log_next_seq());
+            usage.insert(n.id, st.usage);
+            if with_logs {
+                logs.insert(n.id, st.log.clone());
+                dropped_entries.insert(n.id, st.dropped_entries);
+            } else if st.lost_entries > 0 {
+                // The rest of what memory dropped is in the log file.
+                dropped_entries.insert(n.id, st.lost_entries);
+            }
+            // A turn cut off here runs again, so what it announced counts as not yet said.
+            if let Some(peers) = st.peers_before.as_ref().or(st.peers_seen.as_ref()) {
+                peers_seen.insert(n.id, peers.clone());
+            }
+            let unread = st.unread_notices();
+            if !unread.is_empty() {
+                notices.insert(n.id, unread);
+            }
+            let running = st.current.clone().filter(|_| st.status == Status::Running);
+            if running.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
+                // A batch is saved as separate replies; they are batched again on resume.
+                let mut running = running.iter().flat_map(InboxItem::flat);
+                let first = running.next();
+                queues.insert(
+                    n.id,
+                    SavedQueue {
+                        running: first,
+                        inbox: running.chain(st.flat_inbox()).collect(),
+                        quota_retry_at_ms: st.quota_retry_at_ms,
+                    },
+                );
+            }
+        }
+    }
+    let mut requests: Vec<Request> = s.requests.values().cloned().collect();
+    requests.sort_by_key(|r| r.id);
+    Project {
+        graph,
+        logs,
+        next_seq,
+        requests,
+        next_req: s.next_req,
+        queues,
+        notices,
+        peers_seen,
+        total_turns: s.total_turns,
+        group_turns: s.group_turns.clone(),
+        total_usage: s.total_usage,
+        usage,
+        dropped_entries,
+        log_files: HashMap::new(),
+    }
+}

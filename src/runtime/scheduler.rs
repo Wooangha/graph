@@ -1050,6 +1050,7 @@ mod tests {
             port: 0,
             backend_budget: None,
             backend_budget_warning: false,
+            saving: Default::default(),
         };
         s.nodes.insert(id, NodeState::new("t".into()));
         let rt = AgentRuntime {

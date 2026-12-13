@@ -25,6 +25,7 @@ pub struct State {
     /// Legacy backend budget figures; mirrors compute budgets from usage and limits instead.
     pub backend_budget: Option<f64>,
     pub backend_budget_warning: bool,
+    pub saving: super::SaveState,
 }
 
 impl State {

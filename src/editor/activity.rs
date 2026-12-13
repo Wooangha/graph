@@ -681,7 +681,7 @@ struct FeedItem {
 /// One row of the feed.
 enum FeedRow {
     /// Entries the runtime dropped past its log limit.
-    Dropped(u64),
+    Dropped(u64, Option<String>),
     /// Older entries not shown yet ("더 보기").
     More(usize),
     Empty {
@@ -780,6 +780,22 @@ pub fn last_tool_line(log: &[LogEntry]) -> Option<String> {
     Some(preview(if line.is_empty() { e.tool_name.as_deref().unwrap_or("") } else { line }, 70))
 }
 
+/// The log to export and how many entries it lacks: the whole one if it could be read, up to the
+/// end of the `retained` one that was on screen.
+fn whole_log(full: Option<(Vec<LogEntry>, u64)>, retained: Vec<LogEntry>, dropped: u64) -> (Vec<LogEntry>, u64) {
+    let Some((end, (mut log, lost))) = retained.last().map(|e| e.seq).zip(full) else { return (retained, dropped) };
+    log.retain(|e| e.seq <= end);
+    if log.is_empty() { (retained, dropped) } else { (log, lost) }
+}
+
+/// Says why the feed starts where it does.
+fn dropped_note(n: u64, file: Option<&str>) -> String {
+    match file {
+        Some(file) => format!("더 오래된 항목 {n}개는 여기에 보이지 않아요 · 전체 로그 파일: {file}"),
+        None => format!("보관 한도를 넘어 더 오래된 항목 {n}개는 삭제됐어요"),
+    }
+}
+
 /// A node's log as Markdown, oldest first. `dropped` entries fell off the retained log.
 pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped: u64) -> String {
     let mut out = format!("# {name} 활동 로그\n\n- 내보낸 시각: {exported_at}\n- 항목 수: {}\n", log.len());
@@ -847,6 +863,8 @@ struct NodeSnap {
     run: Option<RunInfo>,
     hidden_older: usize,
     dropped: u64,
+    /// Where the backend keeps the whole log.
+    log_file: Option<String>,
     draft: Option<LogEntry>,
     failure: Option<crate::runtime::health::FailureKind>,
     quota_retry_at_ms: Option<i64>,
@@ -881,6 +899,7 @@ struct FeedParams<'a> {
     hidden_older: usize,
     /// Entries the runtime dropped past its log limit.
     dropped: u64,
+    log_file: Option<String>,
     /// One-line fix for a failed node ("터미널에서 해당 CLI에 로그인해 주세요").
     failure_hint: Option<&'static str>,
     /// Scheduled automatic revival after a quota limit: `(node_id, retry_at_ms)`.
@@ -1212,6 +1231,7 @@ impl GraphEditor {
                         run,
                         hidden_older: skip,
                         dropped: st.dropped_entries,
+                        log_file: st.log_file.clone(),
                         draft: st.draft.clone(),
                         failure: (st.status == Status::Error).then_some(st.failure_kind).flatten(),
                         quota_retry_at_ms: st.quota_retry_at_ms,
@@ -1229,6 +1249,7 @@ impl GraphEditor {
             run,
             hidden_older,
             dropped,
+            log_file,
             draft,
             failure,
             quota_retry_at_ms,
@@ -1274,6 +1295,7 @@ impl GraphEditor {
             stats,
             hidden_older,
             dropped,
+            log_file,
             failure_hint: if quota_retry_at_ms.is_some() { None } else { failure.map(|f| f.hint()) },
             quota_retry: quota_retry_at_ms.map(|at| (id, at)),
             member_chips: None,
@@ -1511,7 +1533,8 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    /// Writes `node`'s retained log to a Markdown file the user picks.
+    /// Writes `node`'s whole log, read from the backend's log file, to a Markdown file the user
+    /// picks.
     pub(super) fn export_log_markdown(&mut self, node: u64, cx: &mut Context<Self>) {
         let Some(name) = self.graph.node(node).map(|n| n.name.clone()) else { return };
         // Snapshot now: the dialog can stay open while another graph or node is shown, and the
@@ -1520,8 +1543,9 @@ impl GraphEditor {
             let s = self.runtime.lock();
             s.nodes.get(&node).map(|st| (st.log.clone(), st.dropped_entries)).unwrap_or_default()
         };
-        let markdown =
-            export_markdown(&name, &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), &log, dropped);
+        let exported_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let rt = self.runtime.clone();
+        let full = cx.background_executor().spawn(async move { rt.fetch_full_log(node) });
         let dir = (!self.graph.workspace.trim().is_empty())
             .then(|| std::path::PathBuf::from(&self.graph.workspace))
             .or_else(|| std::env::current_dir().ok())
@@ -1529,8 +1553,16 @@ impl GraphEditor {
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{name}-log.md")));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
+            let full = full.await;
             this.update(cx, |this, cx| {
-                match std::fs::write(&path, &markdown) {
+                // Without the file (an older backend, a lost connection) the retained part is all
+                // there is.
+                let partial = full.is_err() && dropped > 0;
+                let (log, dropped) = whole_log(full.ok(), log, dropped);
+                match std::fs::write(&path, export_markdown(&name, &exported_at, &log, dropped)) {
+                    Ok(()) if partial => {
+                        this.notice(format!("전체 로그를 읽지 못해 최근 항목만 내보냈어요: {}", path.display()))
+                    }
                     Ok(()) => this.notice(format!("로그를 내보냈어요: {}", path.display())),
                     Err(e) => this.notice_error(format!("로그를 저장하지 못했어요: {e}")),
                 }
@@ -1632,6 +1664,7 @@ impl GraphEditor {
             stats,
             hidden_older: 0,
             dropped: 0,
+            log_file: None,
             failure_hint: None,
             quota_retry: None,
             member_chips: Some(chips),
@@ -1710,7 +1743,7 @@ impl GraphEditor {
         // The "더 보기" and dropped-entries notes, when present, come before the first card.
         let mut rows: Vec<FeedRow> = Vec::with_capacity(feed.len() + 4);
         if p.dropped > 0 {
-            rows.push(FeedRow::Dropped(p.dropped));
+            rows.push(FeedRow::Dropped(p.dropped, p.log_file.take()));
         }
         if p.hidden_older > 0 {
             rows.push(FeedRow::More(p.hidden_older));
@@ -1857,7 +1890,7 @@ impl GraphEditor {
     /// A row's identity and what its height depends on.
     fn row_key(&self, row: &FeedRow, live_turn: Option<u64>) -> RowKey {
         let (id, sig) = match row {
-            FeedRow::Dropped(_) => (RowId::Dropped, (0, 0)),
+            FeedRow::Dropped(..) => (RowId::Dropped, (0, 0)),
             FeedRow::More(_) => (RowId::More, (0, 0)),
             FeedRow::Empty { .. } => (RowId::Empty, (0, 0)),
             FeedRow::Card(f) => {
@@ -1886,10 +1919,10 @@ impl GraphEditor {
         let Some(row) = feed.rows.get(ix) else { return div().into_any_element() };
         this.log_views.group.enter_row(this.row_key(row, feed.live_turn).id.num());
         let el = match row {
-            FeedRow::Dropped(n) => div()
+            FeedRow::Dropped(n, file) => div()
                 .text_size(px(FS_BODY_SM))
                 .text_color(rgb(FAINT))
-                .child(format!("보관 한도를 넘어 더 오래된 항목 {n}개는 삭제됐어요"))
+                .child(dropped_note(*n, file.as_deref()))
                 .into_any_element(),
             FeedRow::More(n) => {
                 let key = feed.key.clone();
@@ -3503,6 +3536,23 @@ mod tests {
         ];
         assert_eq!(last_tool_line(&log).as_deref(), Some("$ cargo build"));
         assert_eq!(last_tool_line(&log[..0]), None);
+    }
+
+    #[test]
+    fn the_trim_note_names_the_log_file_and_the_export_takes_the_whole_log() {
+        let note = dropped_note(200, Some("/logs/g1/3.jsonl"));
+        assert!(note.contains("200개") && note.contains("/logs/g1/3.jsonl"));
+        assert!(dropped_note(5, None).contains("삭제됐어요"));
+
+        let all: Vec<LogEntry> = (0..6).map(|i| mk(i, LogKind::Assistant, &format!("항목 {i}"))).collect();
+        // Entry 5 came after the export was started.
+        let (log, lost) = whole_log(Some((all.clone(), 0)), all[3..5].to_vec(), 3);
+        assert_eq!((log.len(), lost), (5, 0));
+        let md = export_markdown("lead", "t", &log, lost);
+        assert!(md.contains("항목 0") && md.contains("항목 4") && !md.contains("항목 5"));
+        assert!(!md.contains("포함되지 않았어요"));
+        // An older backend has no file to read.
+        assert_eq!(whole_log(None, all[3..5].to_vec(), 3).1, 3);
     }
 
     #[test]

@@ -13,14 +13,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::graph_logs::GraphLogs;
 use crate::model::{Graph, Project};
-use crate::runtime::{AgentRuntime, LogKind, Party, RequestStatus, Status};
+use crate::runtime::{AgentRuntime, LogEntry, LogKind, Party, RequestStatus, SaveBatch, Status};
 use crate::store::{self, Store, StoreIndex};
 use crate::terminal::TerminalRunner;
 
@@ -98,6 +99,56 @@ pub struct Loaded {
     pub rt: AgentRuntime,
     /// Runtime version last written to disk.
     saved: AtomicU64,
+    /// Held while the graph's files are written, moved or deleted. Taken before the index and the
+    /// runtime's state, which are never held during that.
+    files: Mutex<GraphFiles>,
+}
+
+/// What a graph's files hold, so a save only writes what changed.
+struct GraphFiles {
+    logs: GraphLogs,
+    /// Hash of the state file's contents.
+    state: Option<u64>,
+    /// Graph revision, name and folder of the workspace copy.
+    workspace: Option<(u64, String, String)>,
+    /// Graph revision whose nodes the log files were checked against.
+    nodes_rev: Option<u64>,
+}
+
+impl Loaded {
+    fn files(&self) -> MutexGuard<'_, GraphFiles> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The entries of `node`'s whole log from seq `since` on, as many as fit in about `max_bytes`,
+    /// whether there are more, and how many entries no file has (lost before logs had files).
+    pub fn full_log(&self, node: u64, since: u64, max_bytes: usize) -> Result<(Vec<LogEntry>, bool, u64)> {
+        // No save meanwhile: what it writes would be missing from both halves.
+        let files = self.files();
+        let saved = crate::graph_logs::read_tail(&files.logs.node_path(node), usize::MAX)?.entries;
+        let (mut log, lost) = self.rt.with_unsaved_log(node, saved).ok_or_else(|| anyhow!("unknown node {node}"))?;
+        drop(files);
+        log.drain(..log.partition_point(|e| e.seq < since));
+        let mut bytes = 0;
+        let mut count = 0;
+        for e in &log {
+            bytes += serde_json::to_vec(e)?.len();
+            if count > 0 && bytes > max_bytes {
+                break;
+            }
+            count += 1;
+        }
+        let more = count < log.len();
+        log.truncate(count);
+        Ok((log, more, lost))
+    }
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
 }
 
 pub struct Hub {
@@ -144,7 +195,7 @@ impl Hub {
         let ids: Vec<String> = hub.index().graphs.iter().map(|g| g.id.clone()).collect();
         for id in ids {
             let unfinished =
-                hub.store.load_graph(&id).is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
+                hub.store.load_state(&id).is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
             if unfinished && let Err(e) = hub.graph(&id) {
                 crate::daemon_log::line(&format!("그래프 {id} 를 불러오지 못했어요: {e:#}"));
             }
@@ -196,20 +247,30 @@ impl Hub {
 
     /// The loaded graph `id`, loading (and restoring) it first if needed.
     pub fn graph(&self, id: &str) -> Result<Arc<Loaded>> {
+        // Before locking `graphs`: store operations lock the index first.
+        let known = self.index().graph(id).is_some();
         let mut graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = graphs.get(id) {
             return Ok(g.clone());
         }
-        if self.index().graph(id).is_none() {
+        if !known {
             bail!("unknown graph {id:?}");
         }
         let project = self.store.load_graph(id)?;
         let rt = AgentRuntime::start_with(self.slots.clone())?;
         rt.resume_project(&project, self.settings().auto_resume);
+        let log_dir = self.store.logs_dir(id);
+        rt.lock().saving.log_dir = Some(log_dir.clone());
         let loaded = Arc::new(Loaded {
             id: id.to_string(),
             saved: AtomicU64::new(u64::MAX), /* first save also writes the workspace copy */
             rt,
+            files: Mutex::new(GraphFiles {
+                logs: GraphLogs::new(log_dir),
+                state: None,
+                workspace: None,
+                nodes_rev: None,
+            }),
         });
         graphs.insert(id.to_string(), loaded.clone());
         Ok(loaded)
@@ -239,10 +300,16 @@ impl Hub {
             self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for g in loaded {
             let v = g.rt.version();
-            if g.saved.load(Ordering::Relaxed) == v {
-                continue;
-            }
-            match self.save_graph(&g) {
+            let result = if g.saved.load(Ordering::Relaxed) == v {
+                let synced = g.files().logs.sync_due(Instant::now());
+                if synced.is_ok() {
+                    continue;
+                }
+                synced.context("flushing the logs")
+            } else {
+                self.save_graph(&g, false)
+            };
+            match result {
                 Ok(()) => {
                     g.saved.store(v, Ordering::Relaxed);
                     self.save_errors.lock().unwrap_or_else(|e| e.into_inner()).remove(&g.id);
@@ -254,20 +321,64 @@ impl Hub {
         }
     }
 
-    fn save_graph(&self, g: &Loaded) -> Result<()> {
-        let graph = g.rt.lock().graph.clone();
-        let project = g.rt.snapshot(&graph);
-        let name = {
-            let mut index = self.index_mut();
-            if index.graph(&g.id).is_none() {
-                return Ok(()); // deleted meanwhile
-            }
-            self.store.save_graph(&mut index, &g.id, &project)?;
-            index.graph(&g.id).map(|m| m.name.clone()).unwrap_or_default()
+    /// Writes what changed in `g` since its last save: new log entries and pruned requests to
+    /// their files, the state file if something a restart needs changed, and the workspace copy
+    /// for a new graph revision. `last`: the backend is stopping, so everything goes to the disk.
+    fn save_graph(&self, g: &Loaded, last: bool) -> Result<()> {
+        let mut files = g.files();
+        let files = &mut *files;
+        let Some(name) = self.index().graph(&g.id).map(|m| m.name.clone()) else {
+            return Ok(()); // deleted meanwhile
         };
-        let file = store::workspace_file_for(&g.id, &name, &project.graph);
-        if let Err(e) = store::write_workspace_file(&project.graph.workspace, &file) {
-            crate::daemon_log::line(&format!("워크스페이스 파일 저장 실패 ({}): {e:#}", g.id));
+        let batch = g.rt.take_save();
+
+        // Logs first: a crash in between leaves a log that is ahead of the state, not a gap.
+        let logs = self.write_logs(g, files, &batch, last);
+        if logs.is_err() && files.state.is_none() {
+            // The state file may still hold an older version's logs: don't replace it yet.
+            return logs;
+        }
+
+        let mut project = batch.project;
+        // The log files tell where a log goes on, so new entries alone don't rewrite the state,
+        // except after a clear.
+        let cleared = batch.logs.iter().any(|b| b.clear);
+        let next_seq = std::mem::take(&mut project.next_seq);
+        // Through a `Value`, whose keys are sorted: equal states give equal text.
+        let state = hash(&serde_json::to_vec(&serde_json::to_value(&project)?)?);
+        if last || cleared || files.state != Some(state) {
+            project.next_seq = next_seq;
+            self.store.write_state(&g.id, &serde_json::to_vec(&project)?)?;
+            self.store.graph_saved(&mut self.index_mut(), &g.id, &project.graph)?;
+            files.state = Some(state);
+        }
+
+        let copy = (batch.graph_rev, name, project.graph.workspace.clone());
+        if files.workspace.as_ref() != Some(&copy) {
+            let file = store::workspace_file_for(&g.id, &copy.1, &project.graph);
+            match store::write_workspace_file(&copy.2, &file) {
+                Ok(_) => files.workspace = Some(copy),
+                Err(e) => crate::daemon_log::line(&format!("워크스페이스 파일 저장 실패 ({}): {e:#}", g.id)),
+            }
+        }
+        logs
+    }
+
+    fn write_logs(&self, g: &Loaded, files: &mut GraphFiles, batch: &SaveBatch, last: bool) -> Result<()> {
+        if files.nodes_rev != Some(batch.graph_rev) {
+            files.logs.keep_only(&batch.project.graph.nodes.iter().map(|n| n.id).collect())?;
+            files.nodes_rev = Some(batch.graph_rev);
+        }
+        for log in &batch.logs {
+            files.logs.append(log.node, log.clear, &log.entries)?;
+            g.rt.log_written(log);
+        }
+        files.logs.append_requests(&batch.pruned)?;
+        g.rt.pruned_written(batch.pruned.len());
+        if last {
+            files.logs.sync()?
+        } else {
+            files.logs.sync_due(Instant::now())?
         }
         Ok(())
     }
@@ -279,7 +390,7 @@ impl Hub {
         let loaded: Vec<Arc<Loaded>> =
             self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for g in &loaded {
-            if let Err(e) = self.save_graph(g) {
+            if let Err(e) = self.save_graph(g, true) {
                 crate::daemon_log::line(&format!("종료 전 저장 실패 ({}): {e:#}", g.id));
             }
         }
@@ -350,7 +461,12 @@ impl Hub {
     pub fn store_op(&self, op: &str, body: &Value) -> Result<Value> {
         let text = |k: &str| body[k].as_str().unwrap_or_default().to_string();
         let mut extra = json!({});
+        // These touch the graph's files: not while they are being saved.
+        let loaded = matches!(op, "move_graph_workspace" | "delete_graph")
+            .then(|| self.graphs.lock().unwrap_or_else(|e| e.into_inner()).get(&text("id")).cloned())
+            .flatten();
         {
+            let mut files = loaded.as_ref().map(|g| g.files());
             let mut index = self.index_mut();
             match op {
                 "ensure_workspace" => {
@@ -378,15 +494,20 @@ impl Hub {
                     let id = text("id");
                     let ws = self.store.ensure_workspace(&mut index, &text("workspace"));
                     // A loaded graph keeps its graph in memory: move it there, then save.
-                    if let Some(g) = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+                    if let Some(g) = &loaded {
                         let mut s = g.rt.lock();
                         s.graph.workspace = ws.clone();
                         s.graph_rev += 1;
+                        drop(s);
+                        g.rt.bump();
                     }
                     self.store.move_graph_workspace(&mut index, &id, &ws)?;
                 }
                 "delete_graph" => {
                     let id = text("id");
+                    if let Some(files) = &mut files {
+                        files.logs.close();
+                    }
                     self.store.delete_graph(&mut index, &id)?;
                     if let Some(g) = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                         g.rt.shutdown();
@@ -532,5 +653,208 @@ mod tests {
         assert_eq!(encoded["proto"], PROTOCOL_VERSION);
         let decoded: DaemonInfo = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.proto, PROTOCOL_VERSION);
+    }
+
+    /// A store with one graph of one agent that never launches a CLI.
+    struct TempHub {
+        dir: PathBuf,
+        id: String,
+        node: u64,
+    }
+
+    impl TempHub {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("aig-hub-{tag}-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            let store = Store::in_dir(dir.clone());
+            let mut graph = Graph::default();
+            let node = graph.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+            graph.node_mut(node).unwrap().max_turns = 0;
+            let project = Project { graph, ..Default::default() };
+            let meta = store.create_graph(&mut StoreIndex::default(), "", "t", &project).unwrap();
+            Self { dir, id: meta.id, node }
+        }
+
+        fn store(&self) -> Store {
+            Store::in_dir(self.dir.clone())
+        }
+
+        fn open(&self) -> (Arc<Hub>, Arc<Loaded>) {
+            let hub = Hub::open(self.store()).unwrap();
+            let g = hub.graph(&self.id).unwrap();
+            (hub, g)
+        }
+
+        fn log(&self, g: &Loaded, texts: std::ops::Range<usize>) {
+            let mut s = g.rt.lock();
+            let n = s.nodes.get_mut(&self.node).unwrap();
+            texts.for_each(|i| n.push_log(LogKind::System, format!("항목 {i}")));
+            drop(s);
+            g.rt.bump();
+        }
+    }
+
+    impl Drop for TempHub {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[test]
+    fn logs_go_to_their_own_file_and_positions_survive_a_restart() {
+        let t = TempHub::new("restart");
+        let (hub, g) = t.open();
+        t.log(&g, 0..10);
+        hub.save_changed();
+        let state = std::fs::read_to_string(hub.store.graph_path(&t.id)).unwrap();
+        assert!(!state.contains("항목") && !state.contains('\n'), "the state file is compact and has no logs");
+        t.log(&g, 10..12);
+        hub.save_changed();
+        let before = std::fs::read_to_string(hub.store.graph_path(&t.id)).unwrap();
+        assert_eq!(before, state, "new log entries alone don't rewrite the state");
+        let next = g.rt.lock().nodes[&t.node].log_next_seq();
+        hub.shutdown();
+
+        let (hub, g) = t.open();
+        {
+            let s = g.rt.lock();
+            let n = &s.nodes[&t.node];
+            assert_eq!(n.log_next_seq(), next);
+            assert_eq!(n.log.iter().map(|e| e.seq).collect::<Vec<_>>(), (0..12).collect::<Vec<_>>());
+        }
+        // A cleared log stays cleared, and its positions are not used again.
+        g.rt.clear_log(t.node);
+        let next = g.rt.lock().nodes[&t.node].log_next_seq();
+        hub.save_changed();
+        hub.shutdown();
+        let (hub, g) = t.open();
+        {
+            let s = g.rt.lock();
+            assert!(s.nodes[&t.node].log.is_empty());
+            assert_eq!(s.nodes[&t.node].log_next_seq(), next);
+        }
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_trimmed_log_is_complete_on_disk_and_in_the_full_log() {
+        let t = TempHub::new("trim");
+        let (hub, g) = t.open();
+        t.log(&g, 0..2100);
+        // More than memory keeps, between two saves.
+        hub.save_changed();
+        t.log(&g, 2100..5000);
+        {
+            let s = g.rt.lock();
+            assert!(s.nodes[&t.node].log.len() <= crate::runtime::MAX_LOG_ENTRIES);
+            assert!(s.nodes[&t.node].dropped_entries >= 3000);
+            let file = s.log_file(t.node).unwrap();
+            assert!(file.contains(&t.id) && file.ends_with(&format!("{}.jsonl", t.node)), "{file}");
+        }
+        let whole = |g: &Loaded| {
+            let (mut all, mut since) = (Vec::new(), 0);
+            loop {
+                let (part, more, lost) = g.full_log(t.node, since, 50_000).unwrap();
+                assert_eq!(lost, 0);
+                since = part.last().unwrap().seq + 1;
+                all.extend(part.into_iter().map(|e| e.text));
+                if !more {
+                    return all;
+                }
+            }
+        };
+        let expected: Vec<String> = (0..5000).map(|i| format!("항목 {i}")).collect();
+        assert_eq!(whole(&g), expected, "also with entries that are not written yet");
+        hub.save_changed();
+        assert_eq!(whole(&g), expected);
+        hub.shutdown();
+
+        let (hub, g) = t.open();
+        assert_eq!(g.rt.lock().nodes[&t.node].dropped_entries, 3000);
+        assert_eq!(whole(&g), expected);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn logs_in_an_older_state_file_move_to_log_files() {
+        let t = TempHub::new("legacy");
+        let store = t.store();
+        let mut project = store.load_state(&t.id).unwrap();
+        // Every position is 0: saved before logs had them.
+        let entry = |text: &str| LogEntry { text: text.into(), ms: 1, ..Default::default() };
+        project.logs.insert(t.node, vec![entry("a"), entry("b"), entry("c")]);
+        project.dropped_entries.insert(t.node, 200);
+        store.write_state(&t.id, &serde_json::to_vec(&project).unwrap()).unwrap();
+        let texts = |g: &Loaded| {
+            let (log, _, lost) = g.full_log(t.node, 0, usize::MAX).unwrap();
+            assert_eq!(lost, 200);
+            assert_eq!(log.iter().map(|e| e.seq).collect::<Vec<_>>(), (0..log.len() as u64).collect::<Vec<_>>());
+            log.into_iter().map(|e| e.text).collect::<Vec<_>>()
+        };
+        let (hub, g) = t.open();
+        assert_eq!(texts(&g), ["a", "b", "c"]);
+        hub.save_changed();
+        assert!(store.load_state(&t.id).unwrap().logs.is_empty());
+        hub.shutdown();
+
+        // As if it had stopped between writing the log and the state, then an older version ran.
+        let mut again = store.load_state(&t.id).unwrap();
+        again.logs = project.logs.clone();
+        again.logs.get_mut(&t.node).unwrap().iter_mut().enumerate().for_each(|(i, e)| e.seq = i as u64);
+        again.logs.get_mut(&t.node).unwrap().push(LogEntry { seq: 3, ..entry("d") });
+        store.write_state(&t.id, &serde_json::to_vec(&again).unwrap()).unwrap();
+        let (hub, g) = t.open();
+        assert_eq!(texts(&g), ["a", "b", "c", "d"], "nothing twice");
+        assert_eq!(g.rt.lock().nodes[&t.node].dropped_entries, 200);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn pruned_requests_move_to_their_own_file_and_ids_are_not_reused() {
+        let t = TempHub::new("prune");
+        let (hub, g) = t.open();
+        let mut last = 0;
+        for i in 0..510 {
+            last = g.rt.user_message(t.node, format!("요청 {i}")).unwrap().request_id;
+            g.rt.stop_node(t.node);
+        }
+        hub.save_changed();
+        let kept = g.rt.lock().requests.len();
+        assert_eq!(kept, 500);
+        let path = hub.store.logs_dir(&t.id).join(crate::graph_logs::REQUESTS_FILE);
+        let file = std::fs::read_to_string(&path).unwrap();
+        let ids: Vec<u64> =
+            file.lines().map(|l| serde_json::from_str::<crate::runtime::Request>(l).unwrap().id).collect();
+        assert_eq!(ids, (1..=10).collect::<Vec<u64>>(), "the oldest, once each");
+        hub.save_changed();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+        g.rt.clear_completed_requests();
+        hub.save_changed();
+        hub.shutdown();
+
+        let (hub, g) = t.open();
+        assert_eq!(g.rt.user_message(t.node, "다음".into()).unwrap().request_id, last + 1);
+        hub.shutdown();
+        hub.store_op("delete_graph", &json!({ "id": t.id })).unwrap();
+        assert!(!path.exists() && !hub.store.graph_path(&t.id).exists());
+    }
+
+    #[test]
+    fn the_workspace_copy_is_written_for_a_new_graph_revision_only() {
+        let t = TempHub::new("copy");
+        let (hub, g) = t.open();
+        let ws = t.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        hub.store_op("move_graph_workspace", &json!({ "id": t.id, "workspace": ws.display().to_string() })).unwrap();
+        hub.save_changed();
+        let copy = ws.join(store::WORKSPACE_DIR).join(format!("{}.json", t.id));
+        std::fs::remove_file(&copy).expect("written for the move");
+        t.log(&g, 0..1);
+        hub.save_changed();
+        assert!(!copy.exists());
+        g.rt.set_archived(t.node, true);
+        hub.save_changed();
+        assert!(copy.exists());
+        hub.shutdown();
     }
 }

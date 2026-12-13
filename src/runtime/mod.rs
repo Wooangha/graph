@@ -14,6 +14,7 @@ pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod health;
 mod mirror;
 mod proc;
+mod saving;
 mod scheduler;
 mod slots;
 mod state;
@@ -25,6 +26,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
 #[cfg(any(feature = "gui", test))]
 pub use timeline::{build_request_tree, format_duration_ms, subtree_usage};
@@ -33,7 +35,7 @@ pub use types::{
     RequestStatus, RetryState, SavedQueue, Status,
 };
 #[allow(unused_imports)]
-pub use types::{TOOL_FAILED, Usage};
+pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage};
 
 pub use slots::{RuntimeLimits, RuntimeSlots};
 
@@ -88,6 +90,7 @@ impl AgentRuntime {
                 port,
                 backend_budget: None,
                 backend_budget_warning: false,
+                saving: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -141,7 +144,7 @@ impl AgentRuntime {
         self.version.load(Ordering::Relaxed)
     }
 
-    fn bump(&self) {
+    pub(crate) fn bump(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
         self.wake_waiters();
     }
@@ -350,7 +353,7 @@ impl AgentRuntime {
             max_req_id = max_req_id.max(req.id);
             s.requests.insert(req.id, req);
         }
-        s.next_req = max_req_id;
+        s.next_req = max_req_id.max(project.next_req);
 
         for n in &project.graph.nodes {
             let mut st = NodeState::new(new_token());
@@ -361,11 +364,14 @@ impl AgentRuntime {
             // Turn ids stay unique in a log that outlives the process.
             st.turn_seq = st.log.iter().filter_map(|e| e.turn_id).max().unwrap_or(0);
             st.usage = project.usage.get(&n.id).copied().unwrap_or_default();
+            number_legacy_log(&mut st.log);
+            st.next_seq = project.next_seq.get(&n.id).copied().unwrap_or(0).max(st.log_next_seq());
             st.dropped_entries = project.dropped_entries.get(&n.id).copied().unwrap_or(0);
-            for (i, e) in st.log.iter_mut().enumerate() {
-                e.seq = i as u64;
+            if let Some(file) = project.log_files.get(&n.id) {
+                st.lost_entries = st.dropped_entries;
+                st.dropped_entries += file.older;
+                st.log_saved = Some(file.next_seq);
             }
-            st.next_seq = st.log.len() as u64;
             st.notices = project.notices.get(&n.id).cloned().unwrap_or_default();
             st.peers_seen = project.peers_seen.get(&n.id).cloned();
             if resume {
@@ -434,63 +440,6 @@ impl AgentRuntime {
         self.wake_waiters();
         if let Some(srv) = &self.server {
             srv.unblock();
-        }
-    }
-
-    /// The graph with session ids filled in, plus logs, request timeline and unfinished work.
-    pub fn snapshot(&self, graph: &Graph) -> Project {
-        let s = self.lock();
-        let mut graph = graph.clone();
-        let mut logs = HashMap::new();
-        let mut queues = HashMap::new();
-        let mut notices = HashMap::new();
-        let mut peers_seen = HashMap::new();
-        let mut usage = HashMap::new();
-        let mut dropped_entries = HashMap::new();
-        for n in &mut graph.nodes {
-            if let Some(st) = s.nodes.get(&n.id) {
-                n.session_id = st.session_id.clone();
-                logs.insert(n.id, st.log.clone());
-                usage.insert(n.id, st.usage);
-                dropped_entries.insert(n.id, st.dropped_entries);
-                // A turn cut off here runs again, so what it announced counts as not yet said.
-                if let Some(peers) = st.peers_before.as_ref().or(st.peers_seen.as_ref()) {
-                    peers_seen.insert(n.id, peers.clone());
-                }
-                let unread = st.unread_notices();
-                if !unread.is_empty() {
-                    notices.insert(n.id, unread);
-                }
-                let running = st.current.clone().filter(|_| st.status == Status::Running);
-                if running.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
-                    // A batch is saved as separate replies; they are batched again on resume.
-                    let mut running = running.iter().flat_map(InboxItem::flat);
-                    let first = running.next();
-                    queues.insert(
-                        n.id,
-                        SavedQueue {
-                            running: first,
-                            inbox: running.chain(st.flat_inbox()).collect(),
-                            quota_retry_at_ms: st.quota_retry_at_ms,
-                        },
-                    );
-                }
-            }
-        }
-        let mut requests: Vec<Request> = s.requests.values().cloned().collect();
-        requests.sort_by_key(|r| r.id);
-        Project {
-            graph,
-            logs,
-            requests,
-            queues,
-            notices,
-            peers_seen,
-            total_turns: s.total_turns,
-            group_turns: s.group_turns.clone(),
-            total_usage: s.total_usage,
-            usage,
-            dropped_entries,
         }
     }
 
@@ -766,7 +715,9 @@ impl AgentRuntime {
             return;
         }
         let mut s = self.lock();
-        s.requests.retain(|_, r| r.open);
+        // A reply that is still queued finds its way through its request.
+        let referenced = s.referenced_requests();
+        s.requests.retain(|id, r| r.open || referenced.contains(id));
         drop(s);
         self.bump();
     }

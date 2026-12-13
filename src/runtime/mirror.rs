@@ -246,6 +246,7 @@ impl AgentRuntime {
                 port: 0,
                 backend_budget: None,
                 backend_budget_warning: false,
+                saving: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -288,6 +289,7 @@ impl AgentRuntime {
                 max_total_turns: 200,
                 backend_budget: None,
                 backend_budget_warning: false,
+                saving: Default::default(),
                 paused: false,
                 port: 0,
             })),
@@ -391,6 +393,26 @@ impl AgentRuntime {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn binding(&self) -> Option<&Arc<Binding>> {
         self.remote.as_ref()
+    }
+
+    /// Reads `node`'s whole log from the backend, and how many older entries are lost. Blocks on
+    /// the network. Fails on a backend that doesn't keep log files yet.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn fetch_full_log(&self, node: u64) -> anyhow::Result<(Vec<LogEntry>, u64)> {
+        let b = self.remote.as_ref().ok_or_else(|| anyhow::anyhow!("no backend"))?;
+        let client = b.client.clone().with_timeout(Duration::from_secs(30));
+        let mut log: Vec<LogEntry> = Vec::new();
+        let mut since = 0;
+        loop {
+            let v = client.call("GET", &b.path(&format!("/node/{node}/full_log?since={since}")), None)?;
+            let entries = Vec::<LogEntry>::deserialize(&v["entries"])?;
+            let next = entries.last().map(|e| e.seq + 1);
+            log.extend(entries);
+            match next {
+                Some(next) if v["more"].as_bool() == Some(true) => since = next,
+                _ => return Ok((log, v["lost"].as_u64().unwrap_or(0))),
+            }
+        }
     }
 
     /// Identifies this mirror's current backend baseline; local runtimes always return zero.
@@ -565,6 +587,7 @@ struct MirrorNode {
     notices: Vec<Notice>,
     current: Option<InboxItem>,
     dropped_entries: u64,
+    log_file: Option<String>,
     resumed: bool,
     failure_kind: Option<super::health::FailureKind>,
     quota_retry_at_ms: Option<i64>,
@@ -609,6 +632,7 @@ impl MirrorNode {
                 }
             },
             dropped_entries: n["dropped_entries"].as_u64().unwrap_or(0),
+            log_file: n["log_file"].as_str().map(String::from),
             resumed: n["resumed"].as_bool().unwrap_or(false),
             failure_kind: decode(&n["failure_kind"]),
             quota_retry_at_ms: n["quota_retry_at_ms"].as_i64(),
@@ -651,6 +675,7 @@ impl MirrorNode {
         st.notices = self.notices;
         st.current = self.current;
         st.dropped_entries = self.dropped_entries;
+        st.log_file = self.log_file;
         st.resumed = self.resumed;
         st.failure_kind = self.failure_kind;
         st.quota_retry_at_ms = self.quota_retry_at_ms;

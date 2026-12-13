@@ -191,6 +191,10 @@ pub(crate) fn set_turn_files_root(store_root: &Path) {
 
 /// The store this process works for (the daemon's, else the default one).
 pub(super) fn store_root() -> PathBuf {
+    // Tests run side by side and delete their own stores: turn files stay out of those.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("aig-test-store-{}", std::process::id()));
+    }
     TURN_ROOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())

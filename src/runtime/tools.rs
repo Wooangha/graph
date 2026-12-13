@@ -105,7 +105,18 @@ impl AgentRuntime {
 
     pub fn tool_reply(&self, node: u64, request_id: ReqId, content: &str) -> Result<Value, String> {
         let mut s = self.lock();
-        let req = s.requests.get(&request_id).ok_or_else(|| format!("unknown request {request_id}"))?;
+        let Some(req) = s.requests.get(&request_id) else {
+            if request_id == 0 || request_id > s.next_req {
+                return Err(format!("unknown request {request_id}"));
+            }
+            // It finished long ago and was pruned: the answer is kept where its author looks.
+            let line =
+                format!("늦은 답장 (req {request_id}) — 오래전에 끝나 정리된 요청이라 기록만 남겨요:\n{content}");
+            s.log_with(node, LogKind::System, line, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
+            drop(s);
+            self.bump();
+            return Err(format!("request {request_id} was closed long ago; your answer was only logged"));
+        };
         if req.to != node {
             return Err(format!("request {request_id} was not sent to you"));
         }

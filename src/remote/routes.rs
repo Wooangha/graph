@@ -107,6 +107,15 @@ pub(super) fn route(
             let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
             node_log(rt, parse_id(id)?, since)
         }
+        // The whole log, also what memory no longer holds, in pieces: ask again from `next_seq`
+        // while there is `more`.
+        (Get, ["api", "node", id, "full_log"]) => {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let (entries, more, lost) =
+                loaded.full_log(parse_id(id)?, since, FULL_LOG_PIECE).map_err(|e| api_err(404, format!("{e:#}")))?;
+            let next = entries.last().map_or(since, |e| e.seq + 1);
+            Ok(json!({ "entries": entries, "more": more, "next_seq": next, "lost": lost }))
+        }
         (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
         (Post, ["api", "request", id, "retry"]) => {
             let receipt = rt.retry_request(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
@@ -275,6 +284,9 @@ pub(super) fn make_directory(body: &Value) -> ApiResult {
     Ok(json!({ "path": strip_windows_verbatim(&resolved) }))
 }
 
+/// About how much of a log one `full_log` answer carries; clients take at most 16 MiB.
+const FULL_LOG_PIECE: usize = 4 * 1024 * 1024;
+
 /// Long-poll for a client mirroring a graph: waits (up to `wait_ms`, at most 25 s) until the
 /// runtime version differs from `version`, then returns everything a UI shows. Logs are sent
 /// incrementally from each node's `logs[id]` (next seq the client lacks); `reset` means the client
@@ -318,6 +330,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "current_more": current_more,
                 "notices": st.notices,
                 "dropped_entries": st.dropped_entries,
+                "log_file": s.log_file(*id),
                 "resumed": st.resumed,
                 "failure_kind": st.failure_kind,
                 "quota_retry_at_ms": st.quota_retry_at_ms,

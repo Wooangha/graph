@@ -2,9 +2,10 @@
 //!
 //! Layout under the store root (`%APPDATA%\ai-graph` by default):
 //! - `index.json`: workspaces, graph metadata and the last active graph ([`StoreIndex`]).
-//! - `graphs/<id>.json`: one [`Project`] per graph (graph + logs + requests, the usual save format).
+//! - `graphs/<id>.json`: one [`Project`] per graph, without its logs: what a restart needs.
+//! - `logs/<id>/`: each node's whole log and the finished requests ([`crate::graph_logs`]).
 //!
-//! Every write goes to a temporary file first and is then renamed over the target, so a crash
+//! Every write but the logs' goes to a temporary file first and is then renamed over the target, so a crash
 //! never leaves a half-written file behind.
 
 use std::path::{Path, PathBuf};
@@ -13,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::graph_logs;
 use crate::model::Project;
+use crate::runtime::{LogFileInfo, MAX_LOG_ENTRIES, number_legacy_log};
 
 /// A workspace folder shown as one collapsible group in the sidebar.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +188,7 @@ fn replace_file(from: &Path, to: &Path) -> std::result::Result<(), ReplaceError>
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)?;
+    let bytes = serde_json::to_vec(value)?;
     write_atomic(path, &bytes)
 }
 
@@ -234,6 +237,11 @@ impl Store {
 
     pub fn graph_path(&self, id: &str) -> PathBuf {
         self.graphs_dir().join(format!("{id}.json"))
+    }
+
+    /// Where graph `id` keeps its logs.
+    pub fn logs_dir(&self, id: &str) -> PathBuf {
+        self.root.join("logs").join(id)
     }
 
     /// Reads `index.json`.
@@ -308,7 +316,7 @@ impl Store {
     }
 
     pub fn save_index(&self, index: &StoreIndex) -> Result<()> {
-        write_json(&self.index_path(), index)
+        write_atomic(&self.index_path(), &serde_json::to_vec_pretty(index)?)
     }
 
     /// Registers `workspace` if no equivalent path is registered yet. Returns the path the index
@@ -385,7 +393,41 @@ impl Store {
         Ok(meta)
     }
 
+    /// Graph `id` with the recent part of its logs. Entries still in the state file itself (an
+    /// imported graph, or a save by a version without log files) follow those in the log files and
+    /// count as not written there.
     pub fn load_graph(&self, id: &str) -> Result<Project> {
+        let mut project = self.load_state(id)?;
+        let dir = self.logs_dir(id);
+        for node in project.graph.nodes.iter().map(|n| n.id) {
+            let path = dir.join(graph_logs::node_file(node));
+            let tail = graph_logs::read_tail(&path, MAX_LOG_ENTRIES).unwrap_or_else(|e| {
+                crate::daemon_log::line(&format!("로그 파일을 읽지 못했어요 ({}): {e}", path.display()));
+                Default::default()
+            });
+            let next_seq = tail.next_seq();
+            let mut inline = project.logs.remove(&node).unwrap_or_default();
+            number_legacy_log(&mut inline);
+            // A crash between writing the two files leaves the same entries in both.
+            inline.retain(|e| {
+                tail.entries
+                    .binary_search_by_key(&e.seq, |t| t.seq)
+                    .map_or(true, |i| tail.entries[i].ms != e.ms || tail.entries[i].text != e.text)
+            });
+            let shift = inline.first().map_or(0, |e| next_seq.saturating_sub(e.seq));
+            inline.iter_mut().for_each(|e| e.seq += shift);
+            project.log_files.insert(node, LogFileInfo { next_seq, older: tail.older });
+            let mut log = tail.entries;
+            log.append(&mut inline);
+            if !log.is_empty() {
+                project.logs.insert(node, log);
+            }
+        }
+        Ok(project)
+    }
+
+    /// The state file of graph `id` as it is, without the logs in their own files.
+    pub fn load_state(&self, id: &str) -> Result<Project> {
         if !valid_id(id) {
             bail!("invalid graph id {id:?}");
         }
@@ -394,18 +436,26 @@ impl Store {
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
     }
 
-    /// Writes the graph file and refreshes its metadata (time, node count, and the workspace when
-    /// the project names a different, non-empty one), then writes the index.
-    pub fn save_graph(&self, index: &mut StoreIndex, id: &str, project: &Project) -> Result<()> {
+    /// Writes the state file of graph `id`: `state` is a serialized [`Project`]. Follow it with
+    /// [`Self::graph_saved`].
+    pub fn write_state(&self, id: &str, state: &[u8]) -> Result<()> {
+        if !valid_id(id) {
+            bail!("invalid graph id {id:?}");
+        }
+        write_atomic(&self.graph_path(id), state)
+    }
+
+    /// Refreshes a saved graph's metadata (time, node count, and the workspace when the graph
+    /// names a different, non-empty one), then writes the index.
+    pub fn graph_saved(&self, index: &mut StoreIndex, id: &str, graph: &crate::model::Graph) -> Result<()> {
         if index.graph(id).is_none() {
             bail!("unknown graph {id:?}");
         }
-        write_json(&self.graph_path(id), project)?;
-        let ws = project.graph.workspace.trim();
+        let ws = graph.workspace.trim();
         let new_ws = (!ws.is_empty()).then(|| self.ensure_workspace(index, ws));
         let meta = index.graph_mut(id).unwrap();
         meta.updated_at_ms = now_ms().max(meta.updated_at_ms);
-        meta.node_count = project.graph.nodes.len();
+        meta.node_count = graph.nodes.len();
         if let Some(ws) = new_ws {
             meta.workspace = ws;
         }
@@ -427,14 +477,14 @@ impl Store {
     }
 
     /// Moves a graph to another workspace group (registering it if new). The graph file's
-    /// `graph.workspace` is rewritten too, so the next `save_graph` keeps the move; callers holding
+    /// `graph.workspace` is rewritten too, so the next save keeps the move; callers holding
     /// the project in memory should set `graph.workspace` to the returned group's path as well.
     pub fn move_graph_workspace(&self, index: &mut StoreIndex, id: &str, new_workspace: &str) -> Result<()> {
         if index.graph(id).is_none() {
             bail!("unknown graph {id:?}");
         }
         let ws = self.ensure_workspace(index, new_workspace);
-        if let Ok(mut project) = self.load_graph(id)
+        if let Ok(mut project) = self.load_state(id)
             && !same_workspace(&project.graph.workspace, &ws)
         {
             project.graph.workspace = ws.clone();
@@ -446,7 +496,7 @@ impl Store {
         self.save_index(index)
     }
 
-    /// Deletes the graph file and its metadata. If it was active, the most recently updated graph
+    /// Deletes the graph file, its logs and its metadata. If it was active, the most recently updated graph
     /// of the same workspace becomes active, else the first graph, else none.
     pub fn delete_graph(&self, index: &mut StoreIndex, id: &str) -> Result<()> {
         let pos = index.graphs.iter().position(|g| g.id == id).ok_or_else(|| anyhow!("unknown graph {id:?}"))?;
@@ -454,6 +504,9 @@ impl Store {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).context("deleting the graph file"),
+        }
+        if valid_id(id) {
+            let _ = std::fs::remove_dir_all(self.logs_dir(id));
         }
         let removed = index.graphs.remove(pos);
         // The workspace copy goes too, or opening the folder again would bring the graph back.
@@ -662,6 +715,11 @@ mod tests {
         }
     }
 
+    fn save_graph(s: &Store, index: &mut StoreIndex, id: &str, project: &Project) -> Result<()> {
+        s.write_state(id, &serde_json::to_vec(project)?)?;
+        s.graph_saved(index, id, &project.graph)
+    }
+
     fn project(nodes: usize, workspace: &str) -> Project {
         let mut graph = Graph { workspace: workspace.into(), ..Default::default() };
         for _ in 0..nodes {
@@ -766,12 +824,12 @@ mod tests {
         let mut upd = back.clone();
         upd.graph.add_agent(Runtime::CodexCli, 0., 0.);
         idx.graph_mut(&a.id).unwrap().updated_at_ms = 0;
-        s.save_graph(&mut idx, &a.id, &upd).unwrap();
+        save_graph(s, &mut idx, &a.id, &upd).unwrap();
         let meta = s.load_index().unwrap().graph(&a.id).cloned().unwrap();
         assert_eq!(meta.node_count, 3);
         assert!(meta.updated_at_ms > 0);
         assert_eq!(s.load_graph(&a.id).unwrap().graph.nodes.len(), 3);
-        assert!(s.save_graph(&mut idx, "nope", &upd).is_err());
+        assert!(save_graph(s, &mut idx, "nope", &upd).is_err());
 
         // Rename.
         s.rename_graph(&mut idx, &a.id, "  메인  ").unwrap();
@@ -786,13 +844,13 @@ mod tests {
         assert!(idx2.workspace(&ws_c).is_some());
         let moved = s.load_graph(&a.id).unwrap();
         assert!(same_workspace(&moved.graph.workspace, &ws_c));
-        s.save_graph(&mut idx, &a.id, &moved).unwrap();
+        save_graph(s, &mut idx, &a.id, &moved).unwrap();
         assert!(same_workspace(&idx.graph(&a.id).unwrap().workspace, &ws_c));
 
         // save_graph follows a workspace changed inside the project.
         let mut re = s.load_graph(&c.id).unwrap();
         re.graph.workspace = ws_a.clone();
-        s.save_graph(&mut idx, &c.id, &re).unwrap();
+        save_graph(s, &mut idx, &c.id, &re).unwrap();
         assert!(same_workspace(&idx.graph(&c.id).unwrap().workspace, &ws_a));
 
         // Delete with active fallback: same workspace first, then any graph, then none.

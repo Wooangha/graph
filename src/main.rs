@@ -6,6 +6,7 @@ mod daemon;
 mod daemon_log;
 #[cfg(feature = "gui")]
 mod editor;
+mod graph_logs;
 mod machines;
 mod mcp;
 mod model;

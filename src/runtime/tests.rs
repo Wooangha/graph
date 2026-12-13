@@ -44,6 +44,7 @@ fn state() -> State {
         port: 0,
         backend_budget: None,
         backend_budget_warning: false,
+        saving: Default::default(),
     };
     for id in [a, b, c] {
         s.nodes.insert(id, NodeState::new(format!("t{id}")));
@@ -68,6 +69,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             port: 0,
             backend_budget: None,
             backend_budget_warning: false,
+            saving: Default::default(),
         })),
         version: Arc::new(AtomicU64::new(0)),
         changed: Arc::default(),
@@ -1225,6 +1227,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         port: 0,
         backend_budget: None,
         backend_budget_warning: false,
+        saving: Default::default(),
     };
     s.nodes.insert(member, NodeState::new("t".into()));
     let cfg = s.graph.node(member).unwrap().clone();
@@ -2691,4 +2694,115 @@ fn the_system_text_is_the_same_on_every_turn_of_the_same_graph() {
     }
     next_prompt(&rt, ann);
     assert_eq!(text(), first);
+}
+
+#[test]
+fn log_positions_survive_a_reload_and_only_unnumbered_logs_are_numbered() {
+    let rt = offline(state().graph);
+    {
+        let mut s = rt.lock();
+        s.log(1, LogKind::System, "before the clear");
+        s.nodes.get_mut(&1).unwrap().clear_log();
+        s.log(1, LogKind::System, "one");
+        s.log(1, LogKind::System, "two");
+    }
+    let graph = rt.lock().graph.clone();
+    let mut saved: crate::model::Project =
+        serde_json::from_str(&serde_json::to_string(&rt.snapshot(&graph)).unwrap()).unwrap();
+    let seqs = |rt: &AgentRuntime| rt.lock().nodes[&1].log.iter().map(|e| e.seq).collect::<Vec<_>>();
+    assert_eq!(seqs(&rt), [2, 3]);
+    let again = offline(Graph::default());
+    again.resume_project(&saved, false);
+    assert_eq!(seqs(&again), [2, 3]);
+    assert_eq!(again.lock().nodes[&1].log_next_seq(), 4);
+
+    // Saved before entries had positions.
+    saved.next_seq.clear();
+    saved.logs.get_mut(&1).unwrap().iter_mut().for_each(|e| e.seq = 0);
+    let legacy = offline(Graph::default());
+    legacy.resume_project(&saved, false);
+    assert_eq!(seqs(&legacy), [0, 1]);
+    assert_eq!(legacy.lock().nodes[&1].log_next_seq(), 2);
+}
+
+/// A finished request from the user to node 1, with one answered question to node 2.
+fn finished_tree(s: &mut State) -> (u64, u64) {
+    let root = s.new_request(Party::User, 1, "task".into(), None);
+    let child = s.new_request(Party::Node(1), 2, "question".into(), Some(root));
+    for id in [child, root] {
+        s.deliver_reply(id, "done".into(), false);
+    }
+    for n in s.nodes.values_mut() {
+        n.inbox.clear();
+    }
+    (root, child)
+}
+
+#[test]
+fn pruning_takes_whole_finished_trees_oldest_first() {
+    let mut s = state();
+    let trees: Vec<_> = (0..4).map(|_| finished_tree(&mut s)).collect();
+    // The oldest tree still has an open question somewhere below.
+    let open = s.new_request(Party::Node(2), 3, "deeper".into(), None);
+    s.requests.get_mut(&open).unwrap().parent = Some(trees[0].1);
+    assert!(!s.prune_closed_requests(8));
+    assert!(s.prune_closed_requests(5));
+    let left: std::collections::BTreeSet<u64> = s.requests.keys().copied().collect();
+    assert_eq!(left, [trees[0].0, trees[0].1, trees[3].0, trees[3].1, open].into());
+}
+
+#[test]
+fn a_queued_reply_keeps_its_whole_request_tree() {
+    let mut s = state();
+    let root = s.new_request(Party::User, 1, "task".into(), None);
+    let child = s.new_request(Party::Node(1), 2, "question".into(), Some(root));
+    s.deliver_reply(child, "answer".into(), false);
+    // The task itself was closed (stopped) while the answer waits in the queue.
+    s.deliver_reply(root, "stopped".into(), true);
+    assert!(s.nodes[&1].inbox.iter().any(|i| i.reply_child() == Some(child)));
+    // Both agents have taken their requests.
+    for id in [1, 2] {
+        s.nodes.get_mut(&id).unwrap().inbox.retain(|i| i.reply_child().is_some());
+    }
+    let other = finished_tree_after(&mut s);
+    assert!(s.prune_closed_requests(0));
+    assert!(s.requests.contains_key(&root) && s.requests.contains_key(&child));
+    assert!(!s.requests.contains_key(&other));
+
+    // The same for work that a restart brought back.
+    let rt = offline(Graph::default());
+    *rt.lock() = s;
+    let graph = rt.lock().graph.clone();
+    let restored = offline(Graph::default());
+    restored.resume_project(&rt.snapshot(&graph), false);
+    let mut s = restored.lock();
+    assert!(!s.prune_closed_requests(0));
+    assert!(s.requests.contains_key(&root));
+    s.nodes.get_mut(&1).unwrap().inbox.clear();
+    assert!(s.prune_closed_requests(0));
+    assert!(s.requests.is_empty());
+}
+
+/// A finished request to node 3, leaving the other queues alone.
+fn finished_tree_after(s: &mut State) -> u64 {
+    let id = s.new_request(Party::User, 3, "other".into(), None);
+    s.deliver_reply(id, "done".into(), false);
+    s.nodes.get_mut(&3).unwrap().inbox.clear();
+    id
+}
+
+#[test]
+fn a_late_reply_to_a_pruned_request_is_logged() {
+    let rt = offline(Graph::default());
+    *rt.lock() = state();
+    let (_, child) = finished_tree(&mut rt.lock());
+    assert!(rt.lock().prune_closed_requests(0));
+    let error = rt.tool_reply(2, child, "늦었지만 답").unwrap_err();
+    assert!(error.contains("closed long ago"), "{error}");
+    let s = rt.lock();
+    let last = s.nodes[&2].log.last().unwrap();
+    assert_eq!((last.kind, last.req_id), (LogKind::System, Some(child)));
+    assert!(last.text.contains("늦은 답장") && last.text.contains("늦었지만 답"));
+    drop(s);
+    assert!(rt.tool_reply(2, 999, "?").unwrap_err().contains("unknown request"));
 }

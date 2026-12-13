@@ -15,7 +15,8 @@ pub struct MessageReceipt {
     pub queued: bool,
 }
 
-const MAX_LOG_ENTRIES: usize = 2000;
+/// Log entries kept in memory; a backend's log files hold the rest.
+pub const MAX_LOG_ENTRIES: usize = 2000;
 /// Unread notices a node keeps; past this the oldest go (the log still has them).
 pub(super) const MAX_NOTICES: usize = 50;
 const LOG_TRIM_BATCH: usize = 200;
@@ -337,7 +338,19 @@ pub struct NodeState {
     pub(super) next_seq: u64,
     /// Live assistant text; replaced by the final log entry when the segment completes.
     pub draft: Option<LogEntry>,
+    /// Entries that are no longer in `log`.
     pub dropped_entries: u64,
+    /// Those of them that no log file has: they were dropped before logs had files.
+    pub(super) lost_entries: u64,
+    /// Entries from this seq on are not in the log file yet; `None` until a backend saves the log.
+    pub(super) log_saved: Option<u64>,
+    /// Unsaved entries that `log` had no room for any more.
+    pub(super) unsaved_log: Vec<LogEntry>,
+    /// How often the log was cleared, and the count the log file knows about.
+    pub(super) log_clears: u32,
+    pub(super) log_clears_saved: u32,
+    /// Where the mirrored backend keeps the whole log (see [`super::State::log_file`]).
+    pub log_file: Option<String>,
     pub failure_kind: Option<super::health::FailureKind>,
     /// Unix epoch milliseconds when a quota-limited node will automatically revive.
     pub quota_retry_at_ms: Option<i64>,
@@ -397,6 +410,12 @@ impl NodeState {
             next_seq: 0,
             draft: None,
             dropped_entries: 0,
+            lost_entries: 0,
+            log_saved: None,
+            unsaved_log: Vec::new(),
+            log_clears: 0,
+            log_clears_saved: 0,
+            log_file: None,
             failure_kind: None,
             quota_retry_at_ms: None,
             quota_retries: 0,
@@ -450,9 +469,12 @@ impl NodeState {
         self.log.clear();
         self.draft = None;
         self.dropped_entries = 0;
+        self.lost_entries = 0;
+        self.unsaved_log.clear();
+        self.log_clears = self.log_clears.wrapping_add(1);
     }
 
-    pub(super) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
+    pub(crate) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
         self.push_log_with(kind, text, LogMeta::default());
     }
 
@@ -477,7 +499,11 @@ impl NodeState {
             draft.seq = self.next_seq;
         }
         if self.log.len() > MAX_LOG_ENTRIES {
-            self.log.drain(..LOG_TRIM_BATCH);
+            let trimmed = self.log.drain(..LOG_TRIM_BATCH);
+            match self.log_saved {
+                Some(saved) => self.unsaved_log.extend(trimmed.filter(|e| e.seq >= saved)),
+                None => self.lost_entries += trimmed.len() as u64,
+            }
             self.dropped_entries += LOG_TRIM_BATCH as u64;
         }
     }
