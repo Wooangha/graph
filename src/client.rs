@@ -376,6 +376,18 @@ impl StoreClient {
         index.graph(id).cloned().ok_or_else(|| anyhow!("created graph missing from index"))
     }
 
+    /// Saves a copy of graph `id` next to it: its agents, edges and settings as the backend has
+    /// them now, without sessions or logs.
+    pub fn duplicate_graph(&self, index: &mut StoreIndex, id: &str) -> Result<GraphMeta> {
+        let meta = index.graph(id).cloned().ok_or_else(|| anyhow!("unknown graph {id:?}"))?;
+        let client = self.client.clone().with_timeout(Duration::from_secs(15));
+        let v = client.call("POST", &format!("/api/g/{id}/mirror"), Some(&json!({ "wait_ms": 0 })))?;
+        let graph = serde_json::from_value(v["graph"].clone()).context("invalid graph from backend")?;
+        let graph = crate::store::workspace_file_for(id, &meta.name, &graph).graph;
+        let name = format!("{} 복사본", meta.name);
+        self.create_graph(index, &meta.workspace, &name, &Project { graph, ..Default::default() })
+    }
+
     pub fn rename_graph(&self, index: &mut StoreIndex, id: &str, name: &str) -> Result<()> {
         self.op(index, "rename_graph", json!({ "id": id, "name": name })).map(drop)
     }

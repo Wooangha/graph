@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, FontWeight, SharedString, anchored, deferred, div, point, prelude::*, px,
-    relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, FontWeight, MouseButton, MouseDownEvent, SharedString, Window, anchored,
+    deferred, div, point, prelude::*, px, relative, rgb,
 };
 
 use crate::machines::{ConnState, MachineId};
@@ -24,6 +24,175 @@ use super::{CancelRename, GraphEditor, ToolbarMenu};
 
 /// Round trips at or above this are shown on a machine row (below it, the link counts as healthy).
 const SLOW_RTT_MS: u32 = 300;
+
+/// The navigator row a right-click menu is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NavMenu {
+    /// A graph, by machine and graph id.
+    Graph(MachineId, String),
+    /// A workspace folder, by machine and path (empty for graphs without a folder).
+    Folder(MachineId, String),
+    Machine(MachineId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavAction {
+    Rename,
+    Duplicate,
+    Delete,
+    Terminal,
+    NewGraph,
+    RemoveFolder,
+    Reconnect,
+    StopConnecting,
+    Disconnect,
+    MachineSettings,
+    RemoveMachine,
+}
+
+impl NavAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rename => "이름 바꾸기",
+            Self::Duplicate => "복제",
+            Self::Delete => "삭제",
+            Self::Terminal => "터미널 열기",
+            Self::NewGraph => "새 그래프",
+            Self::RemoveFolder | Self::RemoveMachine => "목록에서 빼기",
+            Self::Reconnect => "다시 연결",
+            Self::StopConnecting => "연결 중지",
+            Self::Disconnect => "연결 끊기",
+            Self::MachineSettings => "머신 설정",
+        }
+    }
+
+    fn danger(self) -> bool {
+        matches!(self, Self::Delete | Self::RemoveFolder | Self::RemoveMachine)
+    }
+}
+
+const GRAPH_ACTIONS: [NavAction; 3] = [NavAction::Rename, NavAction::Duplicate, NavAction::Delete];
+
+fn folder_actions(path: &str, empty: bool) -> Vec<NavAction> {
+    let mut out = Vec::new();
+    if !path.is_empty() {
+        out.push(NavAction::Terminal);
+    }
+    out.push(NavAction::NewGraph);
+    if empty {
+        out.push(NavAction::RemoveFolder);
+    }
+    out
+}
+
+/// The same actions as the row's hover buttons.
+fn machine_actions(state: &ConnState) -> Vec<NavAction> {
+    let mut out = match state {
+        ConnState::Connecting | ConnState::Installing => vec![NavAction::StopConnecting],
+        ConnState::Connected { .. } => vec![NavAction::Reconnect, NavAction::Disconnect],
+        _ => vec![NavAction::Reconnect],
+    };
+    out.extend([NavAction::MachineSettings, NavAction::RemoveMachine]);
+    out
+}
+
+impl GraphEditor {
+    /// A right-click handler that opens `menu` at the pointer. The canvas takes the focus so that
+    /// Esc closes the menu even when a text field had it.
+    fn open_nav_menu(
+        menu: NavMenu,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+            this.toolbar_menu = None;
+            this.nav_menu = Some((menu.clone(), e.position));
+            window.focus(&this.focus);
+            cx.stop_propagation();
+            cx.notify();
+        })
+    }
+
+    /// What the open menu offers now; nothing once its row is gone.
+    fn nav_menu_actions(&self, menu: &NavMenu) -> Vec<NavAction> {
+        let index = |id: &MachineId| {
+            if *id == self.active_machine { Some(&self.store_index) } else { self.machine(id).map(|m| &m.index) }
+        };
+        match menu {
+            NavMenu::Graph(m, id) if index(m).is_some_and(|i| i.graph(id).is_some()) => GRAPH_ACTIONS.to_vec(),
+            NavMenu::Graph(..) => Vec::new(),
+            NavMenu::Folder(m, path) => index(m)
+                .and_then(|i| Store::grouped(i).into_iter().find(|(ws, _)| ws.path == *path))
+                .map_or_else(Vec::new, |(_, graphs)| folder_actions(path, graphs.is_empty())),
+            NavMenu::Machine(id) => self.machine(id).map_or_else(Vec::new, |m| machine_actions(&m.state)),
+        }
+    }
+
+    fn render_nav_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (menu, at) = self.nav_menu.clone()?;
+        let actions = self.nav_menu_actions(&menu);
+        if actions.is_empty() {
+            return None;
+        }
+        let items = actions.into_iter().enumerate().map(|(i, action)| {
+            let menu = menu.clone();
+            menu_item(("nav-menu-item", i))
+                .when(action.danger(), |d| d.text_color(rgb(RED)))
+                .child(action.label())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.nav_menu = None;
+                    this.run_nav_action(menu.clone(), action, window, cx);
+                    cx.notify();
+                }))
+        });
+        let items: Vec<_> = items.collect();
+        let panel = toolbar_menu_panel("nav-context-menu", cx)
+            .min_w(px(160.))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.nav_menu = None;
+                cx.notify();
+            }))
+            .children(items);
+        Some(deferred(anchored().anchor(Corner::TopLeft).position(at).snap_to_window().child(panel)).into_any_element())
+    }
+
+    /// Deleting a graph or a machine only opens the row's usual confirmation.
+    fn run_nav_action(&mut self, menu: NavMenu, action: NavAction, window: &mut Window, cx: &mut Context<Self>) {
+        match (menu, action) {
+            (NavMenu::Graph(m, id), NavAction::Rename) => {
+                self.pending_delete = None;
+                self.start_rename(m, id, window, cx);
+            }
+            (NavMenu::Graph(m, id), NavAction::Duplicate) => self.duplicate_graph_on(m, id, cx),
+            (NavMenu::Graph(m, id), NavAction::Delete) => self.pending_delete = Some(PendingDelete::Graph(m, id)),
+            (NavMenu::Folder(m, path), NavAction::Terminal) => self.open_terminal_on(m, path, cx),
+            (NavMenu::Folder(m, path), NavAction::NewGraph) => self.create_graph_on(m, path, cx),
+            (NavMenu::Folder(m, path), NavAction::RemoveFolder) => self.remove_workspace(m, path, cx),
+            (NavMenu::Machine(id), NavAction::Reconnect) => self.connect_machine(id, cx),
+            (NavMenu::Machine(id), NavAction::StopConnecting) => self.stop_connecting(id, cx),
+            (NavMenu::Machine(id), NavAction::Disconnect) => self.disconnect_machine(id, cx),
+            (NavMenu::Machine(id), NavAction::MachineSettings) => self.open_machine_dialog(Some(id), window, cx),
+            (NavMenu::Machine(id), NavAction::RemoveMachine) => self.machine_confirm_delete = Some(id),
+            _ => {}
+        }
+    }
+
+    /// Copies a graph's agents and settings (no sessions or logs) into a new graph and shows it.
+    fn duplicate_graph_on(&mut self, machine: MachineId, id: String, cx: &mut Context<Self>) {
+        let target = machine.clone();
+        self.store_op(
+            machine,
+            move |s, i| s.duplicate_graph(i, &id),
+            move |this, got, cx| match got {
+                Ok(meta) => {
+                    this.notice(format!("'{}' 그래프를 만들었어요. 세션과 로그는 복사되지 않아요.", meta.name));
+                    this.open_graph(target, Some(meta.id), cx);
+                }
+                Err(e) => this.notice_error(format!("그래프 복제 실패: {e:#}")),
+            },
+            cx,
+        );
+    }
+}
 
 /// Live execution summary for one graph in the left navigator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,8 +536,10 @@ impl GraphEditor {
             let m_term = machine.clone();
 
             let ws_group = SharedString::from(format!("nav{mi}-ws-row-{ws_idx}"));
+            let menu = NavMenu::Folder(machine.clone(), ws_path.clone());
             let header = div()
                 .group(ws_group.clone())
+                .on_mouse_down(MouseButton::Right, Self::open_nav_menu(menu, cx))
                 .flex()
                 .items_center()
                 .gap_1()
@@ -407,7 +578,7 @@ impl GraphEditor {
                                 .child(ws_title),
                         ),
                 );
-            // Terminal, new graph and (for an empty folder) remove: on hover only.
+            // Terminal, new graph and (for an empty folder) remove: on hover, or the right-click menu.
             let ws_actions = row_actions(ws_group, false)
                 .when(!ws_path.is_empty(), |d| {
                     d.child(
@@ -675,8 +846,10 @@ impl GraphEditor {
                         let has_unread =
                             unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
 
+                        let menu = NavMenu::Graph(machine.clone(), gid.clone());
                         let row = div()
                             .group(row_group.clone())
+                            .on_mouse_down(MouseButton::Right, Self::open_nav_menu(menu, cx))
                             .flex()
                             .items_center()
                             .gap_1()
@@ -919,7 +1092,8 @@ impl GraphEditor {
                             cx.notify();
                         })),
                 );
-            row = row.child(actions);
+            let menu = NavMenu::Machine(m.id.clone());
+            row = row.child(actions).on_mouse_down(MouseButton::Right, Self::open_nav_menu(menu, cx));
         }
         let mut el = div().flex().flex_col().gap_0p5().child(row);
         if confirming {
@@ -1095,6 +1269,7 @@ impl GraphEditor {
             .border_r_1()
             .border_color(rgb(BORDER))
             .child(nav_header)
+            .children(self.render_nav_menu(cx))
             .child(
                 div()
                     .id("nav-scroll")
@@ -1113,6 +1288,20 @@ impl GraphEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_menu_offers_what_the_row_can_do() {
+        use NavAction::*;
+        assert_eq!(folder_actions("/p", false), [Terminal, NewGraph]);
+        assert_eq!(folder_actions("/p", true), [Terminal, NewGraph, RemoveFolder]);
+        assert_eq!(folder_actions("", false), [NewGraph], "no folder, no terminal");
+
+        assert_eq!(machine_actions(&ConnState::Connecting), [StopConnecting, MachineSettings, RemoveMachine]);
+        assert_eq!(machine_actions(&ConnState::Installing), [StopConnecting, MachineSettings, RemoveMachine]);
+        assert_eq!(machine_actions(&ConnState::Off), [Reconnect, MachineSettings, RemoveMachine]);
+        let connected = ConnState::Connected { remote_os: "linux".into(), proto_mismatch: false };
+        assert_eq!(machine_actions(&connected), [Reconnect, Disconnect, MachineSettings, RemoveMachine]);
+    }
 
     #[test]
     fn shortens_a_remote_path_with_the_remote_home() {

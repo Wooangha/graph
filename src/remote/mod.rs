@@ -879,6 +879,18 @@ mod backend_tests {
         assert!(idx.graph(&created.id).is_some());
         sc.rename_graph(&mut idx, &created.id, "renamed").unwrap();
         assert_eq!(hub.index().graph(&created.id).unwrap().name, "renamed");
+
+        // A copy has the same agents and edges, but no session and no log.
+        backend_rt.lock().graph.node_mut(node).unwrap().session_id = Some("original".into());
+        let copy = sc.duplicate_graph(&mut idx, &meta.id).unwrap();
+        assert_ne!(copy.id, meta.id);
+        assert_ne!(copy.name, meta.name);
+        let copied = hub.store.load_graph(&copy.id).unwrap();
+        assert_eq!(copied.graph.nodes.len(), 2);
+        assert!(copied.graph.nodes.iter().all(|n| n.session_id.is_none()));
+        assert!(copied.logs.is_empty() && copied.requests.is_empty());
+        assert_eq!(sc.duplicate_graph(&mut idx, &meta.id).unwrap().name, format!("{} 2", copy.name));
+
         sc.delete_graph(&mut idx, &created.id).unwrap();
         assert!(hub.index().graph(&created.id).is_none());
 

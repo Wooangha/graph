@@ -122,7 +122,8 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | F2 | Rename the selection (or the graph) |
 | ? or F1 | Shortcut sheet |
 | Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y (text) | Undo / redo in text fields |
-| Escape | Clear selection / cancel rename / close the palette |
+| Escape | Clear selection / cancel rename / close the palette or an open menu |
+| Right-click (workspace sidebar) | Menu for a graph (rename, duplicate, delete), a folder (terminal, new graph, remove when empty) or an SSH machine |
 | ↑ / ↓ | Move in the palette (in the terminal: input history) |
 | Ctrl+0 | Fit graph in view |
 | Ctrl+B | Toggle workspace sidebar |

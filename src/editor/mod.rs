@@ -263,6 +263,8 @@ pub struct GraphEditor {
     pub(super) overview_tab: OverviewTab,
     /// Open toolbar dropdown, if any.
     pub(super) toolbar_menu: Option<ToolbarMenu>,
+    /// The navigator's right-click menu: the row it is for and where it opened.
+    pub(super) nav_menu: Option<(nav::NavMenu, Point<Pixels>)>,
     /// Overview help card unfolded.
     pub(super) help_open: bool,
     /// The dropdown list that is open, by key.
@@ -506,6 +508,7 @@ impl GraphEditor {
             tab: Tab::Activity,
             overview_tab: OverviewTab::Overview,
             toolbar_menu: None,
+            nav_menu: None,
             help_open: false,
             open_select: None,
             popup_dismissed: None,
@@ -705,6 +708,7 @@ impl GraphEditor {
 
     pub(super) fn toggle_nav(&mut self, _: &ToggleNav, _: &mut Window, cx: &mut Context<Self>) {
         self.nav_open = !self.nav_open;
+        self.nav_menu = None;
         cx.notify();
     }
 
@@ -1527,7 +1531,7 @@ impl GraphEditor {
     }
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.toolbar_menu.take().is_some() {
+        if self.nav_menu.take().is_some() || self.toolbar_menu.take().is_some() {
             cx.notify();
             return;
         }
