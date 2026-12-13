@@ -575,6 +575,47 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_of_a_waiting_request_goes_through_the_mirror() {
+        let f = fixture();
+        f.rt.lock().paused = true;
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let first = mirror.user_message(f.node, "first".into()).unwrap().request_id;
+        let second = mirror.user_message(f.node, "second".into()).unwrap().request_id;
+        let sent = |rt: &AgentRuntime| -> Vec<String> {
+            let s = rt.lock();
+            s.nodes[&f.node].log.iter().filter(|e| e.kind == LogKind::UserIn).map(|e| e.text.clone()).collect()
+        };
+        assert!(wait_for(|| sent(&mirror) == ["first", "second"]));
+        f.hub.save_changed(); // the log file has the old text from here on
+        mirror.edit_queued(first, "first, better".into()).unwrap();
+        // The client had the old text already; it goes away there too.
+        assert!(wait_for(|| sent(&mirror) == ["second", "first, better"]));
+        assert_eq!(sent(&f.rt), ["second", "first, better"]);
+        assert_eq!(mirror.lock().requests[&first].content, "first, better");
+        use crate::runtime::InboxItem::Request;
+        assert_eq!(mirror.lock().nodes[&f.node].inbox, [Request(first), Request(second)]);
+        let (full, _) = mirror.fetch_full_log(f.node).unwrap();
+        assert!(!full.iter().any(|e| e.text == "first"));
+
+        f.rt.lock().nodes.get_mut(&f.node).unwrap().resumed = true;
+        let error = mirror.edit_queued(first, "too late".into()).unwrap_err().to_string();
+        assert_eq!(error, "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+        assert!(mirror.edit_queued(second, " ".into()).is_err());
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn a_call_an_older_backend_does_not_know_gets_a_readable_error() {
+        let f = fixture();
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let error = mirror.binding().unwrap().post_result("/request/1/not_a_route", json!({})).unwrap_err();
+        assert!(error.to_string().contains("오래된 버전"), "{error}");
+        mirror.shutdown();
+    }
+
+    #[test]
     fn mirror_resets_after_clear_even_with_an_empty_or_repopulated_log() {
         let f = fixture();
         f.rt.lock().paused = true;

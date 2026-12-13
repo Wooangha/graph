@@ -35,7 +35,9 @@ pub use types::{
     RequestStatus, RetryState, SavedQueue, Status,
 };
 #[allow(unused_imports)]
-pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage};
+pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superseded};
+
+use types::LogMeta;
 
 pub use slots::{RuntimeLimits, RuntimeSlots};
 
@@ -365,6 +367,7 @@ impl AgentRuntime {
             st.turn_seq = st.log.iter().filter_map(|e| e.turn_id).max().unwrap_or(0);
             st.usage = project.usage.get(&n.id).copied().unwrap_or_default();
             number_legacy_log(&mut st.log);
+            drop_superseded(&mut st.log);
             st.next_seq = project.next_seq.get(&n.id).copied().unwrap_or(0).max(st.log_next_seq());
             st.dropped_entries = project.dropped_entries.get(&n.id).copied().unwrap_or(0);
             if let Some(file) = project.log_files.get(&n.id) {
@@ -477,8 +480,8 @@ impl AgentRuntime {
         {
             n.status = Status::Idle;
         }
-        s.log(node, LogKind::UserIn, text.clone());
-        let request_id = s.new_request(Party::User, node, text, None);
+        let request_id = s.new_request(Party::User, node, text.clone(), None);
+        s.log_with(node, LogKind::UserIn, text, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
         drop(s);
         self.bump();
         Ok(MessageReceipt { request_id, queued })
@@ -509,23 +512,12 @@ impl AgentRuntime {
             return Ok(());
         }
         let mut s = self.lock();
-        let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
-        anyhow::ensure!(req.open && req.from == Party::User, "대기 중인 사용자 요청만 취소할 수 있어요");
-        anyhow::ensure!(req.pending == 0, "자식 요청의 답장을 기다리는 요청은 취소할 수 없어요");
-        let (to, parent) = (req.to, req.parent);
-        let st = s.nodes.get_mut(&to).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요"))?;
-        anyhow::ensure!(
-            st.current != Some(InboxItem::Request(request_id)),
-            "이미 시작한 요청은 중지 버튼을 사용해 주세요"
-        );
-        let pos = st
-            .inbox
-            .iter()
-            .position(|i| *i == InboxItem::Request(request_id))
-            .ok_or_else(|| anyhow::anyhow!("대기열에 없는 요청이에요"))?;
-        anyhow::ensure!(!(st.resumed && pos == 0), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
-        st.inbox.remove(pos);
-        let req = s.requests.get_mut(&request_id).unwrap();
+        let (to, pos) = waiting_user_request(&s, request_id, "취소할")?;
+        if let Some(st) = s.nodes.get_mut(&to) {
+            st.inbox.remove(pos);
+        }
+        let req = s.requests.get_mut(&request_id).expect("just checked");
+        let parent = req.parent;
         req.open = false;
         req.pending = 0;
         req.status = RequestStatus::Cancelled;
@@ -536,6 +528,32 @@ impl AgentRuntime {
         }
         s.log(to, LogKind::System, format!("요청 #{request_id} · 대기 취소"));
         s.refresh_status(to);
+        drop(s);
+        self.bump();
+        Ok(())
+    }
+
+    /// Changes the text of an unstarted user request. It keeps its id and its place in the queue.
+    /// The log shows the new text in place of the old one, which no agent ever received.
+    pub fn edit_queued(&self, request_id: ReqId, content: String) -> anyhow::Result<()> {
+        if let Some(b) = &self.remote {
+            b.post_result(&format!("/request/{request_id}/edit"), serde_json::json!({ "content": content }))?;
+            return Ok(());
+        }
+        anyhow::ensure!(!content.trim().is_empty(), "메시지를 입력해 주세요");
+        let mut s = self.lock();
+        let (to, _) = waiting_user_request(&s, request_id, "고칠")?;
+        let req = s.requests.get_mut(&request_id).expect("just checked");
+        if req.content == content {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut req.content, content.clone());
+        let sent_ms = req.created_ms;
+        if let Some(n) = s.nodes.get_mut(&to) {
+            n.drop_sent_message(request_id, &old, sent_ms);
+        }
+        s.log(to, LogKind::System, format!("요청 #{request_id} · 대기 중인 메시지를 고쳤어요. 고친 내용만 전달돼요"));
+        s.log_with(to, LogKind::UserIn, content, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
         drop(s);
         self.bump();
         Ok(())
@@ -814,6 +832,21 @@ fn stop_turn(n: &mut NodeState) {
         Some(process) => scheduler::kill_turn(n, &process, KillReason::Stopped),
         None => scheduler::mark_killed_at(n, KillReason::Stopped, std::time::Instant::now()),
     }
+}
+
+/// Where a user request waits that no turn has started on: its node and its place in the queue.
+/// `action` is what the caller wants to do with it, for the error.
+fn waiting_user_request(s: &State, request_id: ReqId, action: &str) -> anyhow::Result<(u64, usize)> {
+    const STARTED: &str = "이미 시작한 요청은 중지 버튼을 사용해 주세요";
+    let item = InboxItem::Request(request_id);
+    let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
+    anyhow::ensure!(req.open && req.from == Party::User, "대기 중인 사용자 요청만 {action} 수 있어요");
+    anyhow::ensure!(req.pending == 0, "자식 요청의 답장을 기다리는 요청은 {action} 수 없어요");
+    let st = s.nodes.get(&req.to).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요"))?;
+    anyhow::ensure!(st.current.as_ref() != Some(&item), STARTED);
+    let pos = st.inbox.iter().position(|i| *i == item).ok_or_else(|| anyhow::anyhow!("대기열에 없는 요청이에요"))?;
+    anyhow::ensure!(!(st.resumed && pos == 0), STARTED);
+    Ok((req.to, pos))
 }
 
 fn stop_node_locked(s: &mut State, node: u64) {

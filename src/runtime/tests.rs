@@ -204,6 +204,93 @@ fn cancel_only_removes_unstarted_user_requests_preserving_reply_order() {
 }
 
 #[test]
+fn editing_a_waiting_request_keeps_its_place_and_replaces_its_text() {
+    let rt = offline(state().graph);
+    let [first, second, third] = ["first", "second", "third"].map(|t| rt.user_message(1, t.into()).unwrap().request_id);
+    let queue = |rt: &AgentRuntime| rt.lock().nodes[&1].inbox.iter().cloned().collect::<Vec<_>>();
+    let before = queue(&rt);
+    rt.edit_queued(second, "second, better ![a](<file:///C:/a.png>)".into()).unwrap();
+    assert_eq!(queue(&rt), before);
+    assert!(rt.edit_queued(second, "  ".into()).is_err());
+    let sent = |rt: &AgentRuntime| -> Vec<(Option<u64>, String)> {
+        let s = rt.lock();
+        s.nodes[&1].log.iter().filter(|e| e.kind == LogKind::UserIn).map(|e| (e.req_id, e.text.clone())).collect()
+    };
+    let expected = vec![
+        (Some(first), "first".to_string()),
+        (Some(third), "third".to_string()),
+        (Some(second), "second, better ![a](<file:///C:/a.png>)".to_string()),
+    ];
+    assert_eq!(sent(&rt), expected);
+    {
+        let s = rt.lock();
+        assert_eq!(s.requests[&second].content, "second, better ![a](<file:///C:/a.png>)");
+        assert!(s.nodes[&1].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("고쳤어요")));
+    }
+    // The same text again changes nothing, so it logs nothing either.
+    let entries = rt.lock().nodes[&1].log.len();
+    rt.edit_queued(first, "first".into()).unwrap();
+    assert_eq!(rt.lock().nodes[&1].log.len(), entries);
+    // A saved log still has the old text: it is left out when the log comes back.
+    let graph = rt.lock().graph.clone();
+    let mut project = rt.snapshot(&graph);
+    let log = project.logs.get_mut(&1).unwrap();
+    log.insert(
+        0,
+        super::LogEntry { req_id: Some(second), text: "second".into(), kind: LogKind::UserIn, ..log[0].clone() },
+    );
+    log.iter_mut().enumerate().for_each(|(i, e)| e.seq = i as u64);
+    let restored = offline(Graph::default());
+    restored.resume_project(&project, false);
+    assert_eq!(sent(&restored), expected);
+}
+
+#[test]
+fn only_the_users_own_waiting_requests_can_be_edited() {
+    let rt = offline(state().graph);
+    let started = rt.user_message(1, "started".into()).unwrap().request_id;
+    let waiting = rt.user_message(1, "waiting".into()).unwrap().request_id;
+    let peer = {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.current = n.inbox.pop_front();
+        n.status = Status::Running;
+        s.new_request(Party::Node(2), 1, "peer".into(), None)
+    };
+    let refused = |rid| rt.edit_queued(rid, "changed".into()).unwrap_err().to_string();
+    assert_eq!(refused(started), rt.cancel_queued(started).unwrap_err().to_string());
+    assert_eq!(refused(started), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+    assert!(refused(peer).contains("사용자 요청만"));
+    assert!(refused(999).contains("요청이 없어요"));
+    // Put back in the queue to be run again, as before a restart or an automatic retry.
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&1).unwrap();
+        let item = n.current.take().unwrap();
+        n.inbox.push_front(item);
+        n.resumed = true;
+    }
+    assert_eq!(refused(started), "이미 시작한 요청은 중지 버튼을 사용해 주세요");
+    rt.edit_queued(waiting, "changed".into()).unwrap();
+    rt.cancel_queued(waiting).unwrap();
+    assert!(refused(waiting).contains("대기 중인"));
+    let s = rt.lock();
+    assert_eq!(s.requests[&started].content, "started");
+    assert_eq!(s.requests[&peer].content, "peer");
+}
+
+#[test]
+fn an_edit_replaces_a_message_logged_before_entries_named_their_request() {
+    let rt = offline(state().graph);
+    let id = rt.user_message(1, "old words".into()).unwrap().request_id;
+    rt.lock().nodes.get_mut(&1).unwrap().log.iter_mut().for_each(|e| e.req_id = None);
+    rt.edit_queued(id, "new words".into()).unwrap();
+    let s = rt.lock();
+    assert!(!s.nodes[&1].log.iter().any(|e| e.text == "old words"));
+    assert!(s.nodes[&1].log.iter().any(|e| e.text == "new words"));
+}
+
+#[test]
 fn restored_running_requests_and_requests_with_children_cannot_be_cancelled() {
     let rt = offline(state().graph);
     let started = rt.user_message(1, "started".into()).unwrap().request_id;

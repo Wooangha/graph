@@ -128,6 +128,7 @@ impl Loaded {
         let saved = crate::graph_logs::read_tail(&files.logs.node_path(node), usize::MAX)?.entries;
         let (mut log, lost) = self.rt.with_unsaved_log(node, saved).ok_or_else(|| anyhow!("unknown node {node}"))?;
         drop(files);
+        crate::runtime::drop_superseded(&mut log);
         log.drain(..log.partition_point(|e| e.seq < since));
         let mut bytes = 0;
         let mut count = 0;

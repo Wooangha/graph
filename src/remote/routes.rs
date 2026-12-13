@@ -125,6 +125,11 @@ pub(super) fn route(
             rt.cancel_queued(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
             Ok(json!({ "ok": true }))
         }
+        (Post, ["api", "request", id, "edit"]) => {
+            let content = body["content"].as_str().unwrap_or_default().to_string();
+            rt.edit_queued(parse_id(id)?, content).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
         (Post, ["api", "stop_all"]) => {
             rt.stop_all();
             Ok(json!({ "ok": true }))

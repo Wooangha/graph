@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseDownEvent, ScrollHandle,
-    ScrollWheelEvent, SharedString, Subscription, Window, anchored, deferred, div, img, list, point, prelude::*, px,
-    relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Window, anchored, deferred, div, img, list, point,
+    prelude::*, px, relative, rgb,
 };
 
 use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status, TOOL_FAILED};
@@ -20,6 +20,7 @@ use crate::text_input::{Changed, Submit, TextInput};
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
 use super::markdown::render_markdown;
+use super::message_menu::{MessageTarget, Rewrite};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GREEN,
     LOG_RENDER_MAX, MUTED, PANEL, PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
@@ -389,6 +390,8 @@ pub fn idle_state(idle_ms: u64, timeout_min: u32) -> (String, bool) {
 pub struct ChatDraft {
     pub text: String,
     pub images: Vec<std::path::PathBuf>,
+    /// Set while `text` rewrites a message that was sent before.
+    pub(super) rewrite: Option<Box<Rewrite>>,
 }
 
 /// Extra filter on top of 대화만 / 전체 로그.
@@ -713,6 +716,8 @@ pub struct QueueRow {
     pub who: String,
     pub preview: String,
     pub time: String,
+    /// The request, when the user sent it.
+    pub sent: Option<u64>,
     /// The request to cancel (only unstarted requests from the user).
     pub cancel: Option<u64>,
 }
@@ -730,6 +735,7 @@ pub fn queue_rows(
         who: format!("{} {} · 요청 #{child}", name_of(from), if error { "오류" } else { "답장" }),
         preview: preview(content, 80),
         time: String::new(),
+        sent: None,
         cancel: None,
     };
     let rows_of = |item: &InboxItem, running: bool| match item {
@@ -743,6 +749,7 @@ pub fn queue_rows(
                 },
                 preview: req.map(|r| preview(&r.content, 80)).unwrap_or_default(),
                 time: req.map(|r| r.created_at.clone()).unwrap_or_default(),
+                sent: req.filter(|r| r.from == Party::User).map(|r| r.id),
                 cancel: (!running)
                     .then_some(req)
                     .flatten()
@@ -1215,20 +1222,31 @@ fn live_turn_id<'a>(items: impl DoubleEndedIterator<Item = &'a ActivityItem>) ->
 }
 
 impl GraphEditor {
+    /// The node whose log the card with this seq is in.
+    pub(super) fn entry_node(&self, seq: u64) -> u64 {
+        match seq >> 40 {
+            0 => self.act.rows.key.1,
+            node => node,
+        }
+    }
+
     /// Parks the composer's text and images under the current selection, so another node starts
     /// with an empty composer and this one gets its draft back on return.
     pub(super) fn stash_chat_draft(&mut self, cx: &mut Context<Self>) {
         let Some(sel) = self.selected else { return };
         let mid = self.active_machine.clone();
         let gid = self.active_graph_id.clone();
-        let draft =
-            ChatDraft { text: self.chat.read(cx).text().to_string(), images: std::mem::take(&mut self.pending_images) };
+        let draft = ChatDraft {
+            text: self.chat.read(cx).text().to_string(),
+            images: std::mem::take(&mut self.pending_images),
+            rewrite: self.rewrite.take(),
+        };
         let graph = &self.graph;
         // Drafts of deleted nodes and groups go away with them.
         self.chat_drafts
             .retain(|(m, g, id), _| *m != mid || *g != gid || graph.node(*id).is_some() || graph.group(*id).is_some());
         let exists = graph.node(sel).is_some() || graph.group(sel).is_some();
-        if exists && (!draft.text.trim().is_empty() || !draft.images.is_empty()) {
+        if exists && (!draft.text.trim().is_empty() || !draft.images.is_empty() || draft.rewrite.is_some()) {
             self.chat_drafts.insert((mid, gid, sel), draft);
         } else {
             self.chat_drafts.remove(&(mid, gid, sel));
@@ -1242,6 +1260,7 @@ impl GraphEditor {
             .and_then(|sel| self.chat_drafts.remove(&(self.active_machine.clone(), self.active_graph_id.clone(), sel)))
             .unwrap_or_default();
         self.pending_images = draft.images;
+        self.rewrite = draft.rewrite;
         self.chat.update(cx, |c, cx| c.set_text(draft.text, cx));
     }
 
@@ -1385,9 +1404,13 @@ impl GraphEditor {
         }
         let idle = run.map(|r| idle_state(r.idle_ms, timeout_min)).filter(|(_, warn)| *warn).map(|(text, _)| text);
         let queue_rows = open.then(|| {
-            rows.into_iter().enumerate().map(|(i, r)| {
+            let rows = rows.into_iter().enumerate().map(|(i, r)| {
                 let cancel = r.cancel;
                 div()
+                    .when_some(r.sent, |d, rid| {
+                        let open = Self::open_message_menu(MessageTarget::Request(rid), cx);
+                        d.on_mouse_down(MouseButton::Right, open)
+                    })
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1427,16 +1450,11 @@ impl GraphEditor {
                                 .text_size(px(FS_BODY_SM))
                                 .text_color(rgb(RED))
                                 .child("취소")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    match this.runtime.cancel_queued(rid) {
-                                        Ok(()) => this.notice(format!("요청 #{rid}을(를) 취소했어요.")),
-                                        Err(e) => this.notice_error(e.to_string()),
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_request(rid, cx))),
                         )
                     })
-            })
+            });
+            rows.collect::<Vec<_>>()
         });
         let line = div()
             .flex()
@@ -1635,12 +1653,8 @@ impl GraphEditor {
 
     /// "↻ 다시 보내기": sends the failed request again as a new request.
     pub(super) fn retry_request(&mut self, rid: u64, cx: &mut Context<Self>) {
-        match self.runtime.retry_request(rid) {
-            Ok(r) if r.queued => self.notice(format!("다시 보냈어요 · 대기열 · 요청 #{}", r.request_id)),
-            Ok(r) => self.notice(format!("다시 보냈어요 · 요청 #{}", r.request_id)),
-            Err(e) => self.notice_error(e.to_string()),
-        }
-        cx.notify();
+        let sent = self.runtime.retry_request(rid);
+        self.report_resent(sent, cx);
     }
 
     /// The group's "팀" tab: every member's chat-level activity merged by time, with a sender
@@ -2126,6 +2140,7 @@ impl GraphEditor {
                     .border_1()
                     .border_color(rgb(BORDER_STRONG))
                     .children(to_row)
+                    .children(self.render_rewrite_row(cx))
                     .when(!self.pending_images.is_empty(), |d| d.child(self.render_pending_images(cx)))
                     // A definite width all the way down lets the composer wrap (even URLs
                     // without spaces) instead of growing past the panel.
@@ -2941,6 +2956,10 @@ impl GraphEditor {
                 .child(
                     div()
                         .group(MSG_GROUP)
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            Self::open_message_menu(MessageTarget::Entry(Box::new(entry.clone())), cx),
+                        )
                         .max_w(relative(0.88))
                         .min_w(px(140.))
                         .px_3p5()
@@ -3570,6 +3589,7 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert!(rows[0].running && rows[0].cancel.is_none()); // started: use stop instead
         assert_eq!(rows[1].cancel, Some(2));
+        assert_eq!(rows.iter().map(|r| r.sent).collect::<Vec<_>>(), [Some(1), Some(2), None, None]);
         assert_eq!(rows[2].cancel, None); // a peer's request is not the user's to cancel
         assert_eq!(rows[2].who, "n9 · 요청 #3");
         assert!(rows[3].who.contains("답장") && rows[3].cancel.is_none());

@@ -1,6 +1,6 @@
 //! Public data types and per-node runtime state.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -170,6 +170,23 @@ pub struct LogEntry {
     /// What the turn used, on its closing summary line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+}
+
+impl LogEntry {
+    /// Whether this is the message `text` sent at `ms`: the entry and its request are made
+    /// together, a moment apart at most.
+    pub fn sent_at(&self, text: &str, ms: i64) -> bool {
+        self.text == text && (self.ms as i64 - ms).abs() <= 1000
+    }
+}
+
+/// A waiting message that was edited is logged again under the same request. Takes the earlier
+/// texts out of `log`: no agent received them, so nothing that shows a log may show them. Logs are
+/// append-only in files and on the way to clients, hence at every place that puts one together.
+pub fn drop_superseded(log: &mut Vec<LogEntry>) {
+    let sent = |e: &LogEntry| e.req_id.filter(|_| e.kind == LogKind::UserIn);
+    let newest: HashMap<ReqId, u64> = log.iter().filter_map(|e| Some((sent(e)?, e.seq))).collect();
+    log.retain(|e| sent(e).is_none_or(|rid| newest[&rid] == e.seq));
 }
 
 /// The structured part of a [`LogEntry`]. `turn_id` is filled in while a turn runs.
@@ -476,6 +493,20 @@ impl NodeState {
         self.lost_entries = 0;
         self.unsaved_log.clear();
         self.log_clears = self.log_clears.wrapping_add(1);
+    }
+
+    /// Forgets the logged text of a user request that is about to be replaced. Messages logged by
+    /// older versions don't name their request, so those go by their text and time.
+    pub(super) fn drop_sent_message(&mut self, request: ReqId, text: &str, sent_ms: i64) {
+        let is_it = |e: &LogEntry| {
+            e.kind == LogKind::UserIn
+                && match e.req_id {
+                    Some(rid) => rid == request,
+                    None => e.sent_at(text, sent_ms),
+                }
+        };
+        self.log.retain(|e| !is_it(e));
+        self.unsaved_log.retain(|e| !is_it(e));
     }
 
     pub(crate) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {

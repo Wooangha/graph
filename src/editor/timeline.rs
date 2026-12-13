@@ -3,13 +3,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
+use gpui::{
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, relative, rgb,
+};
 
 use crate::runtime::{Party, Request, RequestStatus, Usage, build_request_tree, format_duration_ms, subtree_usage};
 
 use super::GraphEditor;
 use super::components::{chip, copy_button, dot, ghost};
 use super::markdown::render_markdown;
+use super::message_menu::MessageTarget;
 use super::theme::{
     ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PURPLE, RED, SURFACE, TEXT, alpha, fmt_tokens,
     preview,
@@ -268,6 +271,9 @@ impl GraphEditor {
                         }
                         cx.notify();
                     }))
+                    .when(req.from == Party::User, |d| {
+                        d.on_mouse_down(MouseButton::Right, Self::open_message_menu(MessageTarget::Request(rid), cx))
+                    })
                     // Header row: #id pill + route + status badge
                     .child(
                         div()

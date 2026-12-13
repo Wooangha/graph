@@ -193,6 +193,11 @@ impl TextGroup {
         }
     }
 
+    /// The selected text, if the selection shows (it is only drawn while the group has the focus).
+    pub(crate) fn visible_selection(&self, window: &Window, cx: &mut App) -> Option<String> {
+        self.is_focused(window).then(|| self.selected_text(cx)).filter(|t| !t.is_empty())
+    }
+
     fn selected_text(&self, cx: &mut App) -> String {
         // A text may have been drawn, or have grown, since the last mouse move.
         self.apply(cx);

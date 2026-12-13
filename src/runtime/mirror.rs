@@ -16,7 +16,7 @@ use crate::backoff::{roll, with_jitter};
 use crate::model::Graph;
 use crate::remote::{RemoteApiError, RemoteClient};
 
-use super::types::{InboxItem, LogEntry, NodeState, Notice, Request, Status};
+use super::types::{InboxItem, LogEntry, LogKind, NodeState, Notice, Request, Status, drop_superseded};
 use super::{AgentRuntime, State};
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -45,6 +45,10 @@ fn is_transport_error(error: &anyhow::Error) -> bool {
 
 pub(super) fn action_error(error: &anyhow::Error) -> String {
     if let Some(api) = error.downcast_ref::<RemoteApiError>() {
+        // How a backend answers a call it doesn't know. A missing graph, node or request is named.
+        if api.status == 404 && api.message == "not found" {
+            return "연결된 백엔드가 오래된 버전이라 이 기능을 지원하지 않아요. 백엔드를 업데이트해 주세요".into();
+        }
         return api.message.clone();
     }
     if let Some(io) = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
@@ -184,7 +188,7 @@ impl Binding {
         to.outbox_ready.notify_one();
     }
 
-    pub(super) fn post_result(&self, rest: &str, body: Value) -> anyhow::Result<Value> {
+    pub(crate) fn post_result(&self, rest: &str, body: Value) -> anyhow::Result<Value> {
         match self.client.call("POST", &self.path(rest), Some(&body)) {
             Ok(v) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -410,7 +414,10 @@ impl AgentRuntime {
             log.extend(entries);
             match next {
                 Some(next) if v["more"].as_bool() == Some(true) => since = next,
-                _ => return Ok((log, v["lost"].as_u64().unwrap_or(0))),
+                _ => {
+                    drop_superseded(&mut log);
+                    return Ok((log, v["lost"].as_u64().unwrap_or(0)));
+                }
             }
         }
     }
@@ -665,6 +672,7 @@ impl MirrorNode {
             || st.draft.as_ref().map(|d| &d.text) != self.draft.as_ref().map(|d| &d.text)
             || self.reset
             || !self.log.is_empty();
+        let resent = self.log.iter().any(|e| e.kind == LogKind::UserIn && e.req_id.is_some());
         st.status = self.status;
         st.turns = self.turns;
         st.usage = self.usage;
@@ -690,6 +698,9 @@ impl MirrorNode {
         } else {
             let next = st.log.last().map_or(0, |l| l.seq + 1);
             st.log.extend(self.log.into_iter().filter(|e| e.seq >= next));
+        }
+        if resent {
+            drop_superseded(&mut st.log);
         }
         if st.log.len() > MAX_MIRROR_LOG {
             let drop_n = st.log.len() - MAX_MIRROR_LOG;

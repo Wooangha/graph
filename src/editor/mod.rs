@@ -12,6 +12,7 @@ mod health_ui;
 mod machine_dialog;
 mod machines_ui;
 mod markdown;
+mod message_menu;
 mod nav;
 mod palette;
 mod perf;
@@ -279,6 +280,8 @@ pub struct GraphEditor {
     pub(super) toolbar_menu: Option<ToolbarMenu>,
     /// The navigator's right-click menu: the row it is for and where it opened.
     pub(super) nav_menu: Option<(nav::NavMenu, Point<Pixels>)>,
+    /// The right-click menu of a message the user sent.
+    message_menu: Option<message_menu::MessageMenu>,
     /// Overview help card unfolded.
     pub(super) help_open: bool,
     /// The dropdown list that is open, by key.
@@ -298,6 +301,8 @@ pub struct GraphEditor {
     _chat_sub: Subscription,
     _chat_image_sub: Subscription,
     pub(super) pending_images: Vec<PathBuf>,
+    /// The message in the composer was sent before: where it goes, and the draft it replaced.
+    rewrite: Option<Box<message_menu::Rewrite>>,
     /// Unsent text + images of the nodes/groups that aren't open right now, per (machine, graph id, id).
     pub(super) chat_drafts: HashMap<(MachineId, String, u64), activity::ChatDraft>,
     pub(super) last_log_len: usize,
@@ -538,6 +543,8 @@ impl GraphEditor {
             overview_tab: OverviewTab::Overview,
             toolbar_menu: None,
             nav_menu: None,
+            message_menu: None,
+            rewrite: None,
             help_open: false,
             open_select: None,
             popup_dismissed: None,
@@ -730,6 +737,7 @@ impl GraphEditor {
     fn reset_view_state(&mut self) {
         self.confirm = None;
         self.drag = Drag::None;
+        self.message_menu = None;
         self.node_picker = None;
         self.pending_delete = None;
         self.edge_ui = canvas::EdgeUi::default();
@@ -1574,7 +1582,11 @@ impl GraphEditor {
     }
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.nav_menu.take().is_some() || self.toolbar_menu.take().is_some() || self.node_picker.take().is_some() {
+        if self.message_menu.take().is_some()
+            || self.nav_menu.take().is_some()
+            || self.toolbar_menu.take().is_some()
+            || self.node_picker.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -1623,12 +1635,14 @@ impl GraphEditor {
             return;
         }
         let key = (self.active_graph_id.clone(), sel);
+        let draft_key = (self.active_machine.clone(), self.active_graph_id.clone(), sel);
         // The text and attachments stay put unless the backend accepted the message; sending
         // happens off the UI thread (a remote backend may be slow to answer). A remote machine
         // can't read this PC's files, so its images are uploaded there first.
         self.sending_chat = true;
         let runtime = self.runtime.clone();
         let sent_images = self.pending_images.clone();
+        let edits = self.rewrite.as_ref().filter(|r| r.in_place).and_then(|r| r.request);
         let upload_to = self.backend().filter(|_| self.active_machine != MachineId::Local).cloned();
         cx.spawn(async move |this, cx| {
             let images = sent_images.clone();
@@ -1639,7 +1653,11 @@ impl GraphEditor {
                         Some(b) => upload_images(&b, &images)?,
                         None => images,
                     };
-                    runtime.user_message(id, crate::attachments::compose_message_with_images(&text, &images))
+                    let message = crate::attachments::compose_message_with_images(&text, &images);
+                    match edits {
+                        Some(rid) => runtime.edit_queued(rid, message).map(|()| None),
+                        None => runtime.user_message(id, message).map(Some),
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1651,8 +1669,18 @@ impl GraphEditor {
                         if here && this.selected == Some(key.1) && this.chat.read(cx).text() == raw {
                             this.chat.update(cx, |c, cx| c.set_text("", cx));
                             this.pending_images.retain(|p| !sent_images.contains(p));
+                            this.end_rewrite(cx);
+                        } else if let Some(d) = this.chat_drafts.get_mut(&draft_key)
+                            && d.text == raw
+                            && let Some(rewrite) = d.rewrite.take()
+                        {
+                            *d = rewrite.prior;
                         }
-                        this.act.send_feedback = receipt.queued.then(|| activity::SendFeedback {
+                        if let Some(rid) = edits {
+                            this.notice(format!("대기 중인 요청 #{rid}을(를) 고쳤어요."));
+                        }
+                        let queued = receipt.filter(|r| r.queued);
+                        this.act.send_feedback = queued.map(|receipt| activity::SendFeedback {
                             key,
                             error: false,
                             message: format!("대기열 · 요청 #{} — 앞선 작업이 끝나면 처리돼요", receipt.request_id),
@@ -1666,7 +1694,10 @@ impl GraphEditor {
                         this.act.send_feedback = Some(activity::SendFeedback {
                             key,
                             error: true,
-                            message: format!("보내지 못했어요: {e}"),
+                            message: format!(
+                                "{}: {e}",
+                                if edits.is_some() { "고치지 못했어요" } else { "보내지 못했어요" }
+                            ),
                             text: raw,
                         });
                     }
@@ -2063,6 +2094,7 @@ impl Render for GraphEditor {
         }
         let toolbar = perf::time("toolbar", || self.render_toolbar(cx));
         let overlay = self.render_overlay(cx);
+        let message_menu = self.render_message_menu(cx);
         let nav = perf::time("nav", || self.nav_open.then(|| self.render_nav(cx)));
         let canvas = perf::time("canvas", || self.render_canvas(cx));
         let terminal = self.terminal_open.then(|| self.render_terminal_panel(cx));
@@ -2090,6 +2122,7 @@ impl Render for GraphEditor {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Malgun Gothic")
+            .capture_key_down(cx.listener(Self::close_menu_on_escape))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::root_mouse_up))
@@ -2114,6 +2147,7 @@ impl Render for GraphEditor {
             .on_action(cx.listener(Self::rename_selected))
             .child(toolbar)
             .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
+            .children(message_menu)
             .children(overlay)
             .children(dialog)
             .children(folder_picker)
