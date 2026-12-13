@@ -77,6 +77,7 @@ Agents run in a **backend** process (`ai-graph daemon`), not in the window. The 
 - Each graph is also saved to `<workspace>/.ai-graph/<id>.json`. Opening that folder in the app (or `ai-graph <folder>`, or starting the app inside it) loads its graphs automatically.
 - **Resume after a restart:** if the backend stopped while agents were working (crash, reboot, `ai-graph stop`), the running turns and queued messages are saved. After a restart they are **paused**: the canvas shows a banner with **이어서 진행** (continue) or **버리기** (discard). To continue automatically instead, turn on "재시작 후 자동으로 이어서 진행" in the overview's 백엔드 card.
 - **Limit turns per CLI:** to keep many agents from running one CLI at the same time, set `max_running` in the backend's `settings.json` (or `PUT /api/settings`), e.g. `{"max_running": {"claude": 2, "codex": 1}}`. It counts every graph on that backend. Extra turns wait in their agents' queues. There is no limit by default.
+- **Logs:** the backend writes timestamped messages to `daemon.log` in its store folder and keeps the previous run's as `daemon.log.1` (about 1 MB at most), so the log of a crash survives the restart. **진단 복사** on the **실행 환경 점검** card (overview settings) copies versions, CLI status, save errors and the recent log, with tokens removed, for a bug report.
 
 ```powershell
 cargo run -- status    # the backend, its web console URL, and each graph's activity

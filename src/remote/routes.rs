@@ -611,7 +611,7 @@ pub(super) fn terminal_json(terminal: &TerminalRunner, since: u64) -> Value {
 }
 
 /// Redacts bearer tokens and `?token=...` query parameters from log text before returning it.
-pub(super) fn redact_log_secrets(input: &str) -> String {
+pub(crate) fn redact_log_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -642,35 +642,12 @@ pub(super) fn redact_log_secrets(input: &str) -> String {
     out
 }
 
-pub(super) fn read_tail_string(path: &Path, max_bytes: u64) -> String {
-    use std::io::Seek as _;
-    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > max_bytes {
-        let _ = file.seek(std::io::SeekFrom::End(-(max_bytes as i64)));
-    }
-    let mut buf = Vec::new();
-    let _ = file.take(max_bytes).read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    // If we seeked mid-line, drop the partial first line unless it was the only line.
-    if len > max_bytes
-        && let Some((_, rest)) = text.split_once('\n')
-        && !rest.is_empty()
-    {
-        return rest.to_string();
-    }
-    text
-}
-
 pub(super) fn read_daemon_log(hub: &Hub, query: &[(String, String)]) -> ApiResult {
     let limit = query_get(query, "lines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(100).clamp(1, 500);
-    let path = hub.store.root().join("daemon.log");
-    let raw = read_tail_string(&path, MAX_DAEMON_LOG_TAIL_BYTES);
-    let tail: Vec<&str> = raw.lines().rev().take(limit).collect::<Vec<_>>().into_iter().rev().collect();
-    let redacted = redact_log_secrets(&tail.join("\n"));
+    let root = hub.store.root();
     Ok(json!({
-        "path": path.display().to_string(),
-        "lines": redacted,
+        "path": crate::daemon_log::path(root).display().to_string(),
+        "lines": crate::daemon_log::tail(root, limit),
     }))
 }
 

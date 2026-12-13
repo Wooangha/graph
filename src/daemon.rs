@@ -7,6 +7,7 @@
 //! - `daemon.json`: how to reach the running daemon (pid, address, token). Removed on exit.
 //! - `daemon-token`: the bearer token, kept across restarts so remote clients stay valid.
 //! - `settings.json`: backend settings ([`Settings`]).
+//! - `daemon.log`, `daemon.log.1`: this run's messages and the last one's ([`crate::daemon_log`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -145,7 +146,7 @@ impl Hub {
             let unfinished =
                 hub.store.load_graph(&id).is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
             if unfinished && let Err(e) = hub.graph(&id) {
-                eprintln!("그래프 {id} 를 불러오지 못했어요: {e:#}");
+                crate::daemon_log::line(&format!("그래프 {id} 를 불러오지 못했어요: {e:#}"));
             }
         }
         if let Ok(g) = hub.active() {
@@ -266,7 +267,7 @@ impl Hub {
         };
         let file = store::workspace_file_for(&g.id, &name, &project.graph);
         if let Err(e) = store::write_workspace_file(&project.graph.workspace, &file) {
-            eprintln!("워크스페이스 파일 저장 실패 ({}): {e:#}", g.id);
+            crate::daemon_log::line(&format!("워크스페이스 파일 저장 실패 ({}): {e:#}", g.id));
         }
         Ok(())
     }
@@ -279,7 +280,7 @@ impl Hub {
             self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for g in &loaded {
             if let Err(e) = self.save_graph(g) {
-                eprintln!("종료 전 저장 실패 ({}): {e:#}", g.id);
+                crate::daemon_log::line(&format!("종료 전 저장 실패 ({}): {e:#}", g.id));
             }
         }
         for g in &loaded {
@@ -442,13 +443,14 @@ pub fn run(args: &[String]) {
     std::fs::create_dir_all(&root).ok();
     make_private(&root);
     make_private(&root.join("daemon-token"));
+    crate::daemon_log::attach(&root);
     // A crashed daemon may have left turn files behind.
     crate::runtime::clean_stale_turn_files(&root);
     let token = token.unwrap_or_else(|| persistent_token(&root));
     let hub = match Hub::open(store) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("저장소를 열지 못했어요: {e:#}");
+            crate::daemon_log::line(&format!("저장소를 열지 못했어요: {e:#}"));
             std::process::exit(1);
         }
     };
@@ -457,19 +459,19 @@ pub fn run(args: &[String]) {
         && hub.index().graphs.is_empty()
         && let Err(e) = hub.store_op("open_workspace", &json!({ "workspace": ws }))
     {
-        eprintln!("작업 폴더 {ws} 를 열지 못했어요: {e:#}");
+        crate::daemon_log::line(&format!("작업 폴더 {ws} 를 열지 못했어요: {e:#}"));
     }
     let bind = bind
         .map(|b| if b.parse::<std::net::SocketAddr>().is_err() && !b.contains(':') { format!("{b}:7878") } else { b })
         .unwrap_or_else(|| crate::remote::DEFAULT_BIND.to_string());
     let server = crate::remote::RemoteServer::start(&bind, Some(token.clone()), hub.clone()).or_else(|e| {
-        eprintln!("{bind} 을(를) 쓸 수 없어 다른 포트로 열어요 ({e:#})");
+        crate::daemon_log::line(&format!("{bind} 을(를) 쓸 수 없어 다른 포트로 열어요 ({e:#})"));
         crate::remote::RemoteServer::start("127.0.0.1:0", Some(token.clone()), hub.clone())
     });
     let server = match server {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("API 서버를 시작하지 못했어요: {e:#}");
+            crate::daemon_log::line(&format!("API 서버를 시작하지 못했어요: {e:#}"));
             std::process::exit(1);
         }
     };
@@ -485,7 +487,7 @@ pub fn run(args: &[String]) {
     };
     std::fs::create_dir_all(&root).ok();
     if let Err(e) = std::fs::write(info_path(&root), serde_json::to_vec_pretty(&info).unwrap_or_default()) {
-        eprintln!("daemon.json 을 쓰지 못했어요: {e}");
+        crate::daemon_log::line(&format!("daemon.json 을 쓰지 못했어요: {e}"));
     } else {
         make_private(&info_path(&root));
     }

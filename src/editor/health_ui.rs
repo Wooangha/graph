@@ -31,9 +31,68 @@ pub fn unavailable_hint(h: &RuntimeHealth) -> Option<String> {
     })
 }
 
-/// Plain-text diagnostics to paste into a bug report.
-pub fn diagnostics_text(report: &HealthReport) -> String {
-    let mut out = String::from("AI Graph 실행 환경 진단\n");
+/// How many log lines "진단 복사" takes along.
+const DIAGNOSTIC_LOG_LINES: usize = 100;
+
+/// Everything "진단 복사" puts in a bug report, as plain text.
+struct Diagnostics<'a> {
+    /// "이 PC" or the remote machine's name.
+    machine: &'a str,
+    /// The backend's version and protocol; `None` when there is no connection.
+    backend: Option<&'a crate::daemon::DaemonInfo>,
+    health: Option<&'a HealthReport>,
+    health_error: Option<&'a str>,
+    /// (graph name, error)
+    save_errors: Vec<(String, String)>,
+    /// The log, or why it could not be read.
+    log: Result<String, String>,
+}
+
+impl Diagnostics<'_> {
+    fn text(&self) -> String {
+        let mut out = format!(
+            "AI Graph 진단\n- 앱: {} (빌드 {}, 프로토콜 {}, {})\n",
+            env!("CARGO_PKG_VERSION"),
+            crate::client::build_id(),
+            crate::daemon::PROTOCOL_VERSION,
+            std::env::consts::OS,
+        );
+        out.push_str(&match self.backend {
+            Some(b) => format!(
+                "- 백엔드: {} · {} (빌드 {}, 프로토콜 {})\n",
+                self.machine,
+                if b.app_version.is_empty() { "버전 모름" } else { &b.app_version },
+                b.version,
+                b.proto
+            ),
+            None => format!("- 백엔드: {} · 연결 안 됨\n", self.machine),
+        });
+        out.push_str("\n[실행 환경]\n");
+        match (self.health, self.health_error) {
+            (Some(h), _) => out.push_str(&health_text(h)),
+            (None, Some(e)) => out.push_str(&format!("점검 실패: {e}\n")),
+            (None, None) => out.push_str("아직 점검하지 않았어요\n"),
+        }
+        out.push_str("\n[저장 오류]\n");
+        for (graph, error) in &self.save_errors {
+            out.push_str(&format!("- {graph}: {error}\n"));
+        }
+        if self.save_errors.is_empty() {
+            out.push_str("없음\n");
+        }
+        out.push_str(&format!("\n[daemon.log 최근 {DIAGNOSTIC_LOG_LINES}줄]\n"));
+        match &self.log {
+            Ok(log) if log.trim().is_empty() => out.push_str("비어 있음\n"),
+            Ok(log) => out.push_str(&format!("{}\n", log.trim_end())),
+            Err(e) => out.push_str(&format!("읽지 못했어요: {e}\n")),
+        }
+        out
+    }
+}
+
+/// Every runtime with its install and login commands when it can't be used, and missing folders.
+fn health_text(report: &HealthReport) -> String {
+    let mut out = String::new();
     for h in &report.runtimes {
         out.push_str(&format!(
             "- {}: {} · 경로 {} · 버전 {}\n",
@@ -217,6 +276,62 @@ impl GraphEditor {
         }
     }
 
+    /// "진단 복사": versions, CLI health, save errors and the backend's recent log, in one go.
+    /// The log is read from this PC's file, or asked of a remote backend.
+    fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics_loading {
+            return;
+        }
+        self.diagnostics_loading = true;
+        cx.notify();
+        let remote = self.active_machine != crate::machines::MachineId::Local;
+        let backend = self.backend().cloned();
+        let root = self.store_root.clone();
+        let asked = self.active_machine.clone();
+        cx.spawn(async move |this, cx| {
+            let log = cx
+                .background_executor()
+                .spawn(async move {
+                    match backend {
+                        Some(b) if remote => b.daemon_log(DIAGNOSTIC_LOG_LINES).map_err(|e| format!("{e:#}")),
+                        None if remote => Err("연결 안 됨".to_string()),
+                        _ => Ok(crate::daemon_log::tail(&root, DIAGNOSTIC_LOG_LINES)),
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.diagnostics_loading = false;
+                // Another machine's state would not go with this log.
+                if this.active_machine == asked {
+                    let text = this.diagnostics(log);
+                    this.copy_text("health-diagnostics".to_string(), text, cx);
+                    this.notice_with(super::toast::Severity::Info, "진단 내용을 복사했어요.");
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn diagnostics(&self, log: Result<String, String>) -> String {
+        let machine = self.machine(&self.active_machine);
+        let errors = self.graph_status.iter().filter_map(|(id, v)| Some((id, v["save_error"].as_str()?)));
+        let mut save_errors: Vec<(String, String)> = errors
+            .map(|(id, e)| (self.store_index.graph(id).map_or_else(|| id.clone(), |g| g.name.clone()), e.to_string()))
+            .collect();
+        save_errors.sort();
+        Diagnostics {
+            machine: machine.map_or("이 PC", |m| m.label()),
+            backend: machine.filter(|m| m.connected()).and_then(|m| m.backend.as_ref()).map(|b| &b.info),
+            health: self.health.as_ref(),
+            health_error: self.health_error.as_deref(),
+            save_errors,
+            log,
+        }
+        .text()
+    }
+
     /// Overview card: version/path per CLI, missing workdirs, refresh and copy diagnostics.
     pub(super) fn render_health_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows: Vec<AnyElement> = match &self.health {
@@ -319,7 +434,6 @@ impl GraphEditor {
             None => vec![div().text_xs().text_color(rgb(FAINT)).child("확인 중…").into_any_element()],
         };
         let missing = self.health.as_ref().map_or(0, |r| r.workdirs.iter().filter(|w| !w.exists).count());
-        let diag = self.health.as_ref().map(diagnostics_text);
         card()
             .gap_2p5()
             .child(
@@ -356,14 +470,13 @@ impl GraphEditor {
                         .child(format!("작업 폴더가 없는 노드 {missing}개 — 노드 설정에서 폴더를 다시 골라 주세요")),
                 )
             })
-            .when_some(diag, |d, text| {
-                d.child(div().flex().child(chip("health-copy", "진단 복사", false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.copy_text("health-diagnostics".to_string(), text.clone(), cx);
-                        this.notice("진단 내용을 복사했어요.");
-                    },
-                ))))
-            })
+            .child(
+                div().flex().child(
+                    chip("health-copy", if self.diagnostics_loading { "모으는 중…" } else { "진단 복사" }, false)
+                        .tooltip(super::components::tip("버전, 실행 환경, 저장 오류, 백엔드 로그를 한 번에 복사해요"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_diagnostics(cx))),
+                ),
+            )
             .child(div().text_xs().text_color(rgb(MUTED)).child("버전이 보여도 로그인 상태까지 확인한 건 아니에요."))
             .into_any_element()
     }
@@ -401,9 +514,45 @@ mod tests {
             runtimes: vec![rt(Runtime::ClaudeCli, "available"), rt(Runtime::CodexCli, "unavailable")],
             workdirs: vec![WorkdirHealth { graph_id: "g".into(), node_id: 3, path: "D:/gone".into(), exists: false }],
         };
-        let text = diagnostics_text(&report);
+        let text = health_text(&report);
         assert!(text.contains("1.2.3") && text.contains("program not found") && text.contains("D:/gone"));
-        assert_eq!(text.matches("\n- ").count(), 3);
+        assert!(text.contains(install_help(Runtime::CodexCli).0), "how to install what is missing");
+        assert_eq!(text.lines().filter(|l| l.starts_with("- ")).count(), 3);
+
+        let info = crate::daemon::DaemonInfo {
+            version: "build-9".into(),
+            app_version: "0.1.0".into(),
+            proto: 7,
+            token: "topsecret".into(),
+            ..Default::default()
+        };
+        let mut d = Diagnostics {
+            machine: "서버",
+            backend: Some(&info),
+            health: Some(&report),
+            health_error: None,
+            save_errors: vec![("내 그래프".into(), "디스크가 가득 찼어요".into())],
+            log: Ok("2026-01-01 시작\n".into()),
+        };
+        let all = d.text();
+        for part in [
+            env!("CARGO_PKG_VERSION"),
+            "서버 · 0.1.0",
+            "build-9",
+            "프로토콜 7",
+            "1.2.3",
+            "내 그래프: 디스크",
+            "01 시작",
+        ] {
+            assert!(all.contains(part), "{part} is missing from\n{all}");
+        }
+        assert!(!all.contains("topsecret"));
+        // It still says something when nothing could be reached.
+        (d.backend, d.health, d.health_error) = (None, None, Some("timeout"));
+        (d.save_errors, d.log) = (vec![], Err("연결 안 됨".into()));
+        let none = d.text();
+        assert!(none.contains("서버 · 연결 안 됨") && none.contains("점검 실패: timeout"));
+        assert!(none.contains("읽지 못했어요: 연결 안 됨") && none.contains("[저장 오류]\n없음"));
     }
 
     #[test]

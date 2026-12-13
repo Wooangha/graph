@@ -309,6 +309,8 @@ pub struct GraphEditor {
     /// Installed-CLI check from the backend (fetched in the background).
     pub(super) health: Option<crate::runtime::health::HealthReport>,
     pub(super) health_loading: bool,
+    /// "진단 복사" is reading the backend's log.
+    diagnostics_loading: bool,
     /// Why the last check failed (shown in the health card), and when auto-retry may resume.
     pub(super) health_error: Option<String>,
     pub(super) health_retry_at: Option<std::time::Instant>,
@@ -541,6 +543,7 @@ impl GraphEditor {
             budget_alerts: budget_ui::BudgetAlerts::default(),
             health: None,
             health_loading: false,
+            diagnostics_loading: false,
             health_error: None,
             health_retry_at: None,
             health_focus: None,

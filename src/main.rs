@@ -3,6 +3,7 @@ mod backoff;
 mod capabilities;
 mod client;
 mod daemon;
+mod daemon_log;
 #[cfg(feature = "gui")]
 mod editor;
 mod machines;

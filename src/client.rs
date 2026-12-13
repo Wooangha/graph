@@ -193,7 +193,7 @@ pub fn ensure_local_daemon() -> Result<DaemonInfo> {
             return Ok(info);
         }
         if Instant::now() > deadline {
-            let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+            let log = std::fs::read_to_string(crate::daemon_log::path(&root)).unwrap_or_default();
             let tail: String =
                 log.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             bail!("백엔드가 20초 안에 응답하지 않았어요.\n{tail}");
@@ -265,7 +265,8 @@ pub fn connect_remote(local_port: u16, token: String, label: String) -> Result<B
 fn spawn_daemon(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root).ok();
     let exe = daemon_exe(root)?;
-    let log = std::fs::File::create(root.join("daemon.log")).context("creating daemon.log")?;
+    crate::daemon_log::rotate(root);
+    let log = std::fs::File::create(crate::daemon_log::path(root)).context("creating daemon.log")?;
     let mut cmd = Command::new(&exe);
     cmd.arg("daemon").current_dir(root).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
     #[cfg(unix)]

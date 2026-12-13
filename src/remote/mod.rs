@@ -31,8 +31,6 @@ const MAX_BODY_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum file size served by `GET /api/attachments/raw` (8 MiB).
 const MAX_RAW_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum bytes read from the tail of `daemon.log`.
-const MAX_DAEMON_LOG_TAIL_BYTES: u64 = 128 * 1024;
 /// Requests returned by `/api/state` (most recent).
 const MAX_STATE_REQUESTS: usize = 200;
 /// Terminal lines returned by `/api/terminal`.
@@ -48,8 +46,8 @@ mod server;
 mod tunnel;
 
 pub use client::*;
-pub(crate) use routes::encode_base64;
 use routes::*;
+pub(crate) use routes::{encode_base64, redact_log_secrets};
 pub use server::*;
 pub use tunnel::*;
 
@@ -899,12 +897,9 @@ mod tests {
         assert!(redacted.contains("Bearer ***"));
 
         let f = fixture();
-        let log_path = f.dir.join("big.log");
-        let content = format!("{}final-line\n", "log-entry-line\n".repeat(15_000));
-        std::fs::write(&log_path, content).unwrap();
-        let tail = read_tail_string(&log_path, 4096);
-        assert!(tail.ends_with("final-line\n"));
-        assert!(tail.len() <= 4096);
+        std::fs::write(crate::daemon_log::path(&f.dir), "first\nAuth: Bearer secret123\nlast\n").unwrap();
+        let got = client(&f).call("GET", "/api/daemon/log?lines=2", None).unwrap();
+        assert_eq!(got["lines"], "Auth: Bearer ***\nlast");
     }
 
     #[test]
