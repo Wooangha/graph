@@ -1,51 +1,82 @@
 # AI Graph
 
-A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. The full design is in [SPEC.md](SPEC.md).
+A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. Each node runs Claude CLI, Codex CLI or Antigravity CLI, and agents send each other requests along the edges. The app's UI is in Korean; the [glossary](#glossary-korean-ui-labels) translates its labels.
 
-- **Node = one agent.** Each node runs Claude CLI, Codex CLI or Antigravity CLI (`agy`, driven over ACP). It keeps its own session, resumed on every turn.
-- **Workspace:** pick a project folder in the toolbar. Agents work in it by default, and each node can override it. File editing and shell commands are on by default, and you can turn them off per node to make it read-only.
+[Quickstart](#quickstart) · [Concepts](#concepts) · [Troubleshooting](#troubleshooting) · [Reference](#reference) · [Glossary](#glossary-korean-ui-labels) · [Getting started, step by step](docs/getting-started.md) · [Design spec](SPEC.md)
+
+## Quickstart
+
+**1. Get the app (Windows).** Download [ai-graph-desktop-windows-x86_64.zip](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-windows-x86_64.zip), extract it and run `ai-graph.exe`. The download is not signed, so Windows may ask you to confirm the first start. To build it yourself, see [Build from source](#build-from-source).
+
+**2. Install and log in to at least one CLI.** Agents run through these, with your own account:
+
+| CLI | Install | Log in |
+|---|---|---|
+| Claude | `npm install -g @anthropic-ai/claude-code` | run `claude` once |
+| Codex | `npm install -g @openai/codex` | `codex login` |
+| Antigravity (`agy`) | from [antigravity.google](https://antigravity.google/) | in its own app |
+
+**3. Follow the first-run screen.** It asks for a work folder (**작업 폴더**), shows which CLIs were found (**CLI 확인**) and lets you start (**시작하기**) from a template, a single agent or an empty graph.
+
+**4. Talk to an agent.** Click a node, type in the box at the bottom right and press `Enter`. Its work shows up live above the box.
+
+[docs/getting-started.md](docs/getting-started.md) goes through this in detail and then builds a two-agent graph by hand.
+
+## Concepts
+
+```mermaid
+flowchart LR
+    you(["You"]) -. "message any node" .-> lead
+    lead["lead (Claude)"] -- "request" --> coder["coder (Codex)"]
+    coder -. "reply" .-> lead
+    lead -- "request" --> team
+    team -. "reply" .-> lead
+    subgraph team["review team (group)"]
+        leader["★ leader"] <--> m1["member"]
+        leader <--> m2["member"]
+    end
+```
+
+- **Node = one agent.** Each node runs one CLI (`agy` is driven over ACP) and keeps its own session, resumed on every turn.
 - **Edge a → b:** only a can send requests to b, and b can only reply to them. Edges must form a DAG.
 - **Messages are async.** An agent sends with `send_message` and ends its turn. The reply wakes the agent later as a new turn; replies that arrive together are read in one turn.
+- **Groups** act as one node from outside: the leader (★) receives every incoming request and is the only member that sends out. Inside, members talk freely.
+- **Work folder:** agents work in the graph's folder unless a node has its own. File editing and shell commands are on by default, and you can turn them off per node to make it read-only.
+- **The backend does the work.** Agents run in a background process, so closing the window does not stop them.
+
+## Troubleshooting
+
+Start with **개요 → 설정 → 실행 환경 점검** (overview → settings → environment check): it shows each CLI's version and path, and the commands to install it and log in. **진단 복사** copies everything a bug report needs, with tokens removed.
+
+| Problem | What to do |
+|---|---|
+| **A CLI shows 미설치 or 사용할 수 없음** | Install it with the command from the card, then press **↻ 다시 점검**. If it is installed, make sure that its folder is on `PATH`. The backend keeps the `PATH` it started with, so after changing `PATH`, stop it with **백엔드 종료** (or `ai-graph stop`) and open the app again. On Linux and macOS the login shell's `PATH` is used. |
+| **An agent stops with a login error** | Log in to that CLI in a terminal (see the table above; **로그인 명령 복사** copies the command), then press **다시 시도** on the error. Log in as the same user the backend runs as; for a remote machine, on that machine. |
+| **Usage limit reached (quota)** | The card shows **⏳ … 복구**: the agent waits and goes on by itself when the limit resets. **개요 → 사용량 → 계정 한도** shows what is left per CLI. To go on now, change the agent to another CLI or model in its **설정** tab. If the app's own budget ran out instead (**예산 소진**), see [Budgets](#budgets). |
+| **Port 7878 is in use** | Nothing to do on this PC: the backend takes another free port and the app finds it. `ai-graph status` prints the port in use. If you forward the port yourself with `ssh -L`, use that one as the remote port; the app's own SSH connection already does. |
+| **"작업 폴더를 선택해 주세요"** | Neither the agent nor its graph has a work folder. Click **폴더 선택** in the toolbar. |
+| **Nothing runs after a restart** | Unfinished work is paused on purpose. Choose **이어서 진행** (continue) or **버리기** (discard) on the canvas. |
+| **The backend doesn't start** | Read `daemon.log` and `daemon.log.1` in the store folder: `%APPDATA%\ai-graph` on Windows, `~/.ai-graph` on Linux and macOS. |
+
+With the downloaded app, run the commands in its folder as `.\ai-graph.exe status`. From source, use `cargo run -- status`.
+
+## Reference
+
+### Features
+
 - **Notices cost no turn.** For an FYI that needs no reply, an agent uses `notify`, or `post_group` with `fyi: true`. The receiver reads it at the top of its next turn. Until then a faint **알림 N** shows above the composer. With `ttl_min`, an unread notice expires.
 - **Groups:** add an **Array** (fixed size) or **Vector** (members can add members) group from the toolbar's **+ 추가** menu. Outside, a group acts as one node: its leader (★) receives every incoming request and is the only member that sends out. Inside, members talk freely and `post_group` reaches all of them.
 - **Agents create agents:** turn on "에이전트 만들기" for a node and it can `spawn_node` child agents (wired to it automatically, never with more permissions than it has) and `archive_node` them when done. It can also `spawn_group` / `archive_group` whole groups and `peek_log` the agents it spawned. Caps on agent count, children, depth and total turns are in the sidebar overview.
 - **MCP server:** the app runs a local MCP server with a per-node token URL. Tools: `list_peers`, `send_message`, `notify`, `reply_message`, plus `post_group` / `add_member` for group members and `spawn_node` / `archive_node` / `spawn_group` / `archive_group` / `peek_log` for agents allowed to spawn (in a group: the leader only). `list_peers` hides archived peers unless `include_archived` is set, and reports each peer's live activity (active request, inbox length, turns, idle time, last tool, open requests). Each node only sees the tools it may use.
-- **Click a node** to see its live log (tools, thinking, messages) and a multiline chat box (`Enter` to send, `Shift+Enter` for newline). You can message any node.
 - **Request↔reply timeline:** open the **타임라인** tab in the side panel (or pick it from the toolbar's **⋯** menu) to inspect the parent→child request tree, live durations, statuses, late replies, the tokens and cost each request used (alone and including the requests it led to), and jump straight to any agent's log.
 - **Always-on backend:** agents run in a background process, so closing the window does not stop them. After a crash or reboot, unfinished work can be resumed (see below).
 - **Remote control (SSH):** reach another PC's backend through an SSH tunnel and use it in this window with the full UI, or in the web console.
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) shows the whole graph. Zoom with `Ctrl`+wheel or `Ctrl`+`=` / `-` (25–200 %); below 60 % cards show only the name and status.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. The **■** button at the top right (it reads **● N 실행 중 | ■ 정지** while agents run) or Ctrl+. stops every agent. The graph-wide turn count shows up in the toolbar only once it reaches 80% of the cap.
 
-## Notifications
+### First run
 
-When an agent stops with an error in any loaded graph of any connected machine, a toast offers **열기** (open) and **다시 시도** (retry), and the left navigator lists it under **주의 필요** until you open that agent, it works again, or you dismiss it. There is one toast per graph. An agent that is about to retry on its own is shown as **N 재시도**, not as an error, and nothing is announced for what was already there when you connect.
-
-Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), and OS notifications while the window is in the background (off).
-
-The same card has **새 버전이 나왔을 때** (on by default): at most once a day the app asks GitHub for the latest release and tells you once per new version. It only notifies; nothing is downloaded or installed.
-
-## Budgets
-
-Token and cost budgets are cumulative per graph, including across new tasks and app restarts.
-At 80% usage the app shows an amber warning; at 100% it shows a red badge and starts no new turns.
-Use **예산 늘리기** to open the budget settings, or **사용량 초기화** on the badge or budget card to
-restart the graph's token and cost counters. The reset button is disabled until usage has been reported.
-Loading a graph or reconnecting takes a quiet baseline; warnings appear once when a threshold is crossed
-again after usage drops below it. Budget toast actions stay attached to their original backend and graph.
-
-## Requirements
-
-- Windows with the Rust GNU toolchain. `.cargo/config.toml` links with rustup's bundled lld.
-- `claude`, `codex` and/or `agy` installed and logged in. `agy` is found on PATH or in `%LOCALAPPDATA%\agy\bin`.
-
-## Run
-
-```powershell
-cargo run
-```
-
-**First run.** A PC (or remote machine) with no graph shows a setup screen instead of an example graph:
+A PC (or remote machine) with no graph shows a setup screen instead of an example graph:
 
 1. **작업 폴더**: pick the folder the agents work in. It is never the app's current folder; on a remote machine the folder is picked on that machine.
 2. **CLI 확인**: each CLI's status, with its install and login commands to copy and **↻ 다시 점검** after installing.
@@ -53,71 +84,7 @@ cargo run
 
 An agent with no folder (none of its own, and none on the graph) fails its turn with "작업 폴더를 선택해 주세요" instead of running somewhere unexpected.
 
-Headless check of the CLIs, the MCP server and a reply round trip. It uses a little quota.
-
-```powershell
-cargo run -- --selftest
-```
-
-```powershell
-cargo run -- --selftest reverse
-```
-
-Other modes: `agy` (Claude → Antigravity), `agy-boss` (Antigravity → Claude), `spawn` (the boss creates its helper with `spawn_node`, then archives it) and `group` (the boss asks an array group; the leader splits the work among its members).
-To check that every runtime can write files in a folder:
-
-```powershell
-cargo run -- --filetest C:\temp\ws-test
-```
-
-## Backend and app (front/back split)
-
-Agents run in a **backend** process (`ai-graph daemon`), not in the window. The desktop app is a client of it:
-
-- Opening the app attaches to the running backend, or starts one in the background if none is running.
-- **Closing the app does not stop agents.** The backend also stays up when every agent is idle, so the next window (or a remote one) connects to the same work.
-- Each graph is also saved to `<workspace>/.ai-graph/<id>.json`. Opening that folder in the app (or `ai-graph <folder>`, or starting the app inside it) loads its graphs automatically.
-- **Resume after a restart:** if the backend stopped while agents were working (crash, reboot, `ai-graph stop`), the running turns and queued messages are saved. After a restart they are **paused**: the canvas shows a banner with **이어서 진행** (continue) or **버리기** (discard). To continue automatically instead, turn on "재시작 후 자동으로 이어서 진행" in the overview's 백엔드 card.
-- **Limit turns per CLI:** to keep many agents from running one CLI at the same time, set `max_running` in the backend's `settings.json` (or `PUT /api/settings`), e.g. `{"max_running": {"claude": 2, "codex": 1}}`. It counts every graph on that backend. Extra turns wait in their agents' queues. There is no limit by default.
-- **Logs:** the backend writes timestamped messages to `daemon.log` in its store folder and keeps the previous run's as `daemon.log.1` (about 1 MB at most), so the log of a crash survives the restart. **진단 복사** on the **실행 환경 점검** card (overview settings) copies versions, CLI status, save errors and the recent log, with tokens removed, for a bug report.
-
-```powershell
-cargo run -- status    # the backend, its web console URL, and each graph's activity
-```
-
-```powershell
-cargo run -- stop      # save and stop the backend (unfinished work is kept)
-```
-
-```powershell
-cargo run -- daemon    # run the backend in the foreground (127.0.0.1:7878 by default; --token <t> to fix the token)
-```
-
-The backend creates no graph by itself. `daemon --workspace <dir>` starts an empty graph in `<dir>`, but only for a store that has no graph yet. Until a graph exists, `GET /api/state` answers `{"graph": null, "graphs": []}` and the web console asks for a folder to create one in.
-
-On Linux and macOS the backend starts with the PATH of the user's login shell (`$SHELL -lic`, 5 s limit), so CLIs installed with npm, cargo or nvm are found even when it was started over SSH. If that fails, it uses `sh`'s PATH plus whichever of `~/.local/bin`, `~/.npm-global/bin`, `~/.cargo/bin` and `~/.nvm/versions/node/*/bin` exist. Windows keeps its PATH as is.
-
-`AI_GRAPH_STORE=<dir>` points the app and backend at another data folder.
-
-## Remote Control (SSH)
-
-The backend only listens on `127.0.0.1`. To reach it from another machine, forward the port over SSH:
-
-```powershell
-ssh -N -L 7878:127.0.0.1:7878 user@remote-host
-# Then open http://127.0.0.1:7878/?token=<token>   (ai-graph status prints the token)
-```
-
-Only the web console page takes `?token=`. Scripts that call `/api/*` must send the header `Authorization: Bearer <token>`.
-
-In the desktop app's **원격** tab:
-
-- **이 PC 공유** shows this backend's token, SSH command and web-console URL.
-- **다른 PC 원격 접속** opens the SSH tunnel for you. **⧉ 이 창에서 열기** then shows the remote backend in this window with the full UI: canvas, logs, timeline, settings and graph list, exactly as on that PC. Use **이 PC 백엔드로 돌아가기** (overview → 백엔드) to come back.
-
-Installing the backend on a Linux or macOS machine uses the release of the same version as the app, and goes ahead only if the file matches the SHA-256 that GitHub lists for it. It is installed as `~/.ai-graph/bin/ai-graph`. If that machine has no internet, this PC downloads the file (kept in `remote-bins/<version>/` in the store folder) and sends it over SSH.
-
-## Shortcuts
+### Shortcuts
 
 Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers the keys, decides which keys the terminal keeps for itself, and fills the in-app sheet (? or F1). **Ctrl** below is **Cmd** on macOS.
 
@@ -151,6 +118,126 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | Ctrl+B | Toggle workspace sidebar |
 | Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기): a real PowerShell session. Drag, double-click (word) or triple-click (line) selects; Ctrl+C or right-click copies a selection; Ctrl+V or right-click pastes; Ctrl+Shift+C copies everything; Shift+PgUp/PgDn scrolls. Inside the terminal, every other shortcut goes to the shell |
 | Ctrl+. | Stop all |
+
+### Notifications
+
+When an agent stops with an error in any loaded graph of any connected machine, a toast offers **열기** (open) and **다시 시도** (retry), and the left navigator lists it under **주의 필요** until you open that agent, it works again, or you dismiss it. There is one toast per graph. An agent that is about to retry on its own is shown as **N 재시도**, not as an error, and nothing is announced for what was already there when you connect.
+
+Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), and OS notifications while the window is in the background (off).
+
+The same card has **새 버전이 나왔을 때** (on by default): at most once a day the app asks GitHub for the latest release and tells you once per new version. It only notifies; nothing is downloaded or installed.
+
+### Budgets
+
+Token and cost budgets are cumulative per graph, including across new tasks and app restarts.
+At 80% usage the app shows an amber warning; at 100% it shows a red badge and starts no new turns.
+Use **예산 늘리기** to open the budget settings, or **사용량 초기화** on the badge or budget card to
+restart the graph's token and cost counters. The reset button is disabled until usage has been reported.
+Loading a graph or reconnecting takes a quiet baseline; warnings appear once when a threshold is crossed
+again after usage drops below it. Budget toast actions stay attached to their original backend and graph.
+
+### Backend and app
+
+Agents run in a **backend** process (`ai-graph daemon`), not in the window. The desktop app is a client of it:
+
+- Opening the app attaches to the running backend, or starts one in the background if none is running.
+- **Closing the app does not stop agents.** The backend also stays up when every agent is idle, so the next window (or a remote one) connects to the same work.
+- Each graph is also saved to `<workspace>/.ai-graph/<id>.json`. Opening that folder in the app (or `ai-graph <folder>`, or starting the app inside it) loads its graphs automatically.
+- **Resume after a restart:** if the backend stopped while agents were working (crash, reboot, `ai-graph stop`), the running turns and queued messages are saved. After a restart they are **paused**: the canvas shows a banner with **이어서 진행** (continue) or **버리기** (discard). To continue automatically instead, turn on "재시작 후 자동으로 이어서 진행" in the overview's 백엔드 card.
+- **Limit turns per CLI:** to keep many agents from running one CLI at the same time, set `max_running` in the backend's `settings.json` (or `PUT /api/settings`), e.g. `{"max_running": {"claude": 2, "codex": 1}}`. It counts every graph on that backend. Extra turns wait in their agents' queues. There is no limit by default.
+- **Logs:** the backend writes timestamped messages to `daemon.log` in its store folder and keeps the previous run's as `daemon.log.1` (about 1 MB at most), so the log of a crash survives the restart. **진단 복사** on the **실행 환경 점검** card (overview settings) copies versions, CLI status, save errors and the recent log, with tokens removed, for a bug report.
+
+```powershell
+cargo run -- status    # the backend, its web console URL, and each graph's activity
+```
+
+```powershell
+cargo run -- stop      # save and stop the backend (unfinished work is kept)
+```
+
+```powershell
+cargo run -- daemon    # run the backend in the foreground (127.0.0.1:7878 by default; --token <t> to fix the token)
+```
+
+The backend creates no graph by itself. `daemon --workspace <dir>` starts an empty graph in `<dir>`, but only for a store that has no graph yet. Until a graph exists, `GET /api/state` answers `{"graph": null, "graphs": []}` and the web console asks for a folder to create one in.
+
+On Linux and macOS the backend starts with the PATH of the user's login shell (`$SHELL -lic`, 5 s limit), so CLIs installed with npm, cargo or nvm are found even when it was started over SSH. If that fails, it uses `sh`'s PATH plus whichever of `~/.local/bin`, `~/.npm-global/bin`, `~/.cargo/bin` and `~/.nvm/versions/node/*/bin` exist. Windows keeps its PATH as is.
+
+`AI_GRAPH_STORE=<dir>` points the app and backend at another data folder.
+
+### Remote control (SSH)
+
+**From the app.** Click **+** at the top of the workspace sidebar, choose **SSH 머신 추가** and enter the SSH target, for example `user@host`. The app opens the tunnel and lists that machine's folders and graphs in the sidebar; open one to work on it with the full UI, exactly as on that PC. **이 PC 백엔드로 돌아가기** (overview → 설정 → 백엔드) comes back. `ai-graph --remote user@host` opens the app on that machine directly.
+
+**Into this PC.** The card **이 PC에 원격 접속** (overview → 설정) shows the command to run on the other PC, the web console URL and the access token. This PC needs a running SSH server (OpenSSH).
+
+**By hand.** The backend only listens on `127.0.0.1`, so forward its port over SSH:
+
+```powershell
+ssh -N -L 7878:127.0.0.1:7878 user@remote-host
+# Then open http://127.0.0.1:7878/?token=<token>   (ai-graph status prints the token)
+```
+
+Only the web console page takes `?token=`. Scripts that call `/api/*` must send the header `Authorization: Bearer <token>`.
+
+Installing the backend on a Linux or macOS machine uses the release of the same version as the app, and goes ahead only if the file matches the SHA-256 that GitHub lists for it. It is installed as `~/.ai-graph/bin/ai-graph`. If that machine has no internet, this PC downloads the file (kept in `remote-bins/<version>/` in the store folder) and sends it over SSH.
+
+### Build from source
+
+You need Rust. On Windows both toolchains work: GNU (set up in `.cargo/config.toml`, linking with rustup's bundled lld) and MSVC. At run time, `claude`, `codex` and/or `agy` must be installed and logged in; `agy` is found on PATH or in `%LOCALAPPDATA%\agy\bin`.
+
+```powershell
+cargo run
+```
+
+Headless check of the CLIs, the MCP server and a reply round trip. It uses a little quota.
+
+```powershell
+cargo run -- --selftest
+```
+
+```powershell
+cargo run -- --selftest reverse
+```
+
+Other modes: `agy` (Claude → Antigravity), `agy-boss` (Antigravity → Claude), `spawn` (the boss creates its helper with `spawn_node`, then archives it) and `group` (the boss asks an array group; the leader splits the work among its members).
+To check that every runtime can write files in a folder:
+
+```powershell
+cargo run -- --filetest C:\temp\ws-test
+```
+
+## Glossary (Korean UI labels)
+
+| Label | English |
+|---|---|
+| 개요 · 타임라인 · 사용량 · 설정 | Overview · timeline · usage · settings (tabs of the side panel when nothing is selected) |
+| 활동 | Activity: an agent's live log and chat |
+| + 추가 | Add an agent or a group |
+| 작업 폴더 | Work folder |
+| 연결 | Edge between two agents |
+| 요청 · 답장 | Request · reply |
+| 그룹 · 리더 · 멤버 | Group · leader · member |
+| 역할 · 지시사항 | Role (what other agents see) · instructions (system prompt) |
+| 실행 환경 | Runtime: the CLI an agent runs on |
+| 모델 · 생각 강도 | Model · reasoning effort |
+| 권한: 파일 수정 · 명령 실행 / 웹 검색 · 가져오기 / 에이전트 만들기 | Permissions: edit files and run commands / search and fetch the web / create agents |
+| 턴 | Turn: one run of the CLI |
+| 대기 · 실행 중 · 응답 대기 · 오류 · 보관 | Idle · running · waiting for replies · error · archived |
+| N 재시도 | N agents will retry on their own |
+| 새 세션 | New session: forget the conversation so far |
+| 다시 시도 | Retry |
+| 정지 · 중지 | Stop |
+| 이어서 진행 · 버리기 | Continue · discard (work paused by a restart) |
+| 한도와 예산 · 예산 늘리기 · 사용량 초기화 | Limits and budget · raise the budget · reset usage |
+| 계정 한도 | Account limits of the CLIs |
+| 주의 필요 | Needs attention |
+| 프리셋 · 템플릿 | Preset (a saved agent) · template (a starter graph) |
+| 자동 정렬 · 화면 맞추기 | Auto layout · fit to view |
+| 되돌리기 | Undo |
+| 백엔드 · 백엔드 종료 | Backend · stop the backend |
+| SSH 머신 추가 · 이 PC에 원격 접속 · 원격 백엔드 종료 | Add an SSH machine · remote access to this PC · stop the remote backend |
+| 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 
 ## Roadmap
 
