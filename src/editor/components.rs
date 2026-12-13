@@ -16,6 +16,17 @@ pub fn dot(color: u32, size: f32) -> gpui::Div {
     div().flex_none().size(px(size)).rounded_full().bg(rgb(color))
 }
 
+/// A shape per status, so the color is never the only difference.
+fn status_icon(s: Status) -> &'static str {
+    match s {
+        Status::Idle => "○",
+        Status::Running => "▶",
+        Status::Waiting => "…",
+        Status::Error => "✕",
+        Status::Archived => "■",
+    }
+}
+
 pub fn status_pill(s: Status) -> impl IntoElement {
     let c = status_color(s);
     let label = match s {
@@ -39,7 +50,7 @@ pub fn status_pill(s: Status) -> impl IntoElement {
         .text_size(px(FS_META))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if s == Status::Idle { rgb(MUTED) } else { rgb(c) })
-        .child(dot(c, 5.5))
+        .child(status_icon(s))
         .child(label)
 }
 
@@ -356,6 +367,14 @@ pub fn port_dot(id: impl Into<ElementId>, x: f32, y: f32) -> Stateful<gpui::Div>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_status_has_its_own_icon() {
+        use crate::runtime::Status::*;
+        let icons: std::collections::HashSet<_> =
+            [Idle, Running, Waiting, Error, Archived].map(super::status_icon).into();
+        assert_eq!(icons.len(), 5);
+    }
+
     use super::{AMBER, GREEN, RED, limit_text, meter_color};
 
     #[test]

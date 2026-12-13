@@ -29,7 +29,7 @@ fn validate_browser_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
+pub(super) fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
     validate_browser_url(url)?;
     #[cfg(windows)]
     {

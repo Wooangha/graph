@@ -14,6 +14,7 @@ serde_json = "1"
 anyhow = "1"
 unicode-segmentation = { version = "1", optional = true }
 tiny_http = "0.12"
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 alacritty_terminal = { version = "0.26.0", optional = true }
 portable-pty = { version = "0.9.0", optional = true }

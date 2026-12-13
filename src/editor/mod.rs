@@ -30,6 +30,7 @@ mod theme;
 mod timeline;
 mod toast;
 mod undo;
+mod update_check;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -304,6 +305,8 @@ pub struct GraphEditor {
     /// Failures and answers out of sight, not looked at yet.
     attention: attention::Attention,
     notify_settings: attention::NotifySettings,
+    /// The daily look for a newer version.
+    update_check: update_check::UpdateCheck,
     /// The window has the keyboard focus (as of the last redraw).
     window_active: bool,
     /// Deferred node selection/retry waiting for an async graph/machine switch from a toast action.
@@ -473,6 +476,7 @@ impl GraphEditor {
         notices.extend(loaded_presets.warning.clone());
 
         let notify_settings = attention::NotifySettings::load(&store_root);
+        let update_check = update_check::UpdateCheck::load(&store_root);
         let mut editor = Self {
             graph,
             graph_rev,
@@ -577,6 +581,7 @@ impl GraphEditor {
             },
             attention: attention::Attention::default(),
             notify_settings,
+            update_check,
             window_active: true,
             pending_toast_nav: None,
             pending_budget_action: None,
@@ -641,6 +646,10 @@ impl GraphEditor {
             self.refresh_health(cx);
         }
 
+        // A little after the start, then about once a minute (it asks GitHub at most once a day).
+        if ticks % 750 == 60 {
+            self.check_for_update(cx);
+        }
         if ticks == 1 {
             self.connect_saved_machines(cx);
         }
@@ -1185,6 +1194,11 @@ impl GraphEditor {
             toast::ToastAction::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 self.notice_with(toast::Severity::Info, "클립보드에 복사했어요.");
+            }
+            toast::ToastAction::OpenUrl(url) => {
+                if let Err(e) = remote_panel::open_url_in_browser(url) {
+                    self.notice_error(format!("브라우저를 열지 못했어요: {e:#}"));
+                }
             }
             toast::ToastAction::Open(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), false, cx),
             toast::ToastAction::Retry(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), true, cx),

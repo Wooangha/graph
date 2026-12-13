@@ -302,34 +302,37 @@ fn spawn_daemon(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `<root>/bin/ai-graph-daemon-<size>-<mtime>.exe`, copied from the current executable.
+/// `<root>/daemon-bin/ai-graph-daemon-<size>-<mtime>.exe`, copied from the current executable.
+/// Apart from `<root>/bin`, which holds the installed `ai-graph` on Linux and macOS.
 fn daemon_exe(root: &Path) -> Result<PathBuf> {
     let me = std::env::current_exe()?;
     let meta = std::fs::metadata(&me)?;
     let stamp =
         meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let ext = me.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let dir = root.join("bin");
+    let dir = root.join("daemon-bin");
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(format!("ai-graph-daemon-{}-{stamp}{ext}", meta.len()));
     if !target.exists() {
         let tmp = dir.join(format!("copy-{}.tmp", std::process::id()));
         std::fs::copy(&me, &tmp).context("copying the app for the backend")?;
         std::fs::rename(&tmp, &target).or_else(|e| if target.exists() { Ok(()) } else { Err(e) })?;
-        // Only remove old daemon copies (`ai-graph-daemon-*`); never touch the installed
-        // `ai-graph` binary itself which lives in the same `<root>/bin/` directory on Linux/macOS.
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let is_old_copy =
-                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ai-graph-daemon-"));
-                if is_old_copy && p != target {
-                    std::fs::remove_file(p).ok();
-                }
-            }
-        }
+        remove_old_copies(&dir, &target);
+        // Copies made before they had their own folder.
+        remove_old_copies(&root.join("bin"), &target);
     }
     Ok(target)
+}
+
+/// Deletes the daemon copies (`ai-graph-daemon-*`) in `dir` except `keep`, and nothing else. A
+/// copy that is still running can't be deleted on Windows and goes next time.
+fn remove_old_copies(dir: &Path, keep: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_copy = e.file_name().to_str().is_some_and(|n| n.starts_with("ai-graph-daemon-"));
+        if is_copy && e.path() != keep {
+            std::fs::remove_file(e.path()).ok();
+        }
+    }
 }
 
 /// Store operations, performed by the backend (the only writer of the store).
@@ -417,6 +420,37 @@ impl StoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_copies_stay_out_of_bin_and_the_installed_app_is_never_deleted() {
+        let root = std::env::temp_dir().join(format!("aig-daemon-bin-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let (bin, copies) = (root.join("bin"), root.join("daemon-bin"));
+        let installed = ["ai-graph", "ai-graph.exe", "ai-graph-desktop", ".ai-graph.Xy12"];
+        for dir in [&bin, &copies] {
+            std::fs::create_dir_all(dir).unwrap();
+            for name in installed.iter().chain(&["ai-graph-daemon-1-1", "ai-graph-daemon-2-2.exe"]) {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+        }
+        let exe = daemon_exe(&root).unwrap();
+        assert_eq!(exe.parent(), Some(copies.as_path()));
+        assert!(exe.is_file());
+        let names = |dir: &Path| -> Vec<String> {
+            let mut n: Vec<String> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+        let mut kept: Vec<String> = installed.iter().map(|s| s.to_string()).collect();
+        kept.sort();
+        assert_eq!(names(&bin), kept, "only the old copies leave bin");
+        kept.push(exe.file_name().unwrap().to_str().unwrap().to_string());
+        kept.sort();
+        assert_eq!(names(&copies), kept);
+        assert_eq!(daemon_exe(&root).unwrap(), exe, "the same build is not copied again");
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn directory_query_encodes_utf8_reserved_characters_and_windows_paths() {

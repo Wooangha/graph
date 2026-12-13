@@ -203,3 +203,60 @@ jobs:
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GH_REPO" --verify-tag --title "$RELEASE_TAG" --generate-notes
           fi
+
+      - name: Check what users will download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          assets=(
+            ai-graph-linux-x86_64
+            ai-graph-linux-aarch64
+            ai-graph-macos-arm64
+            ai-graph-macos-x86_64
+            ai-graph-windows-x86_64.exe
+            ai-graph-desktop-windows-x86_64.zip
+          )
+          check() {
+            # Publishing an older tag again must not expect it to be the latest one.
+            newest=$(gh api "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' | sort -V | tail -n 1) || return 1
+            if [[ "$newest" == "$RELEASE_TAG" ]]; then
+              latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name) || return 1
+              if [[ "$latest" != "$RELEASE_TAG" ]]; then
+                echo "releases/latest is $latest, not $RELEASE_TAG"
+                return 1
+              fi
+              base="https://github.com/$GH_REPO/releases/latest/download"
+            else
+              echo "$RELEASE_TAG is older than $newest: checking only its own files"
+              base="https://github.com/$GH_REPO/releases/download/$RELEASE_TAG"
+            fi
+            for asset in "${assets[@]}"; do
+              # The app refuses a remote install without the SHA-256 GitHub lists here.
+              digest=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" \
+                --jq ".assets[] | select(.name == \"$asset\" and .size > 0) | .digest // \"\"") || return 1
+              if [[ "$digest" != sha256:* ]]; then
+                echo "$asset is missing, empty or has no SHA-256"
+                return 1
+              fi
+              got=$(curl -fsSL --max-time 120 "$base/$asset" | sha256sum | cut -d ' ' -f 1) || return 1
+              if [[ "sha256:$got" != "$digest" ]]; then
+                echo "$asset downloads as $got, expected $digest"
+                return 1
+              fi
+            done
+          }
+          set -o pipefail
+          # GitHub can take a moment to show a new release everywhere.
+          for attempt in 1 2 3 4 5 6; do
+            if check; then
+              echo "$RELEASE_TAG: all ${#assets[@]} files are there"
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          echo "::error::The published release $RELEASE_TAG failed the smoke test (see above)"
+          exit 1

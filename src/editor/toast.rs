@@ -72,6 +72,8 @@ pub enum ToastAction {
     Undo(u64),
     /// Copies the payload text to the clipboard.
     Copy(String),
+    /// Opens a web page in the browser.
+    OpenUrl(String),
 }
 
 /// Input specification for pushing a toast onto [`ToastStack`].

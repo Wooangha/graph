@@ -23,6 +23,8 @@ When an agent stops with an error in any loaded graph of any connected machine, 
 
 Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), and OS notifications while the window is in the background (off).
 
+The same card has **새 버전이 나왔을 때** (on by default): at most once a day the app asks GitHub for the latest release and tells you once per new version. It only notifies; nothing is downloaded or installed.
+
 ## Budgets
 
 Token and cost budgets are cumulative per graph, including across new tasks and app restarts.
@@ -112,6 +114,8 @@ In the desktop app's **원격** tab:
 
 - **이 PC 공유** shows this backend's token, SSH command and web-console URL.
 - **다른 PC 원격 접속** opens the SSH tunnel for you. **⧉ 이 창에서 열기** then shows the remote backend in this window with the full UI: canvas, logs, timeline, settings and graph list, exactly as on that PC. Use **이 PC 백엔드로 돌아가기** (overview → 백엔드) to come back.
+
+Installing the backend on a Linux or macOS machine uses the release of the same version as the app, and goes ahead only if the file matches the SHA-256 that GitHub lists for it. It is installed as `~/.ai-graph/bin/ai-graph`. If that machine has no internet, this PC downloads the file (kept in `remote-bins/<version>/` in the store folder) and sends it over SSH.
 
 ## Shortcuts
 

@@ -365,7 +365,8 @@ impl GraphEditor {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.set_notify(|s| s.os = !os, cx);
                         })),
-                    ),
+                    )
+                    .child(self.render_update_toggle(cx)),
             )
             .into_any_element()
     }

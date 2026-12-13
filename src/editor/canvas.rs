@@ -1387,6 +1387,10 @@ impl GraphEditor {
                     .children(star)
                     .child(div().flex_1())
                     .children(queued_el)
+                    // The amber border in words: what exactly is in the tooltip.
+                    .when(idle_warn, |d| {
+                        d.child(div().flex_none().text_size(px(FS_META)).text_color(rgb(AMBER)).child("⚠"))
+                    })
                     .children(pill)
                     .into_any_element(),
             );

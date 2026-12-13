@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Backend, connect_remote};
+use crate::release;
 use crate::remote::{RemoteApiError, SshTunnel};
 
 mod askpass;
@@ -519,8 +520,8 @@ fn find_local_prebuilt_at(
     {
         return Some(path);
     }
-    let stored = store_root.join("remote-bins").join(artifact);
-    if stored.is_file() {
+    let stored = cached_prebuilt(platform, store_root);
+    if cache_is_intact(&stored) {
         return Some(stored);
     }
     if platform.artifact_name() == current_platform.artifact_name() {
@@ -529,13 +530,37 @@ fn find_local_prebuilt_at(
     None
 }
 
-pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/Wooangha/graph/releases/latest/download";
+/// `<store>/remote-bins/<app version>/<artifact>`: a binary for another app version is never sent.
+fn cached_prebuilt(platform: &RemotePlatform, store_root: &Path) -> PathBuf {
+    store_root.join("remote-bins").join(release::APP_VERSION).join(platform.artifact_name())
+}
+
+/// The checksum recorded next to a cached download.
+fn checksum_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+/// Whether the cached `file` is there and still what was downloaded; a damaged one is removed. A
+/// file without a checksum was put there by hand and is taken as it is.
+fn cache_is_intact(file: &Path) -> bool {
+    if !file.is_file() {
+        return false;
+    }
+    let Ok(recorded) = std::fs::read_to_string(checksum_path(file)) else { return true };
+    if release::file_sha256(file).is_ok_and(|got| got == recorded.trim()) {
+        return true;
+    }
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(checksum_path(file));
+    false
+}
 
 pub fn release_base_url(store_root: &Path) -> Option<String> {
     let environment = std::env::var("AI_GRAPH_RELEASE_URL").ok();
     let file = std::fs::read_to_string(store_root.join("release-url.txt")).ok();
-    release_base_from_sources(environment.as_deref(), file.as_deref())
-        .or_else(|| Some(DEFAULT_RELEASE_BASE_URL.to_string()))
+    release_base_from_sources(environment.as_deref(), file.as_deref()).or_else(|| Some(release::download_base()))
 }
 
 fn release_base_from_sources(environment: Option<&str>, file: Option<&str>) -> Option<String> {
@@ -594,7 +619,7 @@ fn select_install_source(
     bail!(
         "원격 설치에 필요한 {} 파일을 찾지 못했어요. {}에 파일을 넣거나 AI_GRAPH_RELEASE_URL을 설정해주세요. 또는 `ai-graph machine install <라벨> --from <경로 또는 URL>`을 실행해주세요.",
         platform.artifact_name(),
-        store_root.join("remote-bins").join(platform.artifact_name()).display()
+        cached_prebuilt(platform, store_root).display()
     )
 }
 
@@ -602,7 +627,9 @@ fn posix_shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn remote_install_script(source: &InstallSource) -> String {
+/// The script that installs stdin (a file) or a URL as `~/.ai-graph/bin/ai-graph`. With `sha256`
+/// the old executable is replaced only if what arrived has that checksum.
+fn remote_install_script(source: &InstallSource, sha256: Option<&str>) -> String {
     let transfer = match source {
         InstallSource::File(_) => "cat > \"$tmp\"\n".to_string(),
         InstallSource::Url(url) => format!(
@@ -620,13 +647,24 @@ tmp=$(mktemp "$install_dir/.ai-graph.XXXXXX")
 trap 'rm -f "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 "#;
-    let suffix = r#"if [ ! -s "$tmp" ]; then printf '%s\n' 'the installation file is empty' >&2; exit 1; fi
-chmod 755 "$tmp"
+    let verify = sha256.map_or_else(String::new, |expected| {
+        format!(
+            r#"actual=$(sha256sum < "$tmp" 2>/dev/null || shasum -a 256 < "$tmp" 2>/dev/null || true)
+actual=${{actual%% *}}
+if [ -z "$actual" ]; then printf '%s\n' 'sha256sum or shasum is required to verify the download' >&2; exit 1; fi
+if [ "$actual" != {} ]; then printf '%s\n' "the download does not match its published SHA-256 (got $actual)" >&2; exit 1; fi
+"#,
+            posix_shell_quote(expected)
+        )
+    });
+    let size_check = r#"if [ ! -s "$tmp" ]; then printf '%s\n' 'the installation file is empty' >&2; exit 1; fi
+"#;
+    let suffix = r#"chmod 755 "$tmp"
 mv -f "$tmp" "$install_dir/ai-graph"
 trap - 0 HUP INT TERM
 printf '%s\n' "$install_dir/ai-graph"
 "#;
-    format!("{prefix}{transfer}{suffix}")
+    format!("{prefix}{transfer}{size_check}{verify}{suffix}")
 }
 
 fn parse_installed_path(stdout: &str) -> Result<String> {
@@ -642,9 +680,42 @@ fn parse_installed_path(stdout: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
-/// Downloads `url` into `<store_root>/remote-bins/<artifact>` using the local `curl` binary
-/// so air-gapped or firewalled remotes can receive the binary streamed over SSH stdin.
-fn download_url_locally(url: &str, dest: &Path, cancel: Option<&Arc<AtomicBool>>) -> Result<PathBuf> {
+/// The SHA-256 GitHub lists for this app version's `artifact`.
+fn published_sha256(artifact: &str, cancel: Option<&Arc<AtomicBool>>) -> Result<String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(release::curl_args(&release::own_release_api())).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let problem = match run_cancellable_command(cmd, cancel) {
+        Ok(out) if out.status.success() => {
+            if let Some(sha) = release::sha256_of_asset(&String::from_utf8_lossy(&out.stdout), artifact) {
+                return Ok(sha);
+            }
+            "릴리스에 이 파일이나 체크섬이 없어요".to_string()
+        }
+        Ok(out) => output_diagnostics(&out),
+        Err(ConnState::Off) => bail!("원격 설치가 취소되었어요"),
+        Err(ConnState::Error(msg)) => msg,
+        Err(_) => "알 수 없는 오류".to_string(),
+    };
+    bail!(
+        "v{} 릴리스에서 {artifact}의 SHA-256을 확인하지 못해 설치하지 않았어요: {problem}. 직접 받은 파일이 있으면 `ai-graph machine install <라벨> --from <경로>`로 설치할 수 있어요.",
+        release::APP_VERSION
+    )
+}
+
+/// Downloads `url` to `dest` with this PC's `curl`, so remotes without internet can receive the
+/// binary over SSH. With `sha256` the file is kept only if it matches, and its checksum is
+/// recorded next to it.
+fn download_url_locally(
+    url: &str,
+    dest: &Path,
+    sha256: Option<&str>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<PathBuf> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -672,6 +743,14 @@ fn download_url_locally(url: &str, dest: &Path, cancel: Option<&Arc<AtomicBool>>
         let _ = std::fs::remove_file(&tmp);
         bail!("로컬 다운로드에 실패했어요: {}", output_diagnostics(&output));
     }
+    if let Some(expected) = sha256 {
+        let got = release::file_sha256(&tmp).unwrap_or_default();
+        if got != expected {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("받은 파일의 SHA-256이 릴리스와 달라서 버렸어요 (받은 값: {got})");
+        }
+        std::fs::write(checksum_path(dest), expected)?;
+    }
     if let Err(error) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(error).with_context(|| format!("saving downloaded binary to {}", dest.display()));
@@ -682,10 +761,11 @@ fn download_url_locally(url: &str, dest: &Path, cancel: Option<&Arc<AtomicBool>>
 fn run_install_source(
     cfg: &MachineCfg,
     source: &InstallSource,
+    sha256: Option<&str>,
     askpass: Option<&AskpassEnv>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<std::process::Output> {
-    let script = remote_install_script(source);
+    let script = remote_install_script(source, sha256);
     let mut command = ssh_command_with_options(cfg, &format!("sh -c {}", posix_shell_quote(&script)), askpass)?;
     if let InstallSource::File(path) = source {
         let file =
@@ -734,7 +814,13 @@ pub fn install_remote_with_options(
     let prebuilt = find_local_prebuilt(&platform, store_root);
     let release_base = release_base_url(store_root);
     let source = select_install_source(&platform, store_root, source_override, prebuilt, release_base.as_deref())?;
-    let output = run_install_source(cfg, &source, askpass, cancel)?;
+    // The project's own releases have published checksums; other addresses are the user's choice.
+    let own_release = format!("{}/{}", release::download_base(), platform.artifact_name());
+    let sha256 = match &source {
+        InstallSource::Url(url) if *url == own_release => Some(published_sha256(&platform.artifact_name(), cancel)?),
+        _ => None,
+    };
+    let output = run_install_source(cfg, &source, sha256.as_deref(), askpass, cancel)?;
     if output.status.success() {
         return parse_installed_path(&String::from_utf8_lossy(&output.stdout));
     }
@@ -745,13 +831,23 @@ pub fn install_remote_with_options(
         && !is_auth_err
         && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     {
-        let cached_dest = store_root.join("remote-bins").join(platform.artifact_name());
-        if let Ok(local_file) = download_url_locally(url, &cached_dest, cancel) {
-            let fallback_out = run_install_source(cfg, &InstallSource::File(local_file), askpass, cancel)?;
-            if fallback_out.status.success() {
-                return parse_installed_path(&String::from_utf8_lossy(&fallback_out.stdout));
+        // Only a verified download is kept for the next machine.
+        let cached = cached_prebuilt(&platform, store_root);
+        let dest =
+            if sha256.is_some() { cached } else { cached.with_extension(format!("once-{}", std::process::id())) };
+        match download_url_locally(url, &dest, sha256.as_deref(), cancel) {
+            Ok(local_file) => {
+                let sent = run_install_source(cfg, &InstallSource::File(local_file), None, askpass, cancel);
+                if sha256.is_none() {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                let sent = sent?;
+                if sent.status.success() {
+                    return parse_installed_path(&String::from_utf8_lossy(&sent.stdout));
+                }
+                bail!("원격 설치에 실패했어요 (로컬 다운로드 전송 포함): {}", output_diagnostics(&sent));
             }
-            bail!("원격 설치에 실패했어요 (로컬 다운로드 전송 포함): {}", output_diagnostics(&fallback_out));
+            Err(e) => bail!("원격 설치에 실패했어요: {first_err}\n이 PC에서 받아 보내는 것도 실패했어요: {e:#}"),
         }
     }
     bail!("원격 설치에 실패했어요: {first_err}")
@@ -1438,13 +1534,16 @@ mod tests {
         let app_dir = dir.0.join("app");
         let store_dir = dir.0.join("store");
         std::fs::create_dir_all(app_dir.join("remote-bins")).unwrap();
-        std::fs::create_dir_all(store_dir.join("remote-bins")).unwrap();
+        std::fs::create_dir_all(store_dir.join("remote-bins").join(release::APP_VERSION)).unwrap();
         let executable = app_dir.join("ai-graph.exe");
         std::fs::write(&executable, b"current executable").unwrap();
         let linux = RemotePlatform { os: "linux".into(), arch: "x86_64".into() };
         let windows = RemotePlatform { os: "windows".into(), arch: "x86_64".into() };
         let bundled = app_dir.join("remote-bins").join(linux.artifact_name());
-        let stored = store_dir.join("remote-bins").join(linux.artifact_name());
+        let stored = cached_prebuilt(&linux, &store_dir);
+        assert!(stored.ends_with(Path::new(release::APP_VERSION).join("ai-graph-linux-x86_64")), "kept per version");
+        let unversioned = store_dir.join("remote-bins").join(linux.artifact_name());
+        std::fs::write(unversioned, b"from an unknown version").unwrap();
         std::fs::write(&bundled, b"bundled").unwrap();
         std::fs::write(&stored, b"stored").unwrap();
         assert_eq!(find_local_prebuilt_at(&linux, &store_dir, Some(&executable), &linux), Some(bundled.clone()));
@@ -1532,7 +1631,7 @@ mod tests {
         {
             assert!(missing.contains(expected), "{missing}");
         }
-        assert!(missing.contains(dir.0.join("remote-bins").join(platform.artifact_name()).to_str().unwrap()));
+        assert!(missing.contains(cached_prebuilt(&platform, &dir.0).to_str().unwrap()));
     }
 
     #[test]
@@ -1576,7 +1675,7 @@ mod tests {
     #[test]
     fn remote_install_scripts_keep_local_paths_out_of_shell_and_replace_atomically() {
         let local = InstallSource::File(PathBuf::from("local path;$(touch bad)"));
-        let script = remote_install_script(&local);
+        let script = remote_install_script(&local, None);
         assert!(script.contains("cat > \"$tmp\""));
         assert!(!script.contains("local path"));
         for expected in [
@@ -1588,7 +1687,7 @@ mod tests {
         ] {
             assert!(script.contains(expected), "{expected}");
         }
-        let download = remote_install_script(&InstallSource::Url("https://example.com/ai-graph".into()));
+        let download = remote_install_script(&InstallSource::Url("https://example.com/ai-graph".into()), None);
         assert!(download.contains("curl -fsSL"));
         assert!(download.contains("wget -qO-"));
         assert!(!download.contains("cat >"));
@@ -1604,7 +1703,7 @@ mod tests {
         let incoming = dir.0.join("incoming-binary");
         let bytes = b"\x7fELF\0binary\xffpayload\n";
         std::fs::write(&incoming, bytes).unwrap();
-        let script = remote_install_script(&InstallSource::File(incoming.clone()));
+        let script = remote_install_script(&InstallSource::File(incoming.clone()), None);
         let installed = Command::new("sh")
             .arg("-c")
             .arg(&script)
@@ -1629,6 +1728,56 @@ mod tests {
             1,
             "failed temporary file is removed"
         );
+    }
+
+    #[test]
+    fn a_damaged_cached_download_is_thrown_away_and_a_hand_placed_file_is_kept() {
+        let dir = TestDir::new();
+        let file = dir.0.join("ai-graph-linux-x86_64");
+        assert!(!cache_is_intact(&file));
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(cache_is_intact(&file), "no checksum: the user put it there");
+        std::fs::write(checksum_path(&file), release::file_sha256(&file).unwrap()).unwrap();
+        assert!(cache_is_intact(&file));
+        std::fs::write(&file, b"abd").unwrap();
+        assert!(!cache_is_intact(&file));
+        assert!(!file.exists() && !checksum_path(&file).exists());
+    }
+
+    #[test]
+    fn the_install_script_checks_the_published_checksum_before_replacing() {
+        let sha = "a".repeat(64);
+        let script = remote_install_script(&InstallSource::Url("https://example.com/x".into()), Some(&sha));
+        let check = script.find(&format!("!= '{sha}'")).expect("compares with the published value");
+        assert!(check < script.find("mv -f").unwrap());
+        assert!(!remote_install_script(&InstallSource::File("x".into()), None).contains("sha256sum"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrong_checksum_keeps_the_installed_executable() {
+        let dir = TestDir::new();
+        let incoming = dir.0.join("incoming");
+        std::fs::write(&incoming, b"new").unwrap();
+        let run = |sha: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(remote_install_script(&InstallSource::File(incoming.clone()), Some(sha)))
+                .env("HOME", &dir.0)
+                .stdin(Stdio::from(std::fs::File::open(&incoming).unwrap()))
+                .output()
+                .unwrap()
+        };
+        let installed = dir.0.join(".ai-graph/bin/ai-graph");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, b"old").unwrap();
+        let bad = run(&"0".repeat(64));
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("SHA-256"));
+        assert_eq!(std::fs::read(&installed).unwrap(), b"old");
+        let good = run(&release::file_sha256(&incoming).unwrap());
+        assert!(good.status.success(), "{}", output_diagnostics(&good));
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new");
     }
 
     #[cfg(unix)]
