@@ -278,6 +278,12 @@ impl GraphEditor {
             .any(|(rx, ry, rw, rh)| x >= rx && x <= rx + rw && y >= ry && y <= ry + rh)
     }
 
+    /// Whether any edge goes into / comes out of endpoint `id`.
+    fn connected_sides(&self, id: u64) -> (bool, bool) {
+        let edges = &self.graph.edges;
+        (edges.iter().any(|e| e.to == id), edges.iter().any(|e| e.from == id))
+    }
+
     /// Closest visible edge within `EDGE_HIT_RADIUS` of `local` (canvas-local coords).
     fn edge_at(&self, local: Point<Pixels>) -> Option<Edge> {
         if self.is_point_on_node(local) {
@@ -286,6 +292,7 @@ impl GraphEditor {
         let mut best: Option<(f32, Edge)> = None;
         for &e in &self.graph.edges {
             let (Some(a), Some(b)) = (self.out_port(e.from), self.in_port(e.to)) else { continue };
+            let (a, b) = edge_span(a, b);
             let dist = distance_to_bezier(local, a, b);
             if dist <= EDGE_HIT_RADIUS && best.is_none_or(|(d, _)| dist < d) {
                 best = Some((dist, e));
@@ -536,10 +543,11 @@ impl GraphEditor {
         };
         let hover_group: SharedString = format!("group-{gid}").into();
         let connecting = matches!(self.drag, Drag::Connect { .. });
-        // Ports stay faint until the frame is hovered or a connection is being dragged.
-        let port = |pid: &'static str, px_x: f32| {
-            port_dot((pid, gid), px_x, h / 2.)
-                .when(!connecting, |d| d.opacity(0.4).group_hover(hover_group.clone(), |s| s.opacity(1.)))
+        let (has_in, has_out) = self.connected_sides(gid);
+        let port = |pid: &'static str, px_x: f32, connected: bool| {
+            port_dot((pid, gid), px_x, h / 2.).when(!connecting, |d| {
+                d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
+            })
         };
         Some(
             div()
@@ -601,11 +609,15 @@ impl GraphEditor {
                             )
                         }),
                 )
-                .child(port("gin", 0.).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(gid, cx)),
-                ))
-                .child(port("gout", w).on_mouse_down(
+                .child(
+                    port("gin", 0., has_in)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(gid, cx)),
+                        ),
+                )
+                .child(port("gout", w, has_out).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -671,7 +683,7 @@ impl GraphEditor {
         let live = self.canvas_live();
         // Edges with an open request on them are highlighted.
         let active_edges = &live.active_edges;
-        let mut edges: Vec<(Point<Pixels>, Point<Pixels>, Hsla)> = Vec::new();
+        let mut edges: Vec<(Point<Pixels>, Point<Pixels>, f32, Hsla)> = Vec::new();
         let mut edge_buttons = Vec::new();
         for (i, e) in self.graph.edges.iter().enumerate() {
             let (Some(a), Some(b)) = (self.out_port(e.from), self.in_port(e.to)) else { continue };
@@ -682,9 +694,11 @@ impl GraphEditor {
             } else if is_hovered {
                 rgb(MUTED)
             } else {
-                rgb(0x6d6860)
+                rgb(EDGE)
             };
-            edges.push((a, b, color.into()));
+            let (a, b) = edge_span(a, b);
+            let width = if is_selected || is_hovered { 2.0 } else { 1.5 };
+            edges.push((a, b, width, color.into()));
             if is_hovered || is_selected {
                 let mid = bezier_mid(a, b);
                 let edge = *e;
@@ -724,6 +738,8 @@ impl GraphEditor {
                 );
             }
         }
+        // Active and selected lines go on top where edges share a port.
+        edges.sort_by_key(|e| e.3 == rgb(ACCENT).into());
         let pending = match self.drag {
             Drag::Connect { from } => self.out_port(from).map(|a| (a, sub(self.mouse, self.canvas_origin.get()))),
             _ => None,
@@ -754,13 +770,13 @@ impl GraphEditor {
                     }
                     y += step;
                 }
-                for (a, b, color) in edges {
+                for (a, b, width, color) in edges {
                     let (a, b) = (add(bounds.origin, a), add(bounds.origin, b));
-                    paint_bezier(window, a, b, color);
+                    paint_bezier(window, a, b, width, color);
                     paint_arrow(window, b, color);
                 }
                 if let Some((a, b)) = pending {
-                    paint_bezier(window, add(bounds.origin, a), add(bounds.origin, b), rgb(ACCENT).into());
+                    paint_bezier(window, add(bounds.origin, a), add(bounds.origin, b), 1.5, rgb(ACCENT).into());
                 }
             },
         )
@@ -1350,9 +1366,11 @@ impl GraphEditor {
             );
         }
 
-        let port = |pid: &'static str, px_x: f32| {
-            port_dot((pid, id), px_x, NODE_H / 2.)
-                .when(!connecting, |d| d.opacity(0.4).group_hover(hover_group.clone(), |s| s.opacity(1.)))
+        let (has_in, has_out) = self.connected_sides(id);
+        let port = |pid: &'static str, px_x: f32, connected: bool| {
+            port_dot((pid, id), px_x, NODE_H / 2.).when(!connecting, |d| {
+                d.opacity(idle_port_opacity(connected)).group_hover(hover_group.clone(), |s| s.opacity(1.))
+            })
         };
         Some(
             el.px_3()
@@ -1390,11 +1408,15 @@ impl GraphEditor {
                         })
                         .children(queued_el),
                 )
-                .child(port("in", 0.).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
-                ))
-                .child(port("out", NODE_W).on_mouse_down(
+                .child(
+                    port("in", 0., has_in)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseUpEvent, _, cx| this.finish_connect(id, cx)),
+                        ),
+                )
+                .child(port("out", NODE_W, has_out).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -1410,8 +1432,27 @@ impl GraphEditor {
 
 // ---- edges ----
 
+/// A quiet line; the active, hovered and selected ones stand out against it.
+const EDGE: u32 = 0x6d6860;
+const ARROW_LEN: f32 = 9.0;
+const ARROW_HALF: f32 = 4.5;
+
+/// How visible a port is until its card is hovered or a connection is being dragged: where a line
+/// already meets the card, a ring on top of it is only clutter.
+fn idle_port_opacity(connected: bool) -> f32 {
+    if connected { 0. } else { 0.4 }
+}
+
+/// The curve of an edge between two ports: it stops at the base of the arrowhead, whose rounded
+/// tip then just touches the target's border.
+fn edge_span(out: Point<Pixels>, input: Point<Pixels>) -> (Point<Pixels>, Point<Pixels>) {
+    (out, point(input.x - px(ARROW_LEN - 1.), input.y))
+}
+
 fn controls(a: Point<Pixels>, b: Point<Pixels>) -> (Point<Pixels>, Point<Pixels>) {
-    let dx = (f32::from(b.x - a.x).abs() / 2.0).max(50.0);
+    // Reach further when the target is far above or below, so both ends stay flat.
+    let (w, h) = (f32::from(b.x - a.x).abs(), f32::from(b.y - a.y).abs());
+    let dx = (w * 0.5 + (h * 0.1).min(w * 0.25)).max(40.0);
     (point(a.x + px(dx), a.y), point(b.x - px(dx), b.y))
 }
 
@@ -1458,9 +1499,9 @@ fn distance_to_bezier(p: Point<Pixels>, a: Point<Pixels>, b: Point<Pixels>) -> f
     best_sq.sqrt()
 }
 
-fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, color: Hsla) {
+fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, width: f32, color: Hsla) {
     let (c1, c2) = controls(a, b);
-    let mut builder = PathBuilder::stroke(px(1.75));
+    let mut builder = PathBuilder::stroke(px(width));
     builder.move_to(a);
     builder.cubic_bezier_to(b, c1, c2);
     if let Ok(path) = builder.build() {
@@ -1468,13 +1509,23 @@ fn paint_bezier(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, color: 
     }
 }
 
-/// Arrowhead pointing right, just left of the input port.
-fn paint_arrow(window: &mut Window, tip: Point<Pixels>, color: Hsla) {
-    let tip = point(tip.x - px(7.), tip.y);
+/// Rounded arrowhead pointing right whose base is at `base`, where the line ends.
+fn paint_arrow(window: &mut Window, base: Point<Pixels>, color: Hsla) {
+    let at = |x: f32, y: f32| point(base.x + px(x), base.y + px(y));
+    // Clockwise; every corner is rounded with a curve from 1/4 before it to 1/4 after it.
+    let corners = [(ARROW_LEN, 0.), (0., ARROW_HALF), (0., -ARROW_HALF)];
+    let toward = |a: (f32, f32), b: (f32, f32)| at(a.0 + (b.0 - a.0) * 0.25, a.1 + (b.1 - a.1) * 0.25);
     let mut builder = PathBuilder::fill();
-    builder.move_to(tip);
-    builder.line_to(point(tip.x - px(8.5), tip.y - px(4.8)));
-    builder.line_to(point(tip.x - px(8.5), tip.y + px(4.8)));
+    for i in 0..3 {
+        let (prev, corner, next) = (corners[(i + 2) % 3], corners[i], corners[(i + 1) % 3]);
+        let start = toward(corner, prev);
+        if i == 0 {
+            builder.move_to(start)
+        } else {
+            builder.line_to(start)
+        }
+        builder.curve_to(toward(corner, next), at(corner.0, corner.1));
+    }
     builder.close();
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
