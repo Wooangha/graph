@@ -154,7 +154,8 @@ jobs:
         with:
           name: ai-graph-desktop-windows-x86_64.zip
           path: dist/ai-graph-desktop-windows-x86_64.zip
-          archive: false
+          # Keep the default archive wrapper: an unwrapped .zip artifact is extracted on
+          # download, so the release job would see ai-graph.exe/README.md instead of the zip.
           if-no-files-found: error
 
   release:
@@ -191,7 +192,11 @@ jobs:
             dist/ai-graph-desktop-windows-x86_64.zip
           )
           for asset in "${assets[@]}"; do
-            test -s "$asset"
+            if [[ ! -f "$asset" || ! -s "$asset" ]]; then
+              echo "::error::Missing release asset: $asset"
+              ls -la dist
+              exit 1
+            fi
           done
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" > /dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GH_REPO" --clobber
