@@ -394,6 +394,28 @@ fn set_expanded(set: &mut HashSet<u64>, id: u64, want: bool, invert: bool) {
     }
 }
 
+/// A long error cut to its first line and its last few, where the cause usually is; `None` when it
+/// is short enough to show whole. A failed command's output can run to thousands of characters.
+fn error_preview(text: &str) -> Option<String> {
+    const TAIL_LINES: usize = 3;
+    const LINE_CHARS: usize = 160;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= TAIL_LINES + 2 && lines.iter().all(|l| l.chars().count() <= LINE_CHARS * 2) {
+        return None;
+    }
+    let cut = |l: &str| match l.char_indices().nth(LINE_CHARS) {
+        Some((i, _)) => format!("{}…", &l[..i]),
+        None => l.to_string(),
+    };
+    let tail = lines.len().saturating_sub(TAIL_LINES).max(1);
+    let mut out = vec![cut(lines[0])];
+    if tail > 1 {
+        out.push(format!("⋯ {}줄 생략", tail - 1));
+    }
+    out.extend(lines[tail..].iter().map(|l| cut(l)));
+    Some(out.join("\n"))
+}
+
 /// What the last send attempt said, shown under the composer while it still applies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendFeedback {
@@ -2164,7 +2186,6 @@ impl GraphEditor {
             deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(panel))
         });
 
-        let has_chips = member_chips.is_some() || !active.is_empty();
         div()
             .flex_none()
             .px_4()
@@ -2184,8 +2205,7 @@ impl GraphEditor {
                     .items_center()
                     .gap_1p5()
                     .children(member_chips)
-                    .children(active)
-                    .when(!has_chips, |d| d.child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child("활동"))),
+                    .children(active),
             )
             .child(
                 ghost("act-search")
@@ -2658,6 +2678,8 @@ impl GraphEditor {
                     _ => ("오류", "!", RED),
                 };
                 let is_error = entry.kind == LogKind::Error;
+                let short = if is_error { error_preview(&entry.text) } else { None };
+                let expanded = self.expanded_log_items.contains(&seq);
 
                 let routed = parse_routed_message(entry.kind, &entry.text);
                 let peer_name = routed.as_ref().map(|r| r.peer.to_string());
@@ -2670,7 +2692,11 @@ impl GraphEditor {
                         .text_size(px(FS_BODY))
                         .line_height(relative(1.55))
                         .text_color(rgb(TEXT))
-                        .child(self.log_views.plain(&copy_key, body_str, cx))
+                        .child(self.log_views.plain(
+                            &copy_key,
+                            short.as_deref().filter(|_| !expanded).unwrap_or(body_str),
+                            cx,
+                        ))
                         .into_any_element()
                 } else {
                     render_markdown(&copy_key, body_str, self.copied_key.as_deref(), &self.log_views, cx)
@@ -2722,6 +2748,23 @@ impl GraphEditor {
                             .child(copy(copy_payload, cx)),
                     )
                     .child(body_el)
+                    .when(short.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id(("error-more", seq))
+                                .cursor_pointer()
+                                .text_size(px(FS_META))
+                                .text_color(rgb(MUTED))
+                                .hover(|s| s.text_color(rgb(TEXT)))
+                                .child(if expanded { "접기 ▴" } else { "전체 보기 ▾" })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if !this.expanded_log_items.remove(&seq) {
+                                        this.expanded_log_items.insert(seq);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .into_any_element()
             }
 
@@ -2756,6 +2799,18 @@ mod tests {
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq }
+    }
+
+    #[test]
+    fn long_errors_are_cut_to_the_first_and_last_lines() {
+        assert_eq!(error_preview("프로세스 종료 코드 1\nboom"), None);
+        let long: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(error_preview(&long).unwrap(), "line 1\n⋯ 36줄 생략\nline 38\nline 39\nline 40");
+        // One huge line (a printed PATH) is cut too, on a character boundary.
+        let wide = format!("Exit code 127\n{}", "가".repeat(5000));
+        let cut = error_preview(&wide).unwrap();
+        assert!(cut.starts_with("Exit code 127\n가") && cut.ends_with('…') && cut.chars().count() < 200);
+        assert!(error_preview(&"x".repeat(5000)).unwrap().chars().count() < 200);
     }
 
     #[test]
