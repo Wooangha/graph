@@ -100,10 +100,7 @@ impl GraphEditor {
 
     /// Which backend a health answer belongs to: this PC's daemon, or a remote one by label and port.
     pub(super) fn backend_key(&self) -> String {
-        match self.backend() {
-            Some(b) => format!("{}:{}", b.remote_label.as_deref().unwrap_or("local"), b.client.port()),
-            None => String::new(),
-        }
+        self.backend().map(super::backend_key_of).unwrap_or_default()
     }
 
     /// Whether the poll loop should ask for health now: nothing known yet or still "checking",

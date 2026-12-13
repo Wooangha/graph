@@ -503,11 +503,11 @@ mod tests {
         let target = graph("remote:1234", "wanted");
         let warning = crossing_toast(target.clone(), BudgetLevel::Warning).unwrap();
         assert_eq!(warning.severity, Severity::Warn);
-        assert_eq!(warning.action.unwrap().1, ToastAction::OpenBudget(target.clone()));
+        assert_eq!(warning.actions[0].1, ToastAction::OpenBudget(target.clone()));
         let spent = crossing_toast(target.clone(), BudgetLevel::Spent).unwrap();
         assert_eq!(spent.severity, Severity::Error);
         assert_eq!(spent.key, warning.key);
-        assert_eq!(spent.action.unwrap().1, ToastAction::ResetUsage(target));
+        assert_eq!(spent.actions[0].1, ToastAction::ResetUsage(target));
         assert!(spent.message.contains("새 턴이 시작되지 않아요"));
         assert!(!spent.message.contains("새 작업으로"));
         assert!(crossing_toast(graph("b", "g"), BudgetLevel::Fine).is_none());

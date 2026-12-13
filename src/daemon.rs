@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{Graph, Project};
-use crate::runtime::{AgentRuntime, Status};
+use crate::runtime::{AgentRuntime, LogKind, Party, RequestStatus, Status};
 use crate::store::{self, Store, StoreIndex};
 use crate::terminal::TerminalRunner;
 
@@ -306,6 +306,25 @@ impl Hub {
             // A node waiting to retry on its own is "retrying", never an error.
             let count = |st: Status| s.nodes.values().filter(|n| n.status == st && n.retry.is_none()).count();
             let retrying = s.nodes.values().filter(|n| n.retry.is_some()).count();
+            let name = |id: u64| s.graph.node(id).map_or("", |n| n.name.as_str());
+            // Which agents stopped, and the newest answer to the user: what clients announce.
+            let error_nodes: Vec<Value> = s
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.status == Status::Error && n.retry.is_none())
+                .map(|(id, n)| {
+                    let e = n.log.iter().rev().find(|e| e.kind == LogKind::Error);
+                    let text: String = e.map_or("", |e| e.text.as_str()).chars().take(500).collect();
+                    let seq = e.map_or(0, |e| e.seq);
+                    json!({ "id": id, "name": name(*id), "seq": seq, "kind": n.failure_kind, "text": text })
+                })
+                .collect();
+            let answered = s
+                .requests
+                .values()
+                .filter(|r| r.from == Party::User && r.status == RequestStatus::Answered)
+                .max_by_key(|r| r.finished_ms)
+                .map(|r| json!({ "node": r.to, "name": name(r.to), "ms": r.finished_ms.unwrap_or(0) }));
             out.insert(
                 id.clone(),
                 json!({
@@ -314,6 +333,8 @@ impl Hub {
                     "waiting": count(Status::Waiting),
                     "errors": count(Status::Error),
                     "retrying": retrying,
+                    "error_nodes": error_nodes,
+                    "answered": answered,
                     "open_requests": s.requests.values().filter(|r| r.open).count(),
                     "queued": s.nodes.values().map(|n| n.queued()).sum::<usize>(),
                     "paused": s.paused,

@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:unicode-segmentation", "dep:alacritty_terminal", "dep:portable-pty"]
+gui = ["dep:gpui", "dep:notify-rust", "dep:unicode-segmentation", "dep:alacritty_terminal", "dep:portable-pty"]
 
 [dependencies]
 gpui = { version = "0.2.2", optional = true }
@@ -17,6 +17,7 @@ tiny_http = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 alacritty_terminal = { version = "0.26.0", optional = true }
 portable-pty = { version = "0.9.0", optional = true }
+notify-rust = { version = "4", optional = true }
 
 # Stopping an agent ends its whole process tree (the CLI and everything it started).
 [target.'cfg(windows)'.dependencies]

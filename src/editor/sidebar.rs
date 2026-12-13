@@ -705,6 +705,7 @@ impl GraphEditor {
                         .child(section_label("한도와 예산"))
                         .child(card().gap_3().children(limit_rows).child(self.render_budget_rows(cx))),
                 )
+                .child(self.render_notify_card(cx))
                 .child(self.render_backend_card(cx))
                 .children(self.render_confirm(Confirm::ShutdownBackend, cx))
                 .children(self.render_remote_backend_card(cx))

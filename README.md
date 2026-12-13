@@ -17,6 +17,12 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. The full 
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) centers the graph in view.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. The **■** button at the top right (it reads **● N 실행 중 | ■ 정지** while agents run) or Ctrl+. stops every agent. The graph-wide turn count shows up in the toolbar only once it reaches 80% of the cap.
 
+## Notifications
+
+When an agent stops with an error in any loaded graph of any connected machine, a toast offers **열기** (open) and **다시 시도** (retry), and the left navigator lists it under **주의 필요** until you open that agent, it works again, or you dismiss it. There is one toast per graph. An agent that is about to retry on its own is shown as **N 재시도**, not as an error, and nothing is announced for what was already there when you connect.
+
+Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), and OS notifications while the window is in the background (off).
+
 ## Budgets
 
 Token and cost budgets are cumulative per graph, including across new tasks and app restarts.

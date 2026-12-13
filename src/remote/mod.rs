@@ -122,9 +122,12 @@ mod tests {
         let status = f.hub.graphs_status();
         assert_eq!(status[&id]["retrying"], 1);
         assert_eq!(status[&id]["errors"], 0);
+        assert_eq!(status[&id]["error_nodes"], json!([]));
         assert_eq!(client(&f).fetch_state().unwrap()["nodes"][0]["retry"]["attempt"], 1);
         f.rt.lock().nodes.get_mut(&f.node).unwrap().retry = None;
         let status = f.hub.graphs_status();
+        assert_eq!(status[&id]["error_nodes"][0]["name"], "boss");
+        assert_eq!(status[&id]["answered"], Value::Null);
         assert_eq!((status[&id]["retrying"].as_u64(), status[&id]["errors"].as_u64()), (Some(0), Some(1)));
     }
 

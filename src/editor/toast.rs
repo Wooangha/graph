@@ -82,13 +82,13 @@ pub struct ToastSpec {
     pub severity: Severity,
     pub message: String,
     pub details: Option<String>,
-    pub action: Option<(String, ToastAction)>,
+    pub actions: Vec<(String, ToastAction)>,
 }
 
 #[allow(dead_code)]
 impl ToastSpec {
     pub fn new(severity: Severity, message: impl Into<String>) -> Self {
-        Self { key: None, severity, message: message.into(), details: None, action: None }
+        Self { key: None, severity, message: message.into(), details: None, actions: Vec::new() }
     }
 
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
@@ -104,7 +104,7 @@ impl ToastSpec {
     }
 
     pub fn with_action(mut self, label: impl Into<String>, action: ToastAction) -> Self {
-        self.action = Some((label.into(), action));
+        self.actions.push((label.into(), action));
         self
     }
 }
@@ -118,7 +118,7 @@ pub struct Toast {
     pub details: Option<String>,
     pub details_open: bool,
     pub created: Instant,
-    pub action: Option<(String, ToastAction)>,
+    pub actions: Vec<(String, ToastAction)>,
 }
 
 #[derive(Default)]
@@ -152,7 +152,7 @@ impl ToastStack {
         now: Instant,
     ) {
         let mut spec = ToastSpec::new(severity, message);
-        spec.action = action;
+        spec.actions.extend(action);
         self.push_spec(spec, now);
     }
 
@@ -172,7 +172,7 @@ impl ToastStack {
                 existing.details_open = false;
             }
             existing.details = spec.details;
-            existing.action = spec.action;
+            existing.actions = spec.actions;
             existing.created = now;
             return;
         }
@@ -185,7 +185,7 @@ impl ToastStack {
             details: spec.details,
             details_open: false,
             created: now,
-            action: spec.action,
+            actions: spec.actions,
         });
         while self.items.len() > MAX_TOASTS {
             let victim = self
@@ -222,7 +222,8 @@ impl ToastStack {
 
     /// Drops "되돌리기" buttons for every history entry but `top`, the next one to undo.
     pub fn retain_undo(&mut self, top: Option<u64>) {
-        self.items.retain(|t| !matches!(t.action, Some((_, ToastAction::Undo(id))) if Some(id) != top));
+        let stale = |a: &(String, ToastAction)| matches!(a.1, ToastAction::Undo(id) if Some(id) != top);
+        self.items.retain(|t| !t.actions.iter().any(stale));
     }
 }
 
@@ -245,7 +246,7 @@ impl GraphEditor {
                 Severity::Warn => Some(AMBER),
                 Severity::Info => None,
             };
-            let action = t.action.clone();
+            let actions = t.actions.clone();
             let has_details = t.details.is_some();
             let details_open = t.details_open;
             let details_body = details_open.then(|| t.details.clone()).flatten();
@@ -276,22 +277,20 @@ impl GraphEditor {
                             })),
                     )
                 })
-                .when_some(action, |d, (label, action)| {
-                    d.child(
-                        div()
-                            .id(("toast-action", id))
-                            .flex_none()
-                            .cursor_pointer()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
-                            .hover(|s| s.text_color(rgb(ACCENT_SOFT)))
-                            .child(label)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.run_toast_action(id, &action, cx);
-                            })),
-                    )
-                })
+                .children(actions.into_iter().enumerate().map(|(i, (label, action))| {
+                    div()
+                        .id(gpui::SharedString::from(format!("toast-action-{id}-{i}")))
+                        .flex_none()
+                        .cursor_pointer()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .hover(|s| s.text_color(rgb(ACCENT_SOFT)))
+                        .child(label)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.run_toast_action(id, &action, cx);
+                        }))
+                }))
                 .child(
                     div()
                         .id(("toast-x", id))

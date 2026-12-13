@@ -741,6 +741,7 @@ impl GraphEditor {
                 };
                 // A store change sent after this poll started has the newer list.
                 let fresh_index = m.store_seq == seq;
+                let status = v["status"].as_object().cloned();
                 if active {
                     this.apply_active_status(v, fresh_index);
                 } else {
@@ -751,6 +752,9 @@ impl GraphEditor {
                     if fresh_index && let Ok(index) = serde_json::from_value::<StoreIndex>(v["index"].clone()) {
                         m.index = index;
                     }
+                }
+                if let Some(status) = status {
+                    this.watch_attention(&id, epoch, &status);
                 }
                 cx.notify();
             })
@@ -810,6 +814,7 @@ impl GraphEditor {
     pub(super) fn remove_machine(&mut self, id: MachineId, cx: &mut Context<Self>) {
         self.disconnect_machine(id.clone(), cx);
         self.machines.retain(|m| m.id != id || m.is_local());
+        self.attention.forget_machine(&id);
         // A machine added later under the same name starts clean.
         self.pans.retain(|(m, _), _| *m != id);
         self.chat_drafts.retain(|(m, _, _), _| *m != id);

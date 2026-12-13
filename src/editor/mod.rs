@@ -3,6 +3,7 @@
 
 mod activity;
 mod askpass_ui;
+mod attention;
 mod budget_ui;
 mod canvas;
 mod components;
@@ -292,6 +293,11 @@ pub struct GraphEditor {
     /// Log search, filters, team feed and timeline search/focus state.
     pub(super) act: activity::ActivityUi,
     pub(super) toasts: toast::ToastStack,
+    /// Failures and answers out of sight, not looked at yet.
+    attention: attention::Attention,
+    notify_settings: attention::NotifySettings,
+    /// The window has the keyboard focus (as of the last redraw).
+    window_active: bool,
     /// Deferred node selection/retry waiting for an async graph/machine switch from a toast action.
     pub(super) pending_toast_nav: Option<(toast::NodeRef, bool)>,
     /// A graph-scoped budget action awaiting its exact backend/graph after navigation.
@@ -452,6 +458,7 @@ impl GraphEditor {
         let loaded_presets = templates::load_presets();
         notices.extend(loaded_presets.warning.clone());
 
+        let notify_settings = attention::NotifySettings::load(&store_root);
         let mut editor = Self {
             graph,
             graph_rev,
@@ -551,6 +558,9 @@ impl GraphEditor {
                 }
                 t
             },
+            attention: attention::Attention::default(),
+            notify_settings,
+            window_active: true,
             pending_toast_nav: None,
             pending_budget_action: None,
             path: None,
@@ -576,6 +586,7 @@ impl GraphEditor {
             self.fit_view(cx);
         }
         let mut changed = self.toasts.expire(std::time::Instant::now());
+        changed |= self.clear_watched_attention();
 
         let active_v = self.runtime.version();
         if active_v != self.active_seen_version {
@@ -1173,11 +1184,7 @@ impl GraphEditor {
         if backend_key.is_empty() || backend_key == self.backend_key() {
             return Some(self.active_machine.clone());
         }
-        self.machines.iter().find_map(|m| {
-            let b = m.backend.as_ref()?;
-            let key = format!("{}:{}", b.remote_label.as_deref().unwrap_or("local"), b.client.port());
-            (key == backend_key).then(|| m.id.clone())
-        })
+        self.machines.iter().find_map(|m| (backend_key_of(m.backend.as_ref()?) == backend_key).then(|| m.id.clone()))
     }
 
     fn open_or_retry_node_ref(&mut self, target: toast::NodeRef, retry: bool, cx: &mut Context<Self>) {
@@ -1931,6 +1938,11 @@ impl GraphEditor {
     }
 }
 
+/// Names one backend connection: this PC's daemon, or a remote one by label and port.
+fn backend_key_of(b: &Backend) -> String {
+    format!("{}:{}", b.remote_label.as_deref().unwrap_or("local"), b.client.port())
+}
+
 /// Copies this PC's images to a remote backend; returns where they are there.
 fn upload_images(backend: &Backend, images: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     images
@@ -1986,6 +1998,8 @@ impl Focusable for GraphEditor {
 impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         perf::begin_frame();
+        // Focus changes always redraw.
+        self.window_active = window.is_window_active();
         self.apply_overlay_requests(window, cx);
         if let Some(purpose) = self.folder_picker_request.take() {
             self.open_remote_folder_picker(purpose, window, cx);
