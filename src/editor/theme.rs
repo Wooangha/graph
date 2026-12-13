@@ -31,6 +31,16 @@ pub const RED: u32 = 0xf2776b;
 pub const PURPLE: u32 = 0xc2aaea;
 pub const AMBER: u32 = 0xe8c27a; // inline code & thinking accent
 
+// ---- type scale (px; nothing in the UI goes below FS_META) ----
+/// Timestamps, counts, hints, badges: anything secondary. Pair with FAINT or MUTED.
+pub const FS_META: f32 = 11.0;
+/// Controls, chips, list rows, labels.
+pub const FS_BODY_SM: f32 = 12.0;
+/// Reading text: answers, inputs.
+pub const FS_BODY: f32 = 13.5;
+/// Panel titles (node name, section headers that lead a panel).
+pub const FS_TITLE: f32 = 15.0;
+
 // ---- layout constants ----
 pub const PORT: f32 = 12.0;
 /// Group frame: padding around the members and the header strip above them.

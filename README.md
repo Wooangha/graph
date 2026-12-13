@@ -14,7 +14,7 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. The full 
 - **Always-on backend:** agents run in a background process, so closing the window does not stop them. After a crash or reboot, unfinished work can be resumed (see below).
 - **Remote control (SSH):** reach another PC's backend through an SSH tunnel and use it in this window with the full UI, or in the web console.
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) centers the graph in view.
-- **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. **■ Stop all** (Ctrl+.) stops every agent.
+- **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. The **■** button at the top right (it reads **● N 실행 중 | ■ 정지** while agents run) or Ctrl+. stops every agent. The graph-wide turn count shows up in the toolbar only once it reaches 80% of the cap.
 
 ## Budgets
 

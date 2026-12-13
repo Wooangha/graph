@@ -1,12 +1,15 @@
 //! Reusable low-level UI building blocks (buttons, pills, switches, cards, ports).
 
-use gpui::{CursorStyle, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px, relative, rgb};
+use gpui::{
+    AnyView, App, CursorStyle, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, relative,
+    rgb,
+};
 
 use crate::runtime::Status;
 
 use super::theme::{
-    ACCENT, ACCENT_SOFT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PORT, RAISED, RED, SURFACE, TEXT,
-    alpha, status_color,
+    ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, GREEN, MUTED, PANEL, PORT, RAISED, RED,
+    SURFACE, TEXT, alpha, status_color,
 };
 
 pub fn dot(color: u32, size: f32) -> gpui::Div {
@@ -33,7 +36,7 @@ pub fn status_pill(s: Status) -> impl IntoElement {
         .bg(alpha(c, if s == Status::Idle { 0x20 } else { 0x24 }))
         .border_1()
         .border_color(alpha(c, if s == Status::Idle { 0x38 } else { 0x55 }))
-        .text_size(px(11.))
+        .text_size(px(FS_META))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if s == Status::Idle { rgb(MUTED) } else { rgb(c) })
         .child(dot(c, 5.5))
@@ -41,7 +44,45 @@ pub fn status_pill(s: Status) -> impl IntoElement {
 }
 
 pub fn section_label(s: impl Into<SharedString>) -> impl IntoElement {
-    div().px_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(s.into())
+    div().px_2().text_size(px(FS_META)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(s.into())
+}
+
+/// Secondary text: timestamps, counts, hints.
+pub fn meta_text(s: impl Into<SharedString>) -> gpui::Div {
+    div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(s.into())
+}
+
+/// A plain text tooltip: `.tooltip(tip("…"))` on any element with an id.
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_, cx| cx.new(|_| TextTooltip(text.clone())).into()
+}
+
+struct TextTooltip(SharedString);
+
+impl Render for TextTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(320.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .text_size(px(FS_BODY_SM))
+            .line_height(relative(1.4))
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+    }
+}
+
+/// Row actions shown only while the row (an element with `.group(group)`) is hovered, or always
+/// when `show` (e.g. the row is selected). Keyboard users can't see these, so every action must
+/// also be reachable from a menu or a shortcut.
+pub fn row_actions(group: impl Into<SharedString>, show: bool) -> gpui::Div {
+    let group: SharedString = group.into();
+    div().flex_none().flex().items_center().gap_0p5().when(!show, |d| d.invisible().group_hover(group, |s| s.visible()))
 }
 
 pub fn card() -> gpui::Div {
@@ -90,7 +131,7 @@ pub fn copy_button(id: impl Into<ElementId>, copied: bool) -> Stateful<gpui::Div
         .px_2()
         .py_0p5()
         .rounded_md()
-        .text_size(px(11.))
+        .text_size(px(FS_META))
         .border_1()
         .cursor_pointer()
         .when(copied, |d| {
@@ -111,14 +152,12 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) 
         .px_2p5()
         .py_1()
         .rounded_full()
-        .text_xs()
+        .text_size(px(FS_BODY_SM))
         .border_1()
         .cursor_pointer()
+        // Neutral when on: the accent is kept for the primary action, selection and running.
         .when(on, |d| {
-            d.bg(alpha(ACCENT, 0x28))
-                .border_color(alpha(ACCENT, 0x99))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_SOFT))
+            d.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT))
         })
         .when(!on, |d| {
             d.border_color(rgb(BORDER))
@@ -187,6 +226,37 @@ pub fn toggle_row(id: &'static str, title: &'static str, desc: String, on: bool)
                 .child(div().text_xs().text_color(rgb(MUTED)).child(desc)),
         )
         .child(switch(on))
+}
+
+/// One-line settings switch. The explanation is a tooltip; `warn` is shown under the title
+/// only while on, for the one thing worth reading every time (what an enabled permission allows).
+pub fn toggle_line(
+    id: &'static str,
+    title: &'static str,
+    explain: impl Into<SharedString>,
+    warn: Option<&'static str>,
+    on: bool,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(RAISED)))
+        .tooltip(tip(explain))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().text_size(px(FS_BODY_SM)).text_color(rgb(TEXT)).child(title))
+                .child(switch(on)),
+        )
+        .when_some(warn.filter(|_| on), |d, w| d.child(meta_text(w).text_color(rgb(AMBER))))
 }
 
 /// Bar color for a used fraction: green, amber from 80%, red when exhausted.

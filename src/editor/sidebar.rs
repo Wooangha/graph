@@ -12,17 +12,22 @@ use crate::quota::{self, QuotaInfo};
 use crate::runtime::{Status, Usage};
 
 use super::components::{
-    card, chip, dot, ghost, icon_button, limit_meter, meter_color, section_label, setting, status_pill, tab_button,
-    toggle_row,
+    card, chip, dot, ghost, icon_button, limit_meter, meta_text, meter_color, section_label, setting, status_pill,
+    tab_button, tip, toggle_line, toggle_row,
 };
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, GREEN, MUTED, PANEL, PURPLE, RAISED, RED, SIDEBAR_DEFAULT_W, TEXT, alpha,
-    fmt_tokens, folder_name, status_color,
+    ACCENT, AMBER, BG, BLUE, BORDER, FAINT, FS_BODY_SM, FS_META, FS_TITLE, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
+    SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name, preview, status_color,
 };
 use super::{
     DeleteSelected, Drag, GraphEditor, NewProject, OpenPalette, OpenProject, OverviewTab, SaveProject, ShowShortcuts,
     StopAll, Tab, ToggleNav, ToggleTerminal, ToolbarMenu,
 };
+
+thread_local! {
+    /// The node settings tab's "고급" section is expanded. UI-only, shared by every node, not saved.
+    static SETTINGS_ADVANCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl GraphEditor {
     // ---- toolbar ----
@@ -33,10 +38,11 @@ impl GraphEditor {
             let running = s.nodes.values().filter(|n| n.status == Status::Running).count();
             (s.total_turns, s.max_total_turns, running)
         };
-        let ws = if self.graph.workspace.trim().is_empty() {
-            "폴더 선택".to_string()
+        let no_ws = self.graph.workspace.trim().is_empty();
+        let ws_tip = if no_ws {
+            "작업 폴더를 고르세요".to_string()
         } else {
-            folder_name(&self.graph.workspace)
+            format!("작업 폴더: {}\n클릭해서 바꾸기", self.graph.workspace.trim())
         };
         let active_name = self.active_graph_name();
         let menu = self.toolbar_menu;
@@ -98,7 +104,8 @@ impl GraphEditor {
                         .cursor_pointer()
                         .child(format!("⇄ SSH · {}", m.label()))
                         .when(!ok, |d| d.child("· 끊김"))
-                        .children(m.rtt_ms.filter(|_| ok).map(|ms| {
+                        // Latency only once it is noticeable.
+                        .children(m.rtt_ms.filter(|&ms| ok && ms >= 300).map(|ms| {
                             div()
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(super::machines_ui::rtt_color(ms)))
@@ -229,13 +236,16 @@ impl GraphEditor {
                             .child(active_name),
                     ),
             )
+            // The folder is a tooltip on its icon; only a missing folder is spelled out.
             .child(
                 ghost("workspace")
                     .flex_none()
+                    .px_2()
                     .whitespace_nowrap()
-                    .text_xs()
+                    .text_size(px(FS_BODY_SM))
+                    .tooltip(tip(ws_tip))
                     .child(div().text_color(rgb(FAINT)).child("📁"))
-                    .child(div().max_w(px(140.)).overflow_hidden().text_color(rgb(MUTED)).child(ws))
+                    .when(no_ws, |d| d.child(div().text_color(rgb(AMBER)).child("폴더 선택")))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(None, cx))),
             )
             .child(sep())
@@ -257,55 +267,76 @@ impl GraphEditor {
                     .children(add_menu),
             );
 
-        let right = div()
+        // The graph-wide turn count only matters near its cap.
+        let turns_warn = (max > 0 && turns as f64 >= max as f64 * 0.8).then(|| {
+            let c = meter_color(turns as f64 / max as f64);
+            div()
+                .id("turns-warn")
+                .flex_none()
+                .whitespace_nowrap()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(alpha(c, 0x1e))
+                .text_size(px(FS_META))
+                .text_color(rgb(c))
+                .child(format!("턴 {turns}/{max}"))
+                .tooltip(tip("그래프 전체 턴 한도에 가까워요. 한도에 닿으면 새 턴이 시작되지 않아요."))
+        });
+        // Running count and stop-all as one control; idle, only a faint ■ stays (Ctrl+. works always).
+        let stop_all = ghost("stop-all")
             .flex_none()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .when(running > 0, |d| {
-                d.child(
+            .whitespace_nowrap()
+            .tooltip(tip("모든 에이전트 정지 (Ctrl+.)"))
+            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.stop_all(&StopAll, w, cx)));
+        let run_control = if running > 0 {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .rounded_lg()
+                .border_1()
+                .border_color(alpha(ACCENT, 0x66))
+                .child(
                     div()
-                        .flex_none()
-                        .whitespace_nowrap()
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(alpha(ACCENT, 0x1e))
-                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_size(px(FS_BODY_SM))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(ACCENT))
                         .child(dot(ACCENT, 6.))
-                        .child(format!("{running}개 실행 중")),
+                        .child(format!("{running} 실행 중")),
                 )
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .child(format!("턴 {turns}/{max}")),
-            )
+                .child(div().w(px(1.)).h(px(16.)).bg(alpha(ACCENT, 0x55)))
+                .child(stop_all.rounded_l_none().text_color(rgb(RED)).child("■ 정지"))
+        } else {
+            div().flex_none().child(stop_all.px_2().text_color(rgb(FAINT)).child("■"))
+        };
+        let right = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(turns_warn)
             .child(
                 ghost("palette-btn")
                     .flex_none()
-                    .whitespace_nowrap()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child("찾기")
-                    .child(div().text_xs().text_color(rgb(FAINT)).child("Ctrl+K"))
+                    .px_2()
+                    .tooltip(tip("찾기 (Ctrl+K)"))
+                    .child("🔍")
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_palette(&OpenPalette, w, cx))),
             )
             .child(
                 ghost("terminal-btn")
                     .flex_none()
+                    .px_2()
                     .whitespace_nowrap()
+                    .tooltip(tip("터미널 (Ctrl+`)"))
                     .when(self.terminal_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    .child(">_ 터미널")
+                    .child(">_")
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_terminal(&ToggleTerminal, w, cx))),
             )
             .child(
@@ -323,16 +354,7 @@ impl GraphEditor {
                     )
                     .child(div().absolute().top_0().right_0().children(more_menu)),
             )
-            .child(
-                ghost("stop-all")
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .border_1()
-                    .border_color(alpha(RED, 0x66))
-                    .text_color(rgb(RED))
-                    .child("■ 모두 정지")
-                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.stop_all(&StopAll, w, cx))),
-            );
+            .child(run_control);
 
         div()
             .w_full()
@@ -355,6 +377,8 @@ impl GraphEditor {
             ToolbarMenu::Add => "add-menu",
             ToolbarMenu::More => "more-menu",
             ToolbarMenu::Remote => "remote-menu",
+            ToolbarMenu::NodeMore => "node-more-menu",
+            ToolbarMenu::NavAdd => "nav-add-menu",
         };
         if self.just_dismissed(key) {
             return;
@@ -1186,29 +1210,83 @@ impl GraphEditor {
 
     fn render_node_panel(&mut self, id: u64, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(node) = self.graph.node(id).cloned() else { return Vec::new() };
-        let (status, usage, turns) = {
+        let (status, usage, turns, session) = {
             let s = self.runtime.lock();
-            s.nodes.get(&id).map(|st| (st.status, st.usage, st.turns)).unwrap_or((Status::Idle, Default::default(), 0))
+            s.nodes.get(&id).map(|st| (st.status, st.usage, st.turns, st.session_id.clone())).unwrap_or((
+                Status::Idle,
+                Default::default(),
+                0,
+                None,
+            ))
         };
-        let usage_text = usage.has_usage.then(|| {
-            let mut t =
-                format!("토큰 {} 입력 · {} 출력", fmt_tokens(usage.input_tokens), fmt_tokens(usage.output_tokens));
-            if usage.has_cost {
-                t.push_str(&format!(" · ${:.3}", usage.cost_usd));
-            }
-            t
-        });
         let live_children = self.graph.nodes.iter().filter(|n| n.spawned_by == Some(id) && !n.archived).count();
-        let budgets = div()
-            .flex()
-            .gap_4()
-            .child(limit_meter("턴", u64::from(turns), u64::from(node.max_turns)).flex_1())
-            .when(node.allow_spawn, |d| {
-                d.child(
-                    limit_meter("자식 에이전트", live_children as u64, u64::from(self.graph.limits.max_children))
-                        .flex_1(),
+        let max_children = self.graph.limits.max_children;
+        // One faint line of numbers; a gauge only once a limit is close.
+        let mut meta = vec![format!("턴 {turns}/{}", node.max_turns)];
+        if usage.has_usage {
+            meta.push(format!("{} 토큰", fmt_tokens(usage.input_tokens + usage.output_tokens)));
+            if usage.has_cost {
+                meta.push(format!("${:.2}", usage.cost_usd));
+            }
+        }
+        if node.allow_spawn && live_children > 0 {
+            meta.push(format!("자식 {live_children}/{max_children}"));
+        }
+        let near = |used: u64, max: u64| max == 0 || used as f64 >= max as f64 * 0.8;
+        let turns_near = near(u64::from(turns), u64::from(node.max_turns));
+        let children_near = node.allow_spawn && near(live_children as u64, u64::from(max_children));
+        let usage_tip = usage.has_usage.then(|| {
+            format!("입력 {} · 출력 {} 토큰", fmt_tokens(usage.input_tokens), fmt_tokens(usage.output_tokens))
+        });
+        let budgets = (turns_near || children_near).then(|| {
+            div()
+                .flex()
+                .gap_4()
+                .when(turns_near, |d| d.child(limit_meter("턴", u64::from(turns), u64::from(node.max_turns)).flex_1()))
+                .when(children_near, |d| {
+                    d.child(limit_meter("자식 에이전트", live_children as u64, u64::from(max_children)).flex_1())
+                })
+        });
+
+        let more_open = self.toolbar_menu == Some(ToolbarMenu::NodeMore);
+        let more_menu = more_open.then(|| {
+            let session_copy = session.clone();
+            let items = toolbar_menu_panel("node-more-menu", cx)
+                .child(menu_item("nm-reset").child(div().flex_1().child("새 세션")).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.toolbar_menu = None;
+                        this.runtime.reset_session(id);
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    menu_item("nm-copy-session")
+                        .child(div().flex_1().child("세션 ID 복사"))
+                        .child(meta_text(session.as_deref().map(|s| preview(s, 10)).unwrap_or_else(|| "없음".into())))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            match &session_copy {
+                                Some(s) => {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(s.clone()));
+                                    this.notice("세션 ID를 복사했어요.");
+                                }
+                                None => this.notice("아직 세션이 없어요."),
+                            }
+                            cx.notify();
+                        })),
                 )
-            });
+                .child(menu_sep())
+                .child(
+                    menu_item("nm-clear").child(div().flex_1().text_color(rgb(RED)).child("로그 지우기…")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toolbar_menu = None;
+                            this.confirm = Some(Confirm::ClearLog(id));
+                            cx.notify();
+                        }),
+                    ),
+                );
+            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(items))
+        });
 
         let header = div()
             .flex_none()
@@ -1216,7 +1294,7 @@ impl GraphEditor {
             .pt_3()
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_2()
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
@@ -1230,38 +1308,49 @@ impl GraphEditor {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_base()
+                            .text_size(px(FS_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(TEXT))
                             .child(node.name.clone()),
                     )
                     .child(status_pill(status))
                     .child(div().flex_1())
-                    .child(icon_button("stop-node", "■", "중지").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.runtime.stop_node(id);
-                            cx.notify();
-                        },
-                    )))
-                    .child(icon_button("reset-session", "↺", "새 세션").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.runtime.reset_session(id);
-                            cx.notify();
-                        },
-                    )))
-                    .child(icon_button("clear-log", "⌫", "지우기").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.confirm = Some(Confirm::ClearLog(id));
-                            cx.notify();
-                        },
-                    )))
+                    .when(status == Status::Running, |d| {
+                        d.child(icon_button("stop-node", "■", "중지").tooltip(tip("이 에이전트 중지")).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.runtime.stop_node(id);
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .child(
+                                icon_button("node-more", "⋯", "")
+                                    .tooltip(tip("새 세션 · 세션 ID 복사 · 로그 지우기"))
+                                    .when(more_open, |d| d.bg(rgb(RAISED)))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.toggle_toolbar_menu(ToolbarMenu::NodeMore, cx)
+                                    })),
+                            )
+                            .child(div().absolute().top_0().right_0().children(more_menu)),
+                    )
                     .child(
                         icon_button("close-panel", "×", "")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.select(None, cx))),
                     ),
             )
-            .child(budgets)
-            .when_some(usage_text, |d, t| d.child(div().text_xs().text_color(rgb(MUTED)).child(t)))
+            .child(
+                div()
+                    .id("node-meta")
+                    .text_size(px(FS_META))
+                    .text_color(rgb(FAINT))
+                    .child(meta.join(" · "))
+                    .when_some(usage_tip, |d, t| d.tooltip(tip(t))),
+            )
+            .children(budgets)
             .child(
                 div()
                     .flex()
@@ -1368,6 +1457,7 @@ impl GraphEditor {
         // Workspace.
         let own = !node.workdir.trim().is_empty();
         let workdir = self.graph.workdir_for(node);
+        let workdir_missing = workdir.is_none();
         let effective =
             workdir.as_ref().map_or_else(|| "작업 폴더를 선택해 주세요".to_string(), |p| p.display().to_string());
         let workspace = div()
@@ -1419,17 +1509,12 @@ impl GraphEditor {
                     }),
             );
 
-        let shell_on = node.allow_shell;
-        let permission = toggle_row(
+        let permission = toggle_line(
             "perm",
             "파일 수정 · 명령 실행",
-            if shell_on {
-                "워크스페이스에서 파일을 만들고 고치고 명령을 실행할 수 있어요"
-            } else {
-                "읽기만 할 수 있어요"
-            }
-            .to_string(),
-            shell_on,
+            "켜면 작업 폴더에서 파일을 만들고 고치고 명령을 실행할 수 있어요. 끄면 읽기만 해요.",
+            Some("파일을 고치고 명령을 실행할 수 있어요 · 이 PC의 다른 그래프도 건드릴 수 있을 만큼 신뢰해야 해요"),
+            node.allow_shell,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             if let Some(n) = this.graph.node_mut(id) {
@@ -1439,17 +1524,12 @@ impl GraphEditor {
             cx.notify();
         }));
 
-        let web_on = node.allow_web;
-        let web = toggle_row(
+        let web = toggle_line(
             "perm-web",
             "웹 검색 · 가져오기",
-            if web_on {
-                "웹을 검색하고 페이지를 가져올 수 있어요"
-            } else {
-                "웹에 접근하지 않아요"
-            }
-            .to_string(),
-            web_on,
+            "켜면 웹을 검색하고 페이지를 가져올 수 있어요. 끄면 웹에 접근하지 않아요.",
+            None,
+            node.allow_web,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             if let Some(n) = this.graph.node_mut(id) {
@@ -1460,17 +1540,14 @@ impl GraphEditor {
         }));
 
         let l = self.graph.limits;
-        let spawn = toggle_row(
+        let spawn = toggle_line(
             "perm-spawn",
             "에이전트 만들기",
-            if node.allow_spawn {
-                format!(
-                    "spawn_node로 하위 에이전트를 만들 수 있어요 (자식 {}개, 깊이 {}까지)",
-                    l.max_children, l.max_depth
-                )
-            } else {
-                "새 에이전트를 만들 수 없어요".to_string()
-            },
+            format!(
+                "켜면 spawn_node로 하위 에이전트를 만들 수 있어요 (자식 {}개, 깊이 {}까지).",
+                l.max_children, l.max_depth
+            ),
+            None,
             node.allow_spawn,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1482,14 +1559,11 @@ impl GraphEditor {
         }));
 
         let archived = node.archived;
-        let archive = toggle_row(
+        let archive = toggle_line(
             "archive",
             "보관",
-            if archived {
-                "보관됨: 로그는 남고 메시지를 받지 않아요".to_string()
-            } else {
-                "일을 마친 에이전트를 멈추고 보관해요".to_string()
-            },
+            "일을 마친 에이전트를 멈추고 보관해요. 로그는 남고 메시지는 받지 않아요.",
+            Some("보관됨 · 메시지를 받지 않아요"),
             archived,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_archived(id, !archived, cx)));
@@ -1631,6 +1705,27 @@ impl GraphEditor {
                 )
             });
 
+        // Basics, permissions, the rest folded away, and the destructive bits last.
+        let advanced_open = SETTINGS_ADVANCED.get();
+        // A missing folder blocks the agent, so it stays up front; a set one is a detail.
+        let (basics_workspace, adv_workspace) = if workdir_missing {
+            (Some(setting("작업 폴더", workspace)), None)
+        } else {
+            (None, Some(setting("작업 폴더", workspace)))
+        };
+        let section = |title: &'static str| {
+            div().pt_1().text_size(px(FS_META)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(FAINT)).child(title)
+        };
+        let advanced = div().flex().flex_col().gap_5().children(adv_workspace).children(limits).child(
+            div().child(
+                ghost("save-preset")
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child("프리셋으로 저장")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_node_as_preset(id, cx))),
+            ),
+        );
+
         div()
             .id("settings")
             .flex_1()
@@ -1647,33 +1742,54 @@ impl GraphEditor {
             .children(identity)
             .child(setting("실행 환경", div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint)))
             .child(setting("모델 · 생각 강도", effort_box))
-            .child(setting("작업 폴더", workspace))
-            .child(setting(
-                "권한",
-                div().flex().flex_col().gap_2().child(permission).child(web).child(spawn).child(archive),
-            ))
-            .children(limits)
+            .children(basics_workspace)
+            .child(div().flex().flex_col().gap_1().child(section("권한")).child(permission).child(web).child(spawn))
             .child(
                 div()
-                    .pt_2()
                     .flex()
-                    .gap_2()
+                    .flex_col()
+                    .gap_3()
                     .child(
-                        ghost("save-preset")
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child("프리셋으로 저장")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_node_as_preset(id, cx))),
+                        div()
+                            .id("settings-advanced")
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .child(section("고급"))
+                            .child(meta_text(if advanced_open {
+                                "▾"
+                            } else {
+                                "▸ 작업 폴더 · 한도 · 프리셋"
+                            }))
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                SETTINGS_ADVANCED.set(!SETTINGS_ADVANCED.get());
+                                cx.notify();
+                            })),
                     )
+                    .when(advanced_open, |d| d.child(advanced)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(section("위험"))
+                    .child(archive)
                     .child(
-                        ghost("del-node")
-                            .border_1()
-                            .border_color(alpha(RED, 0x66))
-                            .text_color(rgb(RED))
-                            .child("이 에이전트 삭제")
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, w, cx| this.delete_selected(&DeleteSelected, w, cx)),
-                            ),
+                        div().px_3().pt_1().child(
+                            ghost("del-node")
+                                .border_1()
+                                .border_color(alpha(RED, 0x66))
+                                .text_color(rgb(RED))
+                                .child("이 에이전트 삭제")
+                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                    this.delete_selected(&DeleteSelected, w, cx)
+                                })),
+                        ),
                     ),
             )
             .into_any_element()
@@ -2029,7 +2145,7 @@ impl GraphEditor {
 }
 
 /// The box a toolbar dropdown draws its items in. Clicking outside closes it.
-fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::Stateful<gpui::Div> {
+pub(super) fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .occlude()
@@ -2052,7 +2168,7 @@ fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::
         }))
 }
 
-fn menu_item(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+pub(super) fn menu_item(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id.into())
         .flex()
@@ -2065,7 +2181,7 @@ fn menu_item(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
         .hover(|s| s.bg(rgb(RAISED)))
 }
 
-fn menu_sep() -> gpui::Div {
+pub(super) fn menu_sep() -> gpui::Div {
     div().my_1().h(px(1.)).bg(rgb(BORDER))
 }
 
