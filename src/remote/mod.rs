@@ -297,6 +297,51 @@ mod tests {
     }
 
     #[test]
+    fn fs_mkdir_creates_one_child_or_a_whole_path_and_rejects_bad_names() {
+        let f = fixture();
+        let backend =
+            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let parent = strip_windows_verbatim(&f.dir.canonicalize().unwrap());
+
+        let made = backend.make_dir(&parent, "새 프로젝트 & #").unwrap();
+        assert_eq!(made, strip_windows_verbatim(&f.dir.join("새 프로젝트 & #").canonicalize().unwrap()));
+        assert!(backend.list_dir(Some(&parent), false).unwrap().dirs.iter().any(|d| d.path == made));
+        // A second create of the same child is a conflict, not a silent success.
+        let (code, _) = client(&f)
+            .request_raw("POST", "/api/fs/mkdir", Some(&json!({ "parent": parent, "name": "새 프로젝트 & #" })))
+            .unwrap();
+        assert_eq!(code, 409);
+
+        for bad in ["", "  ", ".", "..", "a/b", "a\\b", "a:b", "tab\tname"] {
+            let (code, _) = client(&f)
+                .request_raw("POST", "/api/fs/mkdir", Some(&json!({ "parent": parent, "name": bad })))
+                .unwrap();
+            assert_eq!(code, 400, "name {bad:?} must be rejected");
+        }
+        let missing_parent = strip_windows_verbatim(&f.dir.join("nope"));
+        let (code, _) = client(&f)
+            .request_raw("POST", "/api/fs/mkdir", Some(&json!({ "parent": missing_parent, "name": "x" })))
+            .unwrap();
+        assert_eq!(code, 404);
+
+        let deep = f.dir.join("a").join("b").join("c");
+        let made_all = backend.make_dir_all(&deep.to_string_lossy()).unwrap();
+        assert_eq!(made_all, strip_windows_verbatim(&deep.canonicalize().unwrap()));
+        // Creating an existing directory path again is fine.
+        assert_eq!(backend.make_dir_all(&deep.to_string_lossy()).unwrap(), made_all);
+        let (code, _) =
+            client(&f).request_raw("POST", "/api/fs/mkdir", Some(&json!({ "path": "relative/dir" }))).unwrap();
+        assert_eq!(code, 400);
+
+        let anonymous = RemoteClient::new(f.server.port(), String::new());
+        let (code, _) = anonymous
+            .request_raw("POST", "/api/fs/mkdir", Some(&json!({ "parent": parent, "name": "sneaky" })))
+            .unwrap();
+        assert_eq!(code, 401);
+        assert!(!f.dir.join("sneaky").exists());
+    }
+
+    #[test]
     fn fs_list_uses_the_backend_home_and_returns_no_parent_for_roots() {
         let f = fixture();
         let backend =

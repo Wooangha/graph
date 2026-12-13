@@ -71,6 +71,20 @@ impl Backend {
         Ok(serde_json::from_value(self.client.call("GET", &endpoint, None)?)?)
     }
 
+    /// Creates `name` inside `parent` on this backend and answers the new folder's path.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn make_dir(&self, parent: &str, name: &str) -> Result<String> {
+        let v = self.client.call("POST", "/api/fs/mkdir", Some(&json!({ "parent": parent, "name": name })))?;
+        v["path"].as_str().map(str::to_string).context("the backend did not answer the new folder's path")
+    }
+
+    /// Creates an absolute path (and any missing parents) on this backend; answers the resolved path.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn make_dir_all(&self, path: &str) -> Result<String> {
+        let v = self.client.call("POST", "/api/fs/mkdir", Some(&json!({ "path": path })))?;
+        v["path"].as_str().map(str::to_string).context("the backend did not answer the new folder's path")
+    }
+
     #[allow(dead_code)] // Used by the phase-S runtime picker.
     pub fn health(&self) -> Result<crate::runtime::health::HealthReport> {
         Ok(serde_json::from_value(self.client.call("GET", "/api/health", None)?)?)

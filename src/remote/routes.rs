@@ -40,6 +40,7 @@ pub(super) fn route(
             return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
         }
         (Get, ["api", "fs", "list"]) => return list_directory(query),
+        (Post, ["api", "fs", "mkdir"]) => return make_directory(body),
         (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
         (Get, ["api", "quota", "claude"]) => {
             return Ok(serde_json::to_value(crate::quota::claude_quota_latest()).unwrap_or(Value::Null));
@@ -202,6 +203,69 @@ pub(super) fn list_directory(query: &[(String, String)]) -> ApiResult {
     let listing =
         DirListing { parent: path.parent().map(strip_windows_verbatim), path: strip_windows_verbatim(&path), dirs };
     serde_json::to_value(listing).map_err(|error| api_err(500, format!("serializing directory listing: {error}")))
+}
+
+/// A single new folder name: no separators, no `.`/`..`, nothing Windows refuses in a name.
+pub(super) fn validate_dir_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("폴더 이름을 입력해 주세요".into());
+    }
+    if name == "." || name == ".." {
+        return Err("`.`이나 `..`는 폴더 이름으로 쓸 수 없어요".into());
+    }
+    if name.len() > 255 {
+        return Err("폴더 이름이 너무 길어요".into());
+    }
+    if let Some(c) =
+        name.chars().find(|c| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(format!("폴더 이름에 `{}` 문자는 쓸 수 없어요", c.escape_default()));
+    }
+    Ok(())
+}
+
+/// Creates a directory on this backend for the remote folder picker.
+/// `{parent, name}` makes one new child (409 if it exists); `{path}` makes an absolute path and
+/// any missing parents (fine if it already is a directory). Answers the created path.
+pub(super) fn make_directory(body: &Value) -> ApiResult {
+    let mkdir_err = |error: std::io::Error, path: &Path| {
+        let code = match error.kind() {
+            std::io::ErrorKind::NotFound => 404,
+            std::io::ErrorKind::PermissionDenied => 403,
+            std::io::ErrorKind::AlreadyExists => 409,
+            std::io::ErrorKind::NotADirectory | std::io::ErrorKind::InvalidInput => 400,
+            _ => 500,
+        };
+        api_err(code, format!("cannot create directory {}: {error}", path.display()))
+    };
+    let target = if let Some(name) = body["name"].as_str() {
+        let name = name.trim();
+        validate_dir_name(name).map_err(|msg| api_err(400, msg))?;
+        let raw = body["parent"].as_str().map(str::trim).unwrap_or_default();
+        if raw.is_empty() {
+            return Err(api_err(400, "`parent` is required"));
+        }
+        let parent = PathBuf::from(raw).canonicalize().map_err(|error| mkdir_err(error, Path::new(raw)))?;
+        if !parent.is_dir() {
+            return Err(api_err(400, format!("{} is not a directory", parent.display())));
+        }
+        let target = parent.join(name);
+        std::fs::create_dir(&target).map_err(|error| mkdir_err(error, &target))?;
+        target
+    } else {
+        let raw = body["path"].as_str().map(str::trim).unwrap_or_default();
+        if raw.is_empty() {
+            return Err(api_err(400, "`path` or `parent`+`name` is required"));
+        }
+        let target = PathBuf::from(raw);
+        if !target.is_absolute() {
+            return Err(api_err(400, format!("an absolute path is required: {raw}")));
+        }
+        std::fs::create_dir_all(&target).map_err(|error| mkdir_err(error, &target))?;
+        target
+    };
+    let resolved = target.canonicalize().map_err(|error| mkdir_err(error, &target))?;
+    Ok(json!({ "path": strip_windows_verbatim(&resolved) }))
 }
 
 /// Long-poll for a client mirroring a graph: waits (up to `wait_ms`, at most 25 s) until the

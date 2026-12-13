@@ -1,4 +1,5 @@
-//! Asynchronous remote directory browser modal backed by `Backend::list_dir` (`/api/fs/list`).
+//! Asynchronous remote directory browser modal backed by `Backend::list_dir` (`/api/fs/list`),
+//! with folder creation through `Backend::make_dir`/`make_dir_all` (`/api/fs/mkdir`).
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
@@ -6,6 +7,7 @@ use gpui::{
 };
 
 use crate::client::{DirEntry, DirListing};
+use crate::remote::RemoteApiError;
 use crate::text_input::{Submit, TextInput};
 
 use super::GraphEditor;
@@ -27,6 +29,12 @@ pub(super) struct RemoteFolderPicker {
     pub(super) listing: Option<DirListing>,
     pub(super) loading: bool,
     pub(super) error: Option<String>,
+    /// The last load failed because `current_path` does not exist (offer to create it).
+    pub(super) missing: bool,
+    /// The inline "new folder" row, while open.
+    pub(super) new_folder: Option<NewFolderDraft>,
+    /// A create request is running (disables the create buttons).
+    pub(super) creating: bool,
     pub(super) show_hidden: bool,
     pub(super) path_input: Entity<TextInput>,
     pub(super) selected: usize,
@@ -34,6 +42,25 @@ pub(super) struct RemoteFolderPicker {
     pub(super) focus: FocusHandle,
     pub(super) scroll: ScrollHandle,
     _sub: Subscription,
+}
+
+pub(super) struct NewFolderDraft {
+    pub(super) input: Entity<TextInput>,
+    pub(super) error: Option<String>,
+    _sub: Subscription,
+}
+
+/// Client-side check of a new folder name; the backend validates again.
+fn new_folder_name_error(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("폴더 이름을 입력해 주세요")
+    } else if name == "." || name == ".." {
+        Some("`.`이나 `..`는 폴더 이름으로 쓸 수 없어요")
+    } else if name.chars().any(|c| matches!(c, '/' | '\\')) {
+        Some("폴더 이름에 `/`나 `\\`는 쓸 수 없어요 (한 단계씩 만들어 주세요)")
+    } else {
+        None
+    }
 }
 
 fn purpose_title(purpose: FolderPurpose) -> &'static str {
@@ -98,6 +125,9 @@ impl GraphEditor {
             listing: None,
             loading: false,
             error: None,
+            missing: false,
+            new_folder: None,
+            creating: false,
             show_hidden: false,
             path_input,
             selected: 0,
@@ -130,6 +160,8 @@ impl GraphEditor {
         let include_hidden = picker.show_hidden;
         picker.loading = true;
         picker.error = None;
+        picker.missing = false;
+        picker.new_folder = None;
         picker.selected = 0;
         if let Some(ref next_path) = path {
             picker.current_path = next_path.clone();
@@ -155,7 +187,104 @@ impl GraphEditor {
                         input.update(cx, |t, cx| t.set_text(resolved, cx));
                     }
                     Err(error) => {
+                        picker.missing = error.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 404);
                         picker.error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the inline "new folder" row under the path bar and focuses its name field.
+    fn start_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.remote_folder_picker.as_ref() else { return };
+        if picker.loading || picker.listing.is_none() || picker.creating {
+            return;
+        }
+        let input = cx.new(|cx| TextInput::new(cx, "", "새 폴더 이름 입력 후 Enter…"));
+        let sub = cx.subscribe_in(&input, window, |this: &mut GraphEditor, _, _: &Submit, _, cx| {
+            this.submit_new_folder(cx);
+        });
+        window.focus(&input.focus_handle(cx));
+        if let Some(picker) = self.remote_folder_picker.as_mut() {
+            picker.new_folder = Some(NewFolderDraft { input, error: None, _sub: sub });
+        }
+        cx.notify();
+    }
+
+    fn cancel_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.remote_folder_picker.as_mut() {
+            picker.new_folder = None;
+            window.focus(&picker.focus.clone());
+        }
+        cx.notify();
+    }
+
+    /// Creates the typed folder inside the listed directory, then opens it.
+    fn submit_new_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.remote_folder_picker.as_mut() else { return };
+        let Some(parent) = picker.listing.as_ref().map(|l| l.path.clone()) else { return };
+        let Some(draft) = picker.new_folder.as_mut() else { return };
+        if picker.creating {
+            return;
+        }
+        let name = draft.input.read(cx).text().trim().to_string();
+        if let Some(msg) = new_folder_name_error(&name) {
+            draft.error = Some(msg.to_string());
+            cx.notify();
+            return;
+        }
+        draft.error = None;
+        self.create_remote_folder(move |backend| backend.make_dir(&parent, &name), cx);
+    }
+
+    /// Creates the missing path the user typed (with its parents), then opens it.
+    fn create_missing_path(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.remote_folder_picker.as_ref() else { return };
+        let path = picker.current_path.trim().to_string();
+        if path.is_empty() || picker.creating {
+            return;
+        }
+        self.create_remote_folder(move |backend| backend.make_dir_all(&path), cx);
+    }
+
+    fn create_remote_folder(
+        &mut self,
+        make: impl FnOnce(&crate::client::Backend) -> anyhow::Result<String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend().cloned() else { return };
+        let Some(picker) = self.remote_folder_picker.as_mut() else { return };
+        picker.creating = true;
+        let request_gen = picker.request_gen;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async move { make(&backend) }).await;
+            this.update(cx, |this, cx| {
+                // A navigation since the click owns the picker now; drop the stale answer.
+                let Some(picker) = this.remote_folder_picker.as_mut().filter(|p| p.request_gen == request_gen) else {
+                    return;
+                };
+                picker.creating = false;
+                match got {
+                    Ok(path) => this.load_remote_folder(Some(path), cx),
+                    Err(error) => {
+                        let message = match error.downcast_ref::<RemoteApiError>() {
+                            // Backends older than `/api/fs/mkdir` answer the router's bare 404.
+                            Some(e) if e.status == 404 && e.message == "not found" => {
+                                "원격 데몬이 폴더 만들기를 아직 지원하지 않아요. 원격 데몬을 업데이트해 주세요."
+                                    .to_string()
+                            }
+                            Some(e) => format!("폴더를 만들지 못했어요: {}", e.message),
+                            None => format!("폴더를 만들지 못했어요: {error:#}"),
+                        };
+                        match picker.new_folder.as_mut() {
+                            Some(draft) => draft.error = Some(message),
+                            None => picker.error = Some(message),
+                        }
                     }
                 }
                 cx.notify();
@@ -182,12 +311,18 @@ impl GraphEditor {
     fn remote_folder_picker_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if key == "escape" {
-            self.close_remote_folder_picker(window, cx);
+            if self.remote_folder_picker.as_ref().is_some_and(|p| p.new_folder.is_some()) {
+                self.cancel_new_folder(window, cx);
+            } else {
+                self.close_remote_folder_picker(window, cx);
+            }
             cx.stop_propagation();
             return;
         }
-        let input_focused =
-            self.remote_folder_picker.as_ref().is_some_and(|p| p.path_input.focus_handle(cx).is_focused(window));
+        let input_focused = self.remote_folder_picker.as_ref().is_some_and(|p| {
+            p.path_input.focus_handle(cx).is_focused(window)
+                || p.new_folder.as_ref().is_some_and(|d| d.input.focus_handle(cx).is_focused(window))
+        });
         if input_focused {
             return;
         }
@@ -256,6 +391,9 @@ impl GraphEditor {
             !effective_path.is_empty() && !picker.loading && picker.error.is_none() && picker.listing.is_some();
         let retry_path = (!picker.current_path.trim().is_empty()).then(|| picker.current_path.trim().to_string());
         let show_hidden = picker.show_hidden;
+        let creating = picker.creating;
+        let can_create = !picker.loading && picker.listing.is_some() && picker.error.is_none() && !creating;
+        let offer_create_missing = picker.missing && retry_path.is_some() && !creating;
 
         let header = div()
             .flex_none()
@@ -389,7 +527,101 @@ impl GraphEditor {
                         };
                         this.load_remote_folder(target, cx);
                     })),
+            )
+            .child(
+                div()
+                    .id("remote-fs-mkdir")
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(if can_create { rgb(MUTED) } else { rgb(FAINT) })
+                    .when(!can_create, |d| d.opacity(0.45))
+                    .when(can_create, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_new_folder(window, cx)))
+                    })
+                    .child("＋ 새 폴더"),
             );
+
+        let new_folder_row = picker.new_folder.as_ref().map(|draft| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(SURFACE))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child("📁"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(BG))
+                                .border_1()
+                                .border_color(alpha(ACCENT, 0x80))
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(draft.input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("remote-fs-mkdir-ok")
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(alpha(ACCENT, 0x88))
+                                .bg(alpha(ACCENT, 0x24))
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .when(creating, |d| d.opacity(0.45))
+                                .when(!creating, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(alpha(ACCENT, 0x38)))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_new_folder(cx)))
+                                })
+                                .child(if creating { "만드는 중…" } else { "만들기" }),
+                        )
+                        .child(
+                            div()
+                                .id("remote-fs-mkdir-cancel")
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                                .child("취소")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_new_folder(window, cx);
+                                })),
+                        ),
+                )
+                .when_some(draft.error.clone(), |d, error| {
+                    d.child(div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(error))
+                })
+        });
 
         let body_content: AnyElement = if picker.loading {
             div()
@@ -433,6 +665,25 @@ impl GraphEditor {
                             this.load_remote_folder(retry_path.clone(), cx);
                         })),
                 )
+                .when(offer_create_missing, |d| {
+                    d.child(
+                        div()
+                            .id("remote-fs-create-missing")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(alpha(ACCENT, 0x88))
+                            .bg(alpha(ACCENT, 0x24))
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(ACCENT, 0x38)))
+                            .child("＋ 이 경로에 폴더 만들기")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.create_missing_path(cx))),
+                    )
+                })
+                .when(creating, |d| d.child(div().text_xs().text_color(rgb(MUTED)).child("폴더를 만드는 중…")))
                 .into_any_element()
         } else if dirs.is_empty() {
             div()
@@ -604,6 +855,7 @@ impl GraphEditor {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(path_bar)
+            .children(new_folder_row)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body_content))
             .child(footer);
 
@@ -657,6 +909,17 @@ mod tests {
         assert_eq!(step_selection(0, 1, 3), 1);
         assert_eq!(step_selection(2, 1, 3), 2);
         assert_eq!(step_selection(2, -1, 3), 1);
+    }
+
+    #[test]
+    fn new_folder_names_are_single_components() {
+        assert!(new_folder_name_error("").is_some());
+        assert!(new_folder_name_error(".").is_some());
+        assert!(new_folder_name_error("..").is_some());
+        assert!(new_folder_name_error("a/b").is_some());
+        assert!(new_folder_name_error("a\\b").is_some());
+        assert_eq!(new_folder_name_error("새 프로젝트"), None);
+        assert_eq!(new_folder_name_error(".config"), None);
     }
 
     #[test]
