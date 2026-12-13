@@ -1029,6 +1029,9 @@ pub struct Project {
     /// restarted backend continues where it stopped.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub queues: HashMap<u64, crate::runtime::SavedQueue>,
+    /// Unread notices per node. Not unfinished work, so not in `queues`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub notices: HashMap<u64, Vec<crate::runtime::Notice>>,
     /// Graph-wide turn count of the task in progress.
     #[serde(default)]
     pub total_turns: u32,

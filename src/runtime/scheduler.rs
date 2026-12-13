@@ -12,7 +12,7 @@ use crate::model::{AgentNode, Runtime as Rt};
 use super::cli::spawn_cli;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
-use super::types::{LogMeta, ReplyItem};
+use super::types::{LogMeta, Notice, ReplyItem};
 use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status, Usage};
 
 const SCHEDULER_POLL_MS: u64 = 100;
@@ -252,6 +252,11 @@ impl AgentRuntime {
         let ids: Vec<u64> = s.nodes.keys().copied().collect();
         let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
+            if let Some(n) = s.nodes.get_mut(&id) {
+                let before = n.notices.len();
+                n.notices.retain(|notice| !notice.expired(now_ms));
+                changed |= n.notices.len() != before;
+            }
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
             let (running, has_mail, retry_at_ms, retry_kind) = {
                 let n = &s.nodes[&id];
@@ -496,6 +501,12 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
     if killed == Some(KillReason::Suspended) {
         // The backend is shutting down: leave requests open so a restart re-runs this turn.
         return true;
+    }
+
+    let sent = std::mem::take(&mut n.sent_notices);
+    if killed.is_none() && out.error.is_some() {
+        // The agent may never have read them.
+        n.notices.splice(0..0, sent);
     }
 
     match (killed, out.error) {
@@ -822,8 +833,26 @@ fn turn_nonce() -> String {
     crate::remote::random_token()[..6].to_string()
 }
 
+/// The prompt for `item`, after the notices waiting for `id`, which this turn uses up.
 pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
     let nonce = turn_nonce();
+    let mut prompt = String::new();
+    if let Some(n) = s.nodes.get_mut(&id) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut notices = std::mem::take(&mut n.notices);
+        notices.retain(|notice| !notice.expired(now_ms));
+        for Notice { from, content, .. } in &notices {
+            prompt.push_str(&format!(
+                "[참고] {from}: (FYI, no reply needed) · #{nonce}\n{content}\n--- end #{nonce}\n\n"
+            ));
+        }
+        n.sent_notices = notices;
+    }
+    let (active, message) = message_prompt(s, id, item, &nonce);
+    (active, prompt + &message)
+}
+
+fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Option<ReqId>, String) {
     // The message opens the turn `begin_turn` is about to start.
     let turn_id = s.nodes.get(&id).map(|n| n.turn_seq + 1);
     match item {

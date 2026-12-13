@@ -5,14 +5,14 @@ use serde_json::{Value, json};
 use crate::model::{Graph, Group, GroupKind, NewAgent, NewGroup, Runtime as Rt};
 
 use super::types::LogMeta;
-use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, Status, new_token, stop_node_locked};
+use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, State, Status, new_token, stop_node_locked};
 
 impl AgentRuntime {
     /// The graph tools `node` may use right now (others are hidden from its tool list).
     pub fn tools_for(&self, node: u64) -> Vec<&'static str> {
         let s = self.lock();
         let g = &s.graph;
-        let mut out = vec!["list_peers", "send_message", "reply_message"];
+        let mut out = vec!["list_peers", "send_message", "notify", "reply_message"];
         let Some(n) = g.node(node) else { return out };
         if n.allow_spawn && !n.archived && (n.group.is_none() || g.is_leader(node)) {
             out.extend(["spawn_node", "archive_node", "spawn_group", "archive_group", "peek_log"]);
@@ -89,16 +89,7 @@ impl AgentRuntime {
 
     pub fn tool_send(&self, node: u64, target: &str, content: &str) -> Result<Value, String> {
         let mut s = self.lock();
-        let target_node = s.graph.resolve(target).cloned().ok_or_else(|| format!("unknown agent: {target}"))?;
-        let to = target_node.id;
-        if target_node.archived {
-            return Err(format!("cannot send to {}: agent is archived", target_node.name));
-        }
-        if !s.graph.can_send(node, to) {
-            return Err(format!(
-                "you cannot send to {target}: there is no edge from you to it. Use list_peers to see who you can reach."
-            ));
-        }
+        let to = reachable(&s, node, target)?;
         let parent = s.nodes.get(&node).and_then(|n| n.active);
         let id = s.new_request(Party::Node(node), to, content.to_string(), parent);
         let to_name = s.name(to);
@@ -236,6 +227,7 @@ impl AgentRuntime {
         for &id in &group.members {
             if let Some(state) = s.nodes.get_mut(&id) {
                 state.inbox.clear();
+                state.notices.clear();
             }
         }
         s.graph_rev += 1;
@@ -299,26 +291,52 @@ impl AgentRuntime {
         }))
     }
 
+    /// `notify`: an FYI for `target`'s next turn. No turn, no request, no reply.
+    pub fn tool_notify(&self, node: u64, target: &str, content: &str, ttl_min: Option<u32>) -> Result<Value, String> {
+        let mut s = self.lock();
+        let to = reachable(&s, node, target)?;
+        s.add_notice(node, to, content, ttl_min);
+        let to_name = s.name(to);
+        let line = format!("→ {to_name} (알림): {content}");
+        s.log_with(node, LogKind::SendOut, line, LogMeta { peer: Some(to_name), ..LogMeta::default() });
+        drop(s);
+        self.bump();
+        Ok(json!({ "ok": true, "note": NOTICE_NOTE }))
+    }
+
+    /// `post_group` with `fyi`: a notice for each group mate (or the mentioned ones).
+    pub fn tool_post_group_fyi(
+        &self,
+        caller: u64,
+        content: &str,
+        mentions: &[String],
+        ttl_min: Option<u32>,
+    ) -> Result<Value, String> {
+        let mut s = self.lock();
+        let (targets, peer) = group_post_targets(&s, caller, mentions)?;
+        for &t in &targets {
+            s.add_notice(caller, t, content, ttl_min);
+        }
+        let names: Vec<String> = targets.iter().map(|t| s.name(*t)).collect();
+        let line = format!("→ {peer} (알림): {content}");
+        s.log_with(caller, LogKind::SendOut, line, LogMeta { peer: Some(peer), ..LogMeta::default() });
+        drop(s);
+        self.bump();
+        Ok(json!({ "notified": names, "note": NOTICE_NOTE }))
+    }
+
     /// `post_group`: sends the same request to group mates (all, or the mentioned ones).
     /// Each copy is a normal request: its reply comes back to the poster as a new turn.
     pub fn tool_post_group(&self, caller: u64, content: &str, mentions: &[String]) -> Result<Value, String> {
         let mut s = self.lock();
-        let g = s.graph.group_of(caller).cloned().ok_or("you are not in a group")?;
-        let targets = select_group_targets(&s.graph, &g, caller, mentions);
-        if targets.is_empty() {
-            return Err(
-                "no group member matched; use names from list_peers or leave mentions empty for everyone".into()
-            );
-        }
+        let (targets, peer) = group_post_targets(&s, caller, mentions)?;
         let parent = s.nodes.get(&caller).and_then(|n| n.active);
         let mut ids = Vec::new();
         for &t in &targets {
             let id = s.new_request(Party::Node(caller), t, content.to_string(), parent);
             ids.push(json!({ "to": s.name(t), "request_id": id }));
         }
-        let names: Vec<String> = targets.iter().map(|t| s.name(*t)).collect();
         // One line for every copy, so there is no single request id to record.
-        let peer = format!("그룹 {} [{}]", g.name, names.join(", "));
         let line = format!("→ {peer}: {content}");
         s.log_with(caller, LogKind::SendOut, line, LogMeta { peer: Some(peer), ..LogMeta::default() });
         drop(s);
@@ -405,6 +423,34 @@ fn new_group_spec(args: &Value) -> Result<NewGroup, String> {
         max_members: cap("max_members")?,
         max_turns: cap("max_turns")?,
     })
+}
+
+const NOTICE_NOTE: &str =
+    "Left for their next turn. It starts no turn and no reply will come; carry on with your own work.";
+
+/// The agent `node` means by `target`, if it may send there.
+fn reachable(s: &State, node: u64, target: &str) -> Result<u64, String> {
+    let target_node = s.graph.resolve(target).ok_or_else(|| format!("unknown agent: {target}"))?;
+    if target_node.archived {
+        return Err(format!("cannot send to {}: agent is archived", target_node.name));
+    }
+    if !s.graph.can_send(node, target_node.id) {
+        return Err(format!(
+            "you cannot send to {target}: there is no edge from you to it. Use list_peers to see who you can reach."
+        ));
+    }
+    Ok(target_node.id)
+}
+
+/// Who a `post_group` from `caller` reaches, and how the log names them.
+fn group_post_targets(s: &State, caller: u64, mentions: &[String]) -> Result<(Vec<u64>, String), String> {
+    let g = s.graph.group_of(caller).ok_or("you are not in a group")?;
+    let targets = select_group_targets(&s.graph, g, caller, mentions);
+    if targets.is_empty() {
+        return Err("no group member matched; use names from list_peers or leave mentions empty for everyone".into());
+    }
+    let names: Vec<String> = targets.iter().map(|t| s.name(*t)).collect();
+    Ok((targets, format!("그룹 {} [{}]", g.name, names.join(", "))))
 }
 
 fn select_group_targets(graph: &Graph, group: &Group, caller: u64, mentions: &[String]) -> Vec<u64> {

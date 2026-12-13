@@ -749,8 +749,20 @@ struct NodeSnap {
     failure: Option<crate::runtime::health::FailureKind>,
     quota_retry_at_ms: Option<i64>,
     queue: Vec<QueueRow>,
+    /// Unread notices waiting for the next turn.
+    notices: usize,
     retry: Option<(u64, RequestStatus)>,
     working_tool: Option<String>,
+}
+
+/// What the status strip above the composer shows.
+struct StripInfo {
+    run: Option<RunInfo>,
+    timeout_min: u32,
+    /// The tool call in progress.
+    tool: String,
+    rows: Vec<QueueRow>,
+    notices: usize,
 }
 
 struct FeedParams<'a> {
@@ -1084,6 +1096,7 @@ impl GraphEditor {
                         failure: (st.status == Status::Error).then_some(st.failure_kind).flatten(),
                         quota_retry_at_ms: st.quota_retry_at_ms,
                         queue: queue_rows(st.current.as_ref(), &st.inbox, &s.requests, st.resumed, &name_of),
+                        notices: st.notices.len(),
                         retry: retryable_request(id, s.requests.values()),
                     }
                 }
@@ -1100,6 +1113,7 @@ impl GraphEditor {
             failure,
             quota_retry_at_ms,
             queue,
+            notices,
             retry,
             working_tool,
         } = snap;
@@ -1128,8 +1142,10 @@ impl GraphEditor {
         let to_name = node_meta.as_ref().map_or_else(|| "?".to_string(), |(n, _)| n.clone());
         let group_to = self.selected.and_then(|s| self.graph.group(s)).map(|g| format!("{} → {}", g.name, to_name));
         let queue_len = queue.len();
-        let status_strip = (run.is_some() || !queue.is_empty())
-            .then(|| self.render_status_strip(id, run, timeout_min, working_tool.unwrap_or_default(), queue, cx));
+        let status_strip = (run.is_some() || !queue.is_empty() || notices > 0).then(|| {
+            let tool = working_tool.unwrap_or_default();
+            self.render_status_strip(id, StripInfo { run, timeout_min, tool, rows: queue, notices }, cx)
+        });
         let params = FeedParams {
             key,
             total,
@@ -1155,15 +1171,10 @@ impl GraphEditor {
     /// The one status line above the composer: "● 실행 중 1:53 · {last tool} · 대기 1 ▸ ■ 중지".
     /// The idle countdown only shows from 75% of the timeout on; "대기 N ▸" opens the queue rows
     /// (with a cancel button on requests from the user that have not started).
-    fn render_status_strip(
-        &self,
-        node: u64,
-        run: Option<RunInfo>,
-        timeout_min: u32,
-        tool: String,
-        rows: Vec<QueueRow>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Unread notices add a faint "알림 N", which is all an idle node shows.
+    fn render_status_strip(&self, node: u64, info: StripInfo, cx: &mut Context<Self>) -> AnyElement {
+        let StripInfo { run, timeout_min, tool, rows, notices } = info;
+        let busy = run.is_some() || !rows.is_empty();
         let waiting = rows.iter().filter(|r| !r.running).count();
         let open = self.act.queue_open && !rows.is_empty();
         let mut head = if run.is_some() { "실행 중".to_string() } else { "멈춤".to_string() };
@@ -1230,8 +1241,10 @@ impl GraphEditor {
             .items_center()
             .gap_2()
             .text_size(px(FS_BODY_SM))
-            .child(dot(if run.is_some() { ACCENT } else { FAINT }, 6.))
-            .child(div().flex_none().text_color(rgb(MUTED)).child(head))
+            .when(busy, |d| {
+                d.child(dot(if run.is_some() { ACCENT } else { FAINT }, 6.))
+                    .child(div().flex_none().text_color(rgb(MUTED)).child(head))
+            })
             .child(
                 div()
                     .flex_1()
@@ -1244,6 +1257,16 @@ impl GraphEditor {
             )
             .when_some(idle, |d, text| {
                 d.child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(AMBER)).child(text))
+            })
+            .when(notices > 0, |d| {
+                d.child(
+                    div()
+                        .id("notice-count")
+                        .flex_none()
+                        .text_color(rgb(FAINT))
+                        .child(format!("알림 {notices}"))
+                        .tooltip(tip("답장이 필요 없는 알림 · 다음 턴에 함께 전달돼요")),
+                )
             })
             .when(waiting > 0 || open, |d| {
                 let label = if waiting > 0 { format!("대기 {waiting}") } else { "대기열".to_string() };

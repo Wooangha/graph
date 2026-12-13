@@ -30,7 +30,7 @@ pub use timeline::{build_request_tree, format_duration_ms};
 #[allow(unused_imports)]
 pub use types::Usage;
 pub use types::{
-    InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Party, ReqId, Request, RequestStatus,
+    InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, ReqId, Request, RequestStatus,
     RetryState, SavedQueue, Status,
 };
 
@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::model::{Graph, Project};
 
 /// Graph MCP tool names exposed to agents.
-const OUR_TOOLS: [&str; 7] =
-    ["list_peers", "send_message", "reply_message", "post_group", "add_member", "spawn_node", "archive_node"];
+const OUR_TOOLS: [&str; 8] =
+    ["list_peers", "send_message", "notify", "reply_message", "post_group", "add_member", "spawn_node", "archive_node"];
 
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -327,6 +327,7 @@ impl AgentRuntime {
                 e.seq = i as u64;
             }
             st.next_seq = st.log.len() as u64;
+            st.notices = project.notices.get(&n.id).cloned().unwrap_or_default();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
                     if let Some(item) = q.running.clone() {
@@ -401,6 +402,7 @@ impl AgentRuntime {
         let mut graph = graph.clone();
         let mut logs = HashMap::new();
         let mut queues = HashMap::new();
+        let mut notices = HashMap::new();
         let mut usage = HashMap::new();
         let mut dropped_entries = HashMap::new();
         for n in &mut graph.nodes {
@@ -409,6 +411,10 @@ impl AgentRuntime {
                 logs.insert(n.id, st.log.clone());
                 usage.insert(n.id, st.usage);
                 dropped_entries.insert(n.id, st.dropped_entries);
+                let unread = st.unread_notices();
+                if !unread.is_empty() {
+                    notices.insert(n.id, unread);
+                }
                 let running = st.current.clone().filter(|_| st.status == Status::Running);
                 if running.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
                     // A batch is saved as separate replies; they are batched again on resume.
@@ -432,6 +438,7 @@ impl AgentRuntime {
             logs,
             requests,
             queues,
+            notices,
             total_turns: s.total_turns,
             group_turns: s.group_turns.clone(),
             total_usage: s.total_usage,
@@ -731,6 +738,9 @@ impl AgentRuntime {
             stop_node_locked(&mut s, node);
         }
         if let Some(st) = s.nodes.get_mut(&node) {
+            if archived {
+                st.notices.clear();
+            }
             if st.status != Status::Running {
                 st.status = if archived { Status::Archived } else { Status::Idle };
             }

@@ -946,7 +946,7 @@ fn orchestration_tools_are_registered_for_codex_and_acp_without_shell_access() {
     let (command, _) = build_codex_command(&job, std::path::Path::new("codex"));
     let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
     let acp = Acp::new(&job);
-    for tool in ["spawn_group", "archive_group", "peek_log"] {
+    for tool in ["spawn_group", "archive_group", "peek_log", "notify"] {
         assert!(args.contains(&format!("mcp_servers.graph.tools.{tool}.approval_mode=\"approve\"")));
         assert!(acp.approve(&json!({
             "kind": "other", "title": format!("mcp__graph__{tool}")
@@ -2336,4 +2336,136 @@ fn a_batch_of_replies_survives_a_restart_as_separate_replies() {
     assert!(n.resumed);
     assert_eq!(n.inbox.iter().flat_map(InboxItem::replies).collect::<Vec<_>>(), reply);
     assert!(!n.inbox.contains(&InboxItem::Request(task)), "the task is in hand, not an orphan");
+}
+
+/// A leader and two members, nobody working.
+fn group_of_three() -> (AgentRuntime, Vec<u64>) {
+    let mut g = Graph::default();
+    let gid = g.add_group(GroupKind::Array, 3, Runtime::ClaudeCli, 0., 0.);
+    let m = g.group(gid).unwrap().members.clone();
+    for (id, name) in m.iter().zip(["lead", "amy", "bob"]) {
+        g.node_mut(*id).unwrap().name = name.into();
+    }
+    (offline(g), m)
+}
+
+#[test]
+fn a_notice_starts_no_turn_while_the_receiver_is_idle() {
+    let (rt, m) = group_of_three();
+    rt.tool_notify(m[0], "amy", "the build is green", None).unwrap();
+    rt.tick_at(Instant::now());
+    let s = rt.lock();
+    let amy = &s.nodes[&m[1]];
+    assert_eq!((amy.status, amy.turns, s.total_turns), (Status::Idle, 0, 0));
+    assert_eq!((amy.notices.len(), amy.queued()), (1, 0), "unread, and not counted as queued work");
+    assert!(s.requests.is_empty());
+    let line = amy.log.last().unwrap();
+    assert_eq!((line.kind, line.peer.as_deref()), (LogKind::System, Some("lead")));
+    assert!(line.text.contains("the build is green"));
+    drop(s);
+    assert!(!rt.has_unfinished_work());
+    assert!(rt.tool_notify(m[0], "nobody", "x", None).is_err());
+}
+
+#[test]
+fn the_next_turn_reads_a_notice_once_at_the_top_of_its_prompt() {
+    let (rt, m) = group_of_three();
+    rt.tool_notify(m[0], "amy", "first fact", None).unwrap();
+    rt.tool_notify(m[2], "amy", "second fact", None).unwrap();
+    let mut s = rt.lock();
+    let ask = |s: &mut State| {
+        let r = s.new_request(Party::User, m[1], "work".into(), None);
+        super::scheduler::prepare_turn_prompt(s, m[1], &InboxItem::Request(r)).1
+    };
+    let prompt = ask(&mut s);
+    assert!(prompt.starts_with("[참고] lead: "), "{prompt}");
+    assert!(prompt.find("first fact") < prompt.find("[참고] bob: "));
+    assert!(prompt.find("second fact") < prompt.find("[request "));
+    assert_eq!(prompt.matches("first fact").count(), 1);
+    // The notices carry this turn's nonce, like the request itself.
+    let nonce = &prompt[prompt.find("· #").unwrap()..][.."· #".len() + 6];
+    assert_eq!(prompt.matches(nonce).count(), 3, "{prompt}");
+    let again = ask(&mut s);
+    assert!(again.starts_with("[request "), "read once: {again}");
+}
+
+#[test]
+fn an_expired_notice_is_dropped() {
+    let (rt, m) = group_of_three();
+    rt.tool_notify(m[0], "amy", "short-lived", Some(5)).unwrap();
+    rt.tool_notify(m[0], "amy", "lasting", None).unwrap();
+    {
+        let mut s = rt.lock();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let at = s.nodes[&m[1]].notices[0].expires_ms.unwrap();
+        assert!((at - now_ms - 300_000).abs() < 60_000, "five minutes from now");
+        s.nodes.get_mut(&m[1]).unwrap().notices[0].expires_ms = Some(now_ms - 1);
+        let r = s.new_request(Party::User, m[1], "work".into(), None);
+        s.nodes.get_mut(&m[1]).unwrap().inbox.clear();
+        let mut copy = s.nodes[&m[1]].notices.clone();
+        let (_, prompt) = super::scheduler::prepare_turn_prompt(&mut s, m[1], &InboxItem::Request(r));
+        assert!(!prompt.contains("short-lived") && prompt.contains("lasting"), "{prompt}");
+        s.nodes.get_mut(&m[1]).unwrap().notices.append(&mut copy);
+    }
+    // While nothing runs, the scheduler drops it, so the count in the UI is right.
+    assert!(rt.tick_at(Instant::now()));
+    let left: Vec<_> = rt.lock().nodes[&m[1]].notices.iter().map(|n| n.content.clone()).collect();
+    assert_eq!(left, ["lasting"]);
+}
+
+#[test]
+fn an_fyi_group_post_makes_no_request_for_any_member() {
+    let (rt, m) = group_of_three();
+    let out = rt.tool_post_group_fyi(m[0], "heads-up", &[], Some(30)).unwrap();
+    assert_eq!(out["notified"], json!(["amy", "bob"]));
+    rt.tick_at(Instant::now());
+    {
+        let s = rt.lock();
+        assert!(s.requests.is_empty() && s.total_turns == 0);
+        assert!(m[1..].iter().all(|id| s.nodes[id].notices.len() == 1 && s.nodes[id].inbox.is_empty()));
+        assert!(s.nodes[&m[0]].notices.is_empty(), "not to itself");
+    }
+    rt.tool_post_group_fyi(m[0], "only you", &["bob".into()], None).unwrap();
+    let s = rt.lock();
+    assert_eq!((s.nodes[&m[1]].notices.len(), s.nodes[&m[2]].notices.len()), (1, 2));
+}
+
+#[test]
+fn a_failed_turn_and_a_restart_keep_unread_notices() {
+    let (rt, m) = group_of_three();
+    let amy = m[1];
+    rt.tool_notify(m[0], "amy", "a fact", None).unwrap();
+    {
+        let mut s = rt.lock();
+        let r = s.new_request(Party::User, amy, "work".into(), None);
+        super::scheduler::prepare_turn_prompt(&mut s, amy, &InboxItem::Request(r));
+        let n = s.nodes.get_mut(&amy).unwrap();
+        n.inbox.clear();
+        n.current = Some(InboxItem::Request(r));
+        (n.status, n.turn_seq, n.active) = (Status::Running, 1, Some(r));
+        assert!(n.notices.is_empty());
+        n.notices.push(super::types::Notice { from: "bob".into(), content: "newer".into(), expires_ms: None });
+    }
+    // Saved mid-turn, the running turn's notices come back with the turn.
+    let graph = rt.lock().graph.clone();
+    let saved = rt.snapshot(&graph);
+    let again = offline(Graph::default());
+    again.resume_project(&saved, false);
+    let contents = |rt: &AgentRuntime| -> Vec<String> {
+        rt.lock().nodes[&amy].notices.iter().map(|n| n.content.clone()).collect()
+    };
+    assert_eq!(contents(&again), ["a fact", "newer"]);
+    // A turn that failed may never have shown them to the agent.
+    rt.finish_turn(amy, 1, TurnOutcome { final_text: String::new(), error: Some("connection reset by peer".into()) });
+    assert_eq!(contents(&rt), ["a fact", "newer"]);
+
+    // Waiting notices alone are not unfinished work to resume.
+    let (rt, _) = group_of_three();
+    rt.tool_notify(m[0], "amy", "kept", None).unwrap();
+    let graph = rt.lock().graph.clone();
+    let saved = rt.snapshot(&graph);
+    assert!(saved.queues.is_empty());
+    let again = offline(Graph::default());
+    again.load_project(&saved);
+    assert_eq!(contents(&again), ["kept"]);
 }

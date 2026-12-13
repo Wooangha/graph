@@ -386,6 +386,11 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
                 return format!("→ {to}: {}", short(input["content"].as_str().unwrap_or(""), 140));
             }
         }
+        "notify" => {
+            if let Some(to) = pick(&["target", "to"]) {
+                return format!("→ {to} (알림): {}", short(input["content"].as_str().unwrap_or(""), 140));
+            }
+        }
         "reply_message" => {
             if let Some(id) = input["request_id"].as_u64() {
                 return format!("↩ req {id}: {}", short(input["content"].as_str().unwrap_or(""), 140));
@@ -740,7 +745,7 @@ mod tests {
             claude_args.windows(2).find(|pair| pair[0] == "--allowedTools").unwrap()[1].split(',').collect::<Vec<_>>();
         let (codex, _) = build_codex_command(&job, std::path::Path::new("codex"));
         let codex_args: Vec<_> = codex.get_args().map(|arg| arg.to_string_lossy()).collect();
-        for tool in ["spawn_group", "archive_group", "peek_log"] {
+        for tool in ["spawn_group", "archive_group", "peek_log", "notify"] {
             assert!(allowlist.contains(&format!("mcp__graph__{tool}").as_str()));
             let setting = format!("mcp_servers.graph.tools.{tool}.approval_mode=\"approve\"");
             assert!(codex_args.windows(2).any(|pair| pair[0] == "-c" && pair[1] == setting));

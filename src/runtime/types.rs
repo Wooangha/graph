@@ -16,6 +16,8 @@ pub struct MessageReceipt {
 }
 
 const MAX_LOG_ENTRIES: usize = 2000;
+/// Unread notices a node keeps; past this the oldest go (the log still has them).
+pub(super) const MAX_NOTICES: usize = 50;
 const LOG_TRIM_BATCH: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -266,6 +268,24 @@ impl From<ReplyItem> for InboxItem {
     }
 }
 
+/// An FYI from another agent (`notify`, `post_group` with `fyi`). It starts no turn and wants no
+/// reply: the receiver reads it at the top of its next turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    /// The sender's name when it was sent.
+    pub from: String,
+    pub content: String,
+    /// Unix epoch milliseconds after which an unread notice is dropped; `None` = never.
+    #[serde(default)]
+    pub expires_ms: Option<i64>,
+}
+
+impl Notice {
+    pub(super) fn expired(&self, now_ms: i64) -> bool {
+        self.expires_ms.is_some_and(|at| now_ms >= at)
+    }
+}
+
 /// A node's unfinished work, saved so a restarted backend can continue it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -281,6 +301,10 @@ pub struct SavedQueue {
 pub struct NodeState {
     pub status: Status,
     pub inbox: VecDeque<InboxItem>,
+    /// Notices for the next turn, oldest first.
+    pub notices: Vec<Notice>,
+    /// The notices the running turn was given; a failed turn puts them back.
+    pub(super) sent_notices: Vec<Notice>,
     pub log: Vec<LogEntry>,
     /// Log cursor survives clearing; a clear reserves a sequence number as a reset marker.
     pub(super) next_seq: u64,
@@ -334,6 +358,8 @@ impl NodeState {
         Self {
             status: Status::Idle,
             inbox: VecDeque::new(),
+            notices: Vec::new(),
+            sent_notices: Vec::new(),
             log: Vec::new(),
             next_seq: 0,
             draft: None,
@@ -368,6 +394,11 @@ impl NodeState {
 
     pub fn queued(&self) -> usize {
         self.flat_inbox().len() + self.mirror_queued
+    }
+
+    /// Every notice no finished turn has read: the running turn's, then the waiting ones.
+    pub(super) fn unread_notices(&self) -> Vec<Notice> {
+        self.sent_notices.iter().chain(&self.notices).cloned().collect()
     }
 
     /// The inbox as older versions know it: no batches.

@@ -432,9 +432,13 @@ mod tests {
             assert_eq!(current, Some(old(5)));
             assert_eq!(n["queued"], 3);
         }
+        f.rt.lock().nodes.get_mut(&f.node).unwrap().notices =
+            serde_json::from_value(json!([{ "from": "boss", "content": "fyi" }])).unwrap();
+        nudge(&f.rt);
         // A current client still sees the whole batch being worked on.
         let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
         assert!(wait_for(|| mirror.lock().nodes[&f.node].current.as_ref() == Some(&running)));
+        assert!(wait_for(|| mirror.lock().nodes[&f.node].notices.len() == 1));
         mirror.shutdown();
     }
 

@@ -22,8 +22,9 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 - MCP tools
   - `list_peers(include_archived?)` — the nodes this node can send to (id, name, description, status). Archived peers are hidden unless `include_archived` is true. Each peer also reports live activity: `active_request`, `inbox_len`, `turns`/`max_turns`, `idle_for_s`, `last_tool`, and `open_requests_from_me`.
   - `send_message(target, content)` — async send; returns a `request_id` immediately
+  - `notify(target, content, ttl_min?)` — an FYI: no request, no turn, no reply; prepended to the receiver's next turn
   - `reply_message(request_id, content)` — answers a request this node received
-  - `post_group(content, mentions?)` — group members only
+  - `post_group(content, mentions?, fyi?, ttl_min?)` — group members only; `fyi: true` leaves notices instead of requests
   - `add_member(name, description, system_prompt?, runtime?, model?, allow_shell?)` — vector-group members only, up to `max_members`
   - `spawn_node(name, description, system_prompt?, runtime?, model?, allow_shell?, allow_spawn?)` — agents with `allow_spawn` (in a group: the leader only)
   - `archive_node(target)` — only agents the caller spawned

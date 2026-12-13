@@ -565,7 +565,7 @@ mod tests {
             turn_seq: 0,
         };
         let acp = Acp::new(&job);
-        for tool in ["spawn_group", "archive_group", "peek_log"] {
+        for tool in ["spawn_group", "archive_group", "peek_log", "notify"] {
             assert!(acp.approve(&json!({ "kind": "other", "name": format!("mcp__graph__{tool}") })));
             assert!(acp.approve(&json!({
                 "kind": "other", "name": "call_mcp_tool",

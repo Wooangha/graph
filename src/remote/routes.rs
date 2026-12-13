@@ -310,6 +310,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "inbox": st.flat_inbox(),
                 "current": current,
                 "current_more": current_more,
+                "notices": st.notices,
                 "dropped_entries": st.dropped_entries,
                 "resumed": st.resumed,
                 "failure_kind": st.failure_kind,
@@ -391,6 +392,7 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
                     v["inbox"] = json!(st.flat_inbox());
                     v["current"] = json!(current);
                     v["current_more"] = json!(current_more);
+                    v["notices"] = json!(st.notices);
                     v["dropped_entries"] = json!(st.dropped_entries);
                     v["failure_kind"] = json!(st.failure_kind);
                     v["retry"] = json!(st.retry);

@@ -147,6 +147,12 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         (Some(t), Some(c)) => rt.tool_send(node, t, c),
                         _ => Err("send_message needs `target` and `content`".to_string()),
                     },
+                    "notify" => match (args["target"].as_str().or(args["to"].as_str()), content) {
+                        (Some(t), Some(c)) if !c.trim().is_empty() => {
+                            ttl_min(args).and_then(|ttl| rt.tool_notify(node, t, c, ttl))
+                        }
+                        _ => Err("notify needs `target` and `content`".to_string()),
+                    },
                     "reply_message" => {
                         let rid = args["request_id"]
                             .as_u64()
@@ -165,7 +171,16 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                                 }
                                 _ => Vec::new(),
                             };
-                            rt.tool_post_group(node, c, &mentions)
+                            match args.get("fyi") {
+                                None | Some(Value::Null | Value::Bool(false)) if args.get("ttl_min").is_some() => {
+                                    Err("post_group `ttl_min` needs `fyi: true`".to_string())
+                                }
+                                None | Some(Value::Null | Value::Bool(false)) => rt.tool_post_group(node, c, &mentions),
+                                Some(Value::Bool(true)) => {
+                                    ttl_min(args).and_then(|ttl| rt.tool_post_group_fyi(node, c, &mentions, ttl))
+                                }
+                                Some(_) => Err("post_group `fyi` must be a boolean".to_string()),
+                            }
                         }
                         None => Err("post_group needs `content`".to_string()),
                     },
@@ -210,6 +225,19 @@ fn log_limit(args: &Value) -> Result<Option<usize>, String> {
     }
 }
 
+/// How long a notice waits to be read, in minutes; `None` = until it is.
+fn ttl_min(args: &Value) -> Result<Option<u32>, String> {
+    match args.get("ttl_min") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| "`ttl_min` must be a whole number of minutes, at least 1".to_string()),
+    }
+}
+
 fn tool_defs() -> Value {
     json!([
         {
@@ -237,6 +265,20 @@ fn tool_defs() -> Value {
             }
         },
         {
+            "name": "notify",
+            "description": "Leave an FYI for one of your peers. For FYIs that need no reply, use this instead of send_message: it starts no turn and gets no reply; the peer reads it at the top of its next turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Peer name or id (see list_peers)." },
+                    "content": { "type": "string", "description": "What the peer should know." },
+                    "ttl_min": { "type": "integer", "minimum": 1, "description": "Drop it if still unread after this many minutes. Omit to keep it until read." }
+                },
+                "required": ["target", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "reply_message",
             "description": "Answer a request you received. Each request can be answered once.",
             "inputSchema": {
@@ -251,12 +293,14 @@ fn tool_defs() -> Value {
         },
         {
             "name": "post_group",
-            "description": "Send the same request to your group mates: everyone, or only those in `mentions`. Each copy is an async request; every reply arrives later as a new turn. End your turn after posting.",
+            "description": "Send the same request to your group mates: everyone, or only those in `mentions`. Each copy is an async request; every reply arrives later as a new turn. End your turn after posting. For FYIs that need no reply, set `fyi`: members read it at the top of their next turn, and it costs none.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "content": { "type": "string", "description": "The request, with all context the members need." },
-                    "mentions": { "type": "array", "items": { "type": "string" }, "description": "Member names to address. Omit for the whole group." }
+                    "mentions": { "type": "array", "items": { "type": "string" }, "description": "Member names to address. Omit for the whole group." },
+                    "fyi": { "type": "boolean", "default": false, "description": "Leave a notice instead of sending requests: no turn, no reply." },
+                    "ttl_min": { "type": "integer", "minimum": 1, "description": "With `fyi`: drop the notice if still unread after this many minutes." }
                 },
                 "required": ["content"],
                 "additionalProperties": false
@@ -397,6 +441,33 @@ mod tests {
         assert_eq!(parse_token("/mcp/"), None);
         assert_eq!(parse_token("/other/abc123"), None);
         assert_eq!(parse_token("abc123"), None);
+    }
+
+    #[test]
+    fn fyi_tools_leave_notices_and_check_their_arguments() {
+        let mut g = Graph::default();
+        let gid = g.add_group(crate::model::GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+        let m = g.group(gid).unwrap().members.clone();
+        let rt = RunningMcp(AgentRuntime::start().unwrap());
+        rt.0.load_project(&crate::model::Project { graph: g, ..Default::default() });
+        let peer = m[1].to_string();
+        success(&rt.0, m[0], "notify", json!({ "target": peer, "content": "one", "ttl_min": 10 }));
+        success(&rt.0, m[0], "post_group", json!({ "content": "two", "fyi": true }));
+        {
+            let s = rt.0.lock();
+            let notices = &s.nodes[&m[1]].notices;
+            assert_eq!(notices.iter().map(|n| n.expires_ms.is_some()).collect::<Vec<_>>(), [true, false]);
+            assert!(s.requests.is_empty());
+        }
+        for (tool, args) in [
+            ("notify", json!({ "target": peer, "content": " " })),
+            ("notify", json!({ "target": peer, "content": "x", "ttl_min": 0 })),
+            ("post_group", json!({ "content": "x", "fyi": "yes" })),
+            ("post_group", json!({ "content": "x", "ttl_min": 5 })),
+        ] {
+            assert_eq!(call(&rt.0, m[0], tool, args.clone())["isError"], true, "{tool} {args}");
+        }
+        assert!(rt.0.lock().requests.is_empty(), "a bad call sends nothing");
     }
 
     #[test]
