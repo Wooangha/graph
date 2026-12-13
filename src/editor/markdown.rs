@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, img, prelude::*, px, relative, rgb,
 };
 
+use crate::text_input::select::{Piece, TextGroup};
 use crate::text_input::{TextInput, TextStyleSpan};
 
 use super::GraphEditor;
@@ -61,6 +62,8 @@ pub enum MdBlock {
 #[derive(Default)]
 pub(crate) struct MarkdownTextCache {
     state: RefCell<MarkdownTextCacheState>,
+    /// Selecting across the texts drawn from this cache.
+    pub group: TextGroup,
 }
 
 #[derive(Default)]
@@ -157,6 +160,7 @@ impl MarkdownTextCache {
         let new_scope = state.scope != scope;
         if new_scope {
             state.views.clear();
+            self.group.reset();
             state.scope = scope;
         } else if state.views.len() > KEEP_VIEWS {
             // `visible` still holds what the last frame drew.
@@ -165,6 +169,7 @@ impl MarkdownTextCache {
         state.visible.clear();
         state.highlight.clear();
         state.blocks.begin_frame(new_scope);
+        self.group.begin_frame();
     }
 
     /// Highlights `query` in everything rendered until the next `begin_frame`.
@@ -184,7 +189,7 @@ impl MarkdownTextCache {
     }
 
     pub fn plain(&self, key: &str, text: &str, cx: &mut Context<GraphEditor>) -> Entity<TextInput> {
-        self.styled(key, text, Vec::new(), cx)
+        self.styled(key, text, Vec::new(), Piece::Block, cx)
     }
 
     fn styled(
@@ -192,6 +197,7 @@ impl MarkdownTextCache {
         key: &str,
         text: &str,
         spans: Vec<TextStyleSpan>,
+        piece: Piece,
         cx: &mut Context<GraphEditor>,
     ) -> Entity<TextInput> {
         let mut state = self.state.borrow_mut();
@@ -209,9 +215,11 @@ impl MarkdownTextCache {
         }
         if let Some(view) = state.views.get(key) {
             view.update(cx, |input, cx| input.set_read_only_styled(text, spans, cx));
+            self.group.add(view, piece);
             return view.clone();
         }
-        let view = cx.new(|cx| TextInput::read_only_styled(cx, text, spans));
+        let view = cx.new(|cx| TextInput::read_only_styled(cx, text, spans).in_group(&self.group));
+        self.group.add(&view, piece);
         state.views.insert(key.to_string(), view.clone());
         view
     }
@@ -858,6 +866,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
 fn rich_text_element(
     key: &str,
     rt: &RichText,
+    piece: Piece,
     cache: &MarkdownTextCache,
     cx: &mut Context<GraphEditor>,
 ) -> Entity<TextInput> {
@@ -899,7 +908,7 @@ fn rich_text_element(
             TextStyleSpan { range: s.range.clone(), ..style }
         })
         .collect();
-    cache.styled(key, &rt.plain, spans, cx)
+    cache.styled(key, &rt.plain, spans, piece, cx)
 }
 
 /// Renders Markdown into structured GPUI elements with copy buttons on code blocks.
@@ -939,7 +948,7 @@ pub fn render_markdown(
                     3 => h.pt_1().text_size(px(FS_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ACCENT_SOFT)),
                     _ => h.pt_0p5().text_size(px(FS_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)),
                 };
-                h.child(rich_text_element(&key, text, cache, cx)).into_any_element()
+                h.child(rich_text_element(&key, text, Piece::Block, cache, cx)).into_any_element()
             }
             MdBlock::Paragraph(rt) => div()
                 .w_full()
@@ -947,7 +956,7 @@ pub fn render_markdown(
                 .text_size(px(FS_BODY))
                 .line_height(relative(1.6))
                 .text_color(rgb(TEXT))
-                .child(rich_text_element(&key, rt, cache, cx))
+                .child(rich_text_element(&key, rt, Piece::Block, cache, cx))
                 .into_any_element(),
             MdBlock::CodeBlock { lang, code } => {
                 let copy_id = format!("{id_prefix}-code-{idx}");
@@ -1056,6 +1065,8 @@ pub fn render_markdown(
                 }
             }
             MdBlock::BulletItem { indent, marker, text } => {
+                let mark = if *marker == "•" { "-" } else { *marker };
+                let piece = Piece::Item(format!("{}{mark} ", "  ".repeat(*indent)));
                 let pad = (*indent as f32) * 14.0;
                 let marker_color = match *marker {
                     "☑" => rgb(super::theme::GREEN),
@@ -1085,11 +1096,12 @@ pub fn render_markdown(
                             .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
                             .text_color(rgb(TEXT))
-                            .child(rich_text_element(&key, text, cache, cx)),
+                            .child(rich_text_element(&key, text, piece, cache, cx)),
                     )
                     .into_any_element()
             }
             MdBlock::NumberedItem { indent, number, text } => {
+                let piece = Piece::Item(format!("{}{number} ", "  ".repeat(*indent)));
                 let pad = (*indent as f32) * 14.0;
                 div()
                     .w_full()
@@ -1115,7 +1127,7 @@ pub fn render_markdown(
                             .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
                             .text_color(rgb(TEXT))
-                            .child(rich_text_element(&key, text, cache, cx)),
+                            .child(rich_text_element(&key, text, piece, cache, cx)),
                     )
                     .into_any_element()
             }
@@ -1132,7 +1144,7 @@ pub fn render_markdown(
                 .text_size(px(FS_BODY))
                 .line_height(relative(1.55))
                 .text_color(rgb(MUTED))
-                .child(rich_text_element(&key, rt, cache, cx))
+                .child(rich_text_element(&key, rt, Piece::Block, cache, cx))
                 .into_any_element(),
             MdBlock::Rule => div().my_1().h(px(1.)).w_full().bg(rgb(BORDER)).into_any_element(),
             MdBlock::Table { headers, rows } => {
@@ -1147,7 +1159,7 @@ pub fn render_markdown(
                                 .text_size(px(FS_BODY_SM))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(TEXT))
-                                .child(rich_text_element(&format!("{key}-header-{col}"), h, cache, cx))
+                                .child(rich_text_element(&format!("{key}-header-{col}"), h, Piece::Cell(0), cache, cx))
                         }),
                     );
                 // `parse_markdown` already pads/truncates every row to the header's width.
@@ -1167,7 +1179,13 @@ pub fn render_markdown(
                                 .text_size(px(FS_BODY_SM))
                                 .line_height(relative(1.45))
                                 .text_color(rgb(MUTED))
-                                .child(rich_text_element(&format!("{key}-row-{r_idx}-cell-{col}"), cell, cache, cx))
+                                .child(rich_text_element(
+                                    &format!("{key}-row-{r_idx}-cell-{col}"),
+                                    cell,
+                                    Piece::Cell(r_idx + 1),
+                                    cache,
+                                    cx,
+                                ))
                         }))
                 });
                 div()

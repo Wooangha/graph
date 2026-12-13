@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status, TOOL_FAILED};
+use crate::text_input::select::selection_layer;
 use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
@@ -1729,7 +1730,8 @@ impl GraphEditor {
         rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(entry, meta)));
         rows.extend(p.retry.map(|(rid, status)| FeedRow::Retry(rid, status)));
 
-        let keys = rows.iter().map(|r| self.row_key(r, p.live_turn)).collect();
+        let keys: Vec<RowKey> = rows.iter().map(|r| self.row_key(r, p.live_turn)).collect();
+        self.log_views.group.set_rows(keys.iter().map(|k| k.id.num()));
         self.act.list.sync(keys, same_log);
         match (jump_to, action) {
             (Some(i), _) => self.act.list.scroll_to_row(i + lead),
@@ -1754,32 +1756,37 @@ impl GraphEditor {
                 .w_full();
 
         // The "↓ N개 새 항목" button floats over the bottom of the log.
-        let log_area = div().flex_1().min_h_0().relative().flex().flex_col().child(log_view).when(new_count > 0, |d| {
-            d.child(
-                div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
-                    div()
-                        .id("log-new-items")
-                        // The log text behind would otherwise take the press as a selection and swallow
-                        // the click.
-                        .block_mouse_except_scroll()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .bg(rgb(ACCENT))
-                        .text_color(rgb(BG))
-                        .text_size(px(FS_BODY_SM))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0xec9578)))
-                        .child(format!("↓ {new_count}개 새 항목"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.log_follow.jumped_to_bottom();
-                            this.act.list.scroll_to_bottom();
-                            cx.notify();
-                        })),
-                ),
-            )
-        });
+        let list_state = self.act.list.state.clone();
+        let selection = selection_layer(&self.log_views.group, move |dy| list_state.scroll_by(dy), cx);
+        let log_area = div().flex_1().min_h_0().relative().flex().flex_col().child(log_view).child(selection).when(
+            new_count > 0,
+            |d| {
+                d.child(
+                    div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
+                        div()
+                            .id("log-new-items")
+                            // The log text behind would otherwise take the press as a selection and swallow
+                            // the click.
+                            .block_mouse_except_scroll()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(BG))
+                            .text_size(px(FS_BODY_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xec9578)))
+                            .child(format!("↓ {new_count}개 새 항목"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.log_follow.jumped_to_bottom();
+                                this.act.list.scroll_to_bottom();
+                                cx.notify();
+                            })),
+                    ),
+                )
+            },
+        );
 
         let failure_banner = if let Some((nid, at_ms)) = p.quota_retry {
             let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
@@ -1877,6 +1884,7 @@ impl GraphEditor {
         let this = &*self;
         let feed = &this.act.rows;
         let Some(row) = feed.rows.get(ix) else { return div().into_any_element() };
+        this.log_views.group.enter_row(this.row_key(row, feed.live_turn).id.num());
         let el = match row {
             FeedRow::Dropped(n) => div()
                 .text_size(px(FS_BODY_SM))
@@ -2721,6 +2729,8 @@ impl GraphEditor {
             },
         ));
 
+        // Made before the output: that is the order a selection runs through them.
+        let command = is_tool.then(|| self.log_views.plain(&key, &entry.text, cx));
         let body = match output {
             Some(out) if entry.kind == LogKind::Thinking => div()
                 .italic()
@@ -2753,13 +2763,7 @@ impl GraphEditor {
                     .flex()
                     .items_start()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().when(is_tool, |d| {
-                        d.font_family("Consolas").text_color(rgb(TEXT)).child(self.log_views.plain(
-                            &key,
-                            &entry.text,
-                            cx,
-                        ))
-                    }))
+                    .child(div().flex_1().min_w_0().font_family("Consolas").text_color(rgb(TEXT)).children(command))
                     .child(copy),
             )
             .child(self.step_scroll_box(seq, body, cx))

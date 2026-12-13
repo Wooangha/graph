@@ -2,6 +2,8 @@
 //! and optional multi-line editing with word wrap.
 //! Based on the `input.rs` example that ships with gpui (Apache-2.0).
 
+pub mod select;
+
 use std::{
     collections::{BTreeSet, VecDeque},
     ops::Range,
@@ -324,6 +326,8 @@ pub struct TextInput {
     masked: bool,
     bare: bool,
     read_only: bool,
+    /// Read-only texts that are selected together with their neighbours.
+    group: Option<select::TextGroup>,
     style_spans: Vec<TextStyleSpan>,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -350,6 +354,7 @@ impl TextInput {
             masked: false,
             bare: false,
             read_only: false,
+            group: None,
             style_spans: Vec::new(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -376,6 +381,21 @@ impl TextInput {
         let mut input = Self::new(cx, text, "").read_only();
         input.style_spans = spans;
         input
+    }
+
+    /// Lets a selection run on into the other texts of `group` (see [`select::selection_layer`]).
+    pub fn in_group(mut self, group: &select::TextGroup) -> Self {
+        self.group = Some(group.clone());
+        self
+    }
+
+    fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let range = floor_char_boundary(&self.content, range.start)..floor_char_boundary(&self.content, range.end);
+        if self.selected_range != range {
+            self.selected_range = range;
+            self.selection_reversed = false;
+            cx.notify();
+        }
     }
 
     /// Updates a cached rich text view without clearing its selection on each render.
@@ -696,6 +716,13 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = self.group.clone() {
+            group.focus(window, cx);
+            let (id, ix, shift) = (cx.entity_id(), self.index_for_position(event.position), event.modifiers.shift);
+            cx.defer(move |cx| group.press(id, ix, shift, cx));
+            cx.stop_propagation();
+            return;
+        }
         window.focus(&self.focus_handle);
         self.is_selecting = true;
         let ix = self.index_for_position(event.position);
@@ -1408,7 +1435,14 @@ impl Element for TextElement {
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
         let read_only = self.input.read(cx).read_only;
-        let focused = focus_handle.is_focused(window);
+        let group = self.input.read(cx).group.clone();
+        let focused = match &group {
+            Some(group) => {
+                group.painted(self.input.entity_id(), bounds.intersect(&window.content_mask().bounds));
+                group.is_focused(window)
+            }
+            None => focus_handle.is_focused(window),
+        };
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         if self.input.read(cx).is_selecting {
             // Element mouse-move handlers only run while hovered. Keep extending the selection
@@ -1472,7 +1506,7 @@ impl Render for TextInput {
         div()
             .id("text-input")
             .key_context("TextInput")
-            .track_focus(&self.focus_handle(cx))
+            .when(self.group.is_none(), |d| d.track_focus(&self.focus_handle(cx)))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

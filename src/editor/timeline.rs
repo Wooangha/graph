@@ -408,7 +408,12 @@ impl GraphEditor {
         let shown_count = rows_len;
         let empty = items.is_empty();
         self.log_views.finish_frame();
+        let scroll = self.act.tl_scroll.clone();
+        let by = move |dy| scroll.set_offset(scroll.offset() - gpui::point(px(0.), dy));
+        let selection = crate::text_input::select::selection_layer(&self.log_views.group, by, cx);
         div()
+            .relative()
+            .child(selection)
             .flex_1()
             .min_h_0()
             .flex()

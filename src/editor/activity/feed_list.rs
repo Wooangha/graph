@@ -23,6 +23,20 @@ pub enum RowId {
     Retry(u64),
 }
 
+impl RowId {
+    /// The same identity as one number.
+    pub fn num(self) -> u64 {
+        match self {
+            RowId::Card(seq) => seq,
+            RowId::Draft => u64::MAX,
+            RowId::Retry(_) => u64::MAX - 1,
+            RowId::Dropped => u64::MAX - 2,
+            RowId::More => u64::MAX - 3,
+            RowId::Empty => u64::MAX - 4,
+        }
+    }
+}
+
 /// A row plus what its height depends on: when `sig` changes, the row is measured again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowKey {
