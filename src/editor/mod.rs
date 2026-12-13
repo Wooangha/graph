@@ -12,6 +12,7 @@ mod machines_ui;
 mod markdown;
 mod nav;
 mod palette;
+mod perf;
 mod picker_cards;
 mod remote_backend_card;
 mod remote_fs_modal;
@@ -1981,6 +1982,7 @@ impl Focusable for GraphEditor {
 
 impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::begin_frame();
         self.apply_overlay_requests(window, cx);
         if let Some(purpose) = self.folder_picker_request.take() {
             self.open_remote_folder_picker(purpose, window, cx);
@@ -2006,12 +2008,12 @@ impl Render for GraphEditor {
         if viewport_h > 0.0 {
             self.terminal_height = clamp_terminal_height(self.terminal_height, viewport_h);
         }
-        let toolbar = self.render_toolbar(cx);
+        let toolbar = perf::time("toolbar", || self.render_toolbar(cx));
         let overlay = self.render_overlay(cx);
-        let nav = self.nav_open.then(|| self.render_nav(cx));
-        let canvas = self.render_canvas(cx);
+        let nav = perf::time("nav", || self.nav_open.then(|| self.render_nav(cx)));
+        let canvas = perf::time("canvas", || self.render_canvas(cx));
         let terminal = self.terminal_open.then(|| self.render_terminal_panel(cx));
-        let sidebar = self.render_sidebar(cx);
+        let sidebar = perf::time("sidebar", || self.render_sidebar(cx));
         let banner = self.render_connection_banner(cx);
         let view_overlay = self.render_view_overlay(cx);
         let dialog = self.render_machine_dialog(cx);
@@ -2061,6 +2063,11 @@ impl Render for GraphEditor {
             .children(dialog)
             .children(folder_picker)
             .children(askpass)
+            .children(perf::enabled().then(|| {
+                perf::end_build();
+                // Painted after everything above: the moment the frame is drawn.
+                gpui::canvas(|_, _, _| {}, |_, _, _, _| perf::end_frame()).absolute().size_0()
+            }))
     }
 }
 

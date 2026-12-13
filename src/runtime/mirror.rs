@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::model::Graph;
@@ -444,87 +445,207 @@ impl AgentRuntime {
     }
 
     /// Folds one mirror response into the local state. Returns the backend's version.
+    ///
+    /// The UI thread renders from this same state lock, so everything is decoded first and the
+    /// lock is held only to swap fields in. A response that brings nothing new (an empty
+    /// long-poll at the same version) updates the state quietly, without a UI refresh.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     fn apply_mirror(&self, v: &Value) -> u64 {
-        let mut s = self.lock();
         let version = v["version"].as_u64().unwrap_or(0);
+        let rev = v["graph_rev"].as_u64().unwrap_or(0);
+        let known_rev = self.lock().graph_rev;
+        let graph = if rev >= known_rev { Graph::deserialize(&v["graph"]).ok() } else { None };
+        let total_usage: super::Usage = decode(&v["total_usage"]);
+        let group_turns: HashMap<u64, u32> = decode(&v["group_turns"]);
+        let mut requests = Vec::<Request>::deserialize(&v["requests"]).ok().map(|reqs| {
+            let last = reqs.iter().map(|r| r.id).max().unwrap_or(0);
+            (last, reqs.into_iter().map(|r| (r.id, r)).collect::<HashMap<_, _>>())
+        });
+        let nodes: Vec<MirrorNode> =
+            v["nodes"].as_array().into_iter().flatten().filter_map(MirrorNode::decode).collect();
+
+        let mut s = self.lock();
+        let locked_at = Instant::now();
+        let mut news = true;
         if let Some(binding) = &self.remote {
-            if binding.snapshot_generation.load(Ordering::Relaxed) == 0
-                || !binding.connected.load(Ordering::Relaxed)
-                || version < binding.snapshot_version.load(Ordering::Relaxed)
-            {
+            let previous = binding.snapshot_version.load(Ordering::Relaxed);
+            let generation = binding.snapshot_generation.load(Ordering::Relaxed);
+            if generation == 0 || !binding.connected.load(Ordering::Relaxed) || version < previous {
                 binding.snapshot_generation.fetch_add(1, Ordering::Relaxed);
             }
             binding.snapshot_version.store(version, Ordering::Relaxed);
+            news = version != previous || binding.snapshot_generation.load(Ordering::Relaxed) != generation;
         }
-        let rev = v["graph_rev"].as_u64().unwrap_or(0);
-        if rev >= s.graph_rev
-            && let Ok(g) = serde_json::from_value::<Graph>(v["graph"].clone())
+        if let Some(g) = graph
+            && rev >= s.graph_rev
         {
+            news |= rev != s.graph_rev;
             s.graph = g;
             s.graph_rev = rev;
         }
         s.paused = v["paused"].as_bool().unwrap_or(false);
         s.total_turns = v["total_turns"].as_u64().unwrap_or(0) as u32;
-        s.total_usage = serde_json::from_value(v["total_usage"].clone()).unwrap_or_default();
+        s.total_usage = total_usage;
         // Every client computes its guardrails from the same mirrored limits and usage.
         s.backend_budget = None;
         s.backend_budget_warning = false;
         s.max_total_turns = v["max_total_turns"].as_u64().unwrap_or(200) as u32;
-        s.group_turns = serde_json::from_value(v["group_turns"].clone()).unwrap_or_default();
-        if let Ok(reqs) = serde_json::from_value::<Vec<Request>>(v["requests"].clone()) {
-            s.next_req = reqs.iter().map(|r| r.id).max().unwrap_or(0);
-            s.requests = reqs.into_iter().map(|r| (r.id, r)).collect();
+        s.group_turns = group_turns;
+        if let Some((last, reqs)) = &mut requests {
+            s.next_req = *last;
+            // The old map is freed after the lock is released.
+            std::mem::swap(&mut s.requests, reqs);
         }
-        let mut seen = Vec::new();
-        for n in v["nodes"].as_array().into_iter().flatten() {
-            let Some(id) = n["id"].as_u64() else { continue };
-            seen.push(id);
-            let st = s.nodes.entry(id).or_insert_with(|| NodeState::new(String::new()));
-            st.status = Status::from_label(n["status"].as_str().unwrap_or("idle"));
-            st.turns = n["turns"].as_u64().unwrap_or(0) as u32;
-            let u = &n["usage"];
-            st.usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
-            st.usage.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
-            st.usage.cost_usd = u["cost_usd"].as_f64().unwrap_or(0.0);
-            st.usage.has_usage = u["has_usage"].as_bool().unwrap_or(false);
-            st.usage.has_cost = u["has_cost"].as_bool().unwrap_or(false);
-            st.active = n["active"].as_u64();
-            st.session_id = n["session_id"].as_str().map(String::from);
-            st.mirror_queued = n["queued"].as_u64().unwrap_or(0) as usize;
-            st.inbox = serde_json::from_value(n["inbox"].clone()).unwrap_or_default();
-            if n["inbox"].is_array() {
-                st.mirror_queued = 0;
-            }
-            st.current = serde_json::from_value(n["current"].clone()).unwrap_or_default();
-            st.dropped_entries = n["dropped_entries"].as_u64().unwrap_or(0);
-            st.resumed = n["resumed"].as_bool().unwrap_or(false);
-            st.failure_kind = serde_json::from_value(n["failure_kind"].clone()).unwrap_or_default();
-            st.quota_retry_at_ms = n["quota_retry_at_ms"].as_i64();
-            st.retry = serde_json::from_value(n["retry"].clone()).unwrap_or_default();
-            st.draft = serde_json::from_value(n["draft"].clone()).unwrap_or_default();
-            if let Some(first) = n["first_seq"].as_u64() {
-                st.log.retain(|e| e.seq >= first);
-            }
-            let idle = Duration::from_millis(n["idle_ms"].as_u64().unwrap_or(0));
-            st.last_activity = Instant::now().checked_sub(idle).unwrap_or_else(Instant::now);
-            let entries: Vec<LogEntry> = serde_json::from_value(n["log"].clone()).unwrap_or_default();
-            if n["reset"].as_bool().unwrap_or(false) {
-                st.log = entries;
-            } else {
-                let next = st.log.last().map_or(0, |l| l.seq + 1);
-                st.log.extend(entries.into_iter().filter(|e| e.seq >= next));
-            }
-            if st.log.len() > MAX_MIRROR_LOG {
-                let drop_n = st.log.len() - MAX_MIRROR_LOG;
-                st.log.drain(..drop_n);
-            }
-            st.next_seq = n["next_seq"].as_u64().unwrap_or_else(|| st.log.last().map_or(0, |e| e.seq + 1));
+        let seen: Vec<u64> = nodes.iter().map(|n| n.id).collect();
+        news |= s.nodes.len() != seen.len() || seen.iter().any(|id| !s.nodes.contains_key(id));
+        for n in nodes {
+            let st = s.nodes.entry(n.id).or_insert_with(|| NodeState::new(String::new()));
+            news |= n.apply(st);
         }
         s.nodes.retain(|id, _| seen.contains(id));
+        let held = locked_at.elapsed();
         drop(s);
-        self.bump();
+        record_mirror_lock(held);
+        if news {
+            self.bump();
+        }
         version
+    }
+
+    /// The longest time a mirror update held the state lock, and how many updates there were,
+    /// since the last call (for `AI_GRAPH_PERF`).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn take_mirror_lock_stats() -> (Duration, u64) {
+        let max = MIRROR_LOCK_MAX_US.swap(0, Ordering::Relaxed);
+        let count = MIRROR_LOCK_COUNT.swap(0, Ordering::Relaxed);
+        (Duration::from_micros(max), count)
+    }
+}
+
+static MIRROR_LOCK_MAX_US: AtomicU64 = AtomicU64::new(0);
+static MIRROR_LOCK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn record_mirror_lock(held: Duration) {
+    MIRROR_LOCK_MAX_US.fetch_max(held.as_micros() as u64, Ordering::Relaxed);
+    MIRROR_LOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Decodes `v` in place (no clone of the JSON tree), falling back to the default.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn decode<T: serde::de::DeserializeOwned + Default>(v: &Value) -> T {
+    T::deserialize(v).unwrap_or_default()
+}
+
+/// One node of a mirror response, decoded before the state lock is taken.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+struct MirrorNode {
+    id: u64,
+    status: Status,
+    turns: u32,
+    usage: super::Usage,
+    active: Option<u64>,
+    session_id: Option<String>,
+    queued: usize,
+    inbox: VecDeque<super::InboxItem>,
+    current: Option<super::InboxItem>,
+    dropped_entries: u64,
+    resumed: bool,
+    failure_kind: Option<super::health::FailureKind>,
+    quota_retry_at_ms: Option<i64>,
+    retry: Option<super::types::RetryState>,
+    draft: Option<LogEntry>,
+    first_seq: Option<u64>,
+    idle: Duration,
+    log: Vec<LogEntry>,
+    reset: bool,
+    next_seq: Option<u64>,
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+impl MirrorNode {
+    fn decode(n: &Value) -> Option<Self> {
+        let u = &n["usage"];
+        let usage = super::Usage {
+            input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
+            output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+            cost_usd: u["cost_usd"].as_f64().unwrap_or(0.0),
+            has_usage: u["has_usage"].as_bool().unwrap_or(false),
+            has_cost: u["has_cost"].as_bool().unwrap_or(false),
+        };
+        Some(Self {
+            id: n["id"].as_u64()?,
+            status: Status::from_label(n["status"].as_str().unwrap_or("idle")),
+            turns: n["turns"].as_u64().unwrap_or(0) as u32,
+            usage,
+            active: n["active"].as_u64(),
+            session_id: n["session_id"].as_str().map(String::from),
+            // A backend that sends the inbox itself counts it there.
+            queued: if n["inbox"].is_array() { 0 } else { n["queued"].as_u64().unwrap_or(0) as usize },
+            inbox: decode(&n["inbox"]),
+            current: decode(&n["current"]),
+            dropped_entries: n["dropped_entries"].as_u64().unwrap_or(0),
+            resumed: n["resumed"].as_bool().unwrap_or(false),
+            failure_kind: decode(&n["failure_kind"]),
+            quota_retry_at_ms: n["quota_retry_at_ms"].as_i64(),
+            retry: decode(&n["retry"]),
+            draft: decode(&n["draft"]),
+            first_seq: n["first_seq"].as_u64(),
+            idle: Duration::from_millis(n["idle_ms"].as_u64().unwrap_or(0)),
+            log: decode(&n["log"]),
+            reset: n["reset"].as_bool().unwrap_or(false),
+            next_seq: n["next_seq"].as_u64(),
+        })
+    }
+
+    /// Writes this node into `st`. Returns whether anything the UI shows changed, apart from the
+    /// idle clock and usage (both only move along with other news).
+    fn apply(self, st: &mut NodeState) -> bool {
+        let news = st.status != self.status
+            || st.turns != self.turns
+            || st.active != self.active
+            || st.session_id != self.session_id
+            || st.mirror_queued != self.queued
+            || st.inbox != self.inbox
+            || st.current != self.current
+            || st.dropped_entries != self.dropped_entries
+            || st.resumed != self.resumed
+            || st.failure_kind != self.failure_kind
+            || st.quota_retry_at_ms != self.quota_retry_at_ms
+            || st.retry != self.retry
+            || st.draft.as_ref().map(|d| &d.text) != self.draft.as_ref().map(|d| &d.text)
+            || self.reset
+            || !self.log.is_empty();
+        st.status = self.status;
+        st.turns = self.turns;
+        st.usage = self.usage;
+        st.active = self.active;
+        st.session_id = self.session_id;
+        st.mirror_queued = self.queued;
+        st.inbox = self.inbox;
+        st.current = self.current;
+        st.dropped_entries = self.dropped_entries;
+        st.resumed = self.resumed;
+        st.failure_kind = self.failure_kind;
+        st.quota_retry_at_ms = self.quota_retry_at_ms;
+        st.retry = self.retry;
+        st.draft = self.draft;
+        if let Some(first) = self.first_seq {
+            st.log.retain(|e| e.seq >= first);
+        }
+        st.last_activity = Instant::now().checked_sub(self.idle).unwrap_or_else(Instant::now);
+        if self.reset {
+            st.log = self.log;
+        } else {
+            let next = st.log.last().map_or(0, |l| l.seq + 1);
+            st.log.extend(self.log.into_iter().filter(|e| e.seq >= next));
+        }
+        if st.log.len() > MAX_MIRROR_LOG {
+            let drop_n = st.log.len() - MAX_MIRROR_LOG;
+            st.log.drain(..drop_n);
+        }
+        st.next_seq = self.next_seq.unwrap_or_else(|| st.log.last().map_or(0, |e| e.seq + 1));
+        news
     }
 }
 
