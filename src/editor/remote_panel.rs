@@ -118,7 +118,7 @@ impl GraphEditor {
                                     .text_xs()
                                     .line_height(relative(1.45))
                                     .text_color(rgb(MUTED))
-                                    .child(format!("다른 PC의 왼쪽 사이드바 '+ 머신'에 {target}를 입력해도 돼요. SSH 서버(OpenSSH)가 켜져 있어야 해요.")),
+                                    .child(format!("다른 PC의 왼쪽 사이드바 '+' → 'SSH 머신 추가'에 {target}를 입력해도 돼요. SSH 서버(OpenSSH)가 켜져 있어야 해요.")),
                             ),
                     )
                     .child(

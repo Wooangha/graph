@@ -148,6 +148,10 @@ pub(super) enum ToolbarMenu {
     Remote,
     Add,
     More,
+    /// The ⋯ menu in the selected node's header.
+    NodeMore,
+    /// The navigator header's "+" (add folder / add machine).
+    NavAdd,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

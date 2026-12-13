@@ -342,6 +342,21 @@ impl Store {
             .unwrap()
     }
 
+    /// `base`, or `base 2`, `base 3`, … : the first name no other graph in `workspace` uses
+    /// (`skip` is the graph being renamed or imported, which doesn't clash with itself).
+    fn unique_name(index: &StoreIndex, workspace: &str, base: &str, skip: Option<&str>) -> String {
+        let taken = |n: &str| {
+            index
+                .graphs
+                .iter()
+                .any(|g| Some(g.id.as_str()) != skip && same_workspace(&g.workspace, workspace) && g.name == n)
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap()
+    }
+
     /// Saves `project` as a new graph in `workspace` and writes the index. An empty `name` gets a
     /// default one. If the project has no workspace folder of its own, the saved copy gets this one.
     pub fn create_graph(
@@ -354,7 +369,7 @@ impl Store {
         let workspace = self.ensure_workspace(index, workspace);
         let name = match name.trim() {
             "" => Self::default_name(index, &workspace),
-            n => n.to_string(),
+            n => Self::unique_name(index, &workspace, n, None),
         };
         let id = self.new_id(index);
         if project.graph.workspace.trim().is_empty() && !workspace.is_empty() {
@@ -402,6 +417,10 @@ impl Store {
         if name.is_empty() {
             bail!("그래프 이름이 비어 있어요");
         }
+        let ws = index.graph(id).ok_or_else(|| anyhow!("unknown graph {id:?}"))?.workspace.clone();
+        if Self::unique_name(index, &ws, name, Some(id)) != name {
+            bail!("같은 폴더에 '{name}' 그래프가 이미 있어요");
+        }
         let meta = index.graph_mut(id).ok_or_else(|| anyhow!("unknown graph {id:?}"))?;
         meta.name = name.to_string();
         self.save_index(index)
@@ -437,6 +456,10 @@ impl Store {
             Err(e) => return Err(e).context("deleting the graph file"),
         }
         let removed = index.graphs.remove(pos);
+        // The workspace copy goes too, or opening the folder again would bring the graph back.
+        if let Some(dir) = workspace_graph_dir(&removed.workspace).filter(|_| valid_id(id)) {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+        }
         if index.active_graph.as_deref() == Some(id) {
             index.active_graph = index
                 .graphs
@@ -577,7 +600,10 @@ impl Store {
             graph.workspace = ws.clone();
             let project = Project { graph, ..Default::default() };
             write_json(&self.graph_path(&file.id), &project)?;
-            let name = if file.name.trim().is_empty() { Self::default_name(index, &ws) } else { file.name.clone() };
+            let name = match file.name.trim() {
+                "" => Self::default_name(index, &ws),
+                n => Self::unique_name(index, &ws, n, None),
+            };
             index.graphs.push(GraphMeta {
                 id: file.id.clone(),
                 name,
@@ -1024,6 +1050,38 @@ mod workspace_tests {
         let fresh = store.open_workspace(&mut index, &empty.display().to_string()).unwrap();
         assert_ne!(fresh, "gshared1");
         assert_eq!(index.graphs.len(), 2);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn deleted_graphs_stay_deleted_and_names_stay_unique_per_folder() {
+        let base = std::env::temp_dir().join(format!("aig-ws-del-{}-{}", std::process::id(), now_ms()));
+        let ws = base.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_s = ws.display().to_string();
+        let store = Store::in_dir(base.join("store"));
+        let mut index = StoreIndex::default();
+        let project = Project {
+            graph: crate::model::Graph { workspace: ws_s.clone(), ..Default::default() },
+            ..Default::default()
+        };
+
+        // A deleted graph's workspace copy goes too, so reopening the folder doesn't revive it.
+        let a = store.create_graph(&mut index, &ws_s, "", &project).unwrap();
+        assert!(write_workspace_file(&ws_s, &workspace_file_for(&a.id, &a.name, &project.graph)).unwrap());
+        store.delete_graph(&mut index, &a.id).unwrap();
+        store.open_workspace(&mut index, &ws_s).unwrap();
+        assert!(index.graph(&a.id).is_none());
+
+        // Explicit names, imports and renames never repeat a name within one folder.
+        let t1 = store.create_graph(&mut index, &ws_s, "리뷰 팀", &project).unwrap();
+        let t2 = store.create_graph(&mut index, &ws_s, "리뷰 팀", &project).unwrap();
+        assert_eq!((t1.name.as_str(), t2.name.as_str()), ("리뷰 팀", "리뷰 팀 2"));
+        assert!(store.rename_graph(&mut index, &t2.id, "리뷰 팀").is_err());
+        store.rename_graph(&mut index, &t1.id, "리뷰 팀").unwrap();
+        assert!(write_workspace_file(&ws_s, &workspace_file_for("gimported1", "리뷰 팀", &project.graph)).unwrap());
+        store.open_workspace(&mut index, &ws_s).unwrap();
+        assert_eq!(index.graph("gimported1").unwrap().name, "리뷰 팀 3");
         std::fs::remove_dir_all(&base).ok();
     }
 }
