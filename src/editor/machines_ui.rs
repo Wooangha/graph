@@ -554,7 +554,7 @@ impl GraphEditor {
                 }
             }
             Err(state) => {
-                m.reconnect.attempt_failed(&state, m.cfg.auto_connect, Instant::now());
+                m.reconnect.attempt_failed(&state, m.cfg.auto_connect, Instant::now(), crate::backoff::roll());
                 m.state = state;
                 m.step = None;
                 if self.pending_open.as_ref().is_some_and(|p| p.machine == id) {
@@ -572,7 +572,7 @@ impl GraphEditor {
         m.stop_tunnel();
         m.status_in_flight = None;
         m.rtt_ms = None;
-        m.state = m.reconnect.dropped(why, Instant::now());
+        m.state = m.reconnect.dropped(why, Instant::now(), crate::backoff::roll());
         // The graph on screen is mirrored over that tunnel: stop sending into it right away.
         if *id == self.active_machine
             && let Some(b) = self.runtime.binding()
@@ -1406,7 +1406,7 @@ mod tests {
         let mut m = MachineConn::remote(MachineCfg { id: "w".into(), target: "w".into(), ..Default::default() });
         m.state = ConnState::NotInstalled("command not found".into());
         let prior_epoch = m.epoch;
-        m.reconnect.schedule(Instant::now());
+        m.reconnect.schedule(Instant::now(), 0.0);
         m.status_in_flight = Some(prior_epoch);
 
         let (epoch, cfg) = m.begin_install().expect("missing backend can be installed");

@@ -1,4 +1,5 @@
 mod attachments;
+mod backoff;
 mod capabilities;
 mod client;
 mod daemon;

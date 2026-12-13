@@ -8,10 +8,11 @@
 use std::time::{Duration, Instant};
 
 use super::ConnState;
+use crate::backoff::with_jitter;
 
 /// First wait before retrying, doubled after every failed try.
 pub const RETRY_MIN_S: u64 = 2;
-/// The wait never grows past this.
+/// The wait never grows past this (plus jitter).
 pub const RETRY_MAX_S: u64 = 60;
 /// Failed `/api/graphs` polls in a row before a remote machine counts as dropped.
 pub const POLL_FAILURES_TO_DROP: u32 = 2;
@@ -53,9 +54,10 @@ impl Reconnect {
         self.backoff_s
     }
 
-    /// Schedules the next try after the current wait, then doubles the wait.
-    pub fn schedule(&mut self, now: Instant) {
-        self.retry_at = Some(now + Duration::from_secs(self.backoff_s));
+    /// Schedules the next try after the current wait, then doubles the wait. `roll` (0 to 1) is
+    /// how much jitter to add: see [`crate::backoff`].
+    pub fn schedule(&mut self, now: Instant, roll: f64) {
+        self.retry_at = Some(now + with_jitter(Duration::from_secs(self.backoff_s), roll));
         self.backoff_s = (self.backoff_s * 2).min(RETRY_MAX_S);
     }
 
@@ -73,9 +75,9 @@ impl Reconnect {
 
     /// The connection was lost. Returns the state to show; a retry is scheduled unless the
     /// machine needs a typed password.
-    pub fn dropped(&mut self, why: &str, now: Instant) -> ConnState {
+    pub fn dropped(&mut self, why: &str, now: Instant, roll: f64) -> ConnState {
         if !self.interactive_auth {
-            self.schedule(now);
+            self.schedule(now, roll);
         }
         ConnState::Error(why.to_string())
     }
@@ -83,9 +85,9 @@ impl Reconnect {
     /// A connection attempt ended with `state`. Only plain errors are retried (a refused login
     /// or a missing install would fail the same way), only for machines that connect on their
     /// own, and never for one that needs a typed password.
-    pub fn attempt_failed(&mut self, state: &ConnState, auto_connect: bool, now: Instant) {
+    pub fn attempt_failed(&mut self, state: &ConnState, auto_connect: bool, now: Instant, roll: f64) {
         if matches!(state, ConnState::Error(_)) && auto_connect && !self.interactive_auth {
-            self.schedule(now);
+            self.schedule(now, roll);
         }
     }
 
@@ -149,24 +151,27 @@ mod tests {
         let (mut r, now) = (Reconnect::default(), Instant::now());
         let mut waits = Vec::new();
         for _ in 0..7 {
-            r.schedule(now);
+            r.schedule(now, 0.0);
             waits.push(r.backoff_s());
         }
         assert_eq!(waits, vec![4, 8, 16, 32, 60, 60, 60]);
         assert_eq!(r.retry_at, Some(now + Duration::from_secs(60)));
         r.connected();
         assert_eq!((r.retry_at, r.backoff_s()), (None, RETRY_MIN_S));
+        r.schedule(now, 1.0);
+        assert_eq!(r.retry_at, Some(now + Duration::from_millis(2500)), "jitter");
+        assert_eq!(r.backoff_s(), 4, "the next wait doubles without the jitter");
     }
 
     #[test]
     fn a_drop_is_an_error_with_a_retry_unless_a_password_is_needed() {
         let now = Instant::now();
         let mut r = Reconnect::default();
-        assert_eq!(r.dropped("SSH 연결이 끊겼어요.", now), ConnState::Error("SSH 연결이 끊겼어요.".into()));
+        assert_eq!(r.dropped("SSH 연결이 끊겼어요.", now, 0.0), ConnState::Error("SSH 연결이 끊겼어요.".into()));
         assert_eq!(r.retry_at, Some(now + Duration::from_secs(RETRY_MIN_S)));
 
         let mut asks = Reconnect { interactive_auth: true, ..Reconnect::default() };
-        assert!(matches!(asks.dropped("끊김", now), ConnState::Error(_)));
+        assert!(matches!(asks.dropped("끊김", now, 0.0), ConnState::Error(_)));
         assert_eq!(asks.retry_at, None, "it would pop a password question on every try");
     }
 
@@ -175,7 +180,7 @@ mod tests {
         let now = Instant::now();
         let try_after = |state: ConnState, auto: bool, interactive: bool| {
             let mut r = Reconnect { interactive_auth: interactive, ..Reconnect::default() };
-            r.attempt_failed(&state, auto, now);
+            r.attempt_failed(&state, auto, now, 0.0);
             r.retry_at.is_some()
         };
         assert!(try_after(ConnState::Error("timeout".into()), true, false));
@@ -192,7 +197,7 @@ mod tests {
         assert_eq!(r.poll_action(&connected(), Some(false), now), PollAction::Drop);
         assert_eq!(r.poll_action(&connected(), Some(true), now), PollAction::Refresh);
         assert_eq!(r.poll_action(&connected(), None, now), PollAction::Refresh, "this PC has no tunnel");
-        let state = r.dropped("끊김", now);
+        let state = r.dropped("끊김", now, 0.0);
         assert_eq!(r.poll_action(&state, None, now), PollAction::Nothing, "not due yet");
         let due = now + Duration::from_secs(RETRY_MIN_S);
         assert_eq!(r.poll_action(&state, None, due), PollAction::Retry);
@@ -215,9 +220,9 @@ mod tests {
     fn waking_up_retries_dropped_machines_now_except_password_ones() {
         let now = Instant::now();
         let mut r = Reconnect::default();
-        let state = r.dropped("끊김", now);
+        let state = r.dropped("끊김", now, 0.0);
         for _ in 0..4 {
-            r.schedule(now);
+            r.schedule(now, 0.0);
         }
         r.woke(&state, true, now);
         assert_eq!((r.retry_at, r.backoff_s()), (Some(now), RETRY_MIN_S));
@@ -235,10 +240,10 @@ mod tests {
         let now = Instant::now();
         let mut r = Reconnect::default();
         assert_eq!(r.retry_in(now), None);
-        r.schedule(now);
+        r.schedule(now, 0.0);
         assert_eq!(r.retry_in(now), Some(RETRY_MIN_S + 1));
         assert_eq!(r.retry_in(now + Duration::from_secs(10)), Some(1));
-        r.schedule(now);
+        r.schedule(now, 0.0);
         r.retry_now();
         assert_eq!(r.backoff_s(), RETRY_MIN_S);
     }

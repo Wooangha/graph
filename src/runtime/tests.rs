@@ -70,6 +70,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             backend_budget_warning: false,
         })),
         version: Arc::new(AtomicU64::new(0)),
+        changed: Arc::default(),
         shutdown: Arc::new(AtomicBool::new(false)),
         server: None,
         remote: None,
@@ -1699,6 +1700,36 @@ fn claude_rate_limit_event_is_recorded_not_logged() {
     assert!(parse_claude(&ev).is_empty());
     let crate::quota::QuotaInfo::Available(q) = crate::quota::claude_quota() else { panic!("not recorded") };
     assert_eq!(q.windows[0].label, "5시간");
+}
+
+#[test]
+fn waiting_for_a_change_ends_on_a_bump_a_stop_or_the_timeout() {
+    let long = Duration::from_secs(30);
+    let woken_by = |act: fn(&AgentRuntime)| {
+        let rt = offline(Graph::default());
+        let known = rt.version();
+        let waiter = rt.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            waiter.wait_change(known, long);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "nothing happened yet");
+        act(&rt);
+        rx.recv_timeout(Duration::from_secs(5)).expect("woken long before the timeout");
+        thread.join().unwrap();
+        rt
+    };
+    woken_by(|rt| rt.bump());
+    woken_by(|rt| rt.shutdown());
+    let stopped = woken_by(|rt| rt.suspend());
+    let start = Instant::now();
+    stopped.wait_change(stopped.version(), long);
+    let rt = offline(Graph::default());
+    rt.wait_change(rt.version() + 1, long);
+    rt.wait_change(rt.version(), Duration::ZERO);
+    rt.wait_change(rt.version(), Duration::from_millis(20));
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

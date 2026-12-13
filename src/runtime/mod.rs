@@ -39,7 +39,8 @@ pub use slots::{RuntimeLimits, RuntimeSlots};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::model::{Graph, Project};
 
@@ -51,6 +52,8 @@ const OUR_TOOLS: [&str; 8] =
 pub struct AgentRuntime {
     state: Arc<Mutex<State>>,
     version: Arc<AtomicU64>,
+    /// Wakes [`Self::wait_change`] when the version changes or the runtime stops.
+    changed: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     server: Option<Arc<tiny_http::Server>>,
     /// Set when this runtime mirrors a backend: actions are forwarded there.
@@ -87,6 +90,7 @@ impl AgentRuntime {
                 backend_budget_warning: false,
             })),
             version: Arc::new(AtomicU64::new(0)),
+            changed: Arc::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             server: Some(server.clone()),
             remote: None,
@@ -123,6 +127,7 @@ impl AgentRuntime {
         }
         self.stop_all();
         self.shutdown.store(true, Ordering::Relaxed);
+        self.wake_waiters();
         if let Some(srv) = &self.server {
             srv.unblock();
         }
@@ -138,6 +143,29 @@ impl AgentRuntime {
 
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+        self.wake_waiters();
+    }
+
+    /// Call after the change is stored: taking the lock means a waiter has either seen it or is
+    /// already waiting for this signal.
+    fn wake_waiters(&self) {
+        let (lock, changed) = &*self.changed;
+        drop(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        changed.notify_all();
+    }
+
+    /// Waits until the version differs from `known`, the runtime stops, or `timeout` passes.
+    pub fn wait_change(&self, known: u64, timeout: Duration) {
+        let (lock, changed) = &*self.changed;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.version() == known && !self.is_shutdown() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            guard = changed.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 
     /// Mirrors the editor's graph into the runtime. Session ids stay runtime-owned.
@@ -403,6 +431,7 @@ impl AgentRuntime {
         }
         drop(s);
         self.shutdown.store(true, Ordering::Relaxed);
+        self.wake_waiters();
         if let Some(srv) = &self.server {
             srv.unblock();
         }

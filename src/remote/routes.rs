@@ -99,6 +99,8 @@ pub(super) fn route(
     let rt = &loaded.rt;
     match (method, rest.as_slice()) {
         (Get, ["api", "state"]) => Ok(state_json(rt, &hub.terminal, &loaded.id)),
+        // A poll that is already waiting gets the last state; the next one hears that it's over.
+        (Post, ["api", "mirror"]) if rt.is_shutdown() => Err(api_err(503, "the backend is stopping")),
         (Post, ["api", "mirror"]) => Ok(mirror_json(rt, body)),
         (Put, ["api", "graph"]) => put_graph(rt, body),
         (Get, ["api", "node", id, "log"]) => {
@@ -280,9 +282,8 @@ pub(super) fn make_directory(body: &Value) -> ApiResult {
 pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
     let known = body["version"].as_u64();
     let wait = Duration::from_millis(body["wait_ms"].as_u64().unwrap_or(0).min(25_000));
-    let deadline = Instant::now() + wait;
-    while known == Some(rt.version()) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(40));
+    if let Some(known) = known {
+        rt.wait_change(known, wait);
     }
     let version = rt.version();
     let s = rt.lock();

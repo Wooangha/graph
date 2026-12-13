@@ -1042,6 +1042,7 @@ mod tests {
         let rt = AgentRuntime {
             state: Arc::new(Mutex::new(s)),
             version: Arc::new(AtomicU64::new(0)),
+            changed: Arc::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             server: None,
             remote: None,

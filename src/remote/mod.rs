@@ -413,6 +413,40 @@ mod tests {
         assert!(c.call("PUT", "/api/settings", Some(&json!([]))).is_err());
     }
 
+    #[test]
+    fn a_waiting_poll_answers_at_once_on_a_change_and_when_its_graph_goes_away() {
+        let f = fixture();
+        let id = f.hub.active().unwrap().id.clone();
+        let path = format!("/api/g/{id}/mirror");
+        let poll = || {
+            let (c, path) = (client(&f), path.clone());
+            let body = json!({ "version": f.rt.version(), "wait_ms": 8000 });
+            let t = std::thread::spawn(move || c.call("POST", &path, Some(&body)));
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!t.is_finished(), "nothing new yet");
+            t
+        };
+        let start = std::time::Instant::now();
+        let waiting = poll();
+        f.rt.reset_usage();
+        assert_eq!(waiting.join().unwrap().unwrap()["version"], f.rt.version());
+        let waiting = poll();
+        client(&f).call("POST", "/api/store/delete_graph", Some(&json!({ "id": id }))).unwrap();
+        waiting.join().unwrap().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(6), "didn't wait for the 8 s timeout");
+        assert!(client(&f).call("POST", &path, Some(&json!({ "wait_ms": 0 }))).is_err());
+    }
+
+    #[test]
+    fn a_stopping_backend_refuses_new_polls_instead_of_answering_in_a_loop() {
+        let f = fixture();
+        f.rt.suspend();
+        let body = json!({ "version": f.rt.version(), "wait_ms": 8000 });
+        let e =
+            client(&f).call("POST", &format!("/api/g/{}/mirror", f.hub.active().unwrap().id), Some(&body)).unwrap_err();
+        assert_eq!(e.downcast_ref::<RemoteApiError>().map(|e| e.status), Some(503));
+    }
+
     /// A client from before batches reads the state of a daemon that is running one.
     #[test]
     fn a_batched_inbox_reaches_older_clients_as_separate_replies() {

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::backoff::{roll, with_jitter};
 use crate::model::Graph;
 use crate::remote::{RemoteApiError, RemoteClient};
 
@@ -25,6 +26,14 @@ const MAX_MIRROR_LOG: usize = 4000;
 /// answering (without closing) is noticed within seconds, not half a minute.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 const MIRROR_WAIT_S: u64 = 8;
+
+/// Before sending again what didn't reach the backend (plus jitter).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+const RESEND_WAIT: Duration = Duration::from_millis(500);
+
+/// Before polling again after a failed poll (plus jitter).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+const REPOLL_WAIT: Duration = Duration::from_secs(1);
 
 /// The request never got a real answer from the backend: refused, reset, timed out, or cut off
 /// mid-response (a server going away can do any of these). Only a backend that answered with
@@ -239,6 +248,7 @@ impl AgentRuntime {
                 backend_budget_warning: false,
             })),
             version: Arc::new(AtomicU64::new(0)),
+            changed: Arc::default(),
             shutdown: Arc::new(AtomicBool::new(true)),
             server: None,
             remote: None,
@@ -282,6 +292,7 @@ impl AgentRuntime {
                 port: 0,
             })),
             version: Arc::new(AtomicU64::new(0)),
+            changed: Arc::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             server: None,
             remote: Some(binding.clone()),
@@ -312,7 +323,7 @@ impl AgentRuntime {
                 };
                 if let Some((job, graph)) = lost {
                     b.requeue_front(job, graph);
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(with_jitter(RESEND_WAIT, roll()));
                 }
                 b.sending.store(false, Ordering::Relaxed);
             }
@@ -346,7 +357,7 @@ impl AgentRuntime {
                                 Some(format!("백엔드 연결 끊김: {e:#}"));
                             poller.bump();
                         }
-                        std::thread::sleep(Duration::from_secs(1));
+                        std::thread::sleep(with_jitter(REPOLL_WAIT, roll()));
                     }
                 }
             }
@@ -400,6 +411,7 @@ impl AgentRuntime {
             b.stop.store(true, Ordering::Relaxed);
         }
         self.shutdown.store(true, Ordering::Relaxed);
+        self.wake_waiters();
     }
 
     /// Queues the editor's graph for the backend; the merged result comes back through the
