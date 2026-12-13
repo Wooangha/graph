@@ -1,7 +1,8 @@
 //! Account rate-limit windows of the agent CLIs, read without spending quota.
 //!
-//! - Codex writes `rate_limits` (5-hour / weekly usage %) into every session rollout under
-//!   `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`; we read the newest one.
+//! - Codex answers `account/rateLimits/read` over `codex app-server` with the live 5-hour /
+//!   weekly usage %. When that fails we fall back to the `rate_limits` it writes into every session
+//!   rollout under `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (the newest one).
 //! - Claude has no query command or cache file for it, but `claude -p --output-format
 //!   stream-json` emits a `rate_limit_event` each turn; the runtime records the latest here.
 //! - Antigravity has `agy usage --json`, a quota lookup that spends no model tokens.
@@ -305,6 +306,88 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
     Some(AccountQuota { windows, plan: rl["plan_type"].as_str().map(String::from), note, observed_at: None })
 }
 
+/// Parses the `account/rateLimits/read` result of `codex app-server` (camelCase fields).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn parse_codex_live_rate_limits(result: &Value) -> Option<AccountQuota> {
+    let rl = &result["rateLimits"];
+    let windows: Vec<LimitWindow> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| {
+            let w = &rl[*k];
+            let used = w["usedPercent"].as_f64()?;
+            Some(LimitWindow {
+                label: w["windowDurationMins"].as_u64().map_or_else(|| (*k).to_string(), window_label),
+                used_percent: used,
+                resets_at: w["resetsAt"].as_i64(),
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let note = rl["rateLimitReachedType"].as_str().map(|t| format!("한도 도달 ({t})")).or_else(|| {
+        (rl["credits"]["hasCredits"] == true)
+            .then(|| format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?")))
+    });
+    Some(AccountQuota { windows, plan: rl["planType"].as_str().map(String::from), note, observed_at: Some(now_secs()) })
+}
+
+/// Live Codex limits through `codex app-server` (`account/rateLimits/read`). Like `agy usage`
+/// it is an account lookup that spends no model tokens; the session files only change while
+/// Codex runs, so they go stale between runs. Blocking; `None` if Codex is missing or silent.
+#[cfg(feature = "gui")]
+pub fn fetch_codex_live() -> Option<AccountQuota> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let codex = crate::runtime::health::executable(crate::model::Runtime::CodexCli)?;
+    let mut cmd = Command::new(codex);
+    cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        child.kill().ok();
+        child.wait().ok();
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if v["id"] == 2 {
+                tx.send(v).ok();
+                break;
+            }
+        }
+    });
+    let version = env!("CARGO_PKG_VERSION");
+    let messages = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"clientInfo": {"name": "ai-graph", "version": version}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"}),
+    ];
+    let sent = messages.iter().all(|m| writeln!(stdin, "{m}").is_ok()) && stdin.flush().is_ok();
+    let reply = if sent { rx.recv_timeout(Duration::from_secs(15)).ok() } else { None };
+    // Closing stdin ends the server on its own (a .cmd shim's node child included); kill if not.
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        child.kill().ok();
+    }
+    child.wait().ok();
+    parse_codex_live_rate_limits(&reply?["result"])
+}
+
 /// The newest `rate_limits` in one rollout file, with the line's timestamp.
 fn codex_quota_in_file(path: &Path) -> Option<AccountQuota> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -569,6 +652,9 @@ pub fn codex_home() -> Option<PathBuf> {
 /// Blocking read of the file-backed quotas; run it off the UI thread.
 #[cfg(feature = "gui")]
 pub fn read_codex() -> QuotaInfo {
+    if let Some(live) = fetch_codex_live() {
+        return QuotaInfo::Available(live);
+    }
     match codex_home() {
         Some(h) => read_codex_quota(&h),
         None => QuotaInfo::Missing("홈 폴더를 찾지 못했어요.".into()),
@@ -597,6 +683,39 @@ pub fn read_snapshot() -> Snapshot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Needs a logged-in `codex`: `cargo test codex_live_lookup -- --ignored`.
+    #[cfg(feature = "gui")]
+    #[test]
+    #[ignore]
+    fn codex_live_lookup_answers_without_a_session() {
+        let q = fetch_codex_live().expect("codex app-server answered account/rateLimits/read");
+        assert!(!q.windows.is_empty());
+    }
+
+    #[test]
+    fn parses_codex_live_rate_limits() {
+        let result = json!({"ordinaryUsageAllowed": true, "rateLimits": {
+            "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": 1797189525},
+            "secondary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": 1797701060},
+            "credits": {"hasCredits": false, "unlimited": false, "balance": "0"},
+            "planType": "plus", "rateLimitReachedType": null}});
+        let q = parse_codex_live_rate_limits(&result).unwrap();
+        assert_eq!(q.windows.len(), 2);
+        assert_eq!(q.windows[0].label, window_label(300));
+        assert_eq!(q.windows[1].used_percent, 12.0);
+        assert_eq!(q.windows[1].resets_at, Some(1797701060));
+        assert_eq!(q.plan.as_deref(), Some("plus"));
+        assert!(q.note.is_none());
+        assert!(q.observed_at.is_some());
+        let reached = json!({"rateLimits": {"primary": {"usedPercent": 100, "windowDurationMins": 300},
+            "rateLimitReachedType": "rate_limit_reached"}});
+        assert_eq!(
+            parse_codex_live_rate_limits(&reached).unwrap().note.as_deref(),
+            Some("한도 도달 (rate_limit_reached)")
+        );
+        assert!(parse_codex_live_rate_limits(&json!({"rateLimits": null})).is_none());
+    }
 
     #[test]
     fn parses_codex_rate_limits() {
