@@ -1926,6 +1926,69 @@ fn stopping_a_turn_kills_the_whole_process_tree_and_the_next_turn_is_clean() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A CLI that has sent its final event but keeps running (a background job holding stdout open)
+/// does not hold the node: the turn finishes with its answer and the next queued request runs.
+#[test]
+fn a_finished_turn_ends_even_if_the_cli_lingers_with_stdout_open() {
+    let dir = std::env::temp_dir().join(format!("aig-linger-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(windows)]
+    let fake = {
+        let p = dir.join("claude.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\nmore > nul\r\necho {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\r\nping -n 60 127.0.0.1 > nul\r\n",
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let fake = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("claude");
+        std::fs::write(
+            &p,
+            "#!/bin/sh\ncat > /dev/null\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'\nsleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let name = format!("linger-test-{}", std::process::id());
+    super::scheduler::TEST_LAUNCHERS.lock().unwrap().push((name.clone(), fake));
+
+    let mut g = Graph::default();
+    let node = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    {
+        let n = g.node_mut(node).unwrap();
+        n.name = name;
+        n.workdir = dir.display().to_string();
+    }
+    let rt = AgentRuntime::start().expect("start runtime");
+    rt.sync_graph(&g);
+    let started = Instant::now();
+    let first = rt.user_message(node, "first".into()).unwrap().request_id;
+    let second = rt.user_message(node, "second".into()).unwrap().request_id;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rt.lock().requests.get(&second).is_none_or(|r| r.open) {
+        let s = rt.lock();
+        assert!(Instant::now() < deadline, "queued request never ran; status {:?}", s.nodes[&node].status);
+        drop(s);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Two lingering CLIs, each ended after the short test grace instead of their 60 s sleep.
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    let s = rt.lock();
+    for req in [first, second] {
+        assert_eq!(s.requests[&req].reply.as_deref(), Some("ok"), "request {req} got its answer, not an error");
+    }
+    assert_eq!(s.nodes[&node].status, Status::Idle);
+    drop(s);
+    rt.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A turn ends once: a late finish (the CLI exiting after the turn was already finished for it)
 /// and events from an older turn change nothing.
 #[test]

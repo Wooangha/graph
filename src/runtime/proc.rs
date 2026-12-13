@@ -92,6 +92,10 @@ impl ProcessTree {
     pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
         self.child.wait()
     }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
 }
 
 #[cfg(windows)]

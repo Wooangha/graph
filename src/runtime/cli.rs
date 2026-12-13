@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -44,9 +44,11 @@ impl AgentRuntime {
 
         let mut out = TurnOutcome { final_text: String::new(), error: None };
         let mut last_touch = Instant::now();
+        let mut ended = false;
         if let Some(stdout) = stdout {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                ended = is_turn_end(runtime, &v);
                 let events = match runtime {
                     Rt::ClaudeCli => parse_claude(&v),
                     Rt::CodexCli | Rt::Agy => parse_codex(&v),
@@ -54,10 +56,39 @@ impl AgentRuntime {
                 if !self.apply_turn_events(id, seq, events, &mut out, &mut last_touch) {
                     break;
                 }
+                // The turn is over. Don't wait for EOF: a background job the agent started (a dev
+                // server, a hung shell) can hold stdout open forever and the next request would never run.
+                if ended {
+                    break;
+                }
             }
         }
 
-        let status = child.lock().unwrap().wait();
+        let status = if ended {
+            // Give the CLI a moment to exit on its own, then end it and whatever it left running.
+            let deadline = Instant::now() + TURN_END_EXIT_GRACE;
+            let exited = loop {
+                match child.lock().unwrap().try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) if Instant::now() < deadline => {}
+                    _ => break None,
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let mut tree = child.lock().unwrap();
+            // Also ends descendants of a CLI that did exit (the Job / process group still holds them).
+            tree.kill().ok();
+            match exited {
+                Some(st) => Ok(st),
+                None => {
+                    tree.wait().ok();
+                    // Killed by us after a finished turn: not a failure.
+                    return out;
+                }
+            }
+        } else {
+            child.lock().unwrap().wait()
+        };
         if out.error.is_none()
             && let Ok(st) = status
             && !st.success()
@@ -65,6 +96,17 @@ impl AgentRuntime {
             out.error = Some(format!("프로세스 종료 코드 {:?}\n{}", st.code(), err_tail.text()));
         }
         out
+    }
+}
+
+/// How long a CLI may linger after its final event before it (and its leftovers) are ended.
+const TURN_END_EXIT_GRACE: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(10) };
+
+/// The CLI's own "this turn is finished" event: Claude's `result`, Codex's `turn.completed` / `turn.failed`.
+pub(super) fn is_turn_end(runtime: Rt, v: &Value) -> bool {
+    match runtime {
+        Rt::ClaudeCli => v["type"] == "result",
+        Rt::CodexCli | Rt::Agy => matches!(v["type"].as_str(), Some("turn.completed" | "turn.failed")),
     }
 }
 
