@@ -118,7 +118,7 @@ fn startup_failed(message: &str) -> ! {
     eprintln!("{message}");
     #[cfg(target_os = "macos")]
     {
-        let show = "display dialog (item 1 of argv) with title \"AI Graph\" buttons {\"OK\"} default button 1 \
+        let show = "display dialog (item 1 of argv) with title \"Wovi\" buttons {\"OK\"} default button 1 \
                     with icon stop giving up after 300";
         // The message goes in as an argument, so nothing in it is read as a script.
         let lines = ["-e", "on run argv", "-e", show, "-e", "end run"];
@@ -135,11 +135,11 @@ fn mac_app_menu(editor: Option<gpui::Entity<editor::GraphEditor>>, cx: &mut App)
     cx.on_action(|_: &editor::Quit, cx| cx.quit());
     cx.on_action(|_: &editor::HideApp, cx| cx.hide());
     cx.set_menus(vec![Menu {
-        name: "AI Graph".into(),
+        name: "Wovi".into(),
         items: vec![
-            MenuItem::action("AI Graph 숨기기", editor::HideApp),
+            MenuItem::action("Wovi 숨기기", editor::HideApp),
             MenuItem::separator(),
-            MenuItem::action("AI Graph 종료", editor::Quit),
+            MenuItem::action("Wovi 종료", editor::Quit),
         ],
     }]);
     cx.on_app_quit(move |cx| {
@@ -168,7 +168,7 @@ fn run_desktop(args: &[String]) {
     let backend = match client::connect_local() {
         Ok(backend) => backend,
         Err(e) => {
-            startup_failed(&format!("AI Graph 백엔드를 시작하지 못했어요: {e:#}"));
+            startup_failed(&format!("Wovi 백엔드를 시작하지 못했어요: {e:#}"));
         }
     };
     let remote = remote_selector.map(|selector| {
@@ -416,7 +416,7 @@ fn machine_command(args: &[String]) -> anyhow::Result<()> {
         Some("install") => {
             let (selector, source) = parse_machine_install(&args[1..])?;
             let cfg = find_machine(&list, selector).ok_or_else(|| anyhow!("unknown machine {selector:?}"))?.clone();
-            println!("{}에 AI Graph를 설치하는 중이에요…", cfg.label);
+            println!("{}에 Wovi를 설치하는 중이에요…", cfg.label);
             let installed_path = machines::install_remote(&cfg, &root, source)?;
             let saved = list.iter_mut().find(|saved| saved.id == cfg.id).expect("selected a saved machine");
             saved.remote_cmd = Some(installed_path.clone());
@@ -458,7 +458,7 @@ fn connection_state_text(state: &machines::ConnState) -> String {
             format!("Connected ({remote_os}){}", if *proto_mismatch { " — protocol mismatch" } else { "" })
         }
         ConnState::AuthErr(error) => format!("SSH authentication failed: {error}"),
-        ConnState::NotInstalled(error) => format!("AI Graph is not installed: {error}"),
+        ConnState::NotInstalled(error) => format!("Wovi is not installed: {error}"),
         ConnState::Error(error) => format!("Connection failed: {error}"),
     }
 }
@@ -656,7 +656,7 @@ pub fn filetest(args: &[String]) {
 fn backend_command(cmd: &str) {
     let root = store::Store::open_default().root().to_path_buf();
     let Some(info) = daemon::read_info(&root).filter(|i| client::ping(i).is_ok()) else {
-        println!("AI Graph 백엔드가 실행 중이 아니에요. (앱을 열면 자동으로 시작돼요.)");
+        println!("Wovi 백엔드가 실행 중이 아니에요. (앱을 열면 자동으로 시작돼요.)");
         return;
     };
     let c = remote::RemoteClient::new(info.port, info.token.clone());
@@ -667,7 +667,7 @@ fn backend_command(cmd: &str) {
         }
         return;
     }
-    println!("AI Graph 백엔드 — {} (pid {})", info.addr, info.pid);
+    println!("Wovi 백엔드 — {} (pid {})", info.addr, info.pid);
     println!("  웹 콘솔 : http://127.0.0.1:{}/?token={}", info.port, info.token);
     match c.call("GET", "/api/graphs", None) {
         Ok(v) => {

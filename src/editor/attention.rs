@@ -237,7 +237,7 @@ fn notify_os(body: String) {
         // The sender's name and icon there; the same id as in packaging/macos/Info.plist. Only the first call counts.
         #[cfg(target_os = "macos")]
         notify_rust::set_application("io.github.wooangha.ai-graph").ok();
-        notify_rust::Notification::new().appname("AI Graph").summary("AI Graph").body(&body).show().ok();
+        notify_rust::Notification::new().appname("Wovi").summary("Wovi").body(&body).show().ok();
     });
 }
 

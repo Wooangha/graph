@@ -764,7 +764,7 @@ impl GraphEditor {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(ACCENT))
                                 .child(dot(ACCENT, 5.))
-                                .child("AI Graph"),
+                                .child("Wovi"),
                         )
                     })
             });

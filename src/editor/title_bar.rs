@@ -15,7 +15,7 @@ const ON_TOP: usize = 100;
 /// What the window should be opened with.
 pub fn options() -> gpui::TitlebarOptions {
     gpui::TitlebarOptions {
-        title: Some("AI Graph".into()),
+        title: Some("Wovi".into()),
         appears_transparent: cfg!(any(windows, target_os = "macos")),
         traffic_light_position: Some(gpui::point(px(13.), px((BAR_H - 14.) / 2.))),
     }

@@ -51,7 +51,7 @@ struct Diagnostics<'a> {
 impl Diagnostics<'_> {
     fn text(&self) -> String {
         let mut out = format!(
-            "AI Graph 진단\n- 앱: {} (빌드 {}, 프로토콜 {}, {})\n",
+            "Wovi 진단\n- 앱: {} (빌드 {}, 프로토콜 {}, {})\n",
             env!("CARGO_PKG_VERSION"),
             crate::client::build_id(),
             crate::daemon::PROTOCOL_VERSION,

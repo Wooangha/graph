@@ -283,7 +283,7 @@ pub(super) const CONSOLE_HTML: &str = r###"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>AI Graph 원격 콘솔</title>
+<title>Wovi 원격 콘솔</title>
 <style>
 :root{--bg:#1a1918;--panel:#201f1e;--card:#262624;--line:#363431;--text:#ebe7e1;--muted:#9b958c;--accent:#d97757;--ok:#7bc47f;--warn:#e0b252;--err:#e0685a;--blue:#7ea6f0}
 *{box-sizing:border-box}
@@ -363,7 +363,7 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 <body>
 <header>
   <div class="dot" id="conn"></div>
-  <h1>AI Graph <span>원격</span></h1>
+  <h1>Wovi <span>원격</span></h1>
   <span class="stat" id="stats"></span>
   <div class="spacer"></div>
   <button class="danger" id="stopAll">■ 모두 정지</button>

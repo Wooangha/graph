@@ -871,7 +871,7 @@ mod tests {
         let (code, html) = anon.request_raw("GET", "/", None).unwrap();
         assert_eq!(code, 200);
         assert!(html.starts_with("<!doctype html>"));
-        assert!(html.contains("AI Graph") && html.contains("#d97757"));
+        assert!(html.contains("Wovi") && html.contains("#d97757"));
         assert!(!html.contains(f.server.token()));
         assert_eq!(anon.request_raw("GET", "/nope", None).unwrap().0, 404);
         assert_eq!(client(&f).request_raw("GET", "/api/nope", None).unwrap().0, 404);

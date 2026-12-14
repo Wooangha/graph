@@ -2136,8 +2136,8 @@ impl Render for GraphEditor {
         }
         // The title names the machine, so a remote window is never mistaken for this PC's.
         let title = match self.machine(&self.active_machine).filter(|m| !m.is_local()) {
-            Some(m) => format!("[SSH: {}] {} — AI Graph", m.label(), self.active_graph_name()),
-            None => format!("{} — AI Graph", self.active_graph_name()),
+            Some(m) => format!("[SSH: {}] {} — Wovi", m.label(), self.active_graph_name()),
+            None => format!("{} — Wovi", self.active_graph_name()),
         };
         if title != self.window_title {
             window.set_window_title(&title);
