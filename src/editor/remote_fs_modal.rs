@@ -863,6 +863,8 @@ impl GraphEditor {
             div()
                 .id("remote-fs-backdrop")
                 .absolute()
+                // The wheel must not move the canvas behind.
+                .occlude()
                 .size_full()
                 .top_0()
                 .left_0()

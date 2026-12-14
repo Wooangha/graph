@@ -335,6 +335,8 @@ impl GraphEditor {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            // Reading long details must not move the canvas behind.
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
