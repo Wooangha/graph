@@ -6,7 +6,8 @@ use gpui::{
     MouseDownEvent, ScrollHandle, Subscription, Window, div, prelude::*, px, relative, rgb,
 };
 
-use crate::client::{DirEntry, DirListing};
+use crate::client::{Backend, DirEntry, DirListing};
+use crate::machines::MachineId;
 use crate::remote::RemoteApiError;
 use crate::text_input::{Submit, TextInput};
 
@@ -26,6 +27,8 @@ pub(super) enum FolderPurpose {
 }
 
 pub(super) struct RemoteFolderPicker {
+    /// Whose folders are shown; not always the machine on screen.
+    machine: MachineId,
     pub(super) purpose: FolderPurpose,
     pub(super) current_path: String,
     pub(super) listing: Option<DirListing>,
@@ -104,6 +107,7 @@ impl GraphEditor {
     /// Opens the remote directory browser modal for `purpose` and loads its initial directory off the UI thread.
     pub(super) fn open_remote_folder_picker(
         &mut self,
+        machine: MachineId,
         purpose: FolderPurpose,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -122,6 +126,7 @@ impl GraphEditor {
         let focus = cx.focus_handle();
         window.focus(&focus);
         self.remote_folder_picker = Some(RemoteFolderPicker {
+            machine,
             purpose,
             current_path: initial.clone().unwrap_or_default(),
             listing: None,
@@ -147,8 +152,12 @@ impl GraphEditor {
         cx.notify();
     }
 
+    fn picker_backend(&self) -> Option<Backend> {
+        self.machine(&self.remote_folder_picker.as_ref()?.machine)?.backend.clone()
+    }
+
     fn load_remote_folder(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend().cloned() else {
+        let Some(backend) = self.picker_backend() else {
             if let Some(picker) = self.remote_folder_picker.as_mut() {
                 picker.loading = false;
                 picker.error = Some("원격 백엔드에 연결되어 있지 않아요.".to_string());
@@ -255,10 +264,10 @@ impl GraphEditor {
 
     fn create_remote_folder(
         &mut self,
-        make: impl FnOnce(&crate::client::Backend) -> anyhow::Result<String> + Send + 'static,
+        make: impl FnOnce(&Backend) -> anyhow::Result<String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(backend) = self.backend().cloned() else { return };
+        let Some(backend) = self.picker_backend() else { return };
         let Some(picker) = self.remote_folder_picker.as_mut() else { return };
         picker.creating = true;
         let request_gen = picker.request_gen;
@@ -305,9 +314,9 @@ impl GraphEditor {
         if path.is_empty() {
             return;
         }
-        let purpose = picker.purpose;
+        let (machine, purpose) = (picker.machine.clone(), picker.purpose);
         self.close_remote_folder_picker(window, cx);
-        self.apply_picked_folder(purpose, path, cx);
+        self.apply_picked_folder(machine, purpose, path, cx);
     }
 
     fn remote_folder_picker_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -375,7 +384,7 @@ impl GraphEditor {
     pub(super) fn render_remote_folder_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.remote_folder_picker.as_ref()?;
         let machine_label =
-            self.machine(&self.active_machine).map(|m| m.label().to_string()).unwrap_or_else(|| "원격".to_string());
+            self.machine(&picker.machine).map(|m| m.label().to_string()).unwrap_or_else(|| "원격".to_string());
         let parent = picker.listing.as_ref().and_then(|l| l.parent.clone());
         let dirs: Vec<DirEntry> = picker
             .listing

@@ -27,7 +27,7 @@ impl GraphEditor {
     /// Step 1: a folder on the machine on screen (never this process's current folder).
     pub(super) fn pick_setup_folder(&mut self, cx: &mut Context<Self>) {
         if self.active_machine != MachineId::Local {
-            self.folder_picker_request = Some(FolderPurpose::SetupFolder);
+            self.folder_picker_request = Some((self.active_machine.clone(), FolderPurpose::SetupFolder));
             cx.notify();
             return;
         }

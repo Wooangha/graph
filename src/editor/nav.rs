@@ -45,6 +45,7 @@ enum NavAction {
     Terminal,
     NewGraph,
     RemoveFolder,
+    AddFolder,
     Reconnect,
     StopConnecting,
     Disconnect,
@@ -61,6 +62,7 @@ impl NavAction {
             Self::Terminal => "터미널 열기",
             Self::NewGraph => "새 그래프",
             Self::RemoveFolder | Self::RemoveMachine => "목록에서 빼기",
+            Self::AddFolder => "폴더 추가",
             Self::Reconnect => "다시 연결",
             Self::StopConnecting => "연결 중지",
             Self::Disconnect => "연결 끊기",
@@ -91,7 +93,7 @@ fn folder_actions(path: &str, empty: bool) -> Vec<NavAction> {
 fn machine_actions(state: &ConnState) -> Vec<NavAction> {
     let mut out = match state {
         ConnState::Connecting | ConnState::Installing => vec![NavAction::StopConnecting],
-        ConnState::Connected { .. } => vec![NavAction::Reconnect, NavAction::Disconnect],
+        ConnState::Connected { .. } => vec![NavAction::AddFolder, NavAction::Reconnect, NavAction::Disconnect],
         _ => vec![NavAction::Reconnect],
     };
     out.extend([NavAction::MachineSettings, NavAction::RemoveMachine]);
@@ -169,6 +171,7 @@ impl GraphEditor {
             (NavMenu::Folder(m, path), NavAction::Terminal) => self.open_terminal_on(m, path, cx),
             (NavMenu::Folder(m, path), NavAction::NewGraph) => self.create_graph_on(m, path, cx),
             (NavMenu::Folder(m, path), NavAction::RemoveFolder) => self.remove_workspace(m, path, cx),
+            (NavMenu::Machine(id), NavAction::AddFolder) => self.add_workspace_folder(id, cx),
             (NavMenu::Machine(id), NavAction::Reconnect) => self.connect_machine(id, cx),
             (NavMenu::Machine(id), NavAction::StopConnecting) => self.stop_connecting(id, cx),
             (NavMenu::Machine(id), NavAction::Disconnect) => self.disconnect_machine(id, cx),
@@ -1063,9 +1066,18 @@ impl GraphEditor {
                         div().flex_none().text_size(px(FS_META)).text_color(rgb(rtt_color(ms))).child(format!("{ms}ms"))
                     })),
             );
-        if !m.is_local() {
+        let id_add = id.clone();
+        let add_folder = m.connected().then(|| {
+            self.machine_action(SharedString::from(format!("nav-m-add-{mi}")), "+", false)
+                .tooltip(tip("이 머신에 폴더 추가"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_workspace_folder(id_add.clone(), cx)))
+        });
+        if m.is_local() {
+            row = row.child(row_actions(m_group, false).children(add_folder));
+        } else {
             // Healthy: actions on hover. Not connected: always, so retry/stop are one click away.
             let actions = row_actions(m_group, !m.connected())
+                .children(add_folder)
                 .when(!installing && !connecting, |d| {
                     d.child(
                         self.machine_action(SharedString::from(format!("nav-m-retry-{mi}")), "↻", false)
@@ -1222,7 +1234,7 @@ impl GraphEditor {
                     |this, _: &ClickEvent, _, cx| {
                         this.toolbar_menu = None;
                         // On a remote machine this browses that machine's folders.
-                        this.add_workspace_folder(cx);
+                        this.add_workspace_folder(this.active_machine.clone(), cx);
                     },
                 )))
                 .child(menu_item("nav-add-machine").child(div().flex_1().child("SSH 머신 추가")).on_click(
@@ -1319,7 +1331,7 @@ mod tests {
         assert_eq!(machine_actions(&ConnState::Installing), [StopConnecting, MachineSettings, RemoveMachine]);
         assert_eq!(machine_actions(&ConnState::Off), [Reconnect, MachineSettings, RemoveMachine]);
         let connected = ConnState::Connected { remote_os: "linux".into(), proto_mismatch: false };
-        assert_eq!(machine_actions(&connected), [Reconnect, Disconnect, MachineSettings, RemoveMachine]);
+        assert_eq!(machine_actions(&connected), [AddFolder, Reconnect, Disconnect, MachineSettings, RemoveMachine]);
     }
 
     #[test]

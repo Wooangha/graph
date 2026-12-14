@@ -223,7 +223,7 @@ pub struct GraphEditor {
     machine_dialog: Option<machine_dialog::MachineDialog>,
     remote_folder_picker: Option<remote_fs_modal::RemoteFolderPicker>,
     /// A remote folder picker to open at the next render (opening needs the window).
-    folder_picker_request: Option<remote_fs_modal::FolderPurpose>,
+    folder_picker_request: Option<(MachineId, remote_fs_modal::FolderPurpose)>,
     /// The folder chosen on the first-run setup screen (on that machine) for its first graph.
     setup_dir: Option<(MachineId, String)>,
     /// When "can't edit now" was last said, so typing doesn't repeat it every keystroke.
@@ -950,9 +950,9 @@ impl GraphEditor {
     /// Adds a folder as a workspace: graphs saved in its `.ai-graph/` come back automatically,
     /// and the most recent one is shown (a new empty graph if it has none). A remote machine's
     /// folder is picked on that machine.
-    pub(super) fn add_workspace_folder(&mut self, cx: &mut Context<Self>) {
-        if self.active_machine != MachineId::Local {
-            self.folder_picker_request = Some(remote_fs_modal::FolderPurpose::AddWorkspace);
+    pub(super) fn add_workspace_folder(&mut self, machine: MachineId, cx: &mut Context<Self>) {
+        if machine != MachineId::Local {
+            self.folder_picker_request = Some((machine, remote_fs_modal::FolderPurpose::AddWorkspace));
             cx.notify();
             return;
         }
@@ -962,17 +962,23 @@ impl GraphEditor {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             let path = path.display().to_string();
-            this.update(cx, |this, cx| this.open_workspace(path, cx)).ok();
+            this.update(cx, |this, cx| this.open_workspace(MachineId::Local, path, cx)).ok();
         })
         .detach();
     }
 
-    /// A folder chosen in the remote folder picker.
-    fn apply_picked_folder(&mut self, purpose: remote_fs_modal::FolderPurpose, path: String, cx: &mut Context<Self>) {
+    /// A folder of `machine` chosen in the folder picker.
+    fn apply_picked_folder(
+        &mut self,
+        machine: MachineId,
+        purpose: remote_fs_modal::FolderPurpose,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
         match purpose {
-            remote_fs_modal::FolderPurpose::AddWorkspace => self.open_workspace(path, cx),
+            remote_fs_modal::FolderPurpose::AddWorkspace => self.open_workspace(machine, path, cx),
             remote_fs_modal::FolderPurpose::SetupFolder => {
-                self.setup_dir = Some((self.active_machine.clone(), path));
+                self.setup_dir = Some((machine, path));
                 cx.notify();
             }
             remote_fs_modal::FolderPurpose::GraphWorkspace => self.set_graph_workspace(path, cx),
@@ -988,15 +994,14 @@ impl GraphEditor {
         }
     }
 
-    pub(super) fn open_workspace(&mut self, path: String, cx: &mut Context<Self>) {
-        let machine = self.active_machine.clone();
+    pub(super) fn open_workspace(&mut self, machine: MachineId, path: String, cx: &mut Context<Self>) {
         let target = machine.clone();
-        let before: HashSet<String> = self.store_index.graphs.iter().map(|g| g.id.clone()).collect();
         self.store_op(
             machine,
             {
                 let path = path.clone();
                 move |s, i| {
+                    let before: HashSet<String> = i.graphs.iter().map(|g| g.id.clone()).collect();
                     let id = s.open_workspace(i, &path)?;
                     let imported = i.graphs.iter().filter(|g| !before.contains(&g.id)).count();
                     Ok((id, imported))
@@ -1840,10 +1845,11 @@ impl GraphEditor {
             return;
         }
         if self.active_machine != MachineId::Local {
-            self.folder_picker_request = Some(match node {
+            let purpose = match node {
                 None => remote_fs_modal::FolderPurpose::GraphWorkspace,
                 Some(id) => remote_fs_modal::FolderPurpose::NodeWorkdir(id),
-            });
+            };
+            self.folder_picker_request = Some((self.active_machine.clone(), purpose));
             cx.notify();
             return;
         }
@@ -1864,7 +1870,7 @@ impl GraphEditor {
                     None => remote_fs_modal::FolderPurpose::GraphWorkspace,
                     Some(id) => remote_fs_modal::FolderPurpose::NodeWorkdir(id),
                 };
-                this.apply_picked_folder(purpose, path, cx);
+                this.apply_picked_folder(MachineId::Local, purpose, path, cx);
             })
             .ok();
         })
@@ -2115,8 +2121,8 @@ impl Render for GraphEditor {
         self.window_active = window.is_window_active();
         sharp_image::set_scale(window.scale_factor());
         self.apply_overlay_requests(window, cx);
-        if let Some(purpose) = self.folder_picker_request.take() {
-            self.open_remote_folder_picker(purpose, window, cx);
+        if let Some((machine, purpose)) = self.folder_picker_request.take() {
+            self.open_remote_folder_picker(machine, purpose, window, cx);
         }
         self.drop_expired_askpass(window, cx);
         if self.askpass_next.is_some() {
