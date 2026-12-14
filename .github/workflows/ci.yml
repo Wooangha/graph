@@ -74,6 +74,27 @@ jobs:
         if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
         run: cargo test --locked --no-fail-fast
 
+      # Opens the real app on the runner; the screenshots are for a person to look at.
+      - name: Build the app bundle
+        id: bundle
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: |
+          cargo build --locked
+          packaging/macos/bundle.sh target/debug/ai-graph dist
+
+      - name: Start check
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        run: packaging/macos/start-check.sh "dist/AI Graph.app" start-check
+
+      - name: Upload screenshots and logs
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-start-check
+          path: start-check
+
   ubuntu-headless:
     name: Ubuntu (Headless)
     runs-on: ubuntu-24.04
