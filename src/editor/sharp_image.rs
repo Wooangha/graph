@@ -80,8 +80,8 @@ fn shrink(path: &Path, to: Dims) -> Option<Arc<RenderImage>> {
         picture.resize_exact(to.0, to.1, FilterType::Lanczos3)
     };
     let mut pixels = picture.into_rgba8();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }

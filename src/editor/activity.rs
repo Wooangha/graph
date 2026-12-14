@@ -3414,7 +3414,7 @@ mod tests {
     #[test]
     fn a_message_sent_during_a_turn_does_not_cut_off_its_results() {
         let during = |seq, kind, id: &str| LogEntry {
-            call_id: Some(id.into()).filter(|_| !id.is_empty()),
+            call_id: (!id.is_empty()).then(|| id.into()),
             turn_id: Some(4),
             ..mk(seq, kind, "x")
         };
