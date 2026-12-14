@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -154,6 +154,8 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 pub struct Hub {
+    /// For the runtimes it owns, whose agents can create graphs.
+    me: Weak<Self>,
     pub store: Store,
     index: Mutex<StoreIndex>,
     graphs: Mutex<HashMap<String, Arc<Loaded>>>,
@@ -191,7 +193,8 @@ impl Hub {
         let slots = Arc::<crate::runtime::RuntimeSlots>::default();
         slots.set_limits(settings.max_running);
         let cli_jobs = CliJobs::new(store.root(), slots.clone(), sources);
-        let hub = Arc::new(Self {
+        let hub = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             store,
             index: Mutex::new(index),
             graphs: Mutex::new(HashMap::new()),
@@ -277,7 +280,15 @@ impl Hub {
         let rt = AgentRuntime::start_with(self.slots.clone())?;
         rt.resume_project(&project, self.settings().auto_resume);
         let log_dir = self.store.logs_dir(id);
-        rt.lock().saving.log_dir = Some(log_dir.clone());
+        let hub = self.me.clone();
+        {
+            let mut s = rt.lock();
+            s.saving.log_dir = Some(log_dir.clone());
+            s.create_graph = Some(Arc::new(move |name, graph| match hub.upgrade() {
+                Some(hub) => hub.create_agent_graph(name, graph).map_err(|e| format!("{e:#}")),
+                None => Err("the backend is stopping".into()),
+            }));
+        }
         let loaded = Arc::new(Loaded {
             id: id.to_string(),
             saved: AtomicU64::new(u64::MAX), /* first save also writes the workspace copy */
@@ -291,6 +302,24 @@ impl Hub {
         });
         graphs.insert(id.to_string(), loaded.clone());
         Ok(loaded)
+    }
+
+    /// Stores a graph that an agent made (`create_graph`) in the folder it names. It is neither
+    /// opened nor loaded: clients find it in the index.
+    fn create_agent_graph(&self, name: &str, graph: Graph) -> Result<String> {
+        let mut index = self.index_mut();
+        // Not "name 2": a call repeated because its answer got lost must not leave a second graph.
+        if index.graphs.iter().any(|g| g.name == name && store::same_workspace(&g.workspace, &graph.workspace)) {
+            bail!("this folder already has a graph named {name:?}; choose another name");
+        }
+        let project = Project { graph, ..Default::default() };
+        let meta = self.store.create_graph(&mut index, &project.graph.workspace, name, &project)?;
+        // A loaded graph's copy is written when it is saved.
+        let copy = store::workspace_file_for(&meta.id, &meta.name, &project.graph);
+        if let Err(e) = store::write_workspace_file(&meta.workspace, &copy) {
+            crate::daemon_log::line(&format!("워크스페이스 파일 저장 실패 ({}): {e:#}", meta.id));
+        }
+        Ok(meta.id)
     }
 
     /// The active graph (the first graph if none is marked active).
@@ -860,6 +889,47 @@ mod tests {
         hub.shutdown();
         hub.store_op("delete_graph", &json!({ "id": t.id })).unwrap();
         assert!(!path.exists() && !hub.store.graph_path(&t.id).exists());
+    }
+
+    #[test]
+    fn an_agent_creates_a_graph_next_to_its_own() {
+        let t = TempHub::new("create");
+        let (hub, g) = t.open();
+        let ws = t.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        hub.store_op("move_graph_workspace", &json!({ "id": t.id, "workspace": ws.display().to_string() })).unwrap();
+        hub.store_op("set_active", &json!({ "id": t.id })).unwrap();
+        g.rt.lock().graph.node_mut(t.node).unwrap().allow_spawn = true;
+        let args = json!({
+            "name": "팀",
+            "agents": [{ "name": "a", "description": "" }, { "name": "b", "description": "" }],
+            "edges": [["a", "b"]]
+        });
+        let made = g.rt.tool_create_graph(t.node, &args).unwrap();
+        let id = made["id"].as_str().unwrap();
+        let index = hub.index();
+        let (own, new) = (index.graph(&t.id).unwrap(), index.graph(id).unwrap());
+        assert_eq!((new.name.as_str(), &new.workspace, new.node_count), ("팀", &own.workspace, 2));
+        assert_eq!(index.active_graph.as_ref(), Some(&t.id), "what the user looks at stays");
+        assert!(hub.graphs_status().get(id).is_none(), "not loaded, so nothing runs");
+        let copy = ws.join(store::WORKSPACE_DIR).join(format!("{id}.json"));
+        let written = std::fs::read(&copy).expect("its folder has a copy already");
+
+        // The answer to a call can get lost; asking again must not make a second one.
+        assert!(g.rt.tool_create_graph(t.node, &args).unwrap_err().contains("already has a graph named"));
+        assert_eq!(hub.index().graphs.len(), 2);
+        hub.shutdown();
+
+        let (hub, _g) = t.open();
+        let new = hub.graph(id).unwrap();
+        {
+            let s = new.rt.lock();
+            let (a, b) = (s.graph.resolve("a").unwrap(), s.graph.resolve("b").unwrap());
+            assert!(s.graph.can_send(a.id, b.id) && s.nodes.len() == 2);
+        }
+        hub.save_changed();
+        assert_eq!(std::fs::read(&copy).unwrap(), written, "opening it changes nothing");
+        hub.shutdown();
     }
 
     #[test]

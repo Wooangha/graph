@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Graph, Group, GroupKind, NewAgent, NewGroup, Runtime as Rt};
+use crate::model::{Graph, Group, GroupKind, NewAgent, NewGraph, NewGroup, Runtime as Rt};
 
 use super::types::LogMeta;
 use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, State, Status, new_token, stop_node_locked};
@@ -16,6 +16,9 @@ impl AgentRuntime {
         let Some(n) = g.node(node) else { return out };
         if n.allow_spawn && !n.archived && (n.group.is_none() || g.is_leader(node)) {
             out.extend(["spawn_node", "archive_node", "spawn_group", "archive_group", "peek_log"]);
+            if s.create_graph.is_some() {
+                out.push("create_graph");
+            }
         }
         if let Some(grp) = g.group_of(node) {
             out.push("post_group");
@@ -194,6 +197,48 @@ impl AgentRuntime {
             "max_members": group.max_members,
             "max_turns": group.max_turns,
             "note": "Created and connected as your peer. Send requests to the group's name or id to reach its leader."
+        }))
+    }
+
+    /// Makes a separate graph in the backend's store. Nothing runs there until the user starts it.
+    pub fn tool_create_graph(&self, caller: u64, args: &Value) -> Result<Value, String> {
+        let (name, spec) = new_graph_spec(args)?;
+        let (graph, create) = {
+            let s = self.lock();
+            require_spawn_privileges(&s.graph, caller)?;
+            let create = s.create_graph.clone().ok_or("graphs can only be created in a backend")?;
+            (s.graph.new_graph(caller, spec)?, create)
+        };
+        let agents: Vec<Value> = graph
+            .nodes
+            .iter()
+            .map(|n| {
+                json!({
+                    "name": n.name,
+                    "group": graph.group_of(n.id).map(|g| &g.name),
+                    "runtime": n.runtime.label(),
+                    "model": graph.model_for(n),
+                    "effort": graph.effort_for(n),
+                    "allow_shell": n.allow_shell,
+                    "allow_web": n.allow_web,
+                    "allow_spawn": n.allow_spawn,
+                })
+            })
+            .collect();
+        let edges = graph.edges.len();
+        let id = create(&name, graph)?;
+        self.lock().log(
+            caller,
+            LogKind::System,
+            format!("새 그래프 생성: {name} (에이전트 {}개, 연결 {edges}개)", agents.len()),
+        );
+        self.bump();
+        Ok(json!({
+            "id": id,
+            "name": name,
+            "agents": agents,
+            "edges": edges,
+            "note": "Created, and nothing runs in it yet. It is in the app's graph list, under this graph's folder: the user opens it there and starts it with a message to one of its agents. You cannot message them."
         }))
     }
 
@@ -400,7 +445,7 @@ fn new_group_spec(args: &Value) -> Result<NewGroup, String> {
     let kind = match args["kind"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("vector") => GroupKind::Vector,
         Some("array") => GroupKind::Array,
-        _ => return Err("spawn_group needs `kind`: vector or array".into()),
+        _ => return Err("a group needs `kind`: vector or array".into()),
     };
     let members = match args.get("members") {
         None | Some(Value::Null) => Vec::new(),
@@ -434,6 +479,22 @@ fn new_group_spec(args: &Value) -> Result<NewGroup, String> {
         max_members: cap("max_members")?,
         max_turns: cap("max_turns")?,
     })
+}
+
+/// Reads `create_graph` arguments: the graph's name and what goes in it.
+fn new_graph_spec(args: &Value) -> Result<(String, NewGraph), String> {
+    let name = args["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("create_graph needs `name`")?;
+    let list = |key: &str| args[key].as_array().into_iter().flatten();
+    let edge = |pair: &Value| match pair.as_array().map(Vec::as_slice) {
+        Some([Value::String(from), Value::String(to)]) => Ok((from.clone(), to.clone())),
+        _ => Err(format!("an edge is two names, [from, to], not {pair}")),
+    };
+    let spec = NewGraph {
+        agents: list("agents").map(new_agent_spec).collect::<Result<_, _>>()?,
+        groups: list("groups").map(new_group_spec).collect::<Result<_, _>>()?,
+        edges: list("edges").map(edge).collect::<Result<_, _>>()?,
+    };
+    Ok((name.to_string(), spec))
 }
 
 const NOTICE_NOTE: &str =

@@ -45,6 +45,7 @@ fn state() -> State {
         backend_budget: None,
         backend_budget_warning: false,
         saving: Default::default(),
+        create_graph: None,
     };
     for id in [a, b, c] {
         s.nodes.insert(id, NodeState::new(format!("t{id}")));
@@ -70,6 +71,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             backend_budget: None,
             backend_budget_warning: false,
             saving: Default::default(),
+            create_graph: None,
         })),
         version: Arc::new(AtomicU64::new(0)),
         changed: Arc::default(),
@@ -1050,6 +1052,92 @@ fn orchestration_tools_are_registered_for_codex_and_acp_without_shell_access() {
 }
 
 #[test]
+fn create_graph_hands_a_checked_graph_to_the_backend_and_logs_it() {
+    let mut graph = Graph::default();
+    let gid = graph.add_group(GroupKind::Vector, 2, Runtime::ClaudeCli, 0., 0.);
+    let members = graph.group(gid).unwrap().members.clone();
+    let plain = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    for id in &members {
+        graph.node_mut(*id).unwrap().allow_spawn = true;
+    }
+    let (leader, member) = (members[0], members[1]);
+    let rt = offline(graph);
+    let args = json!({
+        "name": " team ",
+        "agents": [{"name": "boss", "description": "leads"}],
+        "groups": [{"name": "crew", "kind": "array", "description": "works", "members": [{"name": "c1", "description": ""}]}],
+        "edges": [["boss", "crew"]]
+    });
+    let rules = |rt: &AgentRuntime| {
+        let s = rt.lock();
+        s.system_text(s.graph.node(leader).unwrap())
+    };
+    // Without a backend there is nowhere to keep a graph.
+    assert!(!rt.tools_for(leader).contains(&"create_graph") && !rules(&rt).contains("create_graph"));
+    assert!(rt.tool_create_graph(leader, &args).is_err());
+
+    let made = Arc::new(Mutex::new(Vec::new()));
+    let (state, kept) = (rt.state.clone(), made.clone());
+    rt.lock().create_graph = Some(Arc::new(move |name, graph| {
+        assert!(state.try_lock().is_ok(), "the backend locks its index, which comes before any runtime's state");
+        if name == "taken" {
+            return Err("taken".into());
+        }
+        kept.lock().unwrap().push((name.to_string(), graph));
+        Ok("g1".into())
+    }));
+    assert!(rt.tools_for(leader).contains(&"create_graph") && rules(&rt).contains("create_graph"));
+    let own_graph = || {
+        let s = rt.lock();
+        (s.graph.nodes.len(), s.graph_rev)
+    };
+    let before = own_graph();
+    let created = rt.tool_create_graph(leader, &args).unwrap();
+    assert_eq!((&created["id"], &created["name"], &created["edges"]), (&json!("g1"), &json!("team"), &json!(1)));
+    assert_eq!(created["agents"][1]["group"], "crew");
+    let last_log = || rt.lock().nodes[&leader].log.last().unwrap().text.clone();
+    assert!(last_log().contains("team (에이전트 2개, 연결 1개)"), "{}", last_log());
+    {
+        let made = made.lock().unwrap();
+        let (name, new) = &made[0];
+        assert_eq!(name, "team");
+        assert!(new.can_send(new.resolve("boss").unwrap().id, new.resolve("crew").unwrap().id));
+    }
+    assert_eq!(own_graph(), before, "its own graph stays as it was");
+
+    // Nothing reaches the backend that has a mistake or comes from someone who may not.
+    let line = last_log();
+    let mut wrong = args.clone();
+    wrong["edges"] = json!([["crew", "boss"], ["boss", "crew"]]);
+    assert!(rt.tool_create_graph(leader, &wrong).unwrap_err().contains("cycle"));
+    for denied in [member, plain] {
+        assert!(!rt.tools_for(denied).contains(&"create_graph"));
+        assert!(rt.tool_create_graph(denied, &args).is_err());
+    }
+    let mut taken = args;
+    taken["name"] = json!("taken");
+    assert_eq!(rt.tool_create_graph(leader, &taken).unwrap_err(), "taken");
+    assert_eq!(made.lock().unwrap().len(), 1);
+    assert_eq!(last_log(), line, "only a graph that was made is logged");
+}
+
+/// A tool that is missing there is refused by the CLI, though the agent sees it.
+#[test]
+fn every_tool_an_agent_can_have_is_on_the_clis_allowlists() {
+    let mut graph = Graph::default();
+    let gid = graph.add_group(GroupKind::Vector, 1, Runtime::ClaudeCli, 0., 0.);
+    let leader = graph.group(gid).unwrap().members[0];
+    graph.node_mut(leader).unwrap().allow_spawn = true;
+    let rt = offline(graph);
+    rt.lock().create_graph = Some(Arc::new(|_, _| Ok(String::new())));
+    let mut tools = rt.tools_for(leader);
+    let mut allowed = super::cli::OUR_TOOLS.to_vec();
+    tools.sort_unstable();
+    allowed.sort_unstable();
+    assert_eq!(tools, allowed);
+}
+
+#[test]
 fn early_child_reply_keeps_parent_open() {
     let mut g = Graph::default();
     let boss = g.add_agent(Runtime::ClaudeCli, 0., 0.);
@@ -1315,6 +1403,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         backend_budget: None,
         backend_budget_warning: false,
         saving: Default::default(),
+        create_graph: None,
     };
     s.nodes.insert(member, NodeState::new("t".into()));
     let cfg = s.graph.node(member).unwrap().clone();

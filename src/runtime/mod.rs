@@ -94,6 +94,7 @@ impl AgentRuntime {
                 backend_budget: None,
                 backend_budget_warning: false,
                 saving: Default::default(),
+                create_graph: None,
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),

@@ -66,5 +66,5 @@ Closing the window leaves the agents running in the backend; open the app again 
 ## Next steps
 
 - **Groups:** **+ 추가 → Array 그룹** makes a team with a leader (★) that acts as one node.
-- **Agents that create agents:** turn on **에이전트 만들기** (create agents) for an agent.
+- **Agents that create agents:** turn on **에이전트 만들기** (create agents) for an agent. You can also ask it for a separate new graph with a whole team in it.
 - **Another PC:** **+** at the top of the workspace sidebar → **SSH 머신 추가** (add an SSH machine) connects to another machine's backend. See [Remote control](../README.md#remote-control-ssh).

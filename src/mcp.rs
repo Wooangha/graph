@@ -202,6 +202,8 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                     "add_member" => rt.tool_add_member(node, args),
                     "spawn_node" => rt.tool_spawn_node(node, args),
                     "spawn_group" => rt.tool_spawn_group(node, args),
+                    "create_graph" => check_args(&graph_schema(), args, "create_graph")
+                        .and_then(|()| rt.tool_create_graph(node, args)),
                     "archive_node" => match args["target"].as_str().or(args["name"].as_str()) {
                         Some(t) => rt.tool_archive_node(node, t),
                         None => Err("archive_node needs `target`".to_string()),
@@ -251,6 +253,43 @@ fn ttl_min(args: &Value) -> Result<Option<u32>, String> {
             .map(Some)
             .ok_or_else(|| "`ttl_min` must be a whole number of minutes, at least 1".to_string()),
     }
+}
+
+/// Checks `value` against a tool's schema. Only for `create_graph`: what it makes stays, so a
+/// misspelled or mistyped field must not be ignored silently.
+fn check_args(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+    let kind = schema["type"].as_str().unwrap_or_default();
+    let fits = match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_u64(),
+        _ => true,
+    };
+    if !fits {
+        return Err(format!("{at} must be of type {kind}"));
+    }
+    if let Some(allowed) = schema["enum"].as_array()
+        && !allowed.contains(value)
+    {
+        return Err(format!("{at} must be one of {}", schema["enum"]));
+    }
+    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if value[key].is_null() {
+            return Err(format!("{at} needs `{key}`"));
+        }
+    }
+    for (key, field) in value.as_object().into_iter().flatten() {
+        let Some(schema) = schema["properties"].get(key) else { return Err(format!("{at} has no field `{key}`")) };
+        if !field.is_null() {
+            check_args(schema, field, &format!("{at}.{key}"))?;
+        }
+    }
+    for (i, item) in value.as_array().into_iter().flatten().enumerate() {
+        check_args(&schema["items"], item, &format!("{at}[{i}]"))?;
+    }
+    Ok(())
 }
 
 fn tool_defs() -> Value {
@@ -337,6 +376,11 @@ fn tool_defs() -> Value {
             "inputSchema": group_schema()
         },
         {
+            "name": "create_graph",
+            "description": "Create a separate new graph: a team of agents for the same work folder, shown in the app's graph list. Use it when the user asks for a new graph; to add agents to the graph you are in, use spawn_node or spawn_group. The agents get at most your permissions. They are not your peers: nothing runs until the user opens the graph and sends one of them a message.",
+            "inputSchema": graph_schema()
+        },
+        {
             "name": "archive_node",
             "description": "Retire an agent you created when its work is done. It keeps its log but receives nothing more, and stops counting toward your limits.",
             "inputSchema": {
@@ -388,6 +432,31 @@ fn group_schema() -> Value {
             "max_turns": { "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Total group turn budget." }
         },
         "required": ["kind", "description"],
+        "additionalProperties": false
+    })
+}
+
+fn graph_schema() -> Value {
+    let mut group = group_schema();
+    group["required"] = json!(["name", "kind", "description", "members"]);
+    let fields = &mut group["properties"];
+    fields["kind"]["description"] = json!("array: fixed size. vector: its members may add members.");
+    fields["name"]["description"] = json!("Short name. Agents and groups share one set of unique names.");
+    fields["members"]["description"] = json!("The group's agents, the leader first. At least one.");
+    fields["members"]["items"]["required"] = agent_schema()["required"].clone();
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "description": "The graph's name, new for this folder." },
+            "agents": { "type": "array", "items": agent_schema(), "description": "The agents that are in no group." },
+            "groups": { "type": "array", "items": group, "description": "Groups. From outside, a group is one node: its leader receives the requests and is the only one who sends any." },
+            "edges": {
+                "type": "array",
+                "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
+                "description": "Who may send requests to whom: pairs of names, [from, to]. For a group use its own name, not a member's. No cycles; replies need no edge."
+            }
+        },
+        "required": ["name"],
         "additionalProperties": false
     })
 }
@@ -511,6 +580,51 @@ mod tests {
         assert_eq!(logs["properties"]["limit"]["default"], 10);
         assert_eq!(logs["properties"]["limit"]["maximum"], 50);
         assert_eq!(logs["required"], json!(["target"]));
+    }
+
+    #[test]
+    fn create_graph_names_the_field_that_does_not_fit_its_schema() {
+        let mut graph = Graph::default();
+        let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        graph.node_mut(caller).unwrap().allow_spawn = true;
+        let rt = RunningMcp(AgentRuntime::start().unwrap());
+        rt.0.sync_graph(&graph);
+        let agent = json!({ "name": "a", "description": "" });
+        let args = json!({ "name": "team", "agents": [agent] });
+        assert_eq!(call(&rt.0, caller, "create_graph", args.clone())["isError"], true, "no backend, no graphs");
+        rt.0.lock().create_graph = Some(std::sync::Arc::new(|name, graph| Ok(format!("{name}-{}", graph.nodes.len()))));
+        assert_eq!(success(&rt.0, caller, "create_graph", args)["id"], "team-1");
+
+        let with = |key: &str, value: Value| {
+            let mut b = json!({ "name": "b", "description": "" });
+            b[key] = value;
+            json!({ "name": "team", "agents": [agent, b] })
+        };
+        let group = |members: Value| json!({ "name": "g", "kind": "array", "description": "", "members": members });
+        for (args, error) in [
+            (Value::Null, "create_graph must be of type object"),
+            (json!({ "agents": [agent] }), "create_graph needs `name`"),
+            (json!({ "name": "t", "nodes": [agent] }), "create_graph has no field `nodes`"),
+            (json!({ "name": "t", "agents": "[]" }), "create_graph.agents must be of type array"),
+            (json!({ "name": "t", "agents": [{ "name": "a" }] }), "create_graph.agents[0] needs `description`"),
+            (with("workdir", json!("/x")), "create_graph.agents[1] has no field `workdir`"),
+            (with("allow_shell", json!("false")), "create_graph.agents[1].allow_shell must be of type boolean"),
+            (with("effort", json!("ultra")), "create_graph.agents[1].effort must be one of [\"low\""),
+            (json!({ "name": "t", "groups": [group(Value::Null)] }), "create_graph.groups[0] needs `members`"),
+            (
+                json!({ "name": "t", "groups": [group(json!([{ "name": "m" }]))] }),
+                "create_graph.groups[0].members[0] needs `description`",
+            ),
+            (json!({ "name": "t", "agents": [agent], "edges": ["a"] }), "create_graph.edges[0] must be of type array"),
+            (json!({ "name": "t", "agents": [agent], "edges": [["a", "b", "c"]] }), "an edge is two names, [from, to]"),
+        ] {
+            let result = call(&rt.0, caller, "create_graph", args.clone());
+            assert_eq!(result["isError"], true, "{args}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(error), "{args}: {text}");
+        }
+        // A field left empty is like one that is not there.
+        success(&rt.0, caller, "create_graph", with("model", Value::Null));
     }
 
     #[test]

@@ -8,6 +8,9 @@ use super::types::{
     InboxItem, LogKind, LogMeta, MAX_NOTICES, NodeState, Notice, Party, PeerList, ReqId, Request, RequestStatus, Status,
 };
 
+/// Stores a new graph under a name and returns its id.
+pub type CreateGraph = std::sync::Arc<dyn Fn(&str, Graph) -> Result<String, String> + Send + Sync>;
+
 /// A parent that doesn't exist: ids start at 1.
 const GONE: ReqId = 0;
 
@@ -29,6 +32,9 @@ pub struct State {
     pub backend_budget: Option<f64>,
     pub backend_budget_warning: bool,
     pub saving: super::SaveState,
+    /// For `create_graph`; `None` without a backend, which keeps the graphs. It locks the store's
+    /// index, so call it without holding this state's lock.
+    pub create_graph: Option<CreateGraph>,
 }
 
 impl State {
@@ -282,6 +288,9 @@ impl State {
                 "\n- You may create specialized child agents with `spawn_node` or whole vector/array teams with `spawn_group(kind, description, name?, members?, max_members?, max_turns?)`. An omitted or empty members array creates two agents; its first member is the leader. Children inherit at most your permissions and become your peers, with groups reached through their leader. Only a group's leader may spawn. Retire agents you created with `archive_node`, or every member of a group you created with `archive_group(target)`. Inspect recent logs of your own spawned agents with `peek_log(target, limit?)` (default 10, at most 50 entries). Limits: {} live agents in total, {} live children each, depth {}.",
                 self.graph.limits.max_nodes, self.graph.limits.max_children, self.graph.limits.max_depth
             ));
+            if self.create_graph.is_some() {
+                note.push_str("\n- When the user wants a separate new graph, make it with `create_graph(name, agents?, groups?, edges?)`: a whole team for the same folder, in its own graph. Its agents are not your peers; the user opens it from the app's graph list and starts it with a message.");
+            }
         }
         if let Some(group) = self.graph.group_of(node.id) {
             note.push_str(&self.format_group_note(node.id, group));

@@ -363,6 +363,15 @@ impl Default for NewGroup {
     }
 }
 
+/// What an agent puts in a graph it creates. Every agent and group has a name of its own here.
+#[derive(Clone, Debug, Default)]
+pub struct NewGraph {
+    pub agents: Vec<NewAgent>,
+    pub groups: Vec<NewGroup>,
+    /// `(from, to)`, by the names of ungrouped agents and groups.
+    pub edges: Vec<(String, String)>,
+}
+
 /// Names an agent or group can't have: "user" (any case) is how messages from the user are
 /// labelled, so an agent by that name could pass itself off as the user.
 pub fn is_reserved(name: &str) -> bool {
@@ -803,14 +812,29 @@ impl Graph {
                 limits.max_children
             ));
         }
-        let max_members = spec.max_members.unwrap_or_else(|| Group::default().max_members.max(member_count as u32));
-        if member_count > max_members as usize {
-            return Err(format!("group size {member_count} exceeds max_members {max_members}"));
-        }
 
         // All fallible checks precede allocation. A fresh endpoint has no edges, so linking
         // this group cannot create a duplicate edge or a cycle.
         let src = self.endpoint_of(parent);
+        let (gid, member_ids) = self.push_group(&p, spec, depth)?;
+        for (i, id) in member_ids.iter().enumerate() {
+            let child = self.node_mut(*id).unwrap();
+            child.x = p.x + NODE_W + 90.0;
+            child.y = p.y + (kids + i) as f32 * MEMBER_STEP;
+        }
+        self.add_edge(src, gid).expect("fresh group and validated parent are valid endpoints");
+        Ok((gid, member_ids))
+    }
+
+    /// Adds a group with its members, made by `parent`. Not placed or linked. A group over its own
+    /// `max_members` is refused before anything is added.
+    fn push_group(&mut self, parent: &AgentNode, spec: NewGroup, depth: u32) -> Result<(u64, Vec<u64>), String> {
+        let members = if spec.members.is_empty() { vec![NewAgent::default(); 2] } else { spec.members };
+        let member_count = members.len();
+        let max_members = spec.max_members.unwrap_or_else(|| Group::default().max_members.max(member_count as u32));
+        if member_count > max_members as usize {
+            return Err(format!("group size {member_count} exceeds max_members {max_members}"));
+        }
         let gid = self.next_id();
         self.next_id_hint = gid + 1;
         let name = spec.name.as_deref().map(str::trim).unwrap_or("").replace(' ', "-");
@@ -824,21 +848,93 @@ impl Graph {
             max_turns: spec.max_turns.unwrap_or_else(|| Group::default().max_turns),
             ..Default::default()
         });
-        let members = if spec.members.is_empty() { vec![NewAgent::default(); 2] } else { spec.members };
         let mut member_ids = Vec::with_capacity(member_count);
-        for (i, member) in members.into_iter().enumerate() {
-            let mut child = self.child_of(&p, member, depth);
+        for member in members {
+            let mut child = self.child_of(parent, member, depth);
             child.allow_spawn = false;
             child.group = Some(gid);
-            child.x = p.x + NODE_W + 90.0;
-            child.y = p.y + (kids + i) as f32 * MEMBER_STEP;
             member_ids.push(child.id);
             self.next_id_hint = child.id + 1;
             self.nodes.push(child);
         }
         self.group_mut(gid).unwrap().members.clone_from(&member_ids);
-        self.add_edge(src, gid).expect("fresh group and validated parent are valid endpoints");
         Ok((gid, member_ids))
+    }
+
+    /// `create_graph`: a separate graph for the same folder, with this graph's limits and default
+    /// models. Like spawned agents, its agents get at most `caller`'s permissions (SPEC §5).
+    pub fn new_graph(&self, caller: u64, spec: NewGraph) -> Result<Graph, String> {
+        let p = self.node(caller).ok_or("unknown caller")?;
+        let limits = self.limits;
+        if p.spawn_depth >= limits.max_depth {
+            return Err(format!("creation depth limit reached (max depth {})", limits.max_depth));
+        }
+        if spec.groups.iter().any(|g| g.members.is_empty()) {
+            return Err("every group needs at least one member".into());
+        }
+        let count = spec.agents.len() + spec.groups.iter().map(|g| g.members.len()).sum::<usize>();
+        if count == 0 {
+            return Err("a graph needs at least one agent".into());
+        }
+        if count > limits.max_nodes as usize {
+            return Err(format!("{count} agents are too many for one graph (max {})", limits.max_nodes));
+        }
+        // Edges go by these names, so a clash is an error here, not a reason to rename one.
+        let written = |name: &str| name.trim().replace(' ', "-");
+        let mut names = HashSet::new();
+        let members = spec.groups.iter().flat_map(|g| &g.members).map(|m| &m.name);
+        for name in spec.agents.iter().map(|a| &a.name).chain(spec.groups.iter().map(|g| &g.name)).chain(members) {
+            let name = written(name.as_deref().unwrap_or(""));
+            if name.is_empty() {
+                return Err("every agent and group needs a name".into());
+            }
+            if is_reserved(&name) {
+                return Err(format!("{name:?} stands for the person using the app; choose another name"));
+            }
+            if !names.insert(name.clone()) {
+                return Err(format!("two agents or groups are named {name:?}"));
+            }
+        }
+
+        let mut g = Graph {
+            workspace: self.workspace.clone(),
+            default_models: self.default_models.clone(),
+            default_efforts: self.default_efforts.clone(),
+            limits,
+            ..Default::default()
+        };
+        for agent in spec.agents {
+            let child = g.child_of(p, agent, 0);
+            g.next_id_hint = child.id + 1;
+            g.nodes.push(child);
+        }
+        for group in spec.groups {
+            g.push_group(p, group, 0)?;
+        }
+        for n in &mut g.nodes {
+            n.spawned_by = None; // `caller` is not in this graph, where its id is someone else's
+        }
+        for (from, to) in &spec.edges {
+            let endpoint = |name: &str| {
+                let name = written(name);
+                let group = g.groups.iter().find(|x| x.name == name).map(|x| x.id);
+                let id = group.or_else(|| g.nodes.iter().find(|n| n.name == name).map(|n| n.id));
+                match id {
+                    None => Err(format!("edge {from} → {to}: no agent or group is named {name:?}")),
+                    Some(id) if !g.is_endpoint(id) => Err(format!(
+                        "edge {from} → {to}: {name:?} is a group member; connect its group, whose leader takes the requests"
+                    )),
+                    Some(id) => Ok(id),
+                }
+            };
+            let (a, b) = (endpoint(from)?, endpoint(to)?);
+            if g.reaches(b, a) {
+                return Err(format!("edge {from} → {to} closes a cycle; a reply needs no edge of its own"));
+            }
+            g.add_edge(a, b).ok(); // the same edge twice is one edge
+        }
+        g.auto_layout();
+        Ok(g)
     }
 
     /// `add_member`: a member of a vector group grows the group.
@@ -900,7 +996,6 @@ impl Graph {
     }
 
     /// Arranges all endpoints (ungrouped agents and groups) left-to-right by DAG depth.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn auto_layout(&mut self) {
         const COL_GAP: f32 = 120.0;
         const ROW_GAP: f32 = 44.0;
@@ -1308,6 +1403,110 @@ mod tests {
         let (_, members) = g.spawn_group(parent, NewGroup::default()).unwrap();
         assert_eq!(members.len(), 2);
         assert_eq!(g.live_nodes(), 3);
+    }
+
+    fn agent(name: &str) -> NewAgent {
+        NewAgent { name: Some(name.into()), ..Default::default() }
+    }
+
+    fn group(name: &str, members: &[&str]) -> NewGroup {
+        let members = members.iter().map(|m| agent(m)).collect();
+        NewGroup { name: Some(name.into()), members, ..Default::default() }
+    }
+
+    fn edges(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn a_new_graph_takes_over_the_project_but_not_its_agents() {
+        let mut g = Graph { workspace: "/work".into(), ..Default::default() };
+        g.default_models.insert(Runtime::CodexCli, "codex-model".into());
+        g.default_efforts.insert(Runtime::CodexCli, "low".into());
+        g.limits.max_nodes = 5;
+        g.limits.max_cost_usd = 2.5;
+        g.add_agent(Runtime::CodexCli, 0., 0.);
+        let caller = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let p = g.node_mut(caller).unwrap();
+        (p.allow_spawn, p.allow_shell) = (true, false);
+        (p.model, p.effort, p.max_turns) = ("opus".into(), "high".into(), 12);
+
+        let all = NewAgent { allow_shell: Some(true), allow_spawn: Some(true), ..Default::default() };
+        let spec = NewGraph {
+            agents: vec![
+                NewAgent { name: Some("dev lead".into()), ..all.clone() },
+                NewAgent { runtime: Some(Runtime::CodexCli), allow_web: Some(false), ..agent("docs") },
+            ],
+            groups: vec![NewGroup {
+                kind: GroupKind::Vector,
+                max_turns: Some(9),
+                members: vec![NewAgent { name: Some("m1".into()), ..all }, agent("m2")],
+                ..group("dev", &[])
+            }],
+            edges: edges(&[("dev lead", "dev"), ("dev", "docs"), ("dev-lead", "docs"), ("dev lead", "dev")]),
+        };
+        let new = g.new_graph(caller, spec).unwrap();
+
+        assert_eq!(new.workspace, "/work");
+        assert_eq!((new.limits.max_nodes, new.limits.max_cost_usd), (5, 2.5));
+        assert_eq!(new.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["dev-lead", "docs", "m1", "m2"]);
+        for n in &new.nodes {
+            assert!(!n.allow_shell, "never more than the caller may do");
+            assert_eq!((n.spawned_by, n.spawn_depth, n.max_turns), (None, 0, 12), "its maker is in another graph");
+        }
+        let id = |name: &str| new.resolve(name).unwrap().id;
+        let (lead, docs, dev) = (id("dev-lead"), id("docs"), new.groups[0].clone());
+        assert!(new.node(lead).unwrap().allow_spawn && !new.node(docs).unwrap().allow_spawn, "only if asked for");
+        assert!(new.node(lead).unwrap().allow_web && !new.node(docs).unwrap().allow_web);
+        assert!(!new.node(id("m1")).unwrap().allow_spawn, "as in a spawned group");
+        let runs_on = |id: u64| (new.model_for(new.node(id).unwrap()), new.effort_for(new.node(id).unwrap()));
+        assert_eq!(runs_on(lead), ("opus".into(), "high".into()), "the caller's, on the same runtime");
+        assert_eq!(runs_on(docs), ("codex-model".into(), "low".into()), "else the project's default");
+        assert_eq!((dev.name.as_str(), dev.kind, dev.max_turns), ("dev", GroupKind::Vector, 9));
+        assert_eq!(dev.members, [id("m1"), id("m2")]);
+        let edge = |from, to| Edge { from, to };
+        assert_eq!(new.edges, [edge(lead, dev.id), edge(dev.id, docs), edge(lead, docs)], "each once");
+        assert!(new.next_id() > dev.members[1]);
+        let x = |id: u64| new.node(id).unwrap().x;
+        assert!(x(lead) < x(dev.members[0]) && x(dev.members[0]) < x(docs), "laid out");
+    }
+
+    #[test]
+    fn a_new_graph_with_a_mistake_is_refused_with_the_reason() {
+        let mut g = Graph::default();
+        let caller = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        g.node_mut(caller).unwrap().allow_spawn = true;
+        g.limits.max_nodes = 4;
+        let team = |pairs: &[(&str, &str)]| NewGraph {
+            agents: vec![agent("a"), agent("b")],
+            groups: vec![group("team", &["m", "n"])],
+            edges: edges(pairs),
+        };
+        assert!(g.new_graph(caller, team(&[("a", "team"), ("team", "b")])).is_ok(), "exactly at the limit");
+        let of = |agents: Vec<NewAgent>, groups: Vec<NewGroup>| NewGraph { agents, groups, edges: Vec::new() };
+        for (spec, reason) in [
+            (of(vec![], vec![]), "at least one agent"),
+            (of(vec![agent("a")], vec![group("team", &[])]), "at least one member"),
+            (of(vec![agent("a"); 5], vec![]), "5 agents are too many"),
+            (of(vec![agent("a"), NewAgent::default()], vec![]), "needs a name"),
+            (of(vec![agent("a")], vec![NewGroup { name: None, ..group("", &["m"]) }]), "needs a name"),
+            (of(vec![agent("User")], vec![]), "stands for the person"),
+            (of(vec![agent("a b"), agent("a-b")], vec![]), "are named \"a-b\""),
+            (of(vec![agent("a")], vec![group("a", &["m"])]), "are named \"a\""),
+            (
+                of(vec![], vec![NewGroup { max_members: Some(1), ..group("team", &["m", "n"]) }]),
+                "exceeds max_members 1",
+            ),
+            (team(&[("a", "nobody")]), "edge a → nobody: no agent or group is named \"nobody\""),
+            (team(&[("a", "m")]), "\"m\" is a group member"),
+            (team(&[("a", "a")]), "closes a cycle"),
+            (team(&[("a", "team"), ("team", "b"), ("b", "a")]), "edge b → a closes a cycle"),
+        ] {
+            let error = g.new_graph(caller, spec).unwrap_err();
+            assert!(error.contains(reason), "{reason:?} not in {error:?}");
+        }
+        g.node_mut(caller).unwrap().spawn_depth = g.limits.max_depth;
+        assert!(g.new_graph(caller, team(&[])).unwrap_err().contains("depth limit"));
     }
 
     #[test]

@@ -13,8 +13,8 @@ use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window
 use super::{AgentRuntime, LogKind, OUR_TOOLS as BASE_TOOLS, retained, short};
 
 /// Complete graph tool registry shared by CLI allowlists and ACP permissions.
-pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 3] = {
-    let mut tools = [""; BASE_TOOLS.len() + 3];
+pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 4] = {
+    let mut tools = [""; BASE_TOOLS.len() + 4];
     let mut i = 0;
     while i < BASE_TOOLS.len() {
         tools[i] = BASE_TOOLS[i];
@@ -23,6 +23,7 @@ pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 3] = {
     tools[i] = "spawn_group";
     tools[i + 1] = "archive_group";
     tools[i + 2] = "peek_log";
+    tools[i + 3] = "create_graph";
     tools
 };
 

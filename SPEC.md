@@ -31,6 +31,7 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
   - `spawn_group(kind, description, name?, members?, max_members?, max_turns?)` — creates a vector/array group wired to the caller; same spawn permission as `spawn_node` (in a group: the leader only)
   - `archive_group(target)` — stops and archives every member of a group the caller created
   - `peek_log(target, limit?)` — recent log entries (each summarized to 300 chars) of an agent the caller spawned; `limit` defaults to 10, max 50
+  - `create_graph(name, agents?, groups?, edges?)` — creates a separate graph in the caller's work folder; same permission as `spawn_node`. Agents have `spawn_node`'s fields, groups `spawn_group`'s, and edges are `[from, to]` pairs of names
 - `tools/list` shows each node only the tools it may use; calls to hidden tools are rejected server-side too.
 
 ## 3. Execution (async inbox + wake-up)
@@ -63,6 +64,7 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 
 - An agent creates a node → `base → new` edge is added automatically, no user approval (`base` is the agent, or its group when the leader spawns). The editor folds runtime-made nodes into its graph (`graph_rev`) so a user edit never drops them.
 - Caps (`limits`, editable in the sidebar): live agents in total (16), live children per agent (4), creation depth (2), turns per graph per user task (200); plus turns per node and per group. Token usage is shown per node; cost only when the runtime reports it.
+- `create_graph` makes a whole graph instead of children: the backend stores it in the caller's folder, laid out and with the caller's limits and default models, and the user finds it in the graph list. Its agents get at most the caller's permissions, but they are not its children or peers: nothing runs there until the user sends one of them a message. Anything wrong in the arguments (an unknown field, two equal names, a cycle) is refused and stores nothing, and so is a name that another graph in the folder has.
 - Created nodes inherit at most their parent's permissions. Finished nodes are kept as `archived`. Stopping a node stops its children (cascade); **Kill All** is always available.
 
 ## 6. Observability and persistence

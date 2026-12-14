@@ -1545,7 +1545,7 @@ impl GraphEditor {
             "perm-spawn",
             "에이전트 만들기",
             format!(
-                "켜면 spawn_node로 하위 에이전트를 만들 수 있어요 (자식 {}개, 깊이 {}까지).",
+                "켜면 하위 에이전트(자식 {}개, 깊이 {}까지)와 새 그래프를 만들 수 있어요.",
                 l.max_children, l.max_depth
             ),
             None,
