@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, macos-ci, macos-gui]
   pull_request:
 
 permissions:
@@ -47,6 +47,32 @@ jobs:
 
       - name: Check headless build
         run: cargo check --no-default-features --locked
+
+  # The app is developed without a Mac: this shows what breaks there, without failing the others.
+  macos-gui:
+    name: macOS (GUI)
+    runs-on: macos-15
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with clippy
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add clippy
+
+      - name: Clippy (all targets)
+        id: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # Also after a clippy error, so that one run shows everything.
+      - name: Build & test (GUI)
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo test --locked --no-fail-fast
 
   ubuntu-headless:
     name: Ubuntu (Headless)

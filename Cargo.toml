@@ -29,6 +29,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Shaders compiled when the app starts: building them ahead needs a full Xcode. Only here, so that
+# gpui is built as before on Windows.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", optional = true, features = ["runtime_shaders"] }
+
 # Optimizing this crate is most of an incremental build and gains no visible speed (about 7 ms a
 # frame either way); the dependencies, built once, are what needs it.
 [profile.dev]
