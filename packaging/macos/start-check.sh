@@ -21,6 +21,7 @@ shot() { screencapture -x "$out/$1.png" || say "no screenshot $1"; }
 keys() { osascript -e "tell application \"System Events\" to $1" >> "$out/osascript.txt" 2>&1 || say "note  keys not sent: $1"; }
 field() { plutil -extract "$2" raw -o - "$1/daemon.json" 2> /dev/null; }
 api() { # <store> <method> <path> [body]
+  [[ -f "$1/daemon.json" ]] || return 1
   curl -fsS --max-time 10 -X "$2" -H "Authorization: Bearer $(field "$1" token)" \
     -H 'Content-Type: application/json' ${4:+-d "$4"} "http://127.0.0.1:$(field "$1" port)$3"
 }
@@ -43,12 +44,40 @@ collect() { # <store> <name>
   cp "$1"/*.log "$out/$2/" 2> /dev/null
 }
 
+# As a download, with the quarantine mark a browser sets.
+download() { # <quarantine flags>
+  local mark=$1 store copy daemon
+  store="$work/store-$mark"
+  copy="$work/$mark"
+  mkdir -p "$store" "$copy"
+  ditto "$app" "$copy/AI Graph.app"
+  xattr -w -r com.apple.quarantine "$mark;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$copy/AI Graph.app"
+  say "--- quarantine $mark"
+  start "$copy/AI Graph.app" "$store" >> "$report" 2>&1 &
+  sleep 20
+  shot "quarantine-$mark"
+  say "app process: $(ps -o command= -p "$(app_pid)" 2> /dev/null || echo none)"
+  if api "$store" GET /api/ping >> "$report" 2>&1; then say " backend answers"; else say "no backend"; fi
+  for daemon in "$store"/daemon-bin/*; do
+    [[ -e "$daemon" ]] || continue
+    say "daemon copy: $(basename "$daemon"), marks: $(xattr -l "$daemon" 2>&1 | tr '\n' ' ')"
+    say "daemon copy signature: $(codesign --verify --strict "$daemon" 2>&1 | tr '\n' ' ')"
+  done
+  collect "$store" "log-$mark"
+  stop "$store"
+  killall CoreServicesUIAgent 2> /dev/null
+  wait
+}
+
 say "macOS $(sw_vers -productVersion) $(uname -m)"
 system_profiler SPDisplaysDataType > "$out/displays.txt" 2>&1
 spctl --status >> "$report" 2>&1
 shot 0-desktop
 
-# 1. First start, with an empty store.
+# 1. Approved with "Open Anyway". First, so that macOS has not seen the same binary yet.
+download 00c3
+
+# 2. Without a mark, with an empty store.
 store="$work/store"
 mkdir -p "$store"
 check "open starts the app" start "$app" "$store"
@@ -59,7 +88,7 @@ echo >> "$report"
 check "frames were drawn" test -s "$store/perf.log"
 shot 1-first-run
 
-# 2. With a graph: agents with Korean names, then the terminal.
+# 3. With a graph: agents with Korean names, then the terminal.
 project="$work/프로젝트"
 mkdir -p "$project"
 body=$(cat <<JSON
@@ -76,6 +105,10 @@ sleep 12
 check "the app still runs" test -n "$(app_pid)"
 shot 2-graph
 keys 'set frontmost of (first process whose name contains "ai-graph" or name contains "AI Graph") to true'
+# The runner's screen is smaller than the window, which then starts partly off the screen.
+keys 'tell (first process whose name contains "ai-graph" or name contains "AI Graph") to set position of window 1 to {0, 30}'
+keys 'tell (first process whose name contains "ai-graph" or name contains "AI Graph") to set size of window 1 to {1020, 660}'
+sleep 2
 keys 'keystroke "`" using command down'
 sleep 4
 keys 'keystroke "echo 0123456789 | cat; ls -la /; printf \"%s\\n\" $PATH"'
@@ -85,31 +118,11 @@ shot 3-terminal
 collect "$store" log-plain
 stop "$store"
 
-# 3. As a download. 0083: not approved yet. 00c3: after "Open Anyway".
-for mark in 0083 00c3; do
-  store="$work/store-$mark"
-  copy="$work/$mark"
-  mkdir -p "$store" "$copy"
-  ditto "$app" "$copy/AI Graph.app"
-  xattr -w -r com.apple.quarantine "$mark;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$copy/AI Graph.app"
-  say "--- quarantine $mark"
-  start "$copy/AI Graph.app" "$store" >> "$report" 2>&1 &
-  sleep 20
-  shot "4-quarantine-$mark"
-  say "app process: $(ps -o command= -p "$(app_pid)" 2> /dev/null || echo none)"
-  if api "$store" GET /api/ping >> "$report" 2>&1; then say " backend answers"; else say "no backend"; fi
-  for daemon in "$store"/daemon-bin/*; do
-    [[ -e "$daemon" ]] || continue
-    say "daemon copy: $(basename "$daemon"), marks: $(xattr -l "$daemon" 2>&1 | tr '\n' ' ')"
-    say "daemon copy signature: $(codesign --verify --strict "$daemon" 2>&1 | tr '\n' ' ')"
-  done
-  collect "$store" "log-$mark"
-  stop "$store"
-  killall CoreServicesUIAgent 2> /dev/null
-  wait
-done
-limit 60 log show --last 10m --style compact --predicate 'process == "syspolicyd" AND composedMessage CONTAINS[c] "ai-graph"' \
-  2> /dev/null | tail -n 200 > "$out/syspolicyd.txt"
+# 4. Not approved: macOS must block it. Last, because its dialog can stay on the screen.
+download 0083
+
+limit 60 log show --last 10m --style compact --predicate 'process == "syspolicyd"' \
+  2> /dev/null | tail -n 2000 > "$out/syspolicyd.txt"
 
 rm -rf "$work"
 exit $failed
