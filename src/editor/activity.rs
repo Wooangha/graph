@@ -1089,6 +1089,40 @@ fn normalize_body(s: &str) -> String {
     s.replace("\r\n", "\n").trim().to_string()
 }
 
+/// A message that came in, or a card of one that was sent, cuts the run of steps where it stands.
+/// A call that was still going then gets its result afterwards: puts `result` on it, in the turn
+/// above the cut. False when its call is not up there.
+fn join_earlier_call(result: &LogEntry, run: &[LogEntry], items: &mut [ActivityItem]) -> bool {
+    let turns = items.iter_mut().rev().filter_map(|i| match i {
+        ActivityItem::Turn { steps, .. } => Some(steps),
+        _ => None,
+    });
+    let steps = if result.call_id.is_some() {
+        let is_call = |e: &LogEntry| e.kind == LogKind::Tool && e.call_id == result.call_id;
+        if run.iter().any(is_call) {
+            return false;
+        }
+        // Calls running side by side may be a few cuts back, not more.
+        turns.take(20).find(|steps| steps.iter().any(is_call))
+    } else {
+        // Older logs don't name the call: only the step right before the cut can be meant.
+        turns.take(1).next().filter(|_| run.is_empty())
+    };
+    let Some(steps) = steps else { return false };
+    steps.push(result.clone());
+    let joined = pair_steps(steps).iter().all(|s| s.entry.seq != result.seq);
+    if !joined {
+        steps.pop();
+    }
+    joined
+}
+
+/// Whether `message` came in while `turn` was running: it waits, and the turn goes on after it.
+fn came_during(message: &LogEntry, turn: &ActivityItem) -> bool {
+    let ActivityItem::Turn { steps, .. } = turn else { return false };
+    message.turn_id.is_some() && steps.last().is_some_and(|s| s.turn_id == message.turn_id)
+}
+
 /// Transforms raw runtime log entries into UI-ready items without mutating runtime data:
 /// - Visually merges duplicate `ReplyOut` entries that repeat the latest `Assistant` body
 ///   into a compact `ReplyDelivered` badge.
@@ -1137,17 +1171,8 @@ pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<
         }
         if is_work_kind(entry.kind) {
             stats.work_count += 1;
-            // Sending a message logs its card between the call and the result, which cuts the run
-            // there: such a result still goes to its call.
-            if entry.kind == LogKind::ToolResult
-                && run.is_empty()
-                && let Some(ActivityItem::Turn { steps, .. }) = turn_at.and_then(|i| items.get_mut(i))
-            {
-                steps.push(entry.clone());
-                if pair_steps(steps).iter().all(|s| s.entry.seq != entry.seq) {
-                    continue;
-                }
-                steps.pop();
+            if entry.kind == LogKind::ToolResult && join_earlier_call(entry, &run, &mut items) {
+                continue;
             }
             run.push(entry.clone());
             continue;
@@ -1162,7 +1187,7 @@ pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<
         match entry.kind {
             LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn => {
                 last_assistant = None;
-                turn_at = None;
+                turn_at = turn_at.filter(|&i| items.get(i).is_some_and(|turn| came_during(entry, turn)));
                 stats.chat_count += 1;
                 items.push(ActivityItem::Message(entry.clone()));
             }
@@ -1206,14 +1231,17 @@ pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<
     (items, stats)
 }
 
-/// The newest folded turn when nothing has come in after it, i.e. the turn a running node is
-/// working on right now (its latest steps stay visible).
+/// The newest folded turn when nothing but messages that wait for its end has come in after it,
+/// i.e. the turn a running node is working on right now (its latest steps stay visible).
 fn live_turn_id<'a>(items: impl DoubleEndedIterator<Item = &'a ActivityItem>) -> Option<u64> {
+    let mut waiting: Vec<&LogEntry> = Vec::new();
     for item in items.rev() {
         match item {
-            ActivityItem::Turn { group_id, .. } => return Some(*group_id),
+            ActivityItem::Turn { group_id, .. } => {
+                return waiting.iter().all(|m| came_during(m, item)).then_some(*group_id);
+            }
             ActivityItem::Message(e) if matches!(e.kind, LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn) => {
-                return None;
+                waiting.push(e);
             }
             _ => {}
         }
@@ -3326,6 +3354,48 @@ mod tests {
         assert_eq!(items.len(), 3, "turn, card, stray result: {items:?}");
         let ActivityItem::Turn { steps, .. } = &items[0] else { panic!("expected a turn: {items:?}") };
         assert_eq!(pair_steps(steps)[0].result.map(|r| r.seq), Some(3));
+    }
+
+    #[test]
+    fn a_message_sent_during_a_turn_does_not_cut_off_its_results() {
+        let during = |seq, kind, id: &str| LogEntry {
+            call_id: Some(id.into()).filter(|_| !id.is_empty()),
+            turn_id: Some(4),
+            ..mk(seq, kind, "x")
+        };
+        let mut log = vec![
+            during(1, LogKind::Tool, "a"),
+            during(2, LogKind::Tool, "b"),
+            during(3, LogKind::UserIn, ""),
+            during(4, LogKind::ToolResult, "b"),
+        ];
+        let turn = |item: &ActivityItem| match item {
+            ActivityItem::Turn { steps, .. } => {
+                pair_steps(steps).iter().map(|s| (s.entry.seq, s.result.map(|r| r.seq))).collect::<Vec<_>>()
+            }
+            _ => panic!("expected a turn: {item:?}"),
+        };
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        assert_eq!(items.len(), 2, "turn, message: {items:?}");
+        assert_eq!(turn(&items[0]), [(1, None), (2, Some(4))]);
+        assert_eq!(live_turn_id(items.iter()), Some(1), "still the running turn");
+
+        // Other steps come first, and another message: "a" still gets its own result.
+        log.extend([
+            during(5, LogKind::Thinking, ""),
+            during(6, LogKind::UserIn, ""),
+            during(7, LogKind::Tool, "c"),
+            during(8, LogKind::ToolResult, "a"),
+            during(9, LogKind::ToolResult, "c"),
+        ]);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        assert_eq!(turn(&items[0]), [(1, Some(8)), (2, Some(4))]);
+        assert_eq!(turn(&items[4]), [(7, Some(9))]);
+
+        // A message that starts the next turn: the turn above it is over.
+        log.push(mk(10, LogKind::UserIn, "next"));
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        assert_eq!(live_turn_id(items.iter()), None);
     }
 
     #[test]
