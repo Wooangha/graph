@@ -184,7 +184,13 @@ pub fn ping(info: &DaemonInfo) -> Result<()> {
 /// Connects to this store's daemon, starting one if none answers. The daemon outlives the app.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn connect_local() -> Result<Backend> {
-    Ok(local_backend(ensure_local_daemon()?))
+    let info = ensure_local_daemon()?;
+    if info.version != build_id() {
+        eprintln!(
+            "백엔드는 이전 빌드 그대로예요: 에이전트가 일하는 중이라 바꾸지 않았어요. 일이 끝난 뒤 앱을 다시 켜면 바뀌어요."
+        );
+    }
+    Ok(local_backend(info))
 }
 
 /// Finds this store's daemon, starting it when necessary, without opening a desktop window.

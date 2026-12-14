@@ -33,6 +33,10 @@ libc = "0.2"
 # frame either way); the dependencies, built once, are what needs it.
 [profile.dev]
 opt-level = 0
+# Panics still show the file and line. With everything, the exe is 620 MB instead of 90 MB, which
+# the linker writes on every build and the app copies for its backend.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false

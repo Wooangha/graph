@@ -26,7 +26,34 @@ mod text_input;
 #[cfg(feature = "gui")]
 use gpui::{App, Application, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 
+/// Forgets what `cargo run` set for this process. The backend, its agents and the terminal would pass
+/// it on, and a `cargo build` there would rebuild `ring` and everything on top of it, gpui included
+/// (its build script watches these variables), and so would the next build in a normal terminal.
+fn drop_cargo_run_env() {
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(set_by_cargo_run) {
+            // SAFETY: called first in `main`, before any other thread exists.
+            unsafe { std::env::remove_var(&name) };
+        }
+    }
+}
+
+/// Not the ones people set themselves, like `CARGO_HOME` or `CARGO_TARGET_DIR`.
+fn set_by_cargo_run(name: &str) -> bool {
+    const NAMES: [&str; 7] = [
+        "CARGO",
+        "CARGO_BIN_NAME",
+        "CARGO_CRATE_NAME",
+        "CARGO_MANIFEST_DIR",
+        "CARGO_MANIFEST_LINKS",
+        "CARGO_MANIFEST_PATH",
+        "CARGO_PRIMARY_PACKAGE",
+    ];
+    NAMES.contains(&name) || name.starts_with("CARGO_PKG_")
+}
+
 fn main() {
+    drop_cargo_run_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = machines::run_askpass_if_invoked(&args) {
         std::process::exit(code);
@@ -674,6 +701,18 @@ mod command_tests {
             args(&["box", "--unknown", "value"]),
         ] {
             assert!(parse_machine_add(&options, &[]).is_err(), "accepted {options:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_cargo_run_sets_is_dropped() {
+        for name in ["CARGO", "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_PRE"] {
+            assert!(set_by_cargo_run(name), "{name}");
+        }
+        for name in
+            ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_PROFILE_DEV_DEBUG", "RUSTFLAGS", "PATH"]
+        {
+            assert!(!set_by_cargo_run(name), "{name}");
         }
     }
 
