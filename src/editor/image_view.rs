@@ -44,6 +44,20 @@ fn zoomed_offset(offset: Point<Pixels>, at: Point<Pixels>, by: f32) -> Point<Pix
     point(at.x + (offset.x - at.x) * by, at.y + (offset.y - at.y) * by)
 }
 
+/// Applies a zoom factor around `at`; `None` means fitted and centered.
+fn zoomed_image(
+    fit: f32,
+    zoom: Option<f32>,
+    offset: Point<Pixels>,
+    at: Point<Pixels>,
+    by: f32,
+) -> (Option<f32>, Point<Pixels>) {
+    let old = zoom.unwrap_or(fit);
+    let new = (old * by).clamp(fit.min(1.), MAX_ZOOM);
+    let offset = zoomed_offset(offset, at, new / old);
+    if fit <= 1. && new <= fit { (None, Point::default()) } else { (Some(new), offset) }
+}
+
 fn is_gif(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
@@ -118,16 +132,9 @@ impl GraphEditor {
         let Some(view) = &mut self.image_view else { return };
         let (area, scale) = (window.viewport_size(), window.scale_factor());
         let fit = fit_zoom(view.natural, area, scale);
-        let old = view.zoom.unwrap_or(fit);
         let dy = f32::from(e.delta.pixel_delta(window.line_height()).y);
-        let new = (old * (dy * 0.004).exp()).clamp(fit.min(1.), MAX_ZOOM);
         let at = e.position - point(area.width / 2., area.height / 2.);
-        view.offset = zoomed_offset(view.offset, at, new / old);
-        view.zoom = Some(new);
-        // All the way out is the fitted view again, centered.
-        if new <= fit.min(1.) {
-            (view.zoom, view.offset) = (None, Point::default());
-        }
+        (view.zoom, view.offset) = zoomed_image(fit, view.zoom, view.offset, at, (dy * 0.004).exp());
         cx.notify();
     }
 
@@ -273,5 +280,41 @@ mod tests {
         let (offset, at) = (point(px(10.), px(-20.)), point(px(110.), px(80.)));
         // The pointer is 100 right of the middle; at twice the size that spot is 200 away.
         assert_eq!(zoomed_offset(offset, at, 2.), point(px(-90.), px(-120.)));
+    }
+
+    #[test]
+    fn image_zoom_f1_small_pictures_stay_at_one_hundred_percent_until_zooming_in() {
+        let at = point(px(120.), px(-60.));
+        for fit in [2., 1.5] {
+            let (mut zoom, mut offset) = zoomed_image(fit, None, Point::default(), at, 0.1);
+            assert_eq!(zoom, Some(1.), "fit {fit} must stay at 100% instead of fitting again");
+            assert_eq!(offset, zoomed_offset(Point::default(), at, 1. / fit));
+            let minimum_offset = offset;
+            for by in [0.5, 0.1, 0.001] {
+                (zoom, offset) = zoomed_image(fit, zoom, offset, at, by);
+                assert_eq!(zoom, Some(1.));
+                assert_eq!(offset, minimum_offset);
+            }
+            let (zoom, offset) = zoomed_image(fit, zoom, offset, at, 1.25);
+            assert_eq!(zoom, Some(1.25), "reversing direction must respond immediately");
+            assert_eq!(offset, zoomed_offset(minimum_offset, at, 1.25));
+        }
+    }
+
+    #[test]
+    fn image_zoom_f2_large_picture_returns_to_fitted_and_centered_at_minimum() {
+        let at = point(px(120.), px(-60.));
+        let state = zoomed_image(0.4, Some(2.), point(px(35.), px(-45.)), at, 0.1);
+        assert_eq!(state, (None, Point::default()));
+        assert_eq!(zoomed_image(0.4, state.0, state.1, at, 0.5), state);
+    }
+
+    #[test]
+    fn image_zoom_f3_exact_one_hundred_percent_fit_returns_to_fitted_and_centered() {
+        let at = point(px(120.), px(-60.));
+        let (zoom, offset) = zoomed_image(1., None, Point::default(), at, 1.5);
+        assert_eq!(zoom, Some(1.5));
+        assert_ne!(offset, Point::default());
+        assert_eq!(zoomed_image(1., zoom, offset, at, 0.5), (None, Point::default()));
     }
 }
