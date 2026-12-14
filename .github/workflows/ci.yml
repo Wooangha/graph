@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, macos-ci, macos-gui]
+    branches: [main]
   pull_request:
 
 permissions:
