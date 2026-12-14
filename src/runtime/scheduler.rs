@@ -199,6 +199,12 @@ pub(super) fn configure_no_window(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Whether turn `turn` has logged the tool call of `meta` already. Ids start over every turn.
+fn is_logged(node: &NodeState, turn: u64, meta: &LogMeta) -> bool {
+    let this_turn = node.log.iter().rev().take_while(|e| e.turn_id.is_none_or(|t| t == turn));
+    this_turn.into_iter().any(|e| e.kind == LogKind::Tool && e.turn_id == Some(turn) && e.call_id == meta.call_id)
+}
+
 /// Applies parsed runtime events to a node's state and updates the turn outcome.
 pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &mut TurnOutcome) {
     let turn = node.turn_seq;
@@ -212,6 +218,8 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                 }
             }
             Ev::Log(kind, text) => node.push_log_with(kind, text, in_turn(LogMeta::default())),
+            // Codex reports a call when it starts and again when it is done.
+            Ev::LogWith(LogKind::Tool, _, meta) if meta.call_id.is_some() && is_logged(node, turn, &meta) => {}
             Ev::LogWith(kind, text, meta) => node.push_log_with(kind, text, in_turn(meta)),
             Ev::Text(text) => {
                 node.draft = None;

@@ -2491,7 +2491,27 @@ fn a_tool_result_carries_its_calls_id_and_whether_it_failed() {
     let failed = item(json!({"type": "command_execution", "id": "i1", "command": "false", "exit_code": 1}));
     assert_eq!(find(failed, LogKind::ToolResult), Some(("실패: ".into(), Some("i1".into()))));
     let quiet = item(json!({"type": "command_execution", "id": "i2", "command": "true", "exit_code": 0}));
-    assert_eq!(find(quiet, LogKind::ToolResult), None);
+    assert_eq!(find(quiet, LogKind::ToolResult), Some((String::new(), Some("i2".into()))), "it is done");
+}
+
+#[test]
+fn a_codex_command_is_logged_when_it_starts_and_only_once() {
+    let event = |kind: &str, output: &str| {
+        parse_codex(&json!({"type": kind, "item": {"type": "command_execution", "id": "item_1",
+            "command": "cargo build", "aggregated_output": output}}))
+    };
+    let mut node = NodeState::new("t".into());
+    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let kinds = |node: &NodeState| node.log.iter().map(|e| e.kind).collect::<Vec<_>>();
+    node.turn_seq = 1;
+    apply_events_to_node(&mut node, event("item.started", ""), &mut out);
+    assert_eq!(kinds(&node), [LogKind::Tool]);
+    apply_events_to_node(&mut node, event("item.completed", "ok"), &mut out);
+    assert_eq!(kinds(&node), [LogKind::Tool, LogKind::ToolResult]);
+    // The next turn counts its items from the start again, and an older Codex reports only ends.
+    node.turn_seq = 2;
+    apply_events_to_node(&mut node, event("item.completed", "ok"), &mut out);
+    assert_eq!(kinds(&node)[2..], [LogKind::Tool, LogKind::ToolResult]);
 }
 
 #[test]

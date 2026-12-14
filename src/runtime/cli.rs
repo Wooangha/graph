@@ -502,6 +502,8 @@ pub(super) fn parse_codex(v: &Value) -> Vec<Ev> {
                 out.push(Ev::Session(sid.to_string()));
             }
         }
+        // The call shows while it runs; its result comes with the same id.
+        Some("item.started") => out.extend(codex_call(&v["item"])),
         Some("item.completed") => parse_codex_item(&v["item"], &mut out),
         Some("turn.completed") => {
             let u = &v["usage"];
@@ -526,6 +528,25 @@ pub(super) fn parse_codex(v: &Value) -> Vec<Ev> {
     out
 }
 
+/// The log entry of a command or tool call: the same one when it starts and when it is done, as
+/// older versions of Codex only report the end. [`apply_events_to_node`] logs it once.
+///
+/// [`apply_events_to_node`]: super::scheduler::apply_events_to_node
+fn codex_call(it: &Value) -> Option<Ev> {
+    let (name, line) = match it["type"].as_str()? {
+        "command_execution" => {
+            let cmd = it["command"].as_str().unwrap_or_default();
+            ("Bash", format!("$ {}", short(cmd, COMMAND_CHARS)))
+        }
+        "mcp_tool_call" => {
+            let tool = it["tool"].as_str().unwrap_or("tool");
+            (tool, tool_brief(tool, &it["arguments"]))
+        }
+        _ => return None,
+    };
+    Some(Ev::tool(name, line, it["id"].as_str()))
+}
+
 fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
     let call = it["id"].as_str();
     match it["type"].as_str() {
@@ -542,27 +563,25 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
             }
         }
         Some("command_execution") => {
-            let cmd = it["command"].as_str().unwrap_or_default();
-            out.push(Ev::tool("Bash", format!("$ {}", short(cmd, COMMAND_CHARS)), call));
+            out.extend(codex_call(it));
             let o = it["aggregated_output"].as_str().unwrap_or_default();
-            let failed = it["exit_code"].as_i64().is_some_and(|c| c != 0);
-            if failed || !o.trim().is_empty() {
-                out.push(Ev::tool_result(o, failed, call));
-            }
+            let failed = it["exit_code"].as_i64().is_some_and(|c| c != 0)
+                || matches!(it["status"].as_str(), Some("failed" | "declined"));
+            // Also without output: it says that the command is done.
+            out.push(Ev::tool_result(o, failed, call));
         }
         Some("mcp_tool_call") => {
-            let tool = it["tool"].as_str().unwrap_or("tool");
-            out.push(Ev::tool(tool, tool_brief(tool, &it["arguments"]), call));
+            out.extend(codex_call(it));
             if it["status"] == "failed" {
                 out.push(Ev::tool_result(&it["error"].to_string(), true, call));
-            } else if let Some(result) = it.get("result").filter(|r| !r.is_null()) {
+            } else {
+                let result = &it["result"];
                 let text = match result["content"].as_array() {
                     Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    None if result.is_null() => String::new(),
                     None => result.as_str().map(String::from).unwrap_or_else(|| result.to_string()),
                 };
-                if !text.trim().is_empty() {
-                    out.push(Ev::tool_result(&text, false, call));
-                }
+                out.push(Ev::tool_result(&text, false, call));
             }
         }
         Some("file_change") => {
@@ -573,6 +592,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
                 .map(|c| format!("{} {}", c["kind"].as_str().unwrap_or(""), c["path"].as_str().unwrap_or("")))
                 .collect();
             out.push(Ev::tool("Edit", format!("파일 변경: {}", files.join(", ")), call));
+            out.push(Ev::tool_result("", it["status"] == "failed", call));
         }
         Some("error") => {
             let m = it["message"].as_str().unwrap_or_default();

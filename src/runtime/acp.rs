@@ -318,9 +318,8 @@ impl Acp {
             Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
                 let detail = tool_result_text(&update["content"]);
                 let failed = update["status"] == "failed";
-                if failed || !detail.trim().is_empty() {
-                    ev.push(Ev::tool_result(&detail, failed, update["toolCallId"].as_str()));
-                }
+                // Also without output: it says that the call is done.
+                ev.push(Ev::tool_result(&detail, failed, update["toolCallId"].as_str()));
             }
             _ => {}
         }

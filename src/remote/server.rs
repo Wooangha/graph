@@ -482,7 +482,7 @@ async function pollLog(){
   if(j.reset||j.next_seq<logNext){box.replaceChildren();}
   const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
   const empty=box.querySelector(".empty");if(empty&&j.entries.length)empty.remove();
-  for(const e of j.entries){const d=el("div","e "+e.kind);
+  for(const e of j.entries){if(e.kind==="ToolResult"&&!e.text)continue;const d=el("div","e "+e.kind);
     // An edited waiting message comes again under its request: the old text was never delivered.
     if(e.kind==="UserIn"&&e.req_id){for(const o of box.querySelectorAll(`.UserIn[data-rid="${e.req_id}"]`))o.remove();d.dataset.rid=e.req_id;}
     d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}`),document.createTextNode(e.text));box.append(d);}

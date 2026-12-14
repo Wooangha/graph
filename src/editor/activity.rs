@@ -703,6 +703,7 @@ struct FeedRows {
     key: (String, u64),
     rows: Vec<FeedRow>,
     live_turn: Option<u64>,
+    running: Option<RunningTurn>,
     /// The row of the current search hit.
     current: Option<usize>,
     /// The request whose cards are highlighted.
@@ -870,7 +871,8 @@ pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped:
         out.push_str(&format!("- 한도를 넘어 앞부분 {dropped}개는 포함되지 않았어요\n"));
     }
     out.push('\n');
-    for e in log {
+    // An empty result only says that a command is done.
+    for e in log.iter().filter(|e| e.kind != LogKind::ToolResult || !e.text.trim().is_empty()) {
         let (label, code) = match e.kind {
             LogKind::UserIn => ("나", false),
             LogKind::Assistant => (name, false),
@@ -928,6 +930,7 @@ struct NodeSnap {
     /// The cache key of the shown log, and its cards when the cache did not have them.
     prepared: Option<(PrepKey, Option<Prepared>)>,
     run: Option<RunInfo>,
+    running: Option<RunningTurn>,
     hidden_older: usize,
     dropped: u64,
     /// Where the backend keeps the whole log.
@@ -961,6 +964,8 @@ struct FeedParams<'a> {
     added: &'a dyn Fn(usize) -> usize,
     /// The folded turn a running node is working on (shows its latest steps).
     live_turn: Option<u64>,
+    /// The turn whose unanswered calls are still going.
+    running: Option<RunningTurn>,
     stats: ActivityStats,
     /// Older entries not rendered ("더 보기").
     hidden_older: usize,
@@ -1068,6 +1073,21 @@ fn req_badge(id: impl Into<ElementId>, rid: u64, cx: &mut Context<GraphEditor>) 
             cx.stop_propagation();
             this.jump_to_timeline_request(rid, cx);
         }))
+}
+
+/// What a running node works on, for the time next to its open calls.
+#[derive(Clone, Copy)]
+struct RunningTurn {
+    id: u64,
+    now_ms: i64,
+}
+
+impl RunningTurn {
+    /// How long tool call `e` has been going.
+    fn elapsed(self, e: &LogEntry) -> Option<u64> {
+        let same = e.kind == LogKind::Tool && e.call_id.is_some() && e.turn_id == Some(self.id);
+        same.then(|| (self.now_ms - e.ms as i64).max(0) as u64)
+    }
 }
 
 /// A running node's timing, for the log header.
@@ -1335,6 +1355,7 @@ impl GraphEditor {
                         working_tool: run.is_some().then(|| last_tool_line(log).unwrap_or_default()),
                         total: log.last().map_or(0, |e| e.seq as usize + 1),
                         prepared: Some((prep_key, fresh)),
+                        running: run.and_then(|_| Some(RunningTurn { id: log.last()?.turn_id?, now_ms })),
                         run,
                         hidden_older: skip,
                         dropped: st.dropped_entries,
@@ -1354,6 +1375,7 @@ impl GraphEditor {
             total,
             prepared,
             run,
+            running,
             hidden_older,
             dropped,
             log_file,
@@ -1399,6 +1421,7 @@ impl GraphEditor {
             total,
             added: &added,
             live_turn,
+            running,
             stats,
             hidden_older,
             dropped,
@@ -1763,6 +1786,7 @@ impl GraphEditor {
             total,
             added: &added,
             live_turn: None,
+            running: None,
             stats,
             hidden_older: 0,
             dropped: 0,
@@ -1878,6 +1902,7 @@ impl GraphEditor {
             key: p.key.clone(),
             rows,
             live_turn: p.live_turn,
+            running: p.running,
             current: current_item.map(|i| i + lead),
             focus_rid,
         };
@@ -2762,6 +2787,8 @@ impl GraphEditor {
             _ => (entry.text.clone(), entry.kind != LogKind::Thinking),
         };
 
+        let going = self.act.rows.running.filter(|_| result.is_none()).and_then(|t| t.elapsed(entry));
+
         let row = div()
             .id(("work-row", seq))
             .w_full()
@@ -2811,6 +2838,15 @@ impl GraphEditor {
                         .child("실패"),
                 )
             })
+            .when_some(going, |d, ms| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(FS_META))
+                        .text_color(rgb(ACCENT))
+                        .child(format!("실행 중 · {}", fmt_span(ms))),
+                )
+            })
             .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(entry.time.clone()))
             .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(if expanded {
                 "▾"
@@ -2824,7 +2860,7 @@ impl GraphEditor {
             .flex_col()
             .gap_1()
             .child(row)
-            .when(expanded, |d| d.child(self.render_step_detail(entry, output_text, failed, cx)))
+            .when(expanded, |d| d.child(self.render_step_detail(entry, output_text, failed, going.is_some(), cx)))
             .into_any_element()
     }
 
@@ -2834,6 +2870,7 @@ impl GraphEditor {
         entry: &LogEntry,
         output: Option<&str>,
         failed: bool,
+        going: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let seq = entry.seq;
@@ -2865,7 +2902,14 @@ impl GraphEditor {
                 .child(self.log_views.plain(&format!("{key}-out"), out, cx))
                 .into_any_element(),
             Some(_) => div().text_color(rgb(FAINT)).child("출력 없음").into_any_element(),
-            None => div().text_color(rgb(FAINT)).child("아직 결과가 없어요").into_any_element(),
+            None => {
+                let note = if going {
+                    "실행 중이에요. 결과는 끝나면 나와요"
+                } else {
+                    "결과를 받지 못했어요"
+                };
+                div().text_color(rgb(FAINT)).child(note).into_any_element()
+            }
         };
 
         div()
@@ -3354,6 +3398,17 @@ mod tests {
         assert_eq!(items.len(), 3, "turn, card, stray result: {items:?}");
         let ActivityItem::Turn { steps, .. } = &items[0] else { panic!("expected a turn: {items:?}") };
         assert_eq!(pair_steps(steps)[0].result.map(|r| r.seq), Some(3));
+    }
+
+    #[test]
+    fn only_calls_of_the_running_turn_show_how_long_they_take() {
+        let call = |turn| LogEntry { ms: 1_000, turn_id: turn, call_id: Some("a".into()), ..mk(1, LogKind::Tool, "x") };
+        let running = RunningTurn { id: 4, now_ms: 81_000 };
+        assert_eq!(running.elapsed(&call(Some(4))), Some(80_000));
+        assert_eq!(running.elapsed(&call(Some(3))), None, "cut off in an earlier turn");
+        assert_eq!(running.elapsed(&call(None)), None);
+        // A remote machine's clock may be ahead.
+        assert_eq!(RunningTurn { id: 4, now_ms: 0 }.elapsed(&call(Some(4))), Some(0));
     }
 
     #[test]
