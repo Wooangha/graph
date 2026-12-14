@@ -9,6 +9,7 @@ mod canvas;
 mod clip;
 mod components;
 mod health_ui;
+mod image_view;
 mod machine_dialog;
 mod machines_ui;
 mod markdown;
@@ -22,6 +23,7 @@ mod remote_fs_modal;
 mod remote_images;
 mod remote_panel;
 mod setup_ui;
+mod sharp_image;
 mod shortcuts;
 mod sidebar;
 mod templates;
@@ -280,6 +282,8 @@ pub struct GraphEditor {
     pub(super) toolbar_menu: Option<ToolbarMenu>,
     /// The navigator's right-click menu: the row it is for and where it opened.
     pub(super) nav_menu: Option<(nav::NavMenu, Point<Pixels>)>,
+    /// The picture that is open large.
+    image_view: Option<image_view::ImageView>,
     /// The right-click menu of a message the user sent.
     message_menu: Option<message_menu::MessageMenu>,
     /// Overview help card unfolded.
@@ -543,6 +547,7 @@ impl GraphEditor {
             overview_tab: OverviewTab::Overview,
             toolbar_menu: None,
             nav_menu: None,
+            image_view: None,
             message_menu: None,
             rewrite: None,
             help_open: false,
@@ -737,6 +742,7 @@ impl GraphEditor {
     fn reset_view_state(&mut self) {
         self.confirm = None;
         self.drag = Drag::None;
+        self.image_view = None;
         self.message_menu = None;
         self.node_picker = None;
         self.pending_delete = None;
@@ -1582,7 +1588,8 @@ impl GraphEditor {
     }
 
     pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.message_menu.take().is_some()
+        if self.image_view.take().is_some()
+            || self.message_menu.take().is_some()
             || self.nav_menu.take().is_some()
             || self.toolbar_menu.take().is_some()
             || self.node_picker.take().is_some()
@@ -2067,6 +2074,7 @@ impl Render for GraphEditor {
         perf::begin_frame();
         // Focus changes always redraw.
         self.window_active = window.is_window_active();
+        sharp_image::set_scale(window.scale_factor());
         self.apply_overlay_requests(window, cx);
         if let Some(purpose) = self.folder_picker_request.take() {
             self.open_remote_folder_picker(purpose, window, cx);
@@ -2095,6 +2103,7 @@ impl Render for GraphEditor {
         let toolbar = perf::time("toolbar", || self.render_toolbar(cx));
         let overlay = self.render_overlay(cx);
         let message_menu = self.render_message_menu(cx);
+        let image_view = self.render_image_view(window, cx);
         let nav = perf::time("nav", || self.nav_open.then(|| self.render_nav(cx)));
         let canvas = perf::time("canvas", || self.render_canvas(cx));
         let terminal = self.terminal_open.then(|| self.render_terminal_panel(cx));
@@ -2122,7 +2131,7 @@ impl Render for GraphEditor {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Malgun Gothic")
-            .capture_key_down(cx.listener(Self::close_menu_on_escape))
+            .capture_key_down(cx.listener(Self::close_popup_on_escape))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::root_mouse_up))
@@ -2148,6 +2157,7 @@ impl Render for GraphEditor {
             .child(toolbar)
             .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
             .children(message_menu)
+            .children(image_view)
             .children(overlay)
             .children(dialog)
             .children(folder_picker)

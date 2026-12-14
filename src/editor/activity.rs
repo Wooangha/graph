@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Window, anchored, deferred, div, img, list, point,
+    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Window, anchored, deferred, div, list, point,
     prelude::*, px, relative, rgb,
 };
 
@@ -2300,24 +2300,12 @@ impl GraphEditor {
                     .bg(rgb(CODE_BG))
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .child(
-                        img(path.clone())
-                            .id(SharedString::from(format!("pending-chat-image-{idx}")))
-                            .flex_none()
-                            .size(px(48.))
-                            .object_fit(gpui::ObjectFit::Contain)
-                            .rounded_md()
-                            .with_fallback(|| {
-                                div()
-                                    .size(px(48.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(rgb(FAINT))
-                                    .child("🖼")
-                                    .into_any_element()
-                            }),
-                    )
+                    .child(div().flex_none().size(px(50.)).flex().items_center().justify_center().child(
+                        match super::image_view::message_image(format!("pending-chat-image-{idx}"), path, 48., cx) {
+                            Some(picture) => picture.into_any_element(),
+                            None => div().text_color(rgb(FAINT)).child("🖼").into_any_element(),
+                        },
+                    ))
                     .child(
                         div()
                             .w(px(112.))

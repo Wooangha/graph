@@ -113,6 +113,7 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | Escape | Clear selection / cancel rename / close the palette or an open menu |
 | Right-click (workspace sidebar) | Menu for a graph (rename, duplicate, delete), a folder (terminal, new graph, remove when empty) or an SSH machine |
 | Right-click (a message you sent: activity log, queue row or timeline) | While it waits: edit it in place (수정) or cancel it (대기 취소). While the agent works on it: stop (중지, which also stops the agent's queue and its sub-agents), or stop and rewrite it. Afterwards: rewrite and send again, or send again as is. Always: copy, and copy the selection (선택 복사) when text is selected. A half-written message in the composer is set aside and comes back |
+| Click a picture in a message | Open it large: the wheel zooms, a drag moves it, Esc or a click beside it closes it |
 | ↑ / ↓ | Move in the palette (in the terminal: input history) |
 | Ctrl+0 | Fit graph in view (zooms out as needed) |
 | Ctrl+= / Ctrl+- , Ctrl+wheel | Zoom the canvas (25–200 %). The level shows next to the fit button; click it for 100 % |

@@ -8,9 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, img, prelude::*, px, relative, rgb,
-};
+use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
 
 use crate::text_input::select::{Piece, TextGroup};
 use crate::text_input::{TextInput, TextStyleSpan};
@@ -1020,31 +1018,16 @@ pub fn render_markdown(
                 let caption =
                     if alt.trim().is_empty() || *alt == filename { filename } else { format!("{alt} · {filename}") };
                 let missing = format!("🖼 이미지 없음: {caption}");
-                if let Some(path) = local_image_path(target) {
+                let shown = local_image_path(target)
+                    .and_then(|path| super::image_view::message_image(format!("{key}-image"), &path, 320., cx));
+                if let Some(picture) = shown {
                     div()
                         .w_full()
                         .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(
-                            img(path)
-                                .id(SharedString::from(format!("{key}-image")))
-                                .max_w_full()
-                                .max_h(px(320.))
-                                .object_fit(gpui::ObjectFit::Contain)
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .with_fallback(move || {
-                                    div()
-                                        .p_2()
-                                        .text_size(px(FS_BODY_SM))
-                                        .text_color(rgb(MUTED))
-                                        .child(missing.clone())
-                                        .into_any_element()
-                                }),
-                        )
+                        .child(div().w_full().flex().child(picture))
                         .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child(cache.plain(
                             &format!("{key}-caption"),
                             &caption,

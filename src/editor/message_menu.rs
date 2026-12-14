@@ -157,7 +157,7 @@ impl GraphEditor {
             let (request, node, text, state) = found;
             let selected = this.log_views.group.visible_selection(window, cx);
             // The canvas takes the focus, so Esc closes the menu. A selection only shows while its
-            // text has the focus and keeps it; Esc then comes through `close_menu_on_escape`.
+            // text has the focus and keeps it; Esc then comes through `close_popup_on_escape`.
             if selected.is_none() {
                 window.focus(&this.focus);
             }
@@ -176,8 +176,8 @@ impl GraphEditor {
             .map_or(MessageState::Closed, |n| message_state(req, n.current.as_ref(), &n.inbox, n.resumed))
     }
 
-    pub(super) fn close_menu_on_escape(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if e.keystroke.key == "escape" && self.message_menu.take().is_some() {
+    pub(super) fn close_popup_on_escape(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "escape" && (self.image_view.take().is_some() || self.message_menu.take().is_some()) {
             cx.stop_propagation();
             cx.notify();
         }

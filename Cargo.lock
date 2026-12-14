@@ -52,6 +52,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "gpui",
+ "image",
  "libc",
  "notify-rust",
  "portable-pty",
