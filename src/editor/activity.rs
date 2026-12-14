@@ -772,12 +772,72 @@ pub fn retryable_request<'a>(node: u64, requests: impl Iterator<Item = &'a Reque
         .map(|r| (r.id, r.status))
 }
 
-/// First line of the newest tool entry: what a running node is doing right now.
+/// What the newest tool call is: what a running node is doing right now.
 pub fn last_tool_line(log: &[LogEntry]) -> Option<String> {
     let e = log.iter().rev().find(|e| e.kind == LogKind::Tool)?;
     let line = e.text.lines().next().unwrap_or("").trim();
     // A call without a description still has a name.
-    Some(preview(if line.is_empty() { e.tool_name.as_deref().unwrap_or("") } else { line }, 70))
+    let line = if line.is_empty() { e.tool_name.clone().unwrap_or_default() } else { step_title(e).0 };
+    Some(preview(line.lines().next().unwrap_or(""), 70))
+}
+
+/// The one line a tool call is shown as, and whether it is code: what the agent said the call is
+/// for, else the command without the setup in front of it.
+pub fn step_title(e: &LogEntry) -> (String, bool) {
+    match (&e.note, e.text.strip_prefix("$ ")) {
+        (Some(note), _) => (note.clone(), false),
+        (None, Some(cmd)) => (format!("$ {}", command_gist(cmd)), true),
+        (None, None) => (e.text.clone(), true),
+    }
+}
+
+/// `cmd` from its first step that does something: agents start most commands with the same
+/// `cd <folder>;` or `export A=b;`, which would hide the rest of a one-line row.
+fn command_gist(cmd: &str) -> &str {
+    let mut rest = cmd.trim_start();
+    while let Some((step, after)) = split_step(rest) {
+        let first = step.split_whitespace().next().unwrap_or("");
+        let assigns = first.split_once('=').is_some_and(|(name, _)| {
+            let name = name.trim_start_matches("$env:");
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        let after = after.trim_start();
+        // `A=b` alone only sets up; `A=b cmd` runs something.
+        let setup = matches!(first, "" | "cd" | "export" | "set" | "Set-Location")
+            || assigns && find_unquoted(step.trim(), char::is_whitespace).is_none();
+        if !setup || after.is_empty() {
+            break;
+        }
+        rest = after;
+    }
+    rest
+}
+
+/// Splits `cmd` after its first step (`;`, `&&` or a new line outside quotes).
+fn split_step(cmd: &str) -> Option<(&str, &str)> {
+    let end = find_unquoted(cmd, |c| matches!(c, ';' | '\n'));
+    let and = cmd.match_indices("&&").map(|(i, _)| i).find(|&i| find_unquoted(&cmd[..=i], |c| c == '&') == Some(i));
+    match (end, and) {
+        (Some(e), Some(a)) if a < e => Some((&cmd[..a], &cmd[a + 2..])),
+        (Some(e), _) => Some((&cmd[..e], &cmd[e + 1..])),
+        (None, Some(a)) => Some((&cmd[..a], &cmd[a + 2..])),
+        (None, None) => None,
+    }
+}
+
+/// Where the first character `is` accepts stands outside quotes.
+fn find_unquoted(s: &str, is: impl Fn(char) -> bool) -> Option<usize> {
+    let mut quote = None;
+    s.char_indices().find_map(|(i, c)| {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if is(c) => return Some(i),
+            None => {}
+        }
+        None
+    })
 }
 
 /// The log to export and how many entries it lacks: the whole one if it could be read, up to the
@@ -2658,7 +2718,6 @@ impl GraphEditor {
             LogKind::ToolResult => ("↳", MUTED, Some("결과")),
             _ => ("•", FAINT, Some("로그")),
         };
-        let is_mono = entry.kind != LogKind::Thinking;
         // What was asked (tool calls only) and what came back.
         let output = match entry.kind {
             LogKind::Tool => result,
@@ -2666,9 +2725,10 @@ impl GraphEditor {
         };
         let output_text = output.map(|e| e.text.strip_prefix(TOOL_FAILED).unwrap_or(&e.text));
         let failed = output.is_some_and(|e| e.kind == LogKind::ToolResult && e.text.starts_with(TOOL_FAILED));
-        let line = match entry.kind {
-            LogKind::ToolResult => output_text.unwrap_or_default(),
-            _ => &entry.text,
+        let (line, is_mono) = match entry.kind {
+            LogKind::ToolResult => (output_text.unwrap_or_default().to_string(), true),
+            LogKind::Tool => step_title(entry),
+            _ => (entry.text.clone(), entry.kind != LogKind::Thinking),
         };
 
         let row = div()
@@ -2708,7 +2768,7 @@ impl GraphEditor {
                     .when(is_mono, |d| d.font_family("Consolas"))
                     .text_size(px(FS_BODY_SM))
                     .text_color(rgb(MUTED))
-                    .child(preview(line, 160)),
+                    .child(preview(&line, 160)),
             )
             .when(failed, |d| {
                 d.child(
@@ -3525,6 +3585,24 @@ mod tests {
         assert_eq!(retryable_request(8, [&failed].into_iter()), None); // another node
         let interrupted = req(7, Party::User, 5, RequestStatus::Interrupted, false, "z");
         assert_eq!(retryable_request(5, [&failed, &interrupted].into_iter()), Some((7, RequestStatus::Interrupted)));
+    }
+
+    #[test]
+    fn a_command_row_shows_what_the_command_does_not_its_setup() {
+        let gist = |cmd: &str| step_title(&mk(1, LogKind::Tool, &format!("$ {cmd}"))).0;
+        assert_eq!(gist("cd /c/Users/me/app; git status --short; git log"), "$ git status --short; git log");
+        assert_eq!(gist("cd \"C:/a; b\" && export A=1 B='x; y'\ncargo test"), "$ cargo test");
+        assert_eq!(gist("R='a b'; $env:X = 1; ls"), "$ $env:X = 1; ls");
+        assert_eq!(gist("RUST_LOG=debug cargo run; ls"), "$ RUST_LOG=debug cargo run; ls");
+        assert_eq!(gist("A=1 cargo test 'x'; ls"), "$ A=1 cargo test 'x'; ls");
+        // Only setup, or nothing after it: shown as it is.
+        assert_eq!(gist("cd /tmp"), "$ cd /tmp");
+        assert_eq!(gist("cd /tmp;"), "$ cd /tmp;");
+        assert_eq!(gist("echo 'cd x; y'"), "$ echo 'cd x; y'");
+        let noted = LogEntry { note: Some("Run the tests".into()), ..mk(1, LogKind::Tool, "$ cd /x; cargo test") };
+        assert_eq!(step_title(&noted), ("Run the tests".to_string(), false));
+        assert_eq!(last_tool_line(&[noted]).as_deref(), Some("Run the tests"));
+        assert_eq!(step_title(&mk(1, LogKind::Tool, "Read a.rs")).0, "Read a.rs");
     }
 
     #[test]

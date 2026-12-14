@@ -104,6 +104,15 @@ impl Ev {
         Self::LogWith(LogKind::Tool, line, meta)
     }
 
+    /// Adds what the agent said a tool call is for.
+    pub(super) fn with_note(mut self, note: Option<&str>) -> Self {
+        let note = note.map(str::trim).filter(|n| !n.is_empty());
+        if let (Self::LogWith(_, _, meta), Some(note)) = (&mut self, note) {
+            meta.note = Some(super::short(note, 200));
+        }
+        self
+    }
+
     /// What tool call `call` returned. A failure is marked in the text and is not an `Error`
     /// entry: agents recover from those, so they belong to the step and not next to failed turns.
     pub(super) fn tool_result(text: &str, failed: bool, call: Option<&str>) -> Self {

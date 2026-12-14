@@ -2375,6 +2375,16 @@ fn a_turn_fills_the_structured_log_fields() {
 }
 
 #[test]
+fn a_claude_command_keeps_what_it_is_for_and_its_full_text() {
+    let cmd = format!("cd /x; {}", "a".repeat(500));
+    let events = parse_claude(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
+        "name": "Bash", "input": {"command": cmd, "description": " Run it "}}]}}));
+    let Some(Ev::LogWith(LogKind::Tool, text, meta)) = events.into_iter().next() else { panic!("a tool entry") };
+    assert_eq!(text, format!("$ {cmd}"));
+    assert_eq!(meta.note.as_deref(), Some("Run it"));
+}
+
+#[test]
 fn a_tool_result_carries_its_calls_id_and_whether_it_failed() {
     let find = |events: Vec<Ev>, kind: LogKind| {
         events.into_iter().find_map(|e| match e {

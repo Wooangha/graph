@@ -161,6 +161,9 @@ pub struct LogEntry {
     /// Ties a tool's result to its call: the CLI's own id, on both entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// What a tool call is for, in the agent's own words (Claude describes its commands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// The turn (the node's `turn_seq`) this entry was written in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
@@ -176,6 +179,7 @@ pub(super) struct LogMeta {
     pub peer: Option<String>,
     pub tool_name: Option<String>,
     pub call_id: Option<String>,
+    pub note: Option<String>,
     pub turn_id: Option<u64>,
     pub usage: Option<Usage>,
 }
@@ -492,6 +496,7 @@ impl NodeState {
             peer: meta.peer,
             tool_name: meta.tool_name,
             call_id: meta.call_id,
+            note: meta.note,
             turn_id: meta.turn_id.or_else(|| (self.status == Status::Running).then_some(self.turn_seq)),
             usage: meta.usage,
         });

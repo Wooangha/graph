@@ -365,6 +365,9 @@ pub(super) fn build_codex_command(job: &TurnJob, program: &Path) -> (Command, St
     (cmd, prompt)
 }
 
+/// How much of a command the log keeps: its row shows one line, opening it shows the rest.
+const COMMAND_CHARS: usize = 2000;
+
 pub(super) fn tool_brief(name: &str, input: &Value) -> String {
     let name = name.strip_prefix("mcp__graph__").unwrap_or(name);
     let pick = |keys: &[&str]| keys.iter().find_map(|key| input[*key].as_str());
@@ -372,7 +375,7 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
     match name.to_ascii_lowercase().as_str() {
         "bash" | "powershell" | "shell" | "run_command" | "command" | "exec_command" => {
             if let Some(cmd) = pick(&["command", "cmd", "CommandLine"]) {
-                return format!("$ {}", short(cmd, 160));
+                return format!("$ {}", short(cmd, COMMAND_CHARS));
             }
         }
         "read" | "read_file" | "view_file" => {
@@ -446,7 +449,8 @@ fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
             }
             Some("tool_use") => {
                 let name = b["name"].as_str().unwrap_or("tool");
-                out.push(Ev::tool(name, tool_brief(name, &b["input"]), b["id"].as_str()));
+                let call = Ev::tool(name, tool_brief(name, &b["input"]), b["id"].as_str());
+                out.push(call.with_note(b["input"]["description"].as_str()));
             }
             _ => {}
         }
@@ -539,7 +543,7 @@ fn parse_codex_item(it: &Value, out: &mut Vec<Ev>) {
         }
         Some("command_execution") => {
             let cmd = it["command"].as_str().unwrap_or_default();
-            out.push(Ev::tool("Bash", format!("$ {}", short(cmd, 200)), call));
+            out.push(Ev::tool("Bash", format!("$ {}", short(cmd, COMMAND_CHARS)), call));
             let o = it["aggregated_output"].as_str().unwrap_or_default();
             let failed = it["exit_code"].as_i64().is_some_and(|c| c != 0);
             if failed || !o.trim().is_empty() {

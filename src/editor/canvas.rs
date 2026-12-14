@@ -1705,7 +1705,8 @@ pub(super) fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
     for e in log.iter().rev() {
         match e.kind {
             LogKind::Tool | LogKind::SendOut => {
-                let s = preview(&e.text, 24);
+                let line = if e.kind == LogKind::Tool { super::activity::step_title(e).0 } else { e.text.clone() };
+                let s = preview(&line, 24);
                 if !s.is_empty() {
                     return Some(s);
                 }
