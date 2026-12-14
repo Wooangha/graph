@@ -273,6 +273,12 @@ impl AgentRuntime {
 
     /// Runs one scheduler tick with an explicit monotonic time for timeout and kill-grace checks.
     pub(super) fn tick_at(&self, now: Instant) -> bool {
+        self.tick_at_with(now, |rt, job| {
+            std::thread::spawn(move || rt.run_turn(job));
+        })
+    }
+
+    fn tick_at_with(&self, now: Instant, mut start_turn: impl FnMut(Self, TurnJob)) -> bool {
         let mut changed = false;
         let mut s = self.lock();
         let mut ids: Vec<u64> = s.nodes.keys().copied().collect();
@@ -343,6 +349,8 @@ impl AgentRuntime {
             let Some((item, was_first)) = take_next_item(&mut s, id, node_cfg.wait_all_replies) else {
                 continue; // only replies held back until the others arrive
             };
+            // The marker belongs to the removed item even if this tick rejects it before starting.
+            let resumed = was_first && std::mem::take(&mut s.nodes.get_mut(&id).unwrap().resumed);
             changed = true;
 
             // A queued request may have been closed (interrupted/answered) or cleared since it arrived.
@@ -350,9 +358,6 @@ impl AgentRuntime {
                 && !s.requests.get(r).is_some_and(|req| req.open)
             {
                 s.log(id, LogKind::System, format!("req {r}은(는) 이미 닫혔거나 없어서 건너뛰었어요"));
-                if was_first && let Some(n) = s.nodes.get_mut(&id) {
-                    n.resumed = false; // it was about this item, not the next one
-                }
                 s.refresh_status(id);
                 continue;
             }
@@ -374,8 +379,7 @@ impl AgentRuntime {
 
             let (active, mut prompt) = prepare_turn_prompt(&mut s, id, &item);
             if let Some(n) = s.nodes.get_mut(&id) {
-                // `resumed` is about the first item in the inbox.
-                if was_first && std::mem::take(&mut n.resumed) {
+                if resumed {
                     prompt = format!("{RESUME_NOTE}\n\n{prompt}");
                     n.push_log(LogKind::System, "↻ 재시작 전에 하던 작업을 이어서 진행해요");
                 }
@@ -384,8 +388,7 @@ impl AgentRuntime {
                 n.last_turn_at = Some(now);
             }
             let job = begin_turn(&mut s, id, node_cfg, active, prompt, now);
-            let rt = self.clone();
-            std::thread::spawn(move || rt.run_turn(job));
+            start_turn(self.clone(), job);
         }
         // Deadlines last: a synthetic reply queued here starts its turn on the next tick.
         changed |= expire_wait_deadlines(&mut s, now);
@@ -1444,6 +1447,154 @@ mod tests {
         rt.finish_turn(id, seq, super::TurnOutcome { final_text: String::new(), error: Some(error.into()) });
     }
 
+    fn retry_waiting_runtime() -> (AgentRuntime, u64) {
+        let (rt, id) = runtime_with_node();
+        running_request(&rt, id, 1);
+        fail_turn(&rt, id, 1, "Error: connect ETIMEDOUT");
+        assert!(rt.lock().nodes[&id].resumed);
+        (rt, id)
+    }
+
+    fn assert_fresh_request_is_editable_and_cancellable(rt: &AgentRuntime, id: u64) {
+        let fresh = rt.user_message(id, "new task".into()).unwrap().request_id;
+        rt.edit_queued(fresh, "edited task".into()).unwrap();
+        rt.cancel_queued(fresh).unwrap();
+        assert!(!rt.lock().nodes[&id].resumed);
+
+        let next = rt.user_message(id, "fresh turn".into()).unwrap().request_id;
+        let mut jobs = Vec::new();
+        assert!(rt.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].prompt.contains("fresh turn"));
+        assert!(!jobs[0].prompt.contains(super::RESUME_NOTE));
+        assert_eq!(rt.lock().nodes[&id].active, Some(next));
+        rt.finish_turn(id, jobs[0].turn_seq, super::TurnOutcome { final_text: "done".into(), error: None });
+    }
+
+    #[test]
+    fn discarded_resumed_stop_node_allows_new_requests() {
+        let (rt, id) = retry_waiting_runtime();
+        rt.stop_node(id);
+        assert_fresh_request_is_editable_and_cancellable(&rt, id);
+    }
+
+    #[test]
+    fn discarded_resumed_stop_all_allows_new_requests() {
+        let (rt, id) = retry_waiting_runtime();
+        rt.stop_all();
+        assert_fresh_request_is_editable_and_cancellable(&rt, id);
+    }
+
+    #[test]
+    fn discarded_resumed_archive_allows_new_requests() {
+        let (rt, id) = retry_waiting_runtime();
+        rt.set_archived(id, true);
+        rt.set_archived(id, false);
+        assert_fresh_request_is_editable_and_cancellable(&rt, id);
+    }
+
+    #[test]
+    fn discarded_resumed_archived_tick_allows_new_requests() {
+        let (rt, id) = retry_waiting_runtime();
+        rt.lock().graph.node_mut(id).unwrap().archived = true;
+        retry_due(&rt, id);
+        assert!(rt.tick());
+        rt.set_archived(id, false);
+        assert_fresh_request_is_editable_and_cancellable(&rt, id);
+    }
+
+    #[test]
+    fn discarded_resumed_budget_allows_new_requests() {
+        let (rt, id) = retry_waiting_runtime();
+        rt.lock().graph.node_mut(id).unwrap().max_turns = 1;
+        retry_due(&rt, id);
+        assert!(rt.tick());
+        rt.lock().graph.node_mut(id).unwrap().max_turns = 30;
+        assert_fresh_request_is_editable_and_cancellable(&rt, id);
+    }
+
+    #[test]
+    fn discarded_resumed_closed_request_allows_new_requests() {
+        let (rt, id) = retry_waiting_runtime();
+        {
+            let mut s = rt.lock();
+            let InboxItem::Request(req) = s.nodes[&id].inbox[0] else { panic!("a retried request") };
+            s.requests.get_mut(&req).unwrap().open = false;
+        }
+        retry_due(&rt, id);
+        assert!(rt.tick());
+        assert_fresh_request_is_editable_and_cancellable(&rt, id);
+    }
+
+    #[test]
+    fn discarded_resumed_group_archive_allows_new_requests() {
+        let (rt, caller) = runtime_with_node();
+        rt.lock().graph.node_mut(caller).unwrap().allow_spawn = true;
+        let group = rt.tool_spawn_group(caller, &serde_json::json!({"kind": "array", "name": "workers"})).unwrap();
+        let members = rt.lock().graph.group(group["id"].as_u64().unwrap()).unwrap().members.clone();
+        for &id in &members {
+            running_request(&rt, id, 1);
+            fail_turn(&rt, id, 1, "Error: connect ETIMEDOUT");
+        }
+        rt.tool_archive_group(caller, "workers").unwrap();
+        for id in members {
+            rt.set_archived(id, false);
+            assert_fresh_request_is_editable_and_cancellable(&rt, id);
+        }
+    }
+
+    #[test]
+    fn resumed_restart_still_marks_only_the_interrupted_turn() {
+        let (rt, id) = runtime_with_node();
+        let started = running_request(&rt, id, 1);
+        let queued = rt.user_message(id, "queued task".into()).unwrap().request_id;
+        let graph = rt.lock().graph.clone();
+        let saved = rt.snapshot(&graph);
+        let (restored, _) = runtime_with_node();
+        restored.resume_project(&saved, false);
+        assert!(!restored.tick_at_with(Instant::now(), |_, _| panic!("restored work is paused")));
+        assert!(restored.edit_queued(started, "already started".into()).is_err());
+        restored.edit_queued(queued, "edited queued task".into()).unwrap();
+        restored.continue_paused();
+        let mut jobs = Vec::new();
+        assert!(restored.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].prompt.contains(super::RESUME_NOTE));
+        restored.finish_turn(id, jobs[0].turn_seq, super::TurnOutcome { final_text: "done".into(), error: None });
+        jobs.clear();
+        assert!(restored.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].prompt.contains("edited queued task"));
+        assert!(!jobs[0].prompt.contains(super::RESUME_NOTE));
+    }
+
+    #[test]
+    fn resumed_transient_retries_still_run_the_same_request_with_a_resume_note() {
+        for error in ["Error: connect ETIMEDOUT", "You've hit your usage limit. Try again in 30 minutes."] {
+            let (rt, id) = runtime_with_node();
+            let request = running_request(&rt, id, 1);
+            fail_turn(&rt, id, 1, error);
+            {
+                let mut s = rt.lock();
+                let node = s.nodes.get_mut(&id).unwrap();
+                assert!(node.resumed);
+                let now_ms = chrono::Utc::now().timestamp_millis() - 1;
+                node.retry.as_mut().unwrap().at_ms = now_ms;
+                if let Some(quota_retry) = node.quota_retry_at_ms.as_mut() {
+                    *quota_retry = now_ms;
+                }
+            }
+            let mut jobs = Vec::new();
+            assert!(rt.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].prompt.contains(super::RESUME_NOTE));
+            let s = rt.lock();
+            assert_eq!(s.nodes[&id].active, Some(request));
+            assert!(!s.nodes[&id].resumed);
+            assert!(s.requests[&request].open);
+        }
+    }
+
     /// Makes the pending retry due now (the wait is wall-clock time, nothing to backdate).
     fn retry_due(rt: &AgentRuntime, id: u64) {
         let mut s = rt.lock();
@@ -1854,6 +2005,33 @@ mod tests {
         assert_eq!(super::take_next_item(&mut s, boss, true), None);
         s.deliver_reply(asks[1], "two".into(), false);
         assert_eq!(super::take_next_item(&mut s, boss, true).unwrap().0.replies().len(), 2);
+    }
+
+    #[test]
+    fn resumed_held_first_reply_survives_rejection_of_a_later_request() {
+        let (rt, boss, _, asks) = boss_waiting_for(2);
+        {
+            let mut s = rt.lock();
+            let node = s.graph.node_mut(boss).unwrap();
+            node.wait_all_replies = true;
+            node.max_turns = 0;
+            s.deliver_reply(asks[0], "one".into(), false);
+            s.nodes.get_mut(&boss).unwrap().resumed = true;
+            s.new_request(Party::User, boss, "later task".into(), None);
+        }
+        assert!(rt.tick_at_with(Instant::now(), |_, _| panic!("the later request exceeds its budget")));
+        {
+            let mut s = rt.lock();
+            assert!(s.nodes[&boss].resumed);
+            assert_eq!(s.nodes[&boss].inbox.len(), 1);
+            s.graph.node_mut(boss).unwrap().max_turns = 30;
+            s.deliver_reply(asks[1], "two".into(), false);
+        }
+        let mut jobs = Vec::new();
+        assert!(rt.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].prompt.contains(super::RESUME_NOTE));
+        assert!(!rt.lock().nodes[&boss].resumed);
     }
 
     #[test]

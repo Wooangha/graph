@@ -412,7 +412,7 @@ pub struct NodeState {
     pub(super) first_turn_done: bool,
     /// The inbox item the running turn is handling, so a restart can run it again.
     pub current: Option<InboxItem>,
-    /// The next turn re-runs an item that a shutdown cut off.
+    /// The first inbox item re-runs a turn interrupted by a shutdown or transient failure.
     pub resumed: bool,
     /// Inbox length reported by a backend this state mirrors (0 in a real runtime).
     pub mirror_queued: usize,

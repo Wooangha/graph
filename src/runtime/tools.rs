@@ -283,6 +283,7 @@ impl AgentRuntime {
         for &id in &group.members {
             if let Some(state) = s.nodes.get_mut(&id) {
                 state.inbox.clear();
+                state.resumed = false;
                 state.notices.clear();
             }
         }

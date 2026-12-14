@@ -717,6 +717,18 @@ impl MirrorNode {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resumed_marker_clears_when_the_backend_sends_false() {
+        let mut node = NodeState::new("test".into());
+        let mut payload = json!({"id": 1, "status": "idle", "resumed": true, "inbox": []});
+        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert!(node.resumed);
+        payload["resumed"] = json!(false);
+        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert!(!node.resumed);
+        assert!(!MirrorNode::decode(&payload).unwrap().apply(&mut node));
+    }
+
     fn binding(graph_id: &str) -> Binding {
         Binding {
             client: RemoteClient::new(1, "t".into()),

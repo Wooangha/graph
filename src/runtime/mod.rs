@@ -624,6 +624,7 @@ impl AgentRuntime {
         let now_ms = chrono::Local::now().timestamp_millis();
         for n in s.nodes.values_mut() {
             n.inbox.clear();
+            n.resumed = false;
             n.quota_retry_at_ms = None;
             n.quota_retries = 0;
             // A stop during a retry wait cancels the retry.
@@ -868,6 +869,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
     for &target in &targets {
         if let Some(n) = s.nodes.get_mut(&target) {
             n.inbox.clear();
+            n.resumed = false;
             n.quota_retry_at_ms = None;
             n.quota_retries = 0;
             // A stop during a retry wait cancels the retry.
