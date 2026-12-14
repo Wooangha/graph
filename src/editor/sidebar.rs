@@ -15,6 +15,8 @@ use super::components::{
     OneLine, card, chip, dot, ghost, icon_button, limit_meter, meta_text, meter_color, section_label, setting,
     status_pill, tab_button, tip, toggle_line, toggle_row,
 };
+use super::palette::pretty_key;
+use super::shortcuts;
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, FAINT, FS_BODY_SM, FS_META, FS_TITLE, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
     SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name, preview, status_color,
@@ -166,23 +168,25 @@ impl GraphEditor {
 
         // "⋯" dropdown: things used now and then.
         let more_menu = (menu == Some(ToolbarMenu::More)).then(|| {
-            let entry = |id: &'static str, label: &'static str, key: &'static str| {
+            let entry = |id: &'static str, label: &'static str, key: &str| {
                 menu_item(id)
                     .child(div().flex_1().child(label))
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(key))
+                    .child(div().text_xs().text_color(rgb(FAINT)).child(pretty_key(key)))
             };
             let items = toolbar_menu_panel("more-menu", cx)
-                .child(entry("m-new", "새 그래프", "Ctrl+N").on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                    this.toolbar_menu = None;
-                    this.new_project(&NewProject, w, cx)
-                })))
-                .child(entry("m-open", "파일에서 열기…", "Ctrl+O").on_click(cx.listener(
+                .child(entry("m-new", "새 그래프", "secondary-n").on_click(cx.listener(
+                    |this, _: &ClickEvent, w, cx| {
+                        this.toolbar_menu = None;
+                        this.new_project(&NewProject, w, cx)
+                    },
+                )))
+                .child(entry("m-open", "파일에서 열기…", "secondary-o").on_click(cx.listener(
                     |this, _: &ClickEvent, w, cx| {
                         this.toolbar_menu = None;
                         this.open(&OpenProject, w, cx)
                     },
                 )))
-                .child(entry("m-save", "파일로 내보내기…", "Ctrl+S").on_click(cx.listener(
+                .child(entry("m-save", "파일로 내보내기…", "secondary-s").on_click(cx.listener(
                     |this, _: &ClickEvent, w, cx| {
                         this.toolbar_menu = None;
                         this.save(&SaveProject, w, cx)
@@ -281,7 +285,7 @@ impl GraphEditor {
         let stop_all = ghost("stop-all")
             .flex_none()
             .whitespace_nowrap()
-            .tooltip(tip("모든 에이전트 정지 (Ctrl+.)"))
+            .tooltip(tip(format!("모든 에이전트 정지 ({})", pretty_key("secondary-."))))
             .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.stop_all(&StopAll, w, cx)));
         let run_control = if running > 0 {
             div()
@@ -319,7 +323,7 @@ impl GraphEditor {
                 ghost("palette-btn")
                     .flex_none()
                     .px_2()
-                    .tooltip(tip("찾기 (Ctrl+K)"))
+                    .tooltip(tip(format!("찾기 ({})", pretty_key("secondary-k"))))
                     .child("🔍")
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_palette(&OpenPalette, w, cx))),
             )
@@ -328,7 +332,7 @@ impl GraphEditor {
                     .flex_none()
                     .px_2()
                     .whitespace_nowrap()
-                    .tooltip(tip("터미널 (Ctrl+`)"))
+                    .tooltip(tip(format!("터미널 ({})", pretty_key(shortcuts::TERMINAL_KEY))))
                     .when(self.terminal_open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                     .child(">_")
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_terminal(&ToggleTerminal, w, cx))),
@@ -672,7 +676,7 @@ impl GraphEditor {
                     .child(div().w(px(118.)).flex_none().child(effort)),
             );
         }
-        let line = |s: &'static str| div().text_sm().line_height(relative(1.5)).text_color(rgb(MUTED)).child(s);
+        let line = |s: &str| div().text_sm().line_height(relative(1.5)).text_color(rgb(MUTED)).child(s.to_string());
         let scroll = div().id("overview").flex_1().min_h_0().overflow_y_scroll().p_4().flex().flex_col().gap_4();
         match tab {
             OverviewTab::Usage => scroll.child(self.render_usage_card()).child(quota_card),
@@ -766,7 +770,7 @@ impl GraphEditor {
                                     .child(line("a → b 연결이면 a만 b에게 요청하고, b는 답장만 해요. 오른쪽 점에서 왼쪽 점으로 끌어 연결해요."))
                                     .child(line("노드를 누르면 실시간 활동과 채팅창이 열려요. 아무 노드에나 말할 수 있어요."))
                                     .child(line("그룹은 밖에서 보면 노드 하나예요. 리더(★)만 밖과 주고받고, 멤버끼리는 자유롭게 대화해요."))
-                                    .child(line("앱을 닫아도 에이전트는 백엔드에서 계속 돌아요. Ctrl+K로 무엇이든 찾고, ?로 단축키를 볼 수 있어요."))
+                                    .child(line(&format!("앱을 닫아도 에이전트는 백엔드에서 계속 돌아요. {}로 무엇이든 찾고, ?로 단축키를 볼 수 있어요.", pretty_key("secondary-k"))))
                             }),
                     )
             }
@@ -1499,7 +1503,7 @@ impl GraphEditor {
                         chip("ws-own", if own { "이 노드 전용 폴더 ✓" } else { "다른 폴더 선택…" }, own)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_folder(Some(id), cx))),
                     )
-                    .when_some(workdir, |d, workdir| {
+                    .when_some(workdir.filter(|_| crate::terminal::EXTERNAL_TERMINAL), |d, workdir| {
                         d.child(chip("ws-terminal", ">_ 터미널 열기", false).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.open_terminal_at(workdir.display().to_string(), cx),
                         )))

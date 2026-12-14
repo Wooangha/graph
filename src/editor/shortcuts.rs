@@ -32,6 +32,9 @@ macro_rules! bind {
     };
 }
 
+/// The terminal toggle as its button shows it: the first of its keys below.
+pub const TERMINAL_KEY: &str = if cfg!(target_os = "macos") { "ctrl-`" } else { "secondary-`" };
+
 const CANVAS: Option<&str> = Some("GraphCanvas");
 
 pub const SHORTCUTS: &[Shortcut] = &[
@@ -64,14 +67,25 @@ pub const SHORTCUTS: &[Shortcut] = &[
         desc: "모든 에이전트 멈춤", bindings: &[bind!("secondary-.", StopAll, None)], in_terminal: false
     },
     Shortcut {
-        desc: "터미널 열기/닫기", bindings: &[bind!("secondary-`", ToggleTerminal, None)], in_terminal: true
+        desc: "터미널 열기/닫기",
+        bindings: &[
+            // Cmd+` is the system's "next window" on macOS and may not reach the app.
+            #[cfg(target_os = "macos")]
+            bind!("ctrl-`", ToggleTerminal, None),
+            bind!("secondary-`", ToggleTerminal, None),
+        ],
+        in_terminal: true,
     },
     Shortcut {
         desc: "그래프 목록 열기/닫기", bindings: &[bind!("secondary-b", ToggleNav, None)], in_terminal: false
     },
     Shortcut { desc: "화면에 맞추기", bindings: &[bind!("secondary-0", FitView, None)], in_terminal: false },
     Shortcut {
-        desc: "캔버스 확대 / 축소 (Ctrl+휠도 가능)",
+        desc: if cfg!(target_os = "macos") {
+            "캔버스 확대 / 축소 (Cmd+휠도 가능)"
+        } else {
+            "캔버스 확대 / 축소 (Ctrl+휠도 가능)"
+        },
         bindings: &[bind!("secondary-=", ZoomIn, None), bind!("secondary--", ZoomOut, None)],
         in_terminal: false,
     },
@@ -137,6 +151,14 @@ pub const SHORTCUTS: &[Shortcut] = &[
         bindings: &[bind!("shift-/", ShowShortcuts, CANVAS), bind!("f1", ShowShortcuts, None)],
         in_terminal: false,
     },
+    #[cfg(target_os = "macos")]
+    Shortcut { desc: "앱 숨기기", bindings: &[bind!("secondary-h", super::HideApp, None)], in_terminal: true },
+    #[cfg(target_os = "macos")]
+    Shortcut {
+        desc: "앱 종료 (에이전트는 백엔드에서 계속 돌아요)",
+        bindings: &[bind!("secondary-q", super::Quit, None)],
+        in_terminal: true,
+    },
 ];
 
 /// The distinct keys of a line, in table order.
@@ -180,13 +202,16 @@ mod tests {
     fn keys_are_platform_neutral() {
         for s in SHORTCUTS {
             for b in s.bindings {
+                if b.key == TERMINAL_KEY {
+                    continue; // Cmd+` belongs to macOS
+                }
                 assert!(!b.key.starts_with("ctrl-") && !b.key.starts_with("cmd-"), "{} should use secondary-", b.key);
             }
         }
     }
 
     #[test]
-    fn terminal_keeps_every_app_key_but_the_terminal_toggle() {
+    fn terminal_keeps_every_app_key_but_the_ones_marked_for_it() {
         let mask = terminal_mask();
         assert!(!mask.contains(&"secondary-`"));
         for k in ["secondary-d", "secondary-z", "escape", "up", "down", "delete", "f1", "secondary-k"] {
@@ -194,7 +219,8 @@ mod tests {
         }
         // ↑/↓ are on two lines: the canvas and the palette.
         let all: std::collections::HashSet<&str> = SHORTCUTS.iter().flat_map(keys).collect();
-        assert_eq!(mask.len(), all.len() - 1, "every key once, minus the terminal toggle");
+        let shared = SHORTCUTS.iter().filter(|s| s.in_terminal).flat_map(keys).count();
+        assert_eq!(mask.len(), all.len() - shared, "every key once, minus the terminal toggle and the app menu");
     }
 
     #[test]

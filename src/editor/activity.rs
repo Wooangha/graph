@@ -21,9 +21,10 @@ use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
 use super::markdown::render_markdown;
 use super::message_menu::{MessageTarget, Rewrite};
+use super::palette::pretty_key;
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GREEN,
-    LOG_RENDER_MAX, MUTED, PANEL, PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
+    LOG_RENDER_MAX, MONO, MUTED, PANEL, PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
 };
 use super::timeline::TimelineFilter;
 use super::{GraphEditor, OverviewTab, Tab};
@@ -1061,7 +1062,7 @@ fn req_badge(id: impl Into<ElementId>, rid: u64, cx: &mut Context<GraphEditor>) 
         .px_1p5()
         .rounded_md()
         .text_size(px(FS_META))
-        .font_family("Consolas")
+        .font_family(MONO)
         .text_color(rgb(BLUE))
         .bg(alpha(BLUE, 0x18))
         .border_1()
@@ -1522,7 +1523,7 @@ impl GraphEditor {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .font_family("Consolas")
+                    .font_family(MONO)
                     .text_color(rgb(FAINT))
                     .when(!tool.is_empty(), |d| d.child(tool)),
             )
@@ -2524,7 +2525,7 @@ impl GraphEditor {
                     .px_2()
                     .when(self.act.search.open, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                     .child("🔍")
-                    .tooltip(tip("로그에서 찾기 · Ctrl+F"))
+                    .tooltip(tip(format!("로그에서 찾기 · {}", pretty_key("secondary-f"))))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_log_search(window, cx))),
             )
             .child(
@@ -2823,7 +2824,7 @@ impl GraphEditor {
                     .flex_1()
                     .min_w_0()
                     .one_line()
-                    .when(is_mono, |d| d.font_family("Consolas"))
+                    .when(is_mono, |d| d.font_family(MONO))
                     .text_size(px(FS_BODY_SM))
                     .text_color(rgb(MUTED))
                     .child(preview(&line, 160)),
@@ -2897,10 +2898,9 @@ impl GraphEditor {
                 .italic()
                 .child(render_markdown(&key, out, self.copied_key.as_deref(), &self.log_views, cx))
                 .into_any_element(),
-            Some(out) if !out.trim().is_empty() => div()
-                .font_family("Consolas")
-                .child(self.log_views.plain(&format!("{key}-out"), out, cx))
-                .into_any_element(),
+            Some(out) if !out.trim().is_empty() => {
+                div().font_family(MONO).child(self.log_views.plain(&format!("{key}-out"), out, cx)).into_any_element()
+            }
             Some(_) => div().text_color(rgb(FAINT)).child("출력 없음").into_any_element(),
             None => {
                 let note = if going {
@@ -2931,7 +2931,7 @@ impl GraphEditor {
                     .flex()
                     .items_start()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().font_family("Consolas").text_color(rgb(TEXT)).children(command))
+                    .child(div().flex_1().min_w_0().font_family(MONO).text_color(rgb(TEXT)).children(command))
                     .child(copy),
             )
             .child(self.step_scroll_box(seq, body, cx))

@@ -12,7 +12,9 @@ use crate::text_input::{Submit, TextInput};
 
 use super::GraphEditor;
 use super::components::{OneLine, dot, ghost};
-use super::theme::{ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MUTED, PANEL, RAISED, RED, SURFACE, TEXT, alpha};
+use super::theme::{
+    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, MONO, MUTED, PANEL, RAISED, RED, SURFACE, TEXT, alpha,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FolderPurpose {
@@ -472,7 +474,7 @@ impl GraphEditor {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .text_xs()
-                    .font_family("Consolas")
+                    .font_family(MONO)
                     .text_color(rgb(TEXT))
                     .child(picker.path_input.clone()),
             )
@@ -778,7 +780,7 @@ impl GraphEditor {
             .border_t_1()
             .border_color(rgb(BORDER))
             .bg(rgb(SURFACE))
-            .child(div().flex_1().min_w_0().one_line().text_xs().font_family("Consolas").text_color(rgb(MUTED)).child(
+            .child(div().flex_1().min_w_0().one_line().text_xs().font_family(MONO).text_color(rgb(MUTED)).child(
                 if effective_path.is_empty() {
                     "선택: (없음)".to_string()
                 } else {

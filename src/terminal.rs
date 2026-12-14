@@ -639,6 +639,9 @@ pub fn open_external_ssh_terminal(shell: &SshShell) -> anyhow::Result<()> {
     }
 }
 
+/// Whether this system can show a terminal window of its own; its buttons hide where it can't.
+pub const EXTERNAL_TERMINAL: bool = cfg!(windows);
+
 /// Opens a separate interactive console, preferring Windows Terminal.
 pub fn open_external_terminal(dir: &Path) -> anyhow::Result<()> {
     let dir = directory_path(dir).ok_or_else(|| anyhow::anyhow!("폴더가 없어요: {}", dir.display()))?;

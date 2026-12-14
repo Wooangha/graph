@@ -10,7 +10,7 @@ use crate::machines::{ConnState, MachineId};
 
 use super::GraphEditor;
 use super::components::{card, copy_button, dot, ghost, section_label};
-use super::theme::{ACCENT, AMBER, BORDER, CODE_BG, FAINT, GREEN, MUTED, RAISED, RED, TEXT, alpha};
+use super::theme::{ACCENT, AMBER, BORDER, CODE_BG, FAINT, GREEN, MONO, MUTED, RAISED, RED, TEXT, alpha};
 
 const LOCAL_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -247,7 +247,7 @@ impl GraphEditor {
                         .bg(rgb(CODE_BG))
                         .border_1()
                         .border_color(rgb(BORDER))
-                        .font_family("Consolas")
+                        .font_family(MONO)
                         .text_size(px(11.))
                         .line_height(relative(1.4))
                         .text_color(rgb(TEXT))

@@ -38,6 +38,20 @@ fn drop_cargo_run_env() {
     }
 }
 
+/// An app opened from Finder gets a bare PATH, without Homebrew or npm folders. The CLIs, `ssh` and the
+/// terminal are started from here too, not only from the backend, so take the login shell's.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+fn take_login_path() {
+    if std::env::var_os("TERM").is_some() {
+        return; // started in a terminal, which has it
+    }
+    if let Some(path) = machines::login_path::login_path() {
+        // SAFETY: `main` calls this before it starts any thread. The one reading the shell's output may
+        // be left after a timeout, and it doesn't touch the environment.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
 /// Not the ones people set themselves, like `CARGO_HOME` or `CARGO_TARGET_DIR`.
 fn set_by_cargo_run(name: &str) -> bool {
     const NAMES: [&str; 7] = [
@@ -85,6 +99,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(all(feature = "gui", target_os = "macos"))]
+    take_login_path();
     #[cfg(feature = "gui")]
     run_desktop(&args);
     #[cfg(not(feature = "gui"))]
@@ -94,6 +110,45 @@ fn main() {
         );
         std::process::exit(2);
     }
+}
+
+/// Says why the window can't open and ends. Finder shows no output, so macOS gets a dialog too.
+#[cfg(feature = "gui")]
+fn startup_failed(message: &str) -> ! {
+    eprintln!("{message}");
+    #[cfg(target_os = "macos")]
+    {
+        let show = "display dialog (item 1 of argv) with title \"AI Graph\" buttons {\"OK\"} default button 1 \
+                    with icon stop giving up after 300";
+        // The message goes in as an argument, so nothing in it is read as a script.
+        let lines = ["-e", "on run argv", "-e", show, "-e", "end run"];
+        std::process::Command::new("/usr/bin/osascript").args(lines).arg(message).output().ok();
+    }
+    std::process::exit(1);
+}
+
+/// macOS keeps an app's Quit and Hide in the menu bar, and Cmd+Q or the Dock can quit without the
+/// window being closed first.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+fn mac_app_menu(editor: Option<gpui::Entity<editor::GraphEditor>>, cx: &mut App) {
+    use gpui::{Menu, MenuItem};
+    cx.on_action(|_: &editor::Quit, cx| cx.quit());
+    cx.on_action(|_: &editor::HideApp, cx| cx.hide());
+    cx.set_menus(vec![Menu {
+        name: "AI Graph".into(),
+        items: vec![
+            MenuItem::action("AI Graph 숨기기", editor::HideApp),
+            MenuItem::separator(),
+            MenuItem::action("AI Graph 종료", editor::Quit),
+        ],
+    }]);
+    cx.on_app_quit(move |cx| {
+        if let Some(editor) = &editor {
+            editor.update(cx, |e, _| e.save_and_stop_all());
+        }
+        async {}
+    })
+    .detach();
 }
 
 #[cfg(feature = "gui")]
@@ -112,8 +167,7 @@ fn run_desktop(args: &[String]) {
     let backend = match client::connect_local() {
         Ok(backend) => backend,
         Err(e) => {
-            eprintln!("AI Graph 백엔드를 시작하지 못했어요: {e:#}");
-            std::process::exit(1);
+            startup_failed(&format!("AI Graph 백엔드를 시작하지 못했어요: {e:#}"));
         }
     };
     let remote = remote_selector.map(|selector| {
@@ -129,15 +183,22 @@ fn run_desktop(args: &[String]) {
                 editor::RemoteStart { cfg, backend, tunnel, info }
             }
             Err(state) => {
-                eprintln!("{}에 연결하지 못했어요: {}", cfg.label, connection_state_text(&state));
-                std::process::exit(1);
+                startup_failed(&format!("{}에 연결하지 못했어요: {}", cfg.label, connection_state_text(&state)));
             }
         }
     });
     Application::new().run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         editor::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(1600.), px(920.)), cx);
+        let window_size = size(px(1600.), px(920.));
+        // Wider than a MacBook Air's screen, where the title bar's buttons would be out of reach. The
+        // height leaves room for the menu bar and the Dock.
+        #[cfg(target_os = "macos")]
+        let window_size = cx.primary_display().map_or(window_size, |d| {
+            let screen = d.bounds().size;
+            window_size.min(&size(screen.width, screen.height - px(100.)))
+        });
+        let bounds = Bounds::centered(None, window_size, cx);
         let window = cx
             .open_window(
                 WindowOptions {
@@ -161,6 +222,8 @@ fn run_desktop(args: &[String]) {
                 entity
             })
             .ok();
+        #[cfg(target_os = "macos")]
+        mac_app_menu(editor_entity.clone(), cx);
         cx.on_window_closed(move |cx| {
             if cx.windows().is_empty() {
                 if let Some(editor) = &editor_entity {

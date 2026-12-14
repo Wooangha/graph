@@ -14,6 +14,7 @@ use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
 
 use super::clip::move_endpoints;
 use super::components::{OneLine, dot, ghost, port_dot, status_icon, status_label, status_pill_at, tip};
+use super::palette::pretty_key;
 use super::picker_cards::NewNodeSpot;
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
@@ -363,7 +364,11 @@ impl GraphEditor {
         }
         let label = delete_label(&before, &self.graph);
         if let Some(entry) = self.commit_edit(before, "삭제를") {
-            self.notice_action(format!("{label} · Ctrl+Z로 되돌릴 수 있어요"), "되돌리기", ToastAction::Undo(entry));
+            self.notice_action(
+                format!("{label} · {}로 되돌릴 수 있어요", pretty_key("secondary-z")),
+                "되돌리기",
+                ToastAction::Undo(entry),
+            );
         }
         cx.notify();
     }
@@ -1289,7 +1294,7 @@ impl GraphEditor {
                     .py_0p5()
                     .text_size(px(FS_BODY_SM))
                     .child("⛶")
-                    .tooltip(tip("화면 맞추기 (Ctrl+0)"))
+                    .tooltip(tip(format!("화면 맞추기 ({})", pretty_key("secondary-0"))))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit_view(cx))),
             )
             .child(

@@ -14,7 +14,7 @@ use super::components::{chip, copy_button, dot, ghost};
 use super::markdown::render_markdown;
 use super::message_menu::MessageTarget;
 use super::theme::{
-    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PURPLE, RED, SURFACE, TEXT, alpha, fmt_tokens,
+    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MONO, MUTED, PURPLE, RED, SURFACE, TEXT, alpha, fmt_tokens,
     preview,
 };
 
@@ -288,7 +288,7 @@ impl GraphEditor {
                                     .rounded_md()
                                     .bg(rgb(BG))
                                     .text_size(px(11.))
-                                    .font_family("Consolas")
+                                    .font_family(MONO)
                                     .text_color(rgb(MUTED))
                                     .child(format!("#{rid}")),
                             )

@@ -9,7 +9,9 @@ use gpui::{
 };
 
 use crate::machines::{MachineCfg, parse_ssh_target};
-use crate::terminal::{SshShell, open_external_ssh_terminal, open_external_terminal, posix_shell_quote};
+use crate::terminal::{
+    EXTERNAL_TERMINAL, SshShell, open_external_ssh_terminal, open_external_terminal, posix_shell_quote,
+};
 
 use super::components::{OneLine, copy_button, icon_button};
 use super::nav::short_path;
@@ -123,6 +125,27 @@ impl GraphEditor {
             self.notice(format!("{error:#}"));
             cx.notify();
         }
+    }
+
+    /// "↗": the drawer's shell in a window of its own, where the system has one to show.
+    fn external_terminal_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        EXTERNAL_TERMINAL.then(|| {
+            icon_button("term-external", "↗", "외부 창").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let term = this.terminal(cx);
+                let ssh = term.read(cx).ssh().cloned();
+                if let Some(mut ssh) = ssh {
+                    if ssh.initial_dir.as_deref().is_none_or(|d| d.trim().is_empty())
+                        && !this.graph.workspace.trim().is_empty()
+                    {
+                        ssh.initial_dir = Some(this.graph.workspace.trim().to_string());
+                    }
+                    this.open_external_ssh_terminal_for(&ssh, cx);
+                } else {
+                    let cwd = term.read(cx).cwd().to_path_buf();
+                    this.open_external_terminal_at(&cwd, cx);
+                }
+            }))
+        })
     }
 
     pub(super) fn render_terminal_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -291,23 +314,7 @@ impl GraphEditor {
                             w.focus(&this.terminal(cx).focus_handle(cx));
                         },
                     )))
-                    .child(icon_button("term-external", "↗", "외부 창").on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            let term = this.terminal(cx);
-                            let ssh = term.read(cx).ssh().cloned();
-                            if let Some(mut ssh) = ssh {
-                                if ssh.initial_dir.as_deref().is_none_or(|d| d.trim().is_empty())
-                                    && !this.graph.workspace.trim().is_empty()
-                                {
-                                    ssh.initial_dir = Some(this.graph.workspace.trim().to_string());
-                                }
-                                this.open_external_ssh_terminal_for(&ssh, cx);
-                            } else {
-                                let cwd = term.read(cx).cwd().to_path_buf();
-                                this.open_external_terminal_at(&cwd, cx);
-                            }
-                        },
-                    )))
+                    .children(self.external_terminal_button(cx))
                     .child(icon_button("term-close", "×", "").on_click(
                         cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_terminal(&ToggleTerminal, w, cx)),
                     ))

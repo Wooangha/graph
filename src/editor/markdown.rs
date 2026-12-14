@@ -17,7 +17,7 @@ use super::GraphEditor;
 use super::components::copy_button;
 use super::theme::{
     ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, FS_TITLE,
-    INLINE_CODE_BG, MUTED, RAISED, TEXT, alpha,
+    INLINE_CODE_BG, MONO, MUTED, RAISED, TEXT, alpha,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -986,7 +986,7 @@ pub fn render_markdown(
                             .child(
                                 div()
                                     .text_size(px(FS_META))
-                                    .font_family("Consolas")
+                                    .font_family(MONO)
                                     .text_color(rgb(MUTED))
                                     .child(header_label),
                             )
@@ -1003,7 +1003,7 @@ pub fn render_markdown(
                             .min_w_0()
                             .px_3()
                             .py_2p5()
-                            .font_family("Consolas")
+                            .font_family(MONO)
                             .text_size(px(FS_BODY_SM))
                             .line_height(relative(1.5))
                             .text_color(rgb(TEXT))

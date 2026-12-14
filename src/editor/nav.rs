@@ -12,13 +12,15 @@ use crate::model::Graph;
 use crate::runtime::{AgentRuntime, LogKind, Party, ReqId, RequestStatus, State as RuntimeState, Status};
 use crate::store::{Store, StoreIndex};
 
+use crate::terminal::EXTERNAL_TERMINAL;
+
 use super::canvas::PendingDelete;
 use super::components::{dot, row_actions, tip};
 use super::machines_ui::{MachineConn, rtt_color, state_badge, state_hint};
 use super::sidebar::{menu_item, toolbar_menu_panel};
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, MUTED, NAV_W, PANEL, RAISED, RED, TEXT,
-    alpha, folder_name,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, MONO, MUTED, NAV_W, PANEL, RAISED, RED,
+    TEXT, alpha, folder_name,
 };
 use super::{CancelRename, GraphEditor, ToolbarMenu};
 
@@ -75,7 +77,7 @@ const GRAPH_ACTIONS: [NavAction; 3] = [NavAction::Rename, NavAction::Duplicate, 
 
 fn folder_actions(path: &str, empty: bool) -> Vec<NavAction> {
     let mut out = Vec::new();
-    if !path.is_empty() {
+    if EXTERNAL_TERMINAL && !path.is_empty() {
         out.push(NavAction::Terminal);
     }
     out.push(NavAction::NewGraph);
@@ -596,7 +598,7 @@ impl GraphEditor {
                 );
             // Terminal, new graph and (for an empty folder) remove: on hover, or the right-click menu.
             let ws_actions = row_actions(ws_group, false)
-                .when(!ws_path.is_empty(), |d| {
+                .when(EXTERNAL_TERMINAL && !ws_path.is_empty(), |d| {
                     d.child(
                         div()
                             .id(SharedString::from(format!("nav{mi}-ws-term-{ws_idx}")))
@@ -608,7 +610,7 @@ impl GraphEditor {
                             .items_center()
                             .justify_center()
                             .text_size(px(FS_META))
-                            .font_family("Consolas")
+                            .font_family(MONO)
                             .text_color(rgb(FAINT))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
@@ -1308,8 +1310,9 @@ mod tests {
     #[test]
     fn nav_menu_offers_what_the_row_can_do() {
         use NavAction::*;
-        assert_eq!(folder_actions("/p", false), [Terminal, NewGraph]);
-        assert_eq!(folder_actions("/p", true), [Terminal, NewGraph, RemoveFolder]);
+        let terminal: &[NavAction] = if EXTERNAL_TERMINAL { &[Terminal] } else { &[] };
+        assert_eq!(folder_actions("/p", false), [terminal, &[NewGraph]].concat());
+        assert_eq!(folder_actions("/p", true), [terminal, &[NewGraph, RemoveFolder]].concat());
         assert_eq!(folder_actions("", false), [NewGraph], "no folder, no terminal");
 
         assert_eq!(machine_actions(&ConnState::Connecting), [StopConnecting, MachineSettings, RemoveMachine]);

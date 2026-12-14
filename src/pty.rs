@@ -66,7 +66,12 @@ fn shell() -> CommandBuilder {
     }
     #[cfg(not(windows))]
     {
-        CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()))
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut cmd = CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+        // As Terminal does: PATH is set up in the login files there (`~/.zprofile`).
+        #[cfg(target_os = "macos")]
+        cmd.arg("-l");
+        cmd
     }
 }
 
@@ -147,6 +152,11 @@ impl PtyTerminal {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // An app opened from Finder has no locale, and programs would then garble anything but ASCII.
+        #[cfg(target_os = "macos")]
+        if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         let mut child = pair.slave.spawn_command(cmd)?;
         let killer = child.clone_killer();
         drop(pair.slave);
@@ -395,8 +405,13 @@ mod tests {
             false
         };
         // A variable set by one command is visible to the next: one live session.
-        t.write(b"$x = 'pty' + 'ok'\r");
-        t.write(b"Write-Output \"[$x]\"\r");
+        // Neither command holds the expected text itself, which the shell echoes.
+        let commands: [&[u8]; 2] = if cfg!(windows) {
+            [b"$x = 'pty' + 'ok'\r", b"Write-Output \"[$x]\"\r"]
+        } else {
+            [b"x=pty''ok\r", b"echo \"[$x]\"\r"]
+        };
+        commands.iter().for_each(|c| t.write(c));
         assert!(wait_for("[ptyok]"), "screen was:\n{}", t.text());
         // Select the output word by cells and read it back.
         // Shell startup/profile diagnostics can leave text before the command output.

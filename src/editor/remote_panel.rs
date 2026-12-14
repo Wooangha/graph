@@ -7,7 +7,7 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelu
 
 use super::GraphEditor;
 use super::components::{card, copy_button, ghost, section_label};
-use super::theme::{ACCENT, BORDER, CODE_BG, MUTED, TEXT, alpha};
+use super::theme::{ACCENT, BORDER, CODE_BG, MONO, MUTED, TEXT, alpha};
 
 fn mask_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
@@ -208,7 +208,7 @@ fn mono_box(text: impl Into<SharedString>) -> impl IntoElement {
         .bg(rgb(CODE_BG))
         .border_1()
         .border_color(rgb(BORDER))
-        .font_family("Consolas")
+        .font_family(MONO)
         .text_xs()
         .text_color(rgb(TEXT))
         .overflow_hidden()

@@ -10,6 +10,7 @@ use crate::model::{AgentNode, Graph, GroupKind, NODE_H, NODE_W, Runtime};
 
 use super::GraphEditor;
 use super::components::{card, chip, dot, ghost};
+use super::palette::pretty_key;
 use super::theme::{BG, BORDER, BORDER_STRONG, FAINT, MUTED, TEXT};
 
 /// A ready-made graph a new project can start from.
@@ -341,7 +342,8 @@ impl GraphEditor {
             Ok(()) => {
                 self.presets = next;
                 self.notice(format!(
-                    "'{name}' 프리셋으로 저장했어요. 개요나 Ctrl+K에서 다른 그래프에도 추가할 수 있어요."
+                    "'{name}' 프리셋으로 저장했어요. 개요나 {}에서 다른 그래프에도 추가할 수 있어요.",
+                    pretty_key("secondary-k")
                 ));
             }
             Err(e) => self.notice_error(e),

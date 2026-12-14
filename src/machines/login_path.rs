@@ -17,8 +17,10 @@ pub fn parse_marked_path(stdout: &str) -> Option<String> {
     let mut lines = stdout.lines().map(|l| l.trim_end_matches('\r'));
     lines.by_ref().find(|l| l.trim() == MARKER)?;
     let path = lines.next()?.trim();
-    // A real PATH holds absolute folders (fish's own `$PATH` list would be space-separated).
-    (path.starts_with('/') && !path.contains(' ')).then(|| path.to_string())
+    // A real PATH holds absolute folders, some with a space in the name (`VMware Fusion.app`).
+    // fish's own `$PATH` list is space-separated instead.
+    let fish_list = !path.contains(':') && path.contains(" /");
+    (path.starts_with('/') && !fish_list).then(|| path.to_string())
 }
 
 /// `base` with every folder of `extra` that it doesn't list yet appended.
@@ -72,9 +74,16 @@ fn output_within(mut cmd: std::process::Command, timeout: std::time::Duration) -
     }
 }
 
-/// The login shell's PATH (`$SHELL -lic`), else `sh`'s PATH plus the usual user CLI folders.
+/// The login shell's PATH (`$SHELL -lic`), else `sh`'s PATH plus the usual CLI folders. Asked once:
+/// a slow rc file holds up the first caller only.
 #[cfg(unix)]
 pub fn login_path() -> Option<String> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(ask_login_path).clone()
+}
+
+#[cfg(unix)]
+fn ask_login_path() -> Option<String> {
     use std::process::Command;
     let shell = std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/bin/sh".into());
     let mut login = Command::new(&shell);
@@ -89,7 +98,10 @@ pub fn login_path() -> Option<String> {
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("PATH").ok())?;
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(with_extra_dirs(&base, &user_bin_dirs(&home)))
+    let mut dirs = user_bin_dirs(&home);
+    // Homebrew's (Apple silicon, then Intel), which macOS leaves to the shell's startup files.
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from).into_iter().filter(|d| d.is_dir()));
+    Some(with_extra_dirs(&base, &dirs))
 }
 
 #[cfg(test)]
@@ -110,6 +122,9 @@ mod tests {
         assert_eq!(parse_marked_path(fish).as_deref(), Some("/home/me/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin"));
         // `echo $PATH` in fish prints a space-separated list: not a PATH value.
         assert_eq!(parse_marked_path("__AIG_PATH__\n/usr/bin /bin\n"), None);
+        // A folder may have a space in its name.
+        let vmware = "/usr/bin:/Applications/VMware Fusion.app/Contents/Public:/bin";
+        assert_eq!(parse_marked_path(&format!("__AIG_PATH__\n{vmware}\n")).as_deref(), Some(vmware));
     }
 
     #[test]

@@ -336,12 +336,24 @@ fn daemon_exe(root: &Path) -> Result<PathBuf> {
     if !target.exists() {
         let tmp = dir.join(format!("copy-{}.tmp", std::process::id()));
         std::fs::copy(&me, &tmp).context("copying the app for the backend")?;
+        #[cfg(target_os = "macos")]
+        drop_quarantine(&tmp);
         std::fs::rename(&tmp, &target).or_else(|e| if target.exists() { Ok(()) } else { Err(e) })?;
         remove_old_copies(&dir, &target);
         // Copies made before they had their own folder.
         remove_old_copies(&root.join("bin"), &target);
     }
     Ok(target)
+}
+
+/// A copy of a downloaded app is marked as downloaded too, and macOS may then refuse to start it
+/// from here. The user has already allowed the app it was made from, which is running.
+#[cfg(target_os = "macos")]
+fn drop_quarantine(file: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(file.as_os_str().as_bytes()) else { return };
+    // SAFETY: both strings end with NUL and live through the call. It fails if there is no mark.
+    unsafe { libc::removexattr(path.as_ptr(), c"com.apple.quarantine".as_ptr(), 0) };
 }
 
 /// Deletes the daemon copies (`ai-graph-daemon-*`) in `dir` except `keep`, and nothing else. A
@@ -440,6 +452,23 @@ impl StoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_loses_the_download_mark_the_app_had() {
+        let dir = std::env::temp_dir().join(format!("aig-quarantine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (app, copy) = (dir.join("app"), dir.join("copy"));
+        std::fs::write(&app, b"x").unwrap();
+        let xattr = |args: &[&str], file: &Path| Command::new("xattr").args(args).arg(file).output().unwrap();
+        let mark = "com.apple.quarantine";
+        assert!(xattr(&["-w", mark, "0081;00000000;Safari;"], &app).status.success());
+        std::fs::copy(&app, &copy).unwrap();
+        assert!(xattr(&["-p", mark], &copy).status.success(), "std::fs::copy no longer copies the mark");
+        drop_quarantine(&copy);
+        assert!(!xattr(&["-p", mark], &copy).status.success());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn daemon_copies_stay_out_of_bin_and_the_installed_app_is_never_deleted() {

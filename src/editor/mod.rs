@@ -30,7 +30,7 @@ mod sidebar;
 mod templates;
 mod term_view;
 mod terminal_panel;
-mod theme;
+pub mod theme;
 mod timeline;
 pub mod title_bar;
 mod toast;
@@ -100,6 +100,10 @@ actions!(
         RenameSelected,
     ]
 );
+
+// The app menu, which only macOS has.
+#[cfg(target_os = "macos")]
+actions!(graph_editor, [Quit, HideApp]);
 
 pub fn bind_keys(cx: &mut App) {
     shortcuts::bind_keys(cx);
@@ -2165,7 +2169,7 @@ impl Render for GraphEditor {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Malgun Gothic")
+            .font_family(theme::UI_FONT)
             .capture_key_down(cx.listener(Self::close_popup_on_escape))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))

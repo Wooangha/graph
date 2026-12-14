@@ -10,7 +10,7 @@ use crate::model::Runtime;
 use crate::text_input::{Changed, Submit, TextInput};
 
 use super::components::{dot, ghost};
-use super::theme::{ACCENT_SOFT, BG, BORDER, BORDER_STRONG, FAINT, PANEL, RAISED, TEXT, alpha};
+use super::theme::{ACCENT_SOFT, BG, BORDER, BORDER_STRONG, FAINT, MONO, PANEL, RAISED, TEXT, alpha};
 use super::{
     ClosePalette, FitView, GraphEditor, OpenPalette, PaletteDown, PaletteUp, RenameSelected, SaveProject,
     ShowShortcuts, StopAll, Tab, ToggleTerminal,
@@ -432,7 +432,7 @@ impl GraphEditor {
                         .flex_none()
                         .w(px(190.))
                         .text_sm()
-                        .font_family("Consolas")
+                        .font_family(MONO)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(ACCENT_SOFT))
                         .child(keys_text),
@@ -457,16 +457,13 @@ impl GraphEditor {
                     ),
             )
             .child(div().id("shortcut-rows").flex_1().min_h_0().overflow_y_scroll().py_1().children(rows))
-            .child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .child("텍스트 입력 중에는 Ctrl+Z 실행 취소, Ctrl+←/→ 단어 이동 등 일반 편집 키를 써요."),
-            )
+            .child(div().px_4().py_2().border_t_1().border_color(rgb(BORDER)).text_xs().text_color(rgb(FAINT)).child(
+                if cfg!(target_os = "macos") {
+                    "텍스트 입력 중에는 Cmd+Z 실행 취소, Option+←/→ 단어 이동 등 일반 편집 키를 써요."
+                } else {
+                    "텍스트 입력 중에는 Ctrl+Z 실행 취소, Ctrl+←/→ 단어 이동 등 일반 편집 키를 써요."
+                },
+            ))
             .into_any_element()
     }
 

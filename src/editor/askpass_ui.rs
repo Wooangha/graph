@@ -14,7 +14,7 @@ use crate::text_input::{Submit, TextInput};
 
 use super::GraphEditor;
 use super::components::ghost;
-use super::theme::{ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, MUTED, PANEL, TEXT, alpha};
+use super::theme::{ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, MONO, MUTED, PANEL, TEXT, alpha};
 
 /// The question on screen.
 pub(super) struct AskpassDialog {
@@ -196,7 +196,7 @@ impl GraphEditor {
                     .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .font_family("Consolas")
+                    .font_family(MONO)
                     .text_size(px(11.5))
                     .text_color(rgb(if host_key { TEXT } else { FAINT }))
                     .child(p.raw.clone()),

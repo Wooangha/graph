@@ -234,6 +234,9 @@ fn toast_for(graph: &str, backend_key: &str, entries: &[&Entry]) -> Option<Toast
 /// Shows an OS notification without holding up the UI. Best effort: the OS may have them off.
 fn notify_os(body: String) {
     std::thread::spawn(move || {
+        // The sender's name and icon there; the same id as in packaging/macos/Info.plist. Only the first call counts.
+        #[cfg(target_os = "macos")]
+        notify_rust::set_application("io.github.wooangha.ai-graph").ok();
         notify_rust::Notification::new().appname("AI Graph").summary("AI Graph").body(&body).show().ok();
     });
 }

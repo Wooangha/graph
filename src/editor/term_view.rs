@@ -20,9 +20,9 @@ use gpui::{
 
 use crate::pty::{PtyTerminal, TermMode};
 
-use super::theme::{ACCENT, CODE_BG, FAINT, RED, TEXT, alpha};
+use super::theme::{ACCENT, CODE_BG, FAINT, MONO, RED, TEXT, UI_FONT, alpha};
 
-const FONT: &str = "Consolas";
+const FONT: &str = MONO;
 const FONT_SIZE: f32 = 13.0;
 const LINE_H: f32 = 17.0;
 const PAD_X: f32 = 10.0;
@@ -55,6 +55,8 @@ pub struct TerminalView {
     bounds: Option<Bounds<Pixels>>,
     /// A mouse drag is extending the selection.
     selecting: bool,
+    /// Wheel movement (px) that hasn't made a whole line yet: a trackpad sends a few pixels at a time.
+    wheel_rest: f32,
 }
 
 impl TerminalView {
@@ -135,6 +137,7 @@ impl TerminalView {
             seen: 0,
             bounds: None,
             selecting: false,
+            wheel_rest: 0.,
         }
     }
 
@@ -300,19 +303,21 @@ impl TerminalView {
         let Some(p) = self.pty.clone() else { return };
         let k = &e.keystroke;
         let m = k.modifiers;
+        // On macOS copy and paste are Cmd+C / Cmd+V, and Ctrl always goes to the shell.
+        let clip = if cfg!(target_os = "macos") { m.platform } else { m.control };
         // Paste: Ctrl+V / Ctrl+Shift+V / Shift+Insert. Copy everything: Ctrl+Shift+C.
-        if (m.control && k.key == "v") || (m.shift && k.key == "insert") {
+        if (clip && k.key == "v") || (m.shift && k.key == "insert") {
             self.paste(cx);
             cx.stop_propagation();
             return;
         }
         // Ctrl+C copies when something is selected (else it interrupts); Ctrl+Shift+C copies the
         // selection or, without one, everything.
-        if m.control && k.key == "c" && self.copy_selection(cx) {
+        if clip && k.key == "c" && self.copy_selection(cx) {
             cx.stop_propagation();
             return;
         }
-        if m.control && m.shift && k.key == "c" {
+        if clip && m.shift && k.key == "c" {
             cx.write_to_clipboard(ClipboardItem::new_string(p.text()));
             cx.stop_propagation();
             return;
@@ -332,7 +337,9 @@ impl TerminalView {
         if self.marked.is_some() {
             return; // the IME owns keys while composing
         }
-        if let Some(bytes) = key_bytes(&k.key, k.key_char.as_deref(), m.control, m.alt, m.shift, p.mode()) {
+        // Option types its own characters on macOS (Option+B is "∫"), where a shell expects Alt+B.
+        let key_char = if cfg!(target_os = "macos") && m.alt { None } else { k.key_char.as_deref() };
+        if let Some(bytes) = key_bytes(&k.key, key_char, m.control, m.alt, m.shift, p.mode()) {
             p.write(&bytes);
             cx.stop_propagation();
         }
@@ -342,7 +349,7 @@ impl TerminalView {
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = &self.pty {
             let dy = f32::from(e.delta.pixel_delta(px(LINE_H)).y);
-            let lines = (dy / LINE_H).round() as i32;
+            let lines = whole_lines(&mut self.wheel_rest, dy);
             if lines != 0 {
                 if p.mode().contains(TermMode::ALT_SCREEN) {
                     // Full-screen programs (less, vim) get arrow keys instead.
@@ -357,6 +364,18 @@ impl TerminalView {
             }
         }
     }
+}
+
+/// The whole lines in `rest` + `dy` pixels; what is left over stays in `rest` for the next event.
+fn whole_lines(rest: &mut f32, dy: f32) -> i32 {
+    if *rest * dy < 0. {
+        *rest = 0.; // turned around
+    }
+    *rest += dy;
+    // The small extra keeps a wheel's exact line from being rounded down.
+    let lines = (*rest / LINE_H + 0.001 * rest.signum()).trunc();
+    *rest -= lines * LINE_H;
+    lines as i32
 }
 
 /// What a key press sends to the shell; `None` for plain text, which comes through the input handler.
@@ -417,10 +436,10 @@ fn key_bytes(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bo
             if alt { vec![0x1b, b] } else { vec![b] }
         }
         _ if alt => {
-            let c = key_char
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
+            let c = key_char.filter(|c| !c.is_empty()).map(str::to_string).or_else(|| {
+                let typed = if shift { key.to_uppercase() } else { key.to_string() };
+                (key.chars().count() == 1).then_some(typed)
+            })?;
             let mut v = vec![0x1b];
             v.extend_from_slice(c.as_bytes());
             v
@@ -479,9 +498,34 @@ fn resolve(c: Color, colors: &alacritty_terminal::term::color::Colors, bold: boo
     }
 }
 
+/// Characters like Hangul come from a fallback font there, whose width isn't two of Menlo's cells: each
+/// is put at its own column, or what follows it (and the cursor) would be off.
+const PLACE_WIDE_CHARS: bool = cfg!(target_os = "macos");
+
+#[derive(Clone, Default)]
 struct Row {
     text: String,
     runs: Vec<(Range<usize>, HighlightStyle)>,
+    /// Where `text` is cut into parts with their own place: byte offset and column.
+    cuts: Vec<(usize, usize)>,
+}
+
+impl Row {
+    /// The parts to draw, each with its column and, unless it is the last, its width in cells.
+    fn parts(self) -> Vec<(usize, Option<usize>, Row)> {
+        let len = self.text.len();
+        let mut starts = vec![(0, 0)];
+        starts.extend(self.cuts.iter().copied().filter(|&(at, _)| at > 0 && at < len));
+        let part = |i: usize| {
+            let (from, col) = starts[i];
+            let next = starts.get(i + 1);
+            let to = next.map_or(len, |n| n.0);
+            let runs = self.runs.iter().filter(|(r, _)| r.start < to && r.end > from);
+            let runs = runs.map(|(r, s)| (r.start.max(from) - from..r.end.min(to) - from, *s)).collect();
+            (col, next.map(|n| n.1 - col), Row { text: self.text[from..to].to_string(), runs, cuts: Vec::new() })
+        };
+        (0..starts.len()).map(part).collect()
+    }
 }
 
 impl Render for TerminalView {
@@ -500,7 +544,7 @@ impl Render for TerminalView {
                 let colors = content.colors;
                 let selection = content.selection;
                 let n_rows = t.grid().screen_lines();
-                rows = (0..n_rows).map(|_| Row { text: String::new(), runs: Vec::new() }).collect();
+                rows = (0..n_rows).map(|_| Row::default()).collect();
                 for item in content.display_iter {
                     let r = (item.point.line.0 + offset) as usize;
                     let Some(row) = rows.get_mut(r) else { continue };
@@ -526,6 +570,17 @@ impl Render for TerminalView {
                     let start = row.text.len();
                     let c = if cell.c == '\0' || cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
                     row.text.push(c);
+                    if cfg!(target_os = "macos") {
+                        // File names there often hold Hangul as separate letters, which join again here.
+                        row.text.extend(cell.zerowidth().into_iter().flatten());
+                    }
+                    if PLACE_WIDE_CHARS && cell.flags.contains(Flags::WIDE_CHAR) {
+                        let col = item.point.column.0;
+                        if row.cuts.last() != Some(&(start, col)) {
+                            row.cuts.push((start, col));
+                        }
+                        row.cuts.push((row.text.len(), col + 2));
+                    }
                     let style = HighlightStyle {
                         color: fg,
                         background_color: bg,
@@ -564,12 +619,25 @@ impl Render for TerminalView {
         }
 
         let lines = rows.into_iter().enumerate().map(|(i, row)| {
-            let text = if row.text.is_empty() { " ".to_string() } else { row.text };
-            div()
-                .id(("term-row", i))
-                .h(px(LINE_H))
-                .whitespace_nowrap()
-                .child(StyledText::new(text).with_highlights(row.runs))
+            let line = div().id(("term-row", i)).h(px(LINE_H)).whitespace_nowrap();
+            if row.cuts.is_empty() {
+                let text = if row.text.is_empty() { " ".to_string() } else { row.text };
+                return line.child(StyledText::new(text).with_highlights(row.runs));
+            }
+            line.relative().children(row.parts().into_iter().map(|(col, cells, mut part)| {
+                // The glyph can be narrower than its cells, so the background is the part's own.
+                let bg = match part.runs.as_mut_slice() {
+                    [(_, style)] if cells.is_some() => style.background_color.take(),
+                    _ => None,
+                };
+                div()
+                    .absolute()
+                    .left(px(col as f32 * cell_w))
+                    .h(px(LINE_H))
+                    .when_some(cells, |d, n| d.w(px(n as f32 * cell_w)))
+                    .when_some(bg, |d, c| d.bg(c))
+                    .child(StyledText::new(part.text).with_highlights(part.runs))
+            }))
         });
 
         let marked = self.marked.clone();
@@ -651,7 +719,7 @@ impl Render for TerminalView {
                         .absolute()
                         .left(px(PAD_X))
                         .top(px(PAD_Y))
-                        .font_family("Malgun Gothic")
+                        .font_family(UI_FONT)
                         .text_sm()
                         .text_color(rgb(RED))
                         .child(e),
@@ -663,7 +731,7 @@ impl Render for TerminalView {
                         .absolute()
                         .bottom(px(6.))
                         .right(px(10.))
-                        .font_family("Malgun Gothic")
+                        .font_family(UI_FONT)
                         .text_xs()
                         .text_color(rgb(FAINT))
                         .child("셸이 종료됐어요 · 헤더의 ↻로 새로 시작"),
@@ -752,6 +820,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wide_characters_are_cut_out_at_their_own_column() {
+        let bold = HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        // "a한글 b": 한 at column 1, 글 at 3, the rest from 5. Bold from 글 to the end.
+        let text = "a한글 b".to_string();
+        let runs = vec![(0..4, HighlightStyle::default()), (4..9, bold)];
+        let row = Row { text, runs, cuts: vec![(1, 1), (4, 3), (7, 5)] };
+        let parts: Vec<_> = row.parts().into_iter().map(|(c, w, p)| (c, w, p.text, p.runs)).collect();
+        assert_eq!(
+            parts,
+            [
+                (0, Some(1), "a".into(), vec![(0..1, HighlightStyle::default())]),
+                (1, Some(2), "한".into(), vec![(0..3, HighlightStyle::default())]),
+                (3, Some(2), "글".into(), vec![(0..3, bold)]),
+                (5, None, " b".into(), vec![(0..2, bold)]),
+            ]
+        );
+        // A cut at either end adds no empty part.
+        let row = Row { text: "한".into(), runs: Vec::new(), cuts: vec![(0, 0), (3, 2)] };
+        assert_eq!(row.parts().len(), 1);
+    }
+
+    #[test]
+    fn small_trackpad_steps_add_up_to_lines() {
+        let mut rest = 0.;
+        let lines: i32 = (0..17).map(|_| whole_lines(&mut rest, 4.)).sum();
+        assert_eq!(lines, 4, "17 steps of 4 px are 4 lines of 17 px");
+        // A wheel's whole lines arrive as before, and turning around starts afresh.
+        for dy in [1., 3., -3., 7.] {
+            assert_eq!(whole_lines(&mut rest, dy * LINE_H), dy as i32);
+        }
+        whole_lines(&mut rest, 16.);
+        assert_eq!(whole_lines(&mut rest, -16.), 0);
+        assert_eq!(whole_lines(&mut rest, -1.), -1);
+    }
+
+    #[test]
     fn keys_map_to_terminal_bytes() {
         let none = TermMode::empty();
         assert_eq!(key_bytes("enter", None, false, false, false, none), Some(b"\r".to_vec()));
@@ -761,6 +865,9 @@ mod tests {
         assert_eq!(key_bytes("left", None, true, false, false, none), Some(b"\x1b[1;5D".to_vec()));
         assert_eq!(key_bytes("tab", None, false, false, true, none), Some(b"\x1b[Z".to_vec()));
         assert_eq!(key_bytes("b", Some("b"), false, true, false, none), Some(b"\x1bb".to_vec()));
+        // What macOS uses: the key itself, as Option's own character is dropped.
+        assert_eq!(key_bytes("b", None, false, true, false, none), Some(b"\x1bb".to_vec()));
+        assert_eq!(key_bytes("b", None, false, true, true, none), Some(b"\x1bB".to_vec()));
         // Plain text goes through the input handler.
         assert_eq!(key_bytes("a", Some("a"), false, false, false, none), None);
     }

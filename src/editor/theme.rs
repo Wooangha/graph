@@ -31,6 +31,12 @@ pub const RED: u32 = 0xf2776b;
 pub const PURPLE: u32 = 0xc2aaea;
 pub const AMBER: u32 = 0xe8c27a; // inline code & thinking accent
 
+// ---- fonts (gpui shows a font it can't find in its own fallback: Helvetica on macOS) ----
+/// Code, paths, the terminal.
+pub const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
+/// Everything else. gpui's name for the system font on macOS, which also has Hangul.
+pub const UI_FONT: &str = if cfg!(target_os = "macos") { ".SystemUIFont" } else { "Malgun Gothic" };
+
 // ---- type scale (px; nothing in the UI goes below FS_META) ----
 /// Timestamps, counts, hints, badges: anything secondary. Pair with FAINT or MUTED.
 pub const FS_META: f32 = 11.0;

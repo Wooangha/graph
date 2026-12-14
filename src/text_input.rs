@@ -42,6 +42,7 @@ actions!(
         SelectWordLeft,
         SelectWordRight,
         DeleteWordLeft,
+        DeleteToLineStart,
         DeleteWordRight,
         Newline,
         ShiftNewline,
@@ -91,6 +92,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-z", Undo, ctx),
         KeyBinding::new("secondary-shift-z", Redo, ctx),
         KeyBinding::new("secondary-y", Redo, ctx),
+    ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-left", Home, ctx),
+        KeyBinding::new("cmd-right", End, ctx),
+        KeyBinding::new("cmd-shift-left", SelectHome, ctx),
+        KeyBinding::new("cmd-shift-right", SelectEnd, ctx),
+        KeyBinding::new("cmd-backspace", DeleteToLineStart, ctx),
     ]);
 }
 
@@ -620,6 +629,15 @@ impl TextInput {
         let before_rev = self.selection_reversed;
         let range = if before_sel.is_empty() { self.prev_word()..self.cursor_offset() } else { before_sel.clone() };
         self.apply_edit(range, "", EditKind::Atomic, before_sel, before_rev, cx);
+    }
+
+    fn delete_to_line_start(&mut self, _: &DeleteToLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        let before_sel = self.selected_range.clone();
+        let before_rev = self.selection_reversed;
+        let range = if before_sel.is_empty() { self.line_start()..self.cursor_offset() } else { before_sel.clone() };
+        if !range.is_empty() {
+            self.apply_edit(range, "", EditKind::Atomic, before_sel, before_rev, cx);
+        }
     }
 
     fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
@@ -1220,7 +1238,7 @@ fn styled_text_runs(text: &str, spans: &[TextStyleSpan], marked: Option<&Range<u
                 run.font = run.font.italic();
             }
             if span.monospace {
-                run.font.family = "Consolas".into();
+                run.font.family = crate::editor::theme::MONO.into();
             }
             if let Some(color) = span.color {
                 run.color = color;
@@ -1528,6 +1546,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_word_left))
             .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::shift_newline))
@@ -1693,7 +1712,7 @@ mod tests {
         assert_eq!(runs.iter().map(|run| run.len).collect::<Vec<_>>(), vec![6, 4, 2]);
         assert_eq!(runs[0].font.weight, FontWeight::BOLD);
         assert_eq!(runs[1].font.style, FontStyle::Italic);
-        assert_eq!(runs[2].font.family.as_ref(), "Consolas");
+        assert_eq!(runs[2].font.family.as_ref(), crate::editor::theme::MONO);
         assert!(runs.iter().all(|run| run.underline.is_none() && run.strikethrough.is_none()));
     }
 
@@ -1721,7 +1740,7 @@ mod tests {
         let decorated = &runs[2];
         assert_eq!(decorated.font.weight, FontWeight::BOLD);
         assert_eq!(decorated.font.style, FontStyle::Italic);
-        assert_eq!(decorated.font.family.as_ref(), "Consolas");
+        assert_eq!(decorated.font.family.as_ref(), crate::editor::theme::MONO);
         assert_eq!(decorated.color, color);
         assert_eq!(decorated.background_color, Some(background));
         assert!(decorated.underline.is_some());

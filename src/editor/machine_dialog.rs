@@ -20,7 +20,7 @@ use crate::text_input::{Changed, Submit, TextInput};
 
 use super::GraphEditor;
 use super::components::{OneLine, copy_button, ghost};
-use super::theme::{ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, GREEN, MUTED, PANEL, RED, TEXT, alpha};
+use super::theme::{ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, GREEN, MONO, MUTED, PANEL, RED, TEXT, alpha};
 
 /// The dialog's text fields as typed, before they become a [`MachineCfg`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -451,7 +451,7 @@ impl GraphEditor {
                                 .py_0p5()
                                 .rounded_sm()
                                 .bg(rgb(BG))
-                                .font_family("Consolas")
+                                .font_family(MONO)
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
                                 .child(cmd),
@@ -806,7 +806,7 @@ impl GraphEditor {
                             .p_2()
                             .rounded_sm()
                             .bg(rgb(BG))
-                            .font_family("Consolas")
+                            .font_family(MONO)
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child(diag.raw),

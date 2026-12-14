@@ -16,7 +16,7 @@ use super::GraphEditor;
 use super::components::{chip, dot, ghost, tip};
 use super::health_ui::{status_label, unavailable_hint};
 use super::term_view::TerminalView;
-use super::theme::{ACCENT, AMBER, CODE_BG, FAINT, GREEN, MUTED, RED, TEXT, alpha};
+use super::theme::{ACCENT, AMBER, CODE_BG, FAINT, GREEN, MONO, MUTED, RED, TEXT, alpha};
 
 /// What the row offers as its one button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ fn command_box(id: SharedString, text: String) -> impl IntoElement {
         .py_1()
         .rounded_md()
         .bg(rgb(CODE_BG))
-        .font_family("Consolas")
+        .font_family(MONO)
         .text_xs()
         .text_color(rgb(MUTED))
         .child(text)

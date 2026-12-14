@@ -9,7 +9,7 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, MouseButton, div, prelud
 use super::GraphEditor;
 use super::components::dot;
 use super::theme::{
-    ACCENT, ACCENT_SOFT, AMBER, BORDER, BORDER_STRONG, CODE_BG, FAINT, MUTED, RED, SURFACE, TEXT, alpha,
+    ACCENT, ACCENT_SOFT, AMBER, BORDER, BORDER_STRONG, CODE_BG, FAINT, MONO, MUTED, RED, SURFACE, TEXT, alpha,
 };
 
 pub const MAX_TOASTS: usize = 3;
@@ -348,7 +348,7 @@ impl GraphEditor {
                                     .bg(rgb(CODE_BG))
                                     .border_1()
                                     .border_color(rgb(BORDER))
-                                    .font_family("Consolas")
+                                    .font_family(MONO)
                                     .text_xs()
                                     .line_height(relative(1.4))
                                     .text_color(rgb(MUTED))
