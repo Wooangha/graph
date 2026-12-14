@@ -81,6 +81,22 @@ impl PtyTerminal {
         Self::spawn_command(shell(), cwd, cols, rows)
     }
 
+    /// Runs one program instead of a shell. A `.cmd` or `.bat` (npm's shims) needs `cmd.exe`.
+    pub fn spawn_program(program: &Path, args: &[String], cwd: &Path, cols: u16, rows: u16) -> anyhow::Result<Self> {
+        let batch = cfg!(windows)
+            && program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        let mut cmd = if batch {
+            let mut cmd = CommandBuilder::new("cmd.exe");
+            cmd.args(["/d", "/c"]);
+            cmd.arg(program);
+            cmd
+        } else {
+            CommandBuilder::new(program)
+        };
+        cmd.args(args);
+        Self::spawn_command(cmd, cwd, cols, rows)
+    }
+
     /// Opens an interactive SSH session in a pseudo terminal, running `remote_cmd` there if given
     /// (one-time key registration, or a `cd` into the workspace).
     pub fn spawn_ssh_with_options(
@@ -350,6 +366,19 @@ impl Drop for PtyTerminal {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_program_runs_with_its_arguments_and_then_ends() {
+        // On Windows a `.cmd` in a folder with a space and an apostrophe, as npm's can be.
+        let cli = crate::runtime::cli_jobs::fake::FakeCli::new(Some("1.0"));
+        let args = ["auth".to_string(), "login".to_string()];
+        let t = PtyTerminal::spawn_program(&cli.exe(), &args, &cli.dir, 100, 30).expect("spawn");
+        let start = Instant::now();
+        while !(t.exited() && t.text().contains("ran auth login")) {
+            assert!(start.elapsed() < Duration::from_secs(20), "screen was:\n{}", t.text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 
     #[test]
     fn shell_runs_commands_and_keeps_state() {

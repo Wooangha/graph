@@ -72,6 +72,8 @@ pub enum ToastAction {
     Undo(u64),
     /// Copies the payload text to the clipboard.
     Copy(String),
+    /// Opens the health card at a CLI, on the backend with this key.
+    OpenHealth(crate::model::Runtime, String),
     /// Opens a web page in the browser.
     OpenUrl(String),
 }

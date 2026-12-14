@@ -37,7 +37,9 @@ pub fn agy_model_with_effort(model: &str, effort: &str) -> String {
         return model.to_string();
     }
     let candidate = format!("{base}-{effort}");
-    let known = Runtime::Agy.model_options();
+    // Called with the graph locked: it must not wait for an install or update of agy to end.
+    let busy = crate::runtime::health::use_cli(Runtime::Agy).is_err();
+    let known = if busy { Vec::new() } else { Runtime::Agy.model_options() };
     if known.len() > 1 && !known.iter().any(|(id, _)| *id == candidate) {
         return model.to_string();
     }

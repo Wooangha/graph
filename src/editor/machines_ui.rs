@@ -641,10 +641,22 @@ impl GraphEditor {
             let got = cx
                 .background_executor()
                 .spawn(async move {
+                    // Stopping it now would cut off the install or update of a CLI there.
+                    if let Some(h) = backend.as_ref().and_then(|b| b.health().ok())
+                        && let Some((cli, what)) = h.running_job()
+                    {
+                        anyhow::bail!("{cli} CLI {what}가 진행 중이에요. 끝난 뒤 다시 시도해 주세요");
+                    }
                     let path =
                         machines::install_remote_with_options(&cfg, &root, None, askpass.as_ref(), Some(&cancel))?;
-                    if let Some(b) = backend {
-                        b.shutdown().ok();
+                    // One that is already gone is fine, one that refuses still runs the old version.
+                    if let Some(Err(e)) = backend.map(|b| b.shutdown())
+                        && e.is::<crate::remote::RemoteApiError>()
+                    {
+                        anyhow::bail!(
+                            "새 버전은 설치했지만 실행 중인 백엔드를 바꾸지 못했어요: {}",
+                            super::api_message(&e)
+                        );
                     }
                     // Give the old daemon a moment to save and release its port.
                     std::thread::sleep(Duration::from_millis(1500));

@@ -30,11 +30,19 @@ impl RuntimeLimits {
 struct Usage {
     limits: RuntimeLimits,
     running: [u32; Runtime::ALL.len()],
+    /// No new turn may start while its CLI is being installed or updated.
+    held: [bool; Runtime::ALL.len()],
 }
 
 /// Shared by the runtimes of every loaded graph.
 #[derive(Default)]
 pub struct RuntimeSlots(Mutex<Usage>);
+
+/// While this exists, new turns of one CLI wait in their inboxes.
+pub(super) struct Hold {
+    slots: Arc<RuntimeSlots>,
+    runtime: Runtime,
+}
 
 /// One running turn's place; dropping it lets another turn start.
 pub(super) struct Slot {
@@ -52,9 +60,23 @@ impl RuntimeSlots {
         self.usage().limits = limits;
     }
 
-    /// A place for one more turn of `runtime`, or `None` when it is at its limit.
+    /// Keeps new turns of `runtime` from starting; running ones go on. One holder per CLI.
+    pub(super) fn hold(self: &Arc<Self>, runtime: Runtime) -> Hold {
+        self.usage().held[runtime as usize] = true;
+        Hold { slots: self.clone(), runtime }
+    }
+
+    /// How many turns of `runtime` are running now.
+    pub(super) fn running(&self, runtime: Runtime) -> u32 {
+        self.usage().running[runtime as usize]
+    }
+
+    /// A place for one more turn of `runtime`, or `None` when it is at its limit or held.
     pub(super) fn try_acquire(self: &Arc<Self>, runtime: Runtime) -> Option<Slot> {
         let mut usage = self.usage();
+        if usage.held[runtime as usize] {
+            return None;
+        }
         let limit = usage.limits.of(runtime);
         let running = &mut usage.running[runtime as usize];
         if limit.is_some_and(|max| *running >= max) {
@@ -62,6 +84,12 @@ impl RuntimeSlots {
         }
         *running += 1;
         Some(Slot { slots: self.clone(), runtime })
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.slots.usage().held[self.runtime as usize] = false;
     }
 }
 
@@ -89,6 +117,19 @@ mod tests {
         assert!(slots.try_acquire(Runtime::ClaudeCli).is_none());
         assert!(slots.try_acquire(Runtime::CodexCli).is_some(), "0 means no limit");
         drop(first);
+        assert!(slots.try_acquire(Runtime::ClaudeCli).is_some());
+    }
+
+    #[test]
+    fn a_held_cli_starts_no_turn_until_the_hold_is_gone() {
+        let slots = Arc::new(RuntimeSlots::default());
+        let turn = slots.try_acquire(Runtime::ClaudeCli);
+        let hold = slots.hold(Runtime::ClaudeCli);
+        assert!(slots.try_acquire(Runtime::ClaudeCli).is_none());
+        assert!(slots.try_acquire(Runtime::CodexCli).is_some(), "only that CLI");
+        assert_eq!(slots.running(Runtime::ClaudeCli), 1, "a running turn goes on");
+        drop((turn, hold));
+        assert_eq!(slots.running(Runtime::ClaudeCli), 0);
         assert!(slots.try_acquire(Runtime::ClaudeCli).is_some());
     }
 }

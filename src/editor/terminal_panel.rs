@@ -56,7 +56,7 @@ impl GraphEditor {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
             let focus = match &self.setup_terminal {
-                Some((_, view)) => view.focus_handle(cx),
+                Some((.., view)) => view.focus_handle(cx),
                 None => self.terminal(cx).focus_handle(cx),
             };
             window.focus(&focus);
@@ -90,8 +90,20 @@ impl GraphEditor {
             remote_os: String::new(),
         };
         let view = cx.new(|cx| TerminalView::new_ssh_command(shell, remote_cmd, cx));
+        self.show_setup_terminal("SSH 설정", title, view, window, cx);
+    }
+
+    /// Shows a one-shot command in the bottom drawer instead of the shell, until it is closed.
+    pub(super) fn show_setup_terminal(
+        &mut self,
+        badge: &'static str,
+        title: String,
+        view: gpui::Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let focus = view.focus_handle(cx);
-        self.setup_terminal = Some((title, view));
+        self.setup_terminal = Some((badge, title, view));
         self.terminal_open = true;
         window.focus(&focus);
         cx.notify();
@@ -147,7 +159,7 @@ impl GraphEditor {
             );
 
         let (header, body): (AnyElement, AnyElement) =
-            if let Some((setup_title, setup_view)) = self.setup_terminal.clone() {
+            if let Some((badge, setup_title, setup_view)) = self.setup_terminal.clone() {
                 let setup_view_copy = setup_view.clone();
                 let header = div()
                     .flex_none()
@@ -167,7 +179,7 @@ impl GraphEditor {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ACCENT))
-                            .child("SSH 설정"),
+                            .child(badge),
                     )
                     .child(
                         div()

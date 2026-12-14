@@ -96,6 +96,20 @@ impl Backend {
         Ok(serde_json::from_value(self.client.call("POST", "/api/health/refresh", Some(&json!({})))?)?)
     }
 
+    /// The same, at once: something is known to have changed.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn refresh_health_now(&self) -> Result<crate::runtime::health::HealthReport> {
+        let body = json!({ "force": true });
+        Ok(serde_json::from_value(self.client.call("POST", "/api/health/refresh", Some(&body))?)?)
+    }
+
+    /// Starts (`install`, `update`) or gives up (`cancel`) a job for one of the backend's CLIs.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn cli_job(&self, runtime: crate::model::Runtime, op: &str) -> Result<crate::runtime::health::HealthReport> {
+        let path = format!("/api/runtime/{}/{op}", crate::runtime::health::program(runtime));
+        Ok(serde_json::from_value(self.client.call("POST", &path, Some(&json!({})))?)?)
+    }
+
     pub fn settings(&self) -> Result<crate::daemon::Settings> {
         Ok(serde_json::from_value(self.client.call("GET", "/api/settings", None)?)?)
     }

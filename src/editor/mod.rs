@@ -6,6 +6,7 @@ mod askpass_ui;
 mod attention;
 mod budget_ui;
 mod canvas;
+mod cli_ui;
 mod clip;
 mod components;
 mod health_ui;
@@ -241,7 +242,8 @@ pub struct GraphEditor {
     /// `remote_images::version` at the last redraw.
     seen_images: u64,
     /// A one-off SSH session in the drawer (key setup), shown instead of the machine's shell.
-    pub(super) setup_terminal: Option<(String, Entity<TerminalView>)>,
+    /// Its badge, title and screen.
+    pub(super) setup_terminal: Option<(&'static str, String, Entity<TerminalView>)>,
     /// The machine to connect once the key setup in `setup_terminal` is done.
     pub(super) setup_connect: Option<crate::machines::MachineCfg>,
     /// A saved machine waiting for its second delete click.
@@ -339,6 +341,15 @@ pub struct GraphEditor {
     pub(super) health_error: Option<String>,
     pub(super) health_retry_at: Option<std::time::Instant>,
     pub(super) health_focus: Option<Runtime>,
+    /// Counts health requests: only the answer to the newest one is shown.
+    health_asked: u64,
+    /// The CLI whose install waits for a yes in the health card.
+    cli_confirm: Option<Runtime>,
+    cli_login: Option<cli_ui::CliLogin>,
+    /// Machines where a login ended while another one was shown: checked again once they are.
+    login_ended: HashSet<MachineId>,
+    /// Antigravity's version and login on this PC when its model list was last asked for.
+    agy_seen: Option<(Option<String>, crate::runtime::health::LoginState)>,
     pub(super) auth_noticed: HashSet<(String, u64, u32)>,
     /// Saved agent presets (`%APPDATA%i-graphpresets.json`).
     pub(super) presets: Vec<templates::Preset>,
@@ -380,6 +391,12 @@ pub struct RemoteStart {
     pub backend: Backend,
     pub tunnel: std::sync::Arc<crate::remote::SshTunnel>,
     pub info: crate::machines::ConnectInfo,
+}
+
+/// What to show of a failed backend call: the backend's own words when it refused, without the
+/// request and status code around them.
+fn api_message(e: &anyhow::Error) -> String {
+    e.downcast_ref::<crate::remote::RemoteApiError>().map_or_else(|| format!("{e:#}"), |e| e.message.clone())
 }
 
 impl GraphEditor {
@@ -579,6 +596,11 @@ impl GraphEditor {
             health_error: None,
             health_retry_at: None,
             health_focus: None,
+            health_asked: 0,
+            cli_confirm: None,
+            cli_login: None,
+            login_ended: HashSet::new(),
+            agy_seen: None,
             auth_noticed: HashSet::new(),
             presets: loaded_presets.presets,
             presets_writable: loaded_presets.writable,
@@ -658,6 +680,7 @@ impl GraphEditor {
             }
         }
 
+        self.watch_cli_login(cx);
         if ticks == 1 || (ticks.is_multiple_of(25) && self.health_due(std::time::Instant::now())) {
             self.refresh_health(cx);
         }
@@ -839,7 +862,7 @@ impl GraphEditor {
                     cx.quit();
                 }
                 Err(e) => {
-                    this.notice(format!("백엔드를 종료하지 못했어요: {e:#}"));
+                    this.notice_error(format!("백엔드를 종료하지 못했어요: {}", api_message(&e)));
                     cx.notify();
                 }
             })
@@ -1218,6 +1241,15 @@ impl GraphEditor {
                     self.notice_error(format!("브라우저를 열지 못했어요: {e:#}"));
                 }
             }
+            toast::ToastAction::OpenHealth(rt, backend) if *backend == self.backend_key() => {
+                self.open_health(*rt, cx);
+                // The last check may be from before the login ran out.
+                self.recheck_health_now(cx);
+            }
+            toast::ToastAction::OpenHealth(..) => self.notice_with(
+                toast::Severity::Warn,
+                "다른 컴퓨터의 CLI예요. 그 컴퓨터를 연 다음 실행 환경 점검에서 로그인해 주세요.",
+            ),
             toast::ToastAction::Open(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), false, cx),
             toast::ToastAction::Retry(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), true, cx),
             toast::ToastAction::OpenBudget(graph) => {
@@ -1778,7 +1810,9 @@ impl GraphEditor {
     /// Label of the model a runtime falls back to, for "기본값" chips.
     pub(super) fn default_label(&self, rt: Runtime) -> Option<String> {
         let m = self.graph.default_models.get(&rt).filter(|m| !m.is_empty())?;
-        Some(rt.model_options().into_iter().find(|(v, _)| v == m).map(|(_, l)| l).unwrap_or_else(|| m.clone()))
+        // Drawn every frame: without Antigravity's list yet, the id has to do.
+        let known = rt.model_options_ready().unwrap_or_default();
+        Some(known.into_iter().find(|(v, _)| v == m).map(|(_, l)| l).unwrap_or_else(|| m.clone()))
     }
 
     pub(super) fn set_runtime(&mut self, id: u64, rt: Runtime, cx: &mut Context<Self>) {

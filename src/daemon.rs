@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::graph_logs::GraphLogs;
 use crate::model::{Graph, Project};
+use crate::runtime::cli_jobs::{CliJobs, JobState, Sources};
 use crate::runtime::{AgentRuntime, LogEntry, LogKind, Party, RequestStatus, SaveBatch, Status};
 use crate::store::{self, Store, StoreIndex};
 use crate::terminal::TerminalRunner;
@@ -159,6 +160,8 @@ pub struct Hub {
     settings: Mutex<Settings>,
     /// Applies `Settings::max_running` to every graph's runtime.
     slots: Arc<crate::runtime::RuntimeSlots>,
+    /// Installs and updates of this machine's CLIs.
+    pub cli_jobs: Arc<CliJobs>,
     pub terminal: TerminalRunner,
     pub started_ms: i64,
     quit: AtomicBool,
@@ -170,6 +173,11 @@ impl Hub {
     /// Opens the store and loads every graph that still has unfinished work (paused unless
     /// `auto_resume` is on), plus the active graph.
     pub fn open(store: Store) -> Result<Arc<Self>> {
+        Self::open_with(store, Sources::default())
+    }
+
+    /// `sources`: where the CLIs and their installers are (tests use fake ones).
+    pub fn open_with(store: Store, sources: Sources) -> Result<Arc<Self>> {
         crate::runtime::health::cached();
         // Turn files (MCP config with its token) live in this store, not a shared temp folder.
         crate::runtime::set_turn_files_root(store.root());
@@ -182,12 +190,14 @@ impl Hub {
         let cwd = store.root().to_path_buf();
         let slots = Arc::<crate::runtime::RuntimeSlots>::default();
         slots.set_limits(settings.max_running);
+        let cli_jobs = CliJobs::new(store.root(), slots.clone(), sources);
         let hub = Arc::new(Self {
             store,
             index: Mutex::new(index),
             graphs: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings),
             slots,
+            cli_jobs,
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
             quit: AtomicBool::new(false),
@@ -210,6 +220,12 @@ impl Hub {
     pub fn health(&self) -> crate::runtime::health::HealthReport {
         let mut report = crate::runtime::health::cached().lock().unwrap_or_else(|e| e.into_inner()).clone();
         let graphs: Vec<_> = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for h in &mut report.runtimes {
+            h.job = self.cli_jobs.get(h.runtime);
+            if let Some(job) = h.job.as_mut().filter(|j| j.state == JobState::Waiting) {
+                job.waiting_for = graphs.iter().flat_map(|g| g.rt.nodes_running(h.runtime)).collect();
+            }
+        }
         for loaded in graphs {
             let s = loaded.rt.lock();
             for node in &s.graph.nodes {
@@ -387,6 +403,8 @@ impl Hub {
     /// Saves everything, then stops all running turns without failing their requests, so the
     /// next start can continue them.
     pub fn shutdown(&self) {
+        // No install or update may start any more. One that runs goes on by itself.
+        self.cli_jobs.close().ok();
         self.quit.store(true, Ordering::Relaxed);
         let loaded: Vec<Arc<Loaded>> =
             self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
@@ -405,8 +423,12 @@ impl Hub {
         self.quit.load(Ordering::Relaxed)
     }
 
-    pub fn request_quit(&self) {
+    /// Asks the main loop to stop. Refused (with the reason) while a CLI is being installed or
+    /// updated.
+    pub fn request_quit(&self) -> std::result::Result<(), String> {
+        self.cli_jobs.close()?;
         self.quit.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// One line per graph for navigators: loaded or not, activity counts, save errors.

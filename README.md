@@ -8,15 +8,15 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. Each node
 
 **1. Get the app (Windows).** Download [ai-graph-desktop-windows-x86_64.zip](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-windows-x86_64.zip), extract it and run `ai-graph.exe`. The download is not signed, so Windows may ask you to confirm the first start. To build it yourself, see [Build from source](#build-from-source).
 
-**2. Install and log in to at least one CLI.** Agents run through these, with your own account:
+**2. Follow the first-run screen.** It asks for a work folder (**작업 폴더**), shows which CLIs were found (**CLI 확인**) and lets you start (**시작하기**) from a template, a single agent or an empty graph.
 
-| CLI | Install | Log in |
-|---|---|---|
-| Claude | `npm install -g @anthropic-ai/claude-code` | run `claude` once |
-| Codex | `npm install -g @openai/codex` | `codex login` |
-| Antigravity (`agy`) | from [antigravity.google](https://antigravity.google/) | in its own app |
+**3. Install and log in to at least one CLI.** Agents run through these, with your own account. In **CLI 확인**, press **설치** (install) and then **로그인** (log in) on a CLI's row; the login opens in the app's terminal. To do it yourself, use the vendor's own installer:
 
-**3. Follow the first-run screen.** It asks for a work folder (**작업 폴더**), shows which CLIs were found (**CLI 확인**) and lets you start (**시작하기**) from a template, a single agent or an empty graph.
+| CLI | Windows (PowerShell) | Linux, macOS | Log in |
+|---|---|---|---|
+| Claude | `irm https://claude.ai/install.ps1 \| iex` | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude auth login` |
+| Codex | `irm https://chatgpt.com/codex/install.ps1 \| iex` | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login` |
+| Antigravity (`agy`) | `irm https://antigravity.google/cli/install.ps1 \| iex` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy login` |
 
 **4. Talk to an agent.** Click a node, type in the box at the bottom right and press `Enter`. Its work shows up live above the box.
 
@@ -46,12 +46,12 @@ flowchart LR
 
 ## Troubleshooting
 
-Start with **개요 → 설정 → 실행 환경 점검** (overview → settings → environment check): it shows each CLI's version and path, and the commands to install it and log in. **진단 복사** copies everything a bug report needs, with tokens removed.
+Start with **개요 → 설정 → 실행 환경 점검** (overview → settings → environment check): it shows each CLI's version and login state, and can install, update and log in to it (see [CLIs](#installing-and-updating-clis)). **진단 복사** copies everything a bug report needs, with tokens removed.
 
 | Problem | What to do |
 |---|---|
-| **A CLI shows 미설치 or 사용할 수 없음** | Install it with the command from the card, then press **↻ 다시 점검**. If it is installed, make sure that its folder is on `PATH`. The backend keeps the `PATH` it started with, so after changing `PATH`, stop it with **백엔드 종료** (or `ai-graph stop`) and open the app again. On Linux and macOS the login shell's `PATH` is used. |
-| **An agent stops with a login error** | Log in to that CLI in a terminal (see the table above; **로그인 명령 복사** copies the command), then press **다시 시도** on the error. Log in as the same user the backend runs as; for a remote machine, on that machine. |
+| **A CLI shows 미설치 or 사용할 수 없음** | Press **설치** on its row, or install it yourself and press **↻ 다시 점검**. If it is installed, make sure that its folder is on `PATH`; the folders that the vendors' installers use are found without that. The backend keeps the `PATH` it started with, so after changing `PATH`, stop it with **백엔드 종료** (or `ai-graph stop`) and open the app again. On Linux and macOS the login shell's `PATH` is used. |
+| **An agent stops with a login error** | Press **로그인하기** on the message, then **로그인** on the CLI's row, and after logging in **다시 시도** on the error. For a remote machine this logs in on that machine. If you use a terminal of your own, log in as the same user the backend runs as. |
 | **Usage limit reached (quota)** | The card shows **⏳ … 복구**: the agent waits and goes on by itself when the limit resets. **개요 → 사용량 → 계정 한도** shows what is left per CLI. To go on now, change the agent to another CLI or model in its **설정** tab. If the app's own budget ran out instead (**예산 소진**), see [Budgets](#budgets). |
 | **Port 7878 is in use** | Nothing to do on this PC: the backend takes another free port and the app finds it. `ai-graph status` prints the port in use. If you forward the port yourself with `ssh -L`, use that one as the remote port; the app's own SSH connection already does. |
 | **"작업 폴더를 선택해 주세요"** | Neither the agent nor its graph has a work folder. Click **폴더 선택** in the toolbar. |
@@ -79,7 +79,7 @@ With the downloaded app, run the commands in its folder as `.\ai-graph.exe statu
 A PC (or remote machine) with no graph shows a setup screen instead of an example graph:
 
 1. **작업 폴더**: pick the folder the agents work in. It is never the app's current folder; on a remote machine the folder is picked on that machine.
-2. **CLI 확인**: each CLI's status, with its install and login commands to copy and **↻ 다시 점검** after installing.
+2. **CLI 확인**: each CLI's status, with **설치** and **로그인** where they are needed, and **↻ 다시 점검** after doing it yourself.
 3. **시작하기**: a template or a single agent, showing only the runtimes that are installed, or **빈 그래프로 시작**.
 
 An agent with no folder (none of its own, and none on the graph) fails its turn with "작업 폴더를 선택해 주세요" instead of running somewhere unexpected.
@@ -168,6 +168,15 @@ On Linux and macOS the backend starts with the PATH of the user's login shell (`
 
 `AI_GRAPH_STORE=<dir>` points the app and backend at another data folder.
 
+### Installing and updating CLIs
+
+**설치** and **업데이트** on the **실행 환경 점검** card work on the machine you are looking at, also over SSH, as the user its backend runs as (no sudo). Installing downloads the vendor's own script to a file, checks it and runs it; updating runs the CLI's own `update`.
+
+- **Agents finish first.** From the click on, no new turn of that CLI starts in any graph; the running ones finish, then the job runs, and the waiting work goes on afterwards. While it waits you can cancel it. It is stopped after 10 minutes.
+- **Done means that the CLI starts.** The card shows the old and new version, or the end of the installer's output if it failed.
+- The backend can't be stopped or updated while such a job runs. If it dies anyway, the next one waits for the leftover installer to end before it starts turns of that CLI, and the card says that the job was cut off.
+- **로그인** opens the CLI's own login in the app's terminal; on a remote machine it shows a code or a link to open here. The card says **로그인 필요** only when the CLI itself says so, and **로그인 확인 못 함** when its answer isn't clear.
+
 ### Remote control (SSH)
 
 **From the app.** Click **+** at the top of the workspace sidebar, choose **SSH 머신 추가** and enter the SSH target, for example `user@host`. The app opens the tunnel and lists that machine's folders and graphs in the sidebar; open one to work on it with the full UI, exactly as on that PC. **이 PC 백엔드로 돌아가기** (overview → 설정 → 백엔드) comes back. `ai-graph --remote user@host` opens the app on that machine directly.
@@ -241,6 +250,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 백엔드 · 백엔드 종료 | Backend · stop the backend |
 | SSH 머신 추가 · 이 PC에 원격 접속 · 원격 백엔드 종료 | Add an SSH machine · remote access to this PC · stop the remote backend |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
+| 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |
 
 ## Roadmap
 

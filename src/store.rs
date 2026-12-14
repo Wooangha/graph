@@ -205,6 +205,11 @@ impl Store {
         if let Some(dir) = std::env::var_os("AI_GRAPH_STORE").filter(|v| !v.is_empty()) {
             return Self::in_dir(PathBuf::from(dir));
         }
+        Self::user_default()
+    }
+
+    /// This user's own store, whatever `$AI_GRAPH_STORE` says.
+    pub fn user_default() -> Self {
         let root = match std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             Some(appdata) => PathBuf::from(appdata).join("ai-graph"),
             None => std::env::var_os("HOME")

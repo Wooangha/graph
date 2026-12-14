@@ -104,6 +104,45 @@ mod tests {
     }
 
     #[test]
+    fn a_cli_is_updated_over_the_api_and_the_backend_stays_up_meanwhile() {
+        use crate::runtime::cli_jobs::{JobState, fake::FakeCli};
+        let cli = FakeCli::new(Some("1.0"));
+        cli.put("gate", "");
+        let store = crate::store::Store::in_dir(cli.dir.join("store"));
+        let hub = Hub::open_with(store, cli.sources(String::new())).unwrap();
+        let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
+        let client = RemoteClient::new(server.port(), server.token().to_string());
+        let post = |path: &str| client.call("POST", path, Some(&json!({})));
+        let refused = |path: &str| post(path).unwrap_err().downcast::<RemoteApiError>().unwrap();
+        let job = || hub.health().runtimes.into_iter().find(|h| h.runtime == Runtime::CodexCli).unwrap().job;
+
+        assert_eq!(hub.health().actions, ["install", "update"]);
+        assert_eq!(refused("/api/runtime/rm/install").status, 404);
+        assert_eq!(refused("/api/runtime/codex/cancel").status, 409);
+        let report = post("/api/runtime/codex/update").unwrap();
+        assert_eq!(report["runtimes"][1]["job"]["kind"], "update");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while job().unwrap().state != JobState::Running {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let no = refused("/api/shutdown");
+        assert!(no.status == 409 && no.message.contains("업데이트가 진행 중"), "{}", no.message);
+        assert!(!hub.quit_requested());
+        cli.remove("gate");
+        while job().unwrap().active() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(job().unwrap().state, JobState::Unchanged);
+        post("/api/shutdown").unwrap();
+        assert!(hub.quit_requested());
+        assert_eq!(refused("/api/runtime/codex/update").status, 409, "not while stopping");
+        hub.shutdown();
+        server.stop();
+    }
+
+    #[test]
     fn graph_status_counts_retrying_nodes_apart_from_errors() {
         let f = fixture();
         let id = f.hub.active().unwrap().id.clone();

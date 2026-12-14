@@ -57,7 +57,19 @@ impl Runtime {
                 static CODEX: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
                 CODEX.get_or_init(codex_models).clone()
             }
-            Runtime::Agy => AGY_MODELS.get_or_init(agy_models).clone(),
+            Runtime::Agy => {
+                let cached = || AGY_MODELS.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(models) = cached() {
+                    return models;
+                }
+                static FIRST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+                cached().unwrap_or_else(|| {
+                    let models = agy_models();
+                    *AGY_MODELS.write().unwrap_or_else(|e| e.into_inner()) = Some(models.clone());
+                    models
+                })
+            }
         }
     }
 
@@ -65,7 +77,10 @@ impl Runtime {
     /// list is still being fetched (`agy models` takes seconds). The others are local.
     #[cfg(feature = "gui")]
     pub fn model_options_ready(self) -> Option<Vec<(String, String)>> {
-        if self == Runtime::Agy { AGY_MODELS.get().cloned() } else { Some(self.model_options()) }
+        if self != Runtime::Agy {
+            return Some(self.model_options());
+        }
+        AGY_MODELS.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1040,22 +1055,28 @@ pub struct Project {
 }
 
 /// Filled by the first `model_options` call for Antigravity; that call blocks until it is.
-static AGY_MODELS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+static AGY_MODELS: std::sync::RwLock<Option<Vec<(String, String)>>> = std::sync::RwLock::new(None);
 
-/// Models from `agy models` (one "id<TAB>name" per line). Run once, lazily.
+/// Asks for the list again if it was asked before: Antigravity was installed, updated or signed in
+/// to. Blocks; until it is done the old list stays.
+pub fn refresh_agy_models() {
+    if AGY_MODELS.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+        let models = agy_models();
+        *AGY_MODELS.write().unwrap_or_else(|e| e.into_inner()) = Some(models);
+    }
+}
+
+/// Models from `agy models` (one "id<TAB>name" per line). Not while agy is being updated.
 fn agy_models() -> Vec<(String, String)> {
     let mut out = vec![(String::new(), "기본값".to_string())];
+    let _lock = crate::runtime::health::wait_for_cli(Runtime::Agy);
     // The same file the health check and the turns use.
     let Some(agy) = crate::runtime::health::executable(Runtime::Agy) else { return out };
     let mut cmd = std::process::Command::new(agy);
     cmd.arg("models");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    if let Ok(o) = cmd.output() {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
+    // It asks the network. One that hangs would keep an update waiting.
+    if let Some(o) = crate::runtime::health::output_within(cmd, std::time::Duration::from_secs(30)) {
+        for line in o.lines() {
             if let Some((id, name)) = line.split_once('\t') {
                 out.push((id.trim().to_string(), name.trim().to_string()));
             }

@@ -44,6 +44,8 @@ pub struct TerminalView {
     ssh: Option<SshShell>,
     /// Optional one-shot command to run instead of an interactive login shell (e.g. SSH key setup).
     ssh_remote_cmd: Option<String>,
+    /// A program to run on this PC instead of the shell, with its arguments.
+    command: Option<(PathBuf, Vec<String>)>,
     focus: FocusHandle,
     cell_w: Option<f32>,
     /// IME composition shown at the cursor until it is committed.
@@ -68,6 +70,13 @@ impl TerminalView {
         let mut view = Self::new(std::env::current_dir().unwrap_or_default(), cx);
         view.ssh = Some(shell);
         view.ssh_remote_cmd = Some(remote_cmd);
+        view
+    }
+
+    /// A drawer that runs one interactive program on this PC (a CLI's login).
+    pub fn new_command(program: PathBuf, args: Vec<String>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(std::env::current_dir().unwrap_or_default(), cx);
+        view.command = Some((program, args));
         view
     }
 
@@ -119,6 +128,7 @@ impl TerminalView {
             cwd,
             ssh: None,
             ssh_remote_cmd: None,
+            command: None,
             focus: cx.focus_handle(),
             cell_w: None,
             marked: None,
@@ -274,7 +284,10 @@ impl TerminalView {
                         rows,
                     )
                 }
-                None => PtyTerminal::spawn(&self.cwd, cols, rows),
+                None => match &self.command {
+                    Some((program, args)) => PtyTerminal::spawn_program(program, args, &self.cwd, cols, rows),
+                    None => PtyTerminal::spawn(&self.cwd, cols, rows),
+                },
             } {
                 Ok(p) => self.pty = Some(Arc::new(p)),
                 Err(e) => self.error = Some(format!("터미널을 시작하지 못했어요: {e:#}")),

@@ -342,6 +342,8 @@ pub fn fetch_codex_live() -> Option<AccountQuota> {
     use std::time::{Duration, Instant};
 
     let codex = crate::runtime::health::executable(crate::model::Runtime::CodexCli)?;
+    // Not while it is being installed or updated; the session files answer meanwhile.
+    let _lock = crate::runtime::health::use_cli(crate::model::Runtime::CodexCli).ok()?;
     let mut cmd = Command::new(codex);
     cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -599,6 +601,9 @@ pub fn read_agy() -> QuotaInfo {
 
     let Some(agy) = crate::runtime::health::executable(crate::model::Runtime::Agy) else {
         return QuotaInfo::Missing("Antigravity CLI(agy)를 찾지 못했어요.".into());
+    };
+    let Ok(_lock) = crate::runtime::health::use_cli(crate::model::Runtime::Agy) else {
+        return QuotaInfo::Missing("agy를 설치하거나 업데이트하는 중이에요. 끝난 뒤 새로고침해 보세요.".into());
     };
     let mut cmd = Command::new(agy);
     cmd.args(["usage", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());

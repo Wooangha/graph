@@ -2,12 +2,15 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::cli_jobs::CliJob;
 use super::scheduler::configure_no_window;
 use crate::model::Runtime;
 
@@ -124,6 +127,19 @@ pub fn classify_failure(text: &str) -> FailureKind {
     }
 }
 
+/// Whether a CLI is signed in to its account.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoginState {
+    Ready,
+    /// The CLI said clearly that nobody is signed in.
+    Needed,
+    /// No clear answer, or a backend that doesn't check.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeHealth {
     pub runtime: Runtime,
@@ -134,6 +150,32 @@ pub struct RuntimeHealth {
     pub failure_kind: Option<FailureKind>,
     pub hint: Option<String>,
     pub diagnostic: Option<String>,
+    #[serde(default)]
+    pub login: LoginState,
+    /// The running or last install or update.
+    #[serde(default)]
+    pub job: Option<CliJob>,
+    /// The vendor's install command for the backend's OS.
+    #[serde(default)]
+    pub install: String,
+}
+
+impl RuntimeHealth {
+    /// The entry of a CLI that is still being checked.
+    pub fn checking(runtime: Runtime) -> Self {
+        Self {
+            runtime,
+            path: None,
+            version: None,
+            status: "checking".into(),
+            failure_kind: None,
+            hint: None,
+            diagnostic: None,
+            login: LoginState::Unknown,
+            job: None,
+            install: super::cli_jobs::install_command(runtime, cfg!(windows)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,9 +191,32 @@ pub struct HealthReport {
     pub checked_ms: i64,
     pub runtimes: Vec<RuntimeHealth>,
     pub workdirs: Vec<WorkdirHealth>,
+    /// What this backend can do about its CLIs (`install`, `update`); empty on an older one.
+    #[serde(default)]
+    pub actions: Vec<String>,
 }
 
-pub(super) fn program(runtime: Runtime) -> &'static str {
+impl RuntimeHealth {
+    /// Not there, or it doesn't run: installing it helps. One that only took too long to answer is
+    /// installed already.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn needs_install(&self) -> bool {
+        self.status == "unavailable" && self.diagnostic.as_deref() != Some(VERSION_TIMED_OUT)
+    }
+}
+
+impl HealthReport {
+    /// The CLI being installed or updated right now, and which of the two: the backend can't be
+    /// stopped meanwhile.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn running_job(&self) -> Option<(&'static str, &'static str)> {
+        let running =
+            |h: &&RuntimeHealth| h.job.as_ref().is_some_and(|j| j.state == super::cli_jobs::JobState::Running);
+        self.runtimes.iter().find(running).and_then(|h| Some((h.runtime.label(), h.job.as_ref()?.kind.label())))
+    }
+}
+
+pub fn program(runtime: Runtime) -> &'static str {
     match runtime {
         Runtime::ClaudeCli => "claude",
         Runtime::CodexCli => "codex",
@@ -171,6 +236,8 @@ fn find_in(name: &str, paths: impl Iterator<Item = PathBuf>, extensions: &[Strin
     None
 }
 
+/// The file that runs `runtime`: on PATH, else where the vendor's installer puts it (the PATH of
+/// a running backend doesn't change when something is installed, and SSH sessions often lack it).
 pub fn executable(runtime: Runtime) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     // No bare name: an extensionless sh shim (npm installs one next to the .cmd) must not win.
@@ -178,13 +245,86 @@ pub fn executable(runtime: Runtime) -> Option<PathBuf> {
     let extensions: Vec<String> = vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()];
     #[cfg(not(windows))]
     let extensions = vec![String::new()];
-    find_in(program(runtime), std::env::split_paths(&path), &extensions).or_else(|| {
-        if runtime != Runtime::Agy {
-            return None;
-        }
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy").join("bin");
-        find_in("agy", std::iter::once(dir), &extensions)
-    })
+    find_in(program(runtime), std::env::split_paths(&path).chain(vendor_dirs(runtime)), &extensions)
+}
+
+/// The CLI in the folders the vendor's installer uses, without looking at PATH.
+pub(super) fn installed_executable(runtime: Runtime) -> Option<PathBuf> {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    find_in(program(runtime), vendor_dirs(runtime).into_iter(), &[ext.into()])
+}
+
+fn vendor_dirs(runtime: Runtime) -> Vec<PathBuf> {
+    let dir = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from);
+    let home = if cfg!(windows) { dir("USERPROFILE") } else { dir("HOME") };
+    installed_dirs(runtime, home, dir("LOCALAPPDATA").filter(|_| cfg!(windows)))
+}
+
+/// The folders the vendors' installers use.
+fn installed_dirs(runtime: Runtime, home: Option<PathBuf>, local_app_data: Option<PathBuf>) -> Vec<PathBuf> {
+    let own = match runtime {
+        Runtime::ClaudeCli => None,
+        Runtime::CodexCli => Some("Programs/OpenAI/Codex/bin"),
+        Runtime::Agy => Some("agy/bin"),
+    };
+    // Joined piece by piece, so the path shows with one kind of slash.
+    let join = |base: PathBuf, rest: &str| rest.split('/').fold(base, |p, part| p.join(part));
+    let own = own.zip(local_app_data).map(|(rest, base)| join(base, rest));
+    own.into_iter().chain(home.map(|h| join(h, ".local/bin"))).collect()
+}
+
+/// An installer or updater is running this CLI, or (for the installer) some lookup of ours.
+#[derive(Debug)]
+pub struct Busy;
+
+/// Keeps this app's own lookups (version, login, usage, models) and an install or update of the
+/// same CLI apart, also across processes: the app window looks things up itself. Released when
+/// dropped, and by the OS if the process dies.
+pub struct CliLock(#[allow(dead_code)] Option<std::fs::File>);
+
+/// One folder per user, whatever store a backend uses: the CLIs belong to the user.
+pub(super) fn locks_dir() -> PathBuf {
+    let root =
+        if cfg!(test) { super::cli::store_root() } else { crate::store::Store::user_default().root().to_path_buf() };
+    root.join("cli-locks")
+}
+
+/// `None` if the lock file can't be opened: then nothing is kept apart, rather than nothing works.
+fn lock_file(dir: &Path, runtime: Runtime) -> Option<std::fs::File> {
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{}.lock", program(runtime)));
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()
+}
+
+/// For an install or update: fails while a lookup runs.
+pub(super) fn lock_cli(dir: &Path, runtime: Runtime) -> Result<CliLock, Busy> {
+    let file = lock_file(dir, runtime);
+    match file.as_ref().map(|f| f.try_lock()) {
+        Some(Err(std::fs::TryLockError::WouldBlock)) => Err(Busy),
+        _ => Ok(CliLock(file)),
+    }
+}
+
+/// For a lookup that runs the CLI: fails while it is being installed or updated.
+pub fn use_cli(runtime: Runtime) -> Result<CliLock, Busy> {
+    use_cli_in(&locks_dir(), runtime)
+}
+
+pub(super) fn use_cli_in(dir: &Path, runtime: Runtime) -> Result<CliLock, Busy> {
+    let file = lock_file(dir, runtime);
+    match file.as_ref().map(|f| f.try_lock_shared()) {
+        Some(Err(std::fs::TryLockError::WouldBlock)) => Err(Busy),
+        _ => Ok(CliLock(file)),
+    }
+}
+
+/// Like [`use_cli`], but waits until the install or update is over.
+pub fn wait_for_cli(runtime: Runtime) -> CliLock {
+    let file = lock_file(&locks_dir(), runtime);
+    if let Some(f) = &file {
+        f.lock_shared().ok();
+    }
+    CliLock(file)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,12 +339,14 @@ struct VersionFailure {
     diagnostic: String,
 }
 
+const VERSION_TIMED_OUT: &str = "CLI --version timed out";
+
 fn version_failure(error: VersionError) -> VersionFailure {
     match error {
         VersionError::TimedOut => VersionFailure {
             kind: FailureKind::Other,
             hint: "버전 확인이 시간 초과됐어요".into(),
-            diagnostic: "CLI --version timed out".into(),
+            diagnostic: VERSION_TIMED_OUT.into(),
         },
         VersionError::Other(diagnostic) => {
             let kind = classify_failure(&diagnostic);
@@ -219,6 +361,9 @@ fn version(path: &Path, timeout: Duration) -> Result<String, VersionError> {
     run_version(cmd, timeout)
 }
 
+/// How much of each stream of a lookup is kept.
+const CAPTURE_MAX: usize = 32 * 1024;
+
 /// Drains the entire pipe while retaining a bounded prefix, even if the child is still running.
 fn capture_output<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
@@ -229,7 +374,7 @@ fn capture_output<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(size) => {
-                    let keep = size.min(8192usize.saturating_sub(output.len()));
+                    let keep = size.min(CAPTURE_MAX.saturating_sub(output.len()));
                     output.extend_from_slice(&buffer[..keep]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -241,7 +386,16 @@ fn capture_output<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec
     receiver
 }
 
-fn terminate_version(child: &mut Child) {
+/// Kills `child` and what it started, waiting at most `grace` for Windows' `taskkill`.
+pub(super) fn terminate(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    // SAFETY: only sends a signal. Nothing happens unless `child` leads its own process group
+    // (`tree_command`): no other group can have its id while it isn't reaped.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(windows))]
+    let _ = grace;
     #[cfg(windows)]
     {
         let mut cmd = Command::new("taskkill.exe");
@@ -251,7 +405,7 @@ fn terminate_version(child: &mut Child) {
             .stderr(Stdio::null());
         configure_no_window(&mut cmd);
         if let Ok(mut killer) = cmd.spawn() {
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let deadline = Instant::now() + grace;
             loop {
                 match killer.try_wait() {
                     Ok(Some(_)) => break,
@@ -267,7 +421,12 @@ fn terminate_version(child: &mut Child) {
     }
     // Also handles a missing/failed taskkill and non-Windows platforms.
     child.kill().ok();
-    child.wait().ok();
+    // Not `wait`: a process stuck in the kernel (a dead network drive) only ends when that returns,
+    // and a job would hold its CLI until then.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn collect_output(receivers: Vec<mpsc::Receiver<Vec<u8>>>, timeout: Duration) -> String {
@@ -281,7 +440,26 @@ fn collect_output(receivers: Vec<mpsc::Receiver<Vec<u8>>>, timeout: Duration) ->
     output
 }
 
-fn run_version(mut cmd: Command, timeout: Duration) -> Result<String, VersionError> {
+fn run_version(cmd: Command, timeout: Duration) -> Result<String, VersionError> {
+    let (status, output) = run_probe(cmd, timeout)?;
+    if !status.success() {
+        return Err(VersionError::Other(format!("{status}: {}", output.trim())));
+    }
+    Ok(output.lines().next().unwrap_or("").trim().to_string())
+}
+
+/// The version `path` reports, for a file that was just installed: the first start can be slow.
+pub(super) fn version_after_install(path: &Path) -> Result<String, String> {
+    version(path, Duration::from_secs(15)).map_err(|e| version_failure(e).diagnostic)
+}
+
+/// What `cmd` prints, or `None` if it doesn't start or end in time.
+pub fn output_within(cmd: Command, timeout: Duration) -> Option<String> {
+    run_probe(cmd, timeout).ok().map(|(_, output)| output)
+}
+
+/// Runs a short lookup and returns its exit status and what it printed.
+fn run_probe(mut cmd: Command, timeout: Duration) -> Result<(ExitStatus, String), VersionError> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_no_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| VersionError::Other(e.to_string()))?;
@@ -298,7 +476,7 @@ fn run_version(mut cmd: Command, timeout: Duration) -> Result<String, VersionErr
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             other => {
-                terminate_version(&mut child);
+                terminate(&mut child, Duration::from_millis(500));
                 return Err(match other {
                     Err(e) => VersionError::Other(e.to_string()),
                     _ => VersionError::TimedOut,
@@ -308,26 +486,15 @@ fn run_version(mut cmd: Command, timeout: Duration) -> Result<String, VersionErr
     };
     // Descendants may retain pipe handles after the direct child exits. Never join indefinitely.
     let output = collect_output(readers, Duration::from_millis(200));
-    if !status.success() {
-        return Err(VersionError::Other(format!("{status}: {}", output.trim())));
-    }
-    Ok(output.lines().next().unwrap_or("").trim().to_string())
+    Ok((status, output))
 }
 
 fn probe(runtime: Runtime) -> RuntimeHealth {
-    let mut health = RuntimeHealth {
-        runtime,
-        path: None,
-        version: None,
-        status: "unavailable".into(),
-        failure_kind: None,
-        hint: None,
-        diagnostic: None,
-    };
+    let mut health = RuntimeHealth { status: "unavailable".into(), ..RuntimeHealth::checking(runtime) };
     let result = match executable(runtime) {
         Some(path) => {
             health.path = Some(path.display().to_string());
-            version(&path, Duration::from_secs(2)).map_err(version_failure)
+            version(&path, Duration::from_secs(10)).map_err(version_failure)
         }
         None => Err(VersionFailure {
             kind: FailureKind::NotInstalled,
@@ -339,6 +506,10 @@ fn probe(runtime: Runtime) -> RuntimeHealth {
         Ok(version) => {
             health.status = "available".into();
             health.version = Some(version);
+            // Tests don't ask about the real accounts of whoever runs them.
+            if let Some(path) = health.path.as_ref().filter(|_| !cfg!(test)) {
+                health.login = login_state(runtime, Path::new(path));
+            }
         }
         Err(failure) => {
             health.failure_kind = Some(failure.kind);
@@ -349,6 +520,65 @@ fn probe(runtime: Runtime) -> RuntimeHealth {
     health
 }
 
+/// Asks the CLI whether it is signed in. What it answers can name the account: it is neither
+/// kept nor logged.
+fn login_state(runtime: Runtime, path: &Path) -> LoginState {
+    let mut cmd = Command::new(path);
+    cmd.args(match runtime {
+        Runtime::ClaudeCli => ["auth", "status"],
+        Runtime::CodexCli => ["login", "status"],
+        Runtime::Agy => ["login", "--status"],
+    });
+    let Ok((status, output)) = run_probe(cmd, Duration::from_secs(8)) else { return LoginState::Unknown };
+    classify_login(runtime, status.code(), &output, has_other_credentials(runtime))
+}
+
+/// Whether `runtime` is set up to work without an account, with an API key or another provider.
+fn has_other_credentials(runtime: Runtime) -> bool {
+    let (vars, settings, keys): (&[&str], _, &[&str]) = match runtime {
+        // `claude auth status` counts those itself.
+        Runtime::ClaudeCli => return false,
+        Runtime::CodexCli => (
+            &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            crate::quota::codex_home().map(|h| h.join("config.toml")),
+            &["model_provider"],
+        ),
+        Runtime::Agy => (
+            &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|h| PathBuf::from(h).join(".gemini").join("antigravity-cli").join("settings.json")),
+            &["modelProvider", "enableAdc"],
+        ),
+    };
+    vars.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        || settings
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| keys.iter().any(|k| text.contains(k)))
+}
+
+/// "Needed" only when both the exit code and the text say so: an error while looking exits with
+/// the same code, and sending someone who is signed in to log in again is worse than not knowing.
+fn classify_login(runtime: Runtime, code: Option<i32>, output: &str, other_way_in: bool) -> LoginState {
+    let text = output.to_lowercase();
+    let says = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
+    let (ready, needed) = match runtime {
+        Runtime::ClaudeCli => {
+            let json = output.find('{').zip(output.rfind('}')).and_then(|(a, b)| output.get(a..=b));
+            let logged_in = json
+                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                .and_then(|v| v["loggedIn"].as_bool());
+            (code == Some(0) && logged_in != Some(false), logged_in == Some(false))
+        }
+        Runtime::CodexCli => (code == Some(0), says(&["not logged in"])),
+        Runtime::Agy => (code == Some(0), says(&["not signed in", "not logged in"])),
+    };
+    match (ready, needed) {
+        (true, _) => LoginState::Ready,
+        (_, true) if code == Some(1) && !other_way_in => LoginState::Needed,
+        _ => LoginState::Unknown,
+    }
+}
+
 /// Starts one bounded background scan per backend process; reads never spawn a CLI.
 pub fn cached() -> Arc<Mutex<HealthReport>> {
     static CACHE: OnceLock<Arc<Mutex<HealthReport>>> = OnceLock::new();
@@ -356,19 +586,9 @@ pub fn cached() -> Arc<Mutex<HealthReport>> {
         .get_or_init(|| {
             let report = Arc::new(Mutex::new(HealthReport {
                 checked_ms: 0,
-                runtimes: Runtime::ALL
-                    .into_iter()
-                    .map(|runtime| RuntimeHealth {
-                        runtime,
-                        path: None,
-                        version: None,
-                        status: "checking".into(),
-                        failure_kind: None,
-                        hint: None,
-                        diagnostic: None,
-                    })
-                    .collect(),
+                runtimes: Runtime::ALL.into_iter().map(RuntimeHealth::checking).collect(),
                 workdirs: Vec::new(),
+                actions: super::cli_jobs::ACTIONS.map(String::from).to_vec(),
             }));
             start_scan(report.clone());
             report
@@ -376,21 +596,36 @@ pub fn cached() -> Arc<Mutex<HealthReport>> {
         .clone()
 }
 
-/// Probes every CLI on background threads and stores the result in `report`.
+/// Counts scans, so a slow older one can't overwrite what a newer one found.
+static SCAN: AtomicU64 = AtomicU64::new(0);
+
+/// Probes every CLI on background threads; each result goes into `report` as it comes in.
 fn start_scan(report: Arc<Mutex<HealthReport>>) {
-    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-    std::thread::spawn(move || {
-        let runtimes = Runtime::ALL
-            .into_iter()
-            .map(|runtime| std::thread::spawn(move || probe(runtime)))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter_map(|thread| thread.join().ok())
-            .collect();
-        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
-        report.runtimes = runtimes;
-        report.checked_ms = chrono::Utc::now().timestamp_millis();
-    });
+    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    let scan = SCAN.fetch_add(1, Ordering::Relaxed) + 1;
+    for runtime in Runtime::ALL {
+        let report = report.clone();
+        std::thread::spawn(move || {
+            let lock = wait_for_cli(runtime);
+            if SCAN.load(Ordering::Relaxed) != scan {
+                return;
+            }
+            let new = probe(runtime);
+            drop(lock);
+            let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+            if SCAN.load(Ordering::Relaxed) != scan {
+                return;
+            }
+            report.checked_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(h) = report.runtimes.iter_mut().find(|h| h.runtime == runtime) {
+                let changed = (&h.version, h.login) != (&new.version, new.login);
+                *h = new;
+                if runtime == Runtime::Agy && changed && !cfg!(test) {
+                    std::thread::spawn(crate::model::refresh_agy_models);
+                }
+            }
+        });
+    }
 }
 
 static LAST_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -407,46 +642,50 @@ fn rescan_allowed(last: Option<std::time::Instant>, now: std::time::Instant) -> 
 /// started less than [`RESCAN_MIN_INTERVAL`] ago. Returns whether a new scan started; until it
 /// finishes the runtimes read "checking".
 pub fn rescan() -> bool {
-    let report = cached();
+    cached();
     let last = *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if !rescan_allowed(last, std::time::Instant::now()) {
         return false;
     }
-    {
-        let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
-        for h in &mut r.runtimes {
-            *h = RuntimeHealth {
-                runtime: h.runtime,
-                path: None,
-                version: None,
-                status: "checking".into(),
-                failure_kind: None,
-                hint: None,
-                diagnostic: None,
-            };
-        }
-    }
-    start_scan(report);
+    rescan_now();
     true
 }
 
-/// How to get a runtime's CLI working: `(install command, login command, official docs)`. The
-/// one source for the setup screen, the health card and the copied diagnostics. Commands are
-/// the ones in each vendor's own docs; where the docs give none (agy), the command is empty and
-/// only the official page is linked rather than guessing.
+/// Probes every CLI again right away: something is known to have changed (an install, a login).
+pub fn rescan_now() {
+    let report = cached();
+    for h in &mut report.lock().unwrap_or_else(|e| e.into_inner()).runtimes {
+        h.status = "checking".into();
+    }
+    start_scan(report);
+}
+
+/// How to sign in to a runtime's CLI, as the arguments after the CLI's own path. `headless`: a
+/// machine reached over SSH, where no browser can open.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-pub fn install_help(runtime: Runtime) -> (&'static str, &'static str, &'static str) {
+pub fn login_args(runtime: Runtime, headless: bool) -> &'static [&'static str] {
+    match (runtime, headless) {
+        (Runtime::ClaudeCli, _) => &["auth", "login"],
+        (Runtime::CodexCli, false) => &["login"],
+        (Runtime::CodexCli, true) => &["login", "--device-auth"],
+        (Runtime::Agy, false) => &["login"],
+        (Runtime::Agy, true) => &["login", "--no-browser"],
+    }
+}
+
+/// The login command to show and copy.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn login_command(runtime: Runtime, headless: bool) -> String {
+    format!("{} {}", program(runtime), login_args(runtime, headless).join(" "))
+}
+
+/// The vendor's own setup page.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn docs_url(runtime: Runtime) -> &'static str {
     match runtime {
-        // Claude Code: npm package; running `claude` once starts the browser login.
-        Runtime::ClaudeCli => (
-            "npm install -g @anthropic-ai/claude-code",
-            "claude",
-            "https://docs.anthropic.com/en/docs/claude-code/setup",
-        ),
-        // Codex CLI: npm package with an explicit `codex login`.
-        Runtime::CodexCli => ("npm install -g @openai/codex", "codex login", "https://github.com/openai/codex"),
-        // Antigravity: installed from its own site; no command line is documented to copy.
-        Runtime::Agy => ("", "", "https://antigravity.google/"),
+        Runtime::ClaudeCli => "https://code.claude.com/docs/en/setup",
+        Runtime::CodexCli => "https://github.com/openai/codex",
+        Runtime::Agy => "https://antigravity.google/",
     }
 }
 
@@ -527,7 +766,7 @@ mod tests {
         #[cfg(not(windows))]
         noisy.args(["-c", "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2"]);
         let output = run_version(noisy, Duration::from_secs(5)).unwrap();
-        assert_eq!(output.len(), 16384);
+        assert_eq!(output.len(), 2 * CAPTURE_MAX);
     }
 
     #[test]
@@ -565,5 +804,77 @@ mod tests {
         assert_eq!(find_in("test-cli", paths(), &[".exe".into(), ".cmd".into()]), Some(expected));
         assert!(find_in("missing", paths(), &[".exe".into()]).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn installers_folders_are_searched_after_the_path() {
+        let dirs = |rt| installed_dirs(rt, Some("/home/me".into()), None);
+        for rt in Runtime::ALL {
+            assert_eq!(dirs(rt), vec![PathBuf::from("/home/me").join(".local").join("bin")]);
+        }
+        let windows = |rt| installed_dirs(rt, Some("home".into()), Some("local".into()));
+        let bin = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+        assert_eq!(windows(Runtime::ClaudeCli), vec![bin(&["home", ".local", "bin"])]);
+        assert_eq!(windows(Runtime::CodexCli)[0], bin(&["local", "Programs", "OpenAI", "Codex", "bin"]));
+        assert_eq!(windows(Runtime::Agy)[0], bin(&["local", "agy", "bin"]));
+        assert!(installed_dirs(Runtime::Agy, None, None).is_empty());
+    }
+
+    #[test]
+    fn a_login_is_needed_only_when_the_cli_says_so_clearly() {
+        use LoginState::{Needed, Ready, Unknown};
+        let (claude, codex, agy) = (Runtime::ClaudeCli, Runtime::CodexCli, Runtime::Agy);
+        for (rt, code, output, want) in [
+            (claude, 0, "{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\"\n}\n", Ready),
+            (claude, 1, "{\"loggedIn\": false}", Needed),
+            (claude, 1, "Error: config is not readable", Unknown),
+            // An older version without the command.
+            (claude, 1, "error: unknown command 'auth'", Unknown),
+            (claude, 0, "{\"loggedIn\": false}", Unknown),
+            (codex, 0, "Logged in using ChatGPT", Ready),
+            (codex, 1, "Not logged in", Needed),
+            (codex, 1, "Error checking login status: permission denied", Unknown),
+            (agy, 0, "Signed in as someone", Ready),
+            (agy, 1, "You are not signed in", Needed),
+            (agy, 1, "dial tcp: no such host", Unknown),
+            (agy, 2, "not signed in", Unknown),
+        ] {
+            assert_eq!(classify_login(rt, Some(code), output, false), want, "{rt:?} {code} {output}");
+        }
+        assert_eq!(classify_login(codex, None, "Not logged in", false), Unknown, "killed");
+        assert_eq!(classify_login(codex, Some(1), "Not logged in", true), Unknown, "an API key works too");
+        assert_eq!(classify_login(agy, Some(1), "not signed in", true), Unknown);
+    }
+
+    #[test]
+    fn lookups_share_a_cli_and_an_install_has_it_alone() {
+        let dir = std::env::temp_dir().join(format!("ai-graph-locks-{}", super::super::new_token()));
+        let rt = Runtime::CodexCli;
+        let lookups = (use_cli_in(&dir, rt).unwrap(), use_cli_in(&dir, rt).unwrap());
+        assert!(lock_cli(&dir, rt).is_err());
+        assert!(lock_cli(&dir, Runtime::Agy).is_ok(), "another CLI is free");
+        drop(lookups);
+        let install = lock_cli(&dir, rt).unwrap();
+        assert!(use_cli_in(&dir, rt).is_err());
+        drop(install);
+        assert!(use_cli_in(&dir, rt).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+        // A folder that can't be made blocks nothing.
+        let file = std::env::temp_dir().join(format!("ai-graph-locks-{}", super::super::new_token()));
+        std::fs::write(&file, "").unwrap();
+        assert!(lock_cli(&file, rt).is_ok());
+        std::fs::remove_file(&file).ok();
+    }
+
+    #[test]
+    fn a_report_of_an_older_backend_offers_nothing() {
+        let old = r#"{"checked_ms":1,"workdirs":[],"runtimes":[{"runtime":"CodexCli","path":null,"version":"1",
+            "status":"available","failure_kind":null,"hint":null,"diagnostic":null}]}"#;
+        let report: HealthReport = serde_json::from_str(old).unwrap();
+        assert!(report.actions.is_empty());
+        let h = &report.runtimes[0];
+        assert!(h.login == LoginState::Unknown && h.job.is_none() && h.install.is_empty());
+        let newer = r#"{"kind":"update","state":"something-new"}"#;
+        assert_eq!(serde_json::from_str::<CliJob>(newer).unwrap().state, crate::runtime::cli_jobs::JobState::Unknown);
     }
 }

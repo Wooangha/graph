@@ -1,6 +1,7 @@
 //! The API's routes and handlers: graphs, nodes, the store, files, logs and attachments.
 
 use super::*;
+use crate::runtime::cli_jobs::JobKind;
 
 pub(super) type ApiResult = Result<Value, (u16, String)>;
 
@@ -35,8 +36,28 @@ pub(super) fn route(
             return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
         }
         // "다시 확인": probe the CLIs again (at most every few seconds); answers the report so far.
+        // `force`: right now, as something is known to have changed (a login just ended).
         (Post, ["api", "health", "refresh"]) => {
-            crate::runtime::health::rescan();
+            if body["force"] == true {
+                crate::runtime::health::rescan_now();
+            } else {
+                crate::runtime::health::rescan();
+            }
+            return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
+        }
+        // Installs or updates a CLI of this machine. The commands are fixed in the backend.
+        (Post, ["api", "runtime", cli, op @ ("install" | "update" | "cancel")]) => {
+            let runtime = crate::model::Runtime::ALL
+                .into_iter()
+                .find(|rt| crate::runtime::health::program(*rt) == *cli)
+                .ok_or_else(|| api_err(404, format!("unknown CLI {cli:?}")))?;
+            let jobs = &hub.cli_jobs;
+            match *op {
+                "install" => jobs.start(runtime, JobKind::Install),
+                "update" => jobs.start(runtime, JobKind::Update),
+                _ => jobs.cancel(runtime),
+            }
+            .map_err(|e| api_err(409, e))?;
             return Ok(serde_json::to_value(hub.health()).unwrap_or_default());
         }
         (Get, ["api", "fs", "list"]) => return list_directory(query),
@@ -63,7 +84,7 @@ pub(super) fn route(
             return Ok(serde_json::to_value(hub.settings()).unwrap_or_default());
         }
         (Post, ["api", "shutdown"]) => {
-            hub.request_quit();
+            hub.request_quit().map_err(|e| api_err(409, e))?;
             return Ok(json!({ "ok": true }));
         }
         (Get, ["api", "terminal"]) => {

@@ -10,6 +10,7 @@
 
 mod acp;
 mod cli;
+pub mod cli_jobs;
 pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod health;
 mod mirror;
@@ -136,6 +137,13 @@ impl AgentRuntime {
         if let Some(srv) = &self.server {
             srv.unblock();
         }
+    }
+
+    /// The names of the agents whose turn runs `runtime`'s CLI now.
+    pub fn nodes_running(&self, runtime: crate::model::Runtime) -> Vec<String> {
+        let s = self.lock();
+        let running = |id| s.nodes.get(&id).is_some_and(|n| n.slot.is_some() && n.turn_runtime == Some(runtime));
+        s.graph.nodes.iter().filter(|n| running(n.id)).map(|n| n.name.clone()).collect()
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {

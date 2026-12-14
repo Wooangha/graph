@@ -5,20 +5,7 @@ This guide takes you from the download to two agents working together. The app's
 ## 1. Install
 
 1. Download [ai-graph-desktop-windows-x86_64.zip](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-windows-x86_64.zip) and extract it to a folder that you keep, for example `C:\Tools\ai-graph`.
-2. Install at least one agent CLI and log in to it once in a terminal. Claude and Codex are npm packages, so they need [Node.js](https://nodejs.org/).
-
-   ```powershell
-   npm install -g @anthropic-ai/claude-code
-   claude
-   ```
-
-   ```powershell
-   npm install -g @openai/codex
-   codex login
-   ```
-
-   Antigravity comes from [antigravity.google](https://antigravity.google/).
-3. Run `ai-graph.exe`. The download is not signed, so Windows may ask you to confirm the first start.
+2. Run `ai-graph.exe`. The download is not signed, so Windows may ask you to confirm the first start.
 
 On another system, or to change the code, [build it from source](../README.md#build-from-source).
 
@@ -27,7 +14,7 @@ On another system, or to change the code, [build it from source](../README.md#bu
 A PC without a graph shows a setup screen with three steps:
 
 1. **작업 폴더** (work folder): pick the project that the agents should work on. Agents can edit files and run commands there by default, so for a first try choose a folder under version control or a copy.
-2. **CLI 확인** (CLI check): each CLI is shown with its state. If one is missing, copy its install command, run it, and press **↻ 다시 점검** (check again).
+2. **CLI 확인** (CLI check): each CLI is shown with its state. You need at least one. If it is missing, press **설치** (install) and confirm; the app runs the vendor's own installer. Then press **로그인** (log in) and finish the login in the terminal that opens at the bottom. If you installed a CLI yourself, press **↻ 다시 점검** (check again).
 3. **시작하기** (start): pick a template or a single agent. For this guide, pick a single agent, for example **Claude 에이전트**.
 
 ## 3. Talk to one agent

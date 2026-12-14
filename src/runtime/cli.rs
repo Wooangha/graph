@@ -111,7 +111,7 @@ pub(super) fn is_turn_end(runtime: Rt, v: &Value) -> bool {
 }
 
 /// A file that exists for one turn (the MCP config), removed when the turn ends.
-pub(super) struct TurnFile(PathBuf);
+pub(super) struct TurnFile(pub(super) PathBuf);
 
 impl Drop for TurnFile {
     fn drop(&mut self) {
@@ -251,7 +251,7 @@ fn write_turn_file(job: &TurnJob, name: &str, contents: &str) -> anyhow::Result<
 }
 
 /// Creates `path` in `dir` so only this user can read it (0600 in a 0700 folder on Unix).
-fn write_private(dir: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
+pub(super) fn write_private(dir: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
