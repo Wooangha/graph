@@ -178,6 +178,7 @@ impl GraphEditor {
         self.health_error = None;
         self.health_retry_at = None;
         self.health_loading = false;
+        self.poll_models(cx);
         if self.login_ended.remove(&self.active_machine) {
             self.recheck_health_now(cx);
         } else {
@@ -228,7 +229,7 @@ impl GraphEditor {
                 this.health_loading = false;
                 match got {
                     Ok(report) => {
-                        this.watch_agy_models(&report, cx);
+                        this.watch_models(&report, cx);
                         this.health = Some(report);
                         this.health_error = None;
                         this.health_retry_at = None;
@@ -249,24 +250,30 @@ impl GraphEditor {
         .detach();
     }
 
-    /// Antigravity's model list comes from its CLI: asked for again when this PC's was installed,
-    /// updated or signed in to since.
-    fn watch_agy_models(&mut self, report: &HealthReport, cx: &mut Context<Self>) {
-        if self.active_machine != crate::machines::MachineId::Local {
+    /// Refreshes the viewed machine's catalog after its CLI was installed, updated or signed in.
+    fn watch_models(&mut self, report: &HealthReport, cx: &mut Context<Self>) {
+        let Some(m) = self.machine(&self.active_machine) else { return };
+        let (id, epoch) = (m.id.clone(), m.epoch);
+        let changed = self.model_lists.observe_health(id.clone(), epoch, report);
+        if id != crate::machines::MachineId::Local {
+            self.poll_models(cx);
             return;
         }
-        let Some(h) = report.runtimes.iter().find(|h| h.runtime == Runtime::Agy && h.status != "checking") else {
-            return;
-        };
-        let now = Some((h.version.clone(), h.login));
-        if self.agy_seen.is_some() && self.agy_seen != now {
+        for rt in changed {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().spawn(async { crate::model::refresh_agy_models() }).await;
+                cx.background_executor()
+                    .spawn(async move {
+                        match rt {
+                            Runtime::CodexCli => crate::model::refresh_codex_models(),
+                            Runtime::Agy => crate::model::refresh_agy_models(),
+                            Runtime::ClaudeCli => {}
+                        }
+                    })
+                    .await;
                 this.update(cx, |_, cx| cx.notify()).ok();
             })
             .detach();
         }
-        self.agy_seen = now;
     }
 
     /// A runtime that can't run was picked (the add menu): show its row, where it can be

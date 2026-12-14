@@ -90,6 +90,10 @@ impl Backend {
         Ok(serde_json::from_value(self.client.call("GET", "/api/health", None)?)?)
     }
 
+    pub fn models(&self) -> Result<crate::model::ModelCatalog> {
+        decode_model_catalog(self.client.call("GET", "/api/models", None))
+    }
+
     /// Asks the backend to check its CLIs again (after an install or a login).
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn refresh_health(&self) -> Result<crate::runtime::health::HealthReport> {
@@ -155,6 +159,10 @@ impl Backend {
         }
         Ok(bytes)
     }
+}
+
+fn decode_model_catalog(response: Result<Value>) -> Result<crate::model::ModelCatalog> {
+    Ok(serde_json::from_value(response?)?)
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -452,6 +460,37 @@ impl StoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_catalog_client_preserves_an_old_backends_404() {
+        let error =
+            decode_model_catalog(Err(crate::remote::RemoteApiError::refused(404, "not found").into())).unwrap_err();
+        let api = error.downcast_ref::<crate::remote::RemoteApiError>().unwrap();
+        assert_eq!(api.status, 404);
+        assert_eq!(api.message, "not found");
+    }
+
+    #[test]
+    fn model_catalog_client_rejects_broken_json_and_invalid_catalogs() {
+        for text in [
+            "{broken",
+            "null",
+            "{}",
+            r#"{"codex":{"models":[],"pending":"yes"},"agy":{"models":[],"pending":false}}"#,
+            r#"{"codex":{"models":[["id"]],"pending":false},"agy":{"models":[],"pending":false}}"#,
+        ] {
+            let response = serde_json::from_str(text).map_err(anyhow::Error::from);
+            let error = decode_model_catalog(response).unwrap_err();
+            assert!(error.downcast_ref::<crate::remote::RemoteApiError>().is_none());
+        }
+        let valid = json!({
+            "codex": {"models": [["", "기본값 (gpt-6.1-sol)"], ["remote-codex", "Remote Codex"]], "pending": false},
+            "agy": {"models": [], "pending": true},
+        });
+        let catalog = decode_model_catalog(Ok(valid)).unwrap();
+        assert_eq!(catalog.codex.models[1].0, "remote-codex");
+        assert!(catalog.agy.pending);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

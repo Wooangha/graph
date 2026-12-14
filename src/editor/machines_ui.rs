@@ -81,7 +81,7 @@ pub(super) struct MachineConn {
     /// When and whether it is retried (see `machines::conn`).
     pub(super) reconnect: Reconnect,
     /// Globally unique for each instance and operation, including machines reusing a saved id.
-    epoch: u64,
+    pub(super) epoch: u64,
     /// The connection epoch a `/api/graphs` poll is running for.
     status_in_flight: Option<u64>,
     /// Bumped by every store change, so an older poll can't bring back a stale graph list.
@@ -529,6 +529,9 @@ impl GraphEditor {
                     m.index = index;
                 }
                 let label = m.label().to_string();
+                if active {
+                    self.reset_health(cx);
+                }
                 if found.is_some() {
                     self.save_machine_cfgs();
                 }
@@ -828,6 +831,7 @@ impl GraphEditor {
         self.disconnect_machine(id.clone(), cx);
         self.machines.retain(|m| m.id != id || m.is_local());
         self.attention.forget_machine(&id);
+        self.model_lists.forget(&id);
         // A machine added later under the same name starts clean.
         self.viewports.retain(|(m, _), _| *m != id);
         self.chat_drafts.retain(|(m, _, _), _| *m != id);
@@ -863,6 +867,7 @@ impl GraphEditor {
                 // A new name or fold state needs no new connection (nor another password).
                 if !same_connection(&self.machines[i].cfg, &cfg) {
                     self.disconnect_machine(id.clone(), cx);
+                    self.model_lists.forget(&id);
                 } else if self.machines[i].connected() {
                     self.machines[i].cfg = cfg;
                     self.save_machine_cfgs();
@@ -1105,11 +1110,16 @@ impl GraphEditor {
         };
         super::remote_images::set_machine(remote, &self.store_root);
         if !same_machine {
+            if let Some(m) = self.machine(&self.active_machine) {
+                let (id, epoch) = (m.id.clone(), m.epoch);
+                self.model_lists.machine(id, epoch).invalidate();
+            }
             self.confirm_remote_update = None;
             self.remote_log = None;
             self.refresh_backend_settings(cx);
             self.reset_health(cx);
         }
+        self.poll_models(cx);
         let key = (machine, target);
         self.fit_pending = !self.viewports.contains_key(&key);
         self.viewport = self.viewports.get(&key).copied().unwrap_or_default();
@@ -1374,6 +1384,7 @@ mod tests {
             ..Default::default()
         };
         assert!(same_connection(&a, &MachineCfg { label: "Renamed".into(), collapsed: true, ..a.clone() }));
+        assert!(!same_connection(&a, &MachineCfg { target: "me@other-host".into(), ..a.clone() }));
         assert!(!same_connection(&a, &MachineCfg { ssh_port: Some(2222), ..a.clone() }));
         assert!(!same_connection(&a, &MachineCfg { proxy_jump: Some("bastion".into()), ..a.clone() }));
         assert!(!same_connection(&a, &MachineCfg { identity_file: Some("k".into()), ..a.clone() }));

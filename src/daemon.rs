@@ -617,6 +617,8 @@ pub fn run(args: &[String]) {
     make_private(&root);
     make_private(&root.join("daemon-token"));
     crate::daemon_log::attach(&root);
+    crate::model::warm_codex_models();
+    crate::model::warm_agy_models();
     // A crashed daemon may have left turn files behind.
     crate::runtime::clean_stale_turn_files(&root);
     let token = token.unwrap_or_else(|| persistent_token(&root));

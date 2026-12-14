@@ -163,6 +163,7 @@ fn run_desktop(args: &[String]) {
     let open_workspace = workspace_to_open(&workspace_args, remote_selector.is_some());
     // `agy models` hits the network; warm the list up off the UI thread.
     std::thread::spawn(|| model::Runtime::Agy.model_options());
+    model::warm_codex_models();
     // This PC's backend is always there; `--remote` adds the machine to show first.
     let backend = match client::connect_local() {
         Ok(backend) => backend,

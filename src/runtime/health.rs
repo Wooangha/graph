@@ -454,8 +454,45 @@ pub(super) fn version_after_install(path: &Path) -> Result<String, String> {
 }
 
 /// What `cmd` prints, or `None` if it doesn't start or end in time.
+#[allow(dead_code)] // Kept for lookups that need combined stdout and stderr.
 pub fn output_within(cmd: Command, timeout: Duration) -> Option<String> {
     run_probe(cmd, timeout).ok().map(|(_, output)| output)
+}
+
+/// Captures a successful command's complete stdout, separately from stderr. Oversized output,
+/// inherited pipe handles and a command that misses its deadline all fail instead of truncating.
+pub fn stdout_within(mut cmd: Command, timeout: Duration, max_bytes: usize) -> Option<String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    configure_no_window(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = stdout.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut output);
+        sender.send(result.ok().filter(|_| output.len() <= max_bytes).map(|_| output)).ok();
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                terminate(&mut child, Duration::from_millis(500));
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
+    String::from_utf8(receiver.recv_timeout(remaining).ok()??).ok()
 }
 
 /// Runs a short lookup and returns its exit status and what it printed.
@@ -619,10 +656,10 @@ fn start_scan(report: Arc<Mutex<HealthReport>>) {
             report.checked_ms = chrono::Utc::now().timestamp_millis();
             if let Some(h) = report.runtimes.iter_mut().find(|h| h.runtime == runtime) {
                 let changed = (&h.version, h.login) != (&new.version, new.login);
-                *h = new;
-                if runtime == Runtime::Agy && changed && !cfg!(test) {
-                    std::thread::spawn(crate::model::refresh_agy_models);
+                if changed && !cfg!(test) {
+                    crate::model::refresh_models_in_background(runtime);
                 }
+                *h = new;
             }
         });
     }
@@ -767,6 +804,55 @@ mod tests {
         noisy.args(["-c", "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2"]);
         let output = run_version(noisy, Duration::from_secs(5)).unwrap();
         assert_eq!(output.len(), 2 * CAPTURE_MAX);
+    }
+
+    fn stdout_fixture(bytes: usize, exit_code: u8) -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("[Console]::Out.Write('x' * {bytes}); [Console]::Error.Write('warning'); exit {exit_code}"),
+            ]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &format!("head -c {bytes} /dev/zero; printf warning >&2; exit {exit_code}")]);
+            cmd
+        }
+    }
+
+    #[test]
+    fn stdout_lookup_preserves_large_output_and_excludes_stderr() {
+        let bytes = 1024 * 1024;
+        let output = stdout_within(stdout_fixture(bytes, 0), Duration::from_secs(5), 2 * bytes).unwrap();
+        assert_eq!(output.len(), bytes);
+        assert!(!output.contains("warning"));
+    }
+
+    #[test]
+    fn stdout_lookup_rejects_failure_and_oversized_output() {
+        assert!(stdout_within(stdout_fixture(128, 7), Duration::from_secs(5), 1024).is_none());
+        assert!(stdout_within(stdout_fixture(128 * 1024, 0), Duration::from_secs(5), 1024).is_none());
+    }
+
+    #[test]
+    fn stdout_lookup_enforces_deadline() {
+        #[cfg(windows)]
+        let mut cmd = Command::new("powershell.exe");
+        #[cfg(windows)]
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 5"]);
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("sleep");
+        #[cfg(not(windows))]
+        cmd.arg("5");
+        let started = Instant::now();
+        assert!(stdout_within(cmd, Duration::from_millis(50), 1024).is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

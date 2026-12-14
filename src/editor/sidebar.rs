@@ -30,8 +30,23 @@ use super::{
 thread_local! {
     /// The node settings tab's "고급" section is expanded. UI-only, shared by every node, not saved.
     static SETTINGS_ADVANCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A redraw is already scheduled for when Antigravity's model list arrives.
-    static AGY_WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Default)]
+pub(super) struct ModelListWaits(std::collections::HashSet<Runtime>);
+
+impl ModelListWaits {
+    fn begin(&mut self, rt: Runtime) -> bool {
+        rt != Runtime::ClaudeCli && self.0.insert(rt)
+    }
+
+    fn finish(&mut self, rt: Runtime) {
+        self.0.remove(&rt);
+    }
+}
+
+fn loading_efforts(rt: Runtime, model: &str) -> Vec<&'static str> {
+    if rt == Runtime::Agy && !model.is_empty() { Vec::new() } else { crate::capabilities::effort_options(rt).to_vec() }
 }
 
 impl GraphEditor {
@@ -2438,14 +2453,18 @@ impl GraphEditor {
 }
 
 impl GraphEditor {
-    /// Redraws once Antigravity's model list is there. Drawing must not wait for it.
-    fn redraw_when_agy_models_arrive(&self, cx: &mut Context<Self>) {
-        if AGY_WAITING.replace(true) {
+    /// Redraws once this runtime's model list is there. Drawing must not wait for it.
+    fn redraw_when_models_arrive(&self, rt: Runtime, cx: &mut Context<Self>) {
+        if !self.model_waiting.borrow_mut().begin(rt) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async { Runtime::Agy.model_options() }).await;
-            this.update(cx, |_, cx| cx.notify()).ok();
+            cx.background_executor().spawn(async move { rt.model_options() }).await;
+            this.update(cx, |this, cx| {
+                this.model_waiting.borrow_mut().finish(rt);
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -2467,23 +2486,23 @@ impl GraphEditor {
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let default = (String::new(), default_model_label);
-        let known = rt.model_options_ready();
-        if known.is_none() {
-            self.redraw_when_agy_models_arrive(cx);
+        let known = self.model_options_ready(rt);
+        if known.is_none() && self.model_source(rt) == super::model_lists::ModelSource::Local {
+            self.redraw_when_models_arrive(rt, cx);
         }
         let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) = if known.is_none() {
-            // Only the current choice, whole: without the list its effort can't be split off safely.
+            // Keep Antigravity's full id: without the list its effort can't be split off safely.
             let loading = |label: &str| format!("{label} · 모델 목록 불러오는 중…");
             let opts = if model.is_empty() {
                 vec![(String::new(), loading(&default.1))]
             } else {
                 vec![default, (model.to_string(), loading(model))]
             };
-            let efforts = if model.is_empty() { crate::capabilities::effort_options(rt).to_vec() } else { Vec::new() };
+            let efforts = loading_efforts(rt, model);
             (opts, model.to_string(), efforts, set_model)
         } else if let Some(known) = known.as_ref().filter(|_| rt == Runtime::Agy) {
             let families = crate::capabilities::agy_families(known);
-            let (base, suffix) = crate::capabilities::agy_split(model);
+            let (base, suffix) = super::model_lists::agy_current(known, model);
             if let Some(s) = suffix {
                 default_effort_label = format!("기본 · {s}");
             }
@@ -2495,17 +2514,9 @@ impl GraphEditor {
             let opts = std::iter::once(default)
                 .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
                 .collect::<Vec<_>>();
+            let current = model.to_string();
             let pick: Pick = Rc::new(move |this, base: String, cx| {
-                let id = match families.iter().find(|f| f.base == base) {
-                    Some(f) if !f.efforts.is_empty() => {
-                        let e = suffix
-                            .filter(|s| f.efforts.contains(s))
-                            .or_else(|| f.efforts.iter().copied().find(|e| *e == "medium"))
-                            .unwrap_or(f.efforts[0]);
-                        format!("{base}-{e}")
-                    }
-                    _ => base,
-                };
+                let id = super::model_lists::agy_pick(&families, base, suffix, &current);
                 set_model(this, id, cx)
             });
             (opts, base.to_string(), efforts, pick)
@@ -2522,5 +2533,34 @@ impl GraphEditor {
         let m = self.dropdown(format!("{key}-model"), model_opts, &model_current, set_model, cx);
         let e = self.dropdown(format!("{key}-effort"), effort_opts, effort, set_effort, cx);
         (m, e)
+    }
+}
+
+#[cfg(test)]
+mod model_list_tests {
+    use super::*;
+
+    #[test]
+    fn model_list_waits_are_independent_per_runtime_and_window() {
+        let mut waits = ModelListWaits::default();
+        assert!(!waits.begin(Runtime::ClaudeCli));
+        assert!(waits.begin(Runtime::CodexCli));
+        assert!(!waits.begin(Runtime::CodexCli));
+        assert!(waits.begin(Runtime::Agy));
+        waits.finish(Runtime::CodexCli);
+        assert!(!waits.begin(Runtime::Agy));
+        assert!(waits.begin(Runtime::CodexCli));
+        assert!(ModelListWaits::default().begin(Runtime::CodexCli));
+    }
+
+    #[test]
+    fn model_list_loading_keeps_codex_efforts_and_unsplit_agy_models() {
+        for rt in [Runtime::CodexCli, Runtime::ClaudeCli] {
+            for model in ["", "selected-model"] {
+                assert_eq!(loading_efforts(rt, model), crate::capabilities::effort_options(rt));
+            }
+        }
+        assert!(loading_efforts(Runtime::Agy, "gemini-4-neon-high").is_empty());
+        assert_eq!(loading_efforts(Runtime::Agy, ""), crate::capabilities::effort_options(Runtime::Agy));
     }
 }

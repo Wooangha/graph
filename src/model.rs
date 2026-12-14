@@ -4,6 +4,22 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+mod catalog;
+pub use catalog::model_catalog;
+use catalog::{ModelCache, queue_initial, queue_refresh};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelList {
+    pub models: Vec<(String, String)>,
+    pub pending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelCatalog {
+    pub codex: ModelList,
+    pub agy: ModelList,
+}
+
 pub const NODE_W: f32 = 232.0;
 pub const NODE_H: f32 = 64.0;
 /// Height of one group member row (members are drawn as compact rows inside the group frame).
@@ -46,72 +62,161 @@ impl Runtime {
     }
 
     /// Selectable models as (value, label). The empty value means the CLI default.
-    /// Codex models come from Codex's own cache (`~/.codex/models_cache.json`) when present.
+    /// Codex and Antigravity ask their CLIs on the first call and cache the result.
     pub fn model_options(self) -> Vec<(String, String)> {
         match self {
-            Runtime::ClaudeCli => [("", "기본값"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-                .into_iter()
-                .map(|(v, l)| (v.to_string(), l.to_string()))
-                .collect(),
-            Runtime::CodexCli => {
-                static CODEX: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-                CODEX.get_or_init(codex_models).clone()
+            Runtime::ClaudeCli => {
+                [("", "기본값"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                    .into_iter()
+                    .map(|(v, l)| (v.to_string(), l.to_string()))
+                    .collect()
             }
-            Runtime::Agy => {
-                let cached = || AGY_MODELS.read().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(models) = cached() {
-                    return models;
-                }
-                static FIRST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
-                cached().unwrap_or_else(|| {
-                    let models = agy_models();
-                    *AGY_MODELS.write().unwrap_or_else(|e| e.into_inner()) = Some(models.clone());
-                    models
-                })
-            }
+            Runtime::CodexCli => codex_model_options(&cached_codex_models()),
+            Runtime::Agy => cached_agy_models(),
         }
     }
 
-    /// `model_options` for code that must not wait, like rendering: `None` while the Antigravity
-    /// list is still being fetched (`agy models` takes seconds). The others are local.
-    #[cfg(feature = "gui")]
+    /// `model_options` for code that must not wait, like rendering: `None` until the Codex or
+    /// Antigravity list has been fetched. Claude's list is always ready.
     pub fn model_options_ready(self) -> Option<Vec<(String, String)>> {
-        if self != Runtime::Agy {
-            return Some(self.model_options());
+        match self {
+            Runtime::ClaudeCli => Some(self.model_options()),
+            Runtime::CodexCli => CODEX_MODELS.get().as_deref().map(codex_model_options),
+            Runtime::Agy => AGY_MODELS.get(),
         }
-        AGY_MODELS.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
-fn codex_models() -> Vec<(String, String)> {
-    let mut out = vec![(String::new(), format!("기본값 ({})", Runtime::CodexCli.default_model()))];
-    let cached = std::env::var_os("USERPROFILE")
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexModel {
+    slug: String,
+    label: String,
+    description: Option<String>,
+}
+
+static CODEX_MODELS: ModelCache<Vec<CodexModel>> = ModelCache::new();
+static CODEX_FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn parse_codex_models(input: &str) -> Option<Vec<CodexModel>> {
+    let value: serde_json::Value = serde_json::from_str(input).ok()?;
+    let models: Vec<_> = value["models"]
+        .as_array()?
+        .iter()
+        .filter(|model| model["visibility"].as_str() != Some("hide"))
+        .filter_map(|model| {
+            let slug = model["slug"].as_str().filter(|slug| !slug.trim().is_empty())?;
+            Some(CodexModel {
+                slug: slug.to_string(),
+                label: model["display_name"].as_str().unwrap_or(slug).to_string(),
+                description: model["description"].as_str().map(String::from),
+            })
+        })
+        .collect();
+    (!models.is_empty()).then_some(models)
+}
+
+fn select_codex_models(cli: Option<&str>, cache: impl FnOnce() -> Option<String>) -> Vec<CodexModel> {
+    cli.and_then(parse_codex_models).or_else(|| cache().as_deref().and_then(parse_codex_models)).unwrap_or_else(|| {
+        ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]
+            .map(|slug| CodexModel { slug: slug.to_string(), label: slug.to_string(), description: None })
+            .into()
+    })
+}
+
+fn read_codex_cache() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| std::path::PathBuf::from(h).join(".codex").join("models_cache.json"))
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let listed: Vec<(String, String)> = cached
-        .as_ref()
-        .and_then(|v| v["models"].as_array())
-        .map(|models| {
-            models
-                .iter()
-                .filter(|m| m["visibility"].as_str() != Some("hide"))
-                .filter_map(|m| {
-                    let slug = m["slug"].as_str()?.to_string();
-                    let label = m["display_name"].as_str().unwrap_or(&slug).to_string();
-                    Some((slug, label))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if listed.is_empty() {
-        out.extend(["gpt-6.1-sol", "gpt-6.1-terra"].map(|s| (s.to_string(), s.to_string())));
-    } else {
-        out.extend(listed);
-    }
+}
+
+fn codex_model_options(models: &[CodexModel]) -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), format!("기본값 ({})", Runtime::CodexCli.default_model()))];
+    out.extend(models.iter().map(|model| (model.slug.clone(), model.label.clone())));
     out
+}
+
+fn codex_models_output() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let _lock = crate::runtime::health::wait_for_cli(Runtime::CodexCli);
+    crate::runtime::health::executable(Runtime::CodexCli).and_then(|path| {
+        let mut cmd = std::process::Command::new(path);
+        cmd.args(["debug", "models"]);
+        // The JSON includes full model metadata and is much larger than a health probe.
+        crate::runtime::health::stdout_within(cmd, std::time::Duration::from_secs(30), 8 * 1024 * 1024)
+    })
+}
+
+fn codex_models() -> Vec<CodexModel> {
+    let output = codex_models_output();
+    select_codex_models(output.as_deref(), read_codex_cache)
+}
+
+fn select_refreshed_codex_models(cli: Option<&str>, current: Vec<CodexModel>) -> Vec<CodexModel> {
+    cli.and_then(parse_codex_models).unwrap_or(current)
+}
+
+fn cached_codex_models() -> Vec<CodexModel> {
+    let cached = || CODEX_MODELS.get();
+    if let Some(models) = cached() {
+        return models;
+    }
+    let _first = CODEX_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    cached().unwrap_or_else(|| {
+        let _pending = CODEX_MODELS.begin();
+        let models = codex_models();
+        CODEX_MODELS.set(models.clone());
+        models
+    })
+}
+
+/// Asks for the list again if it was asked before: Codex was installed, updated or signed in to.
+/// Blocks; until it is done the old list and descriptions stay available.
+pub fn refresh_codex_models() {
+    let _pending = CODEX_MODELS.begin();
+    let _fetch = CODEX_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(current) = CODEX_MODELS.get() else { return };
+    let output = codex_models_output();
+    let models = select_refreshed_codex_models(output.as_deref(), current);
+    CODEX_MODELS.set(models);
+}
+
+/// Starts the first lookup without waiting for a CLI install, update or model query.
+pub fn warm_codex_models() {
+    queue_initial(&CODEX_MODELS, || {
+        cached_codex_models();
+    });
+}
+
+/// Marks a refresh synchronously before a health report publishes a changed version or login.
+pub(crate) fn refresh_models_in_background(runtime: Runtime) {
+    match runtime {
+        Runtime::CodexCli => queue_refresh(&CODEX_MODELS, refresh_codex_models),
+        Runtime::Agy => queue_refresh(&AGY_MODELS, refresh_agy_models),
+        Runtime::ClaudeCli => {}
+    }
+}
+
+/// Descriptions share the selectable model catalog, but callers may hold a graph lock or render.
+pub(crate) fn codex_description(slug: &str) -> Option<String> {
+    if slug.is_empty() {
+        return None;
+    }
+    if let Some(models) = CODEX_MODELS.get() {
+        return models.iter().find(|model| model.slug == slug).and_then(|model| model.description.clone());
+    }
+    warm_codex_models();
+    static FALLBACK: std::sync::OnceLock<Vec<CodexModel>> = std::sync::OnceLock::new();
+    FALLBACK
+        .get_or_init(|| select_codex_models(None, read_codex_cache))
+        .iter()
+        .find(|model| model.slug == slug)
+        .and_then(|model| model.description.clone())
 }
 
 impl Runtime {
@@ -1150,39 +1255,204 @@ pub struct Project {
 }
 
 /// Filled by the first `model_options` call for Antigravity; that call blocks until it is.
-static AGY_MODELS: std::sync::RwLock<Option<Vec<(String, String)>>> = std::sync::RwLock::new(None);
+static AGY_MODELS: ModelCache<Vec<(String, String)>> = ModelCache::new();
+static AGY_FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn cached_agy_models() -> Vec<(String, String)> {
+    if let Some(models) = AGY_MODELS.get() {
+        return models;
+    }
+    let _first = AGY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    AGY_MODELS.get().unwrap_or_else(|| {
+        let _pending = AGY_MODELS.begin();
+        let models = agy_models_from_cli().unwrap_or_else(|| vec![(String::new(), "기본값".to_string())]);
+        AGY_MODELS.set(models.clone());
+        models
+    })
+}
+
+/// Starts the first Antigravity lookup without waiting for the CLI.
+pub fn warm_agy_models() {
+    queue_initial(&AGY_MODELS, || {
+        cached_agy_models();
+    });
+}
 
 /// Asks for the list again if it was asked before: Antigravity was installed, updated or signed in
 /// to. Blocks; until it is done the old list stays.
 pub fn refresh_agy_models() {
-    if AGY_MODELS.read().unwrap_or_else(|e| e.into_inner()).is_some() {
-        let models = agy_models();
-        *AGY_MODELS.write().unwrap_or_else(|e| e.into_inner()) = Some(models);
+    let _pending = AGY_MODELS.begin();
+    let _fetch = AGY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    if AGY_MODELS.get().is_some()
+        && let Some(models) = agy_models_from_cli()
+    {
+        AGY_MODELS.set(models);
     }
 }
 
 /// Models from `agy models` (one "id<TAB>name" per line). Not while agy is being updated.
-fn agy_models() -> Vec<(String, String)> {
-    let mut out = vec![(String::new(), "기본값".to_string())];
+fn agy_models_from_cli() -> Option<Vec<(String, String)>> {
+    if cfg!(test) {
+        return None;
+    }
     let _lock = crate::runtime::health::wait_for_cli(Runtime::Agy);
     // The same file the health check and the turns use.
-    let Some(agy) = crate::runtime::health::executable(Runtime::Agy) else { return out };
+    let agy = crate::runtime::health::executable(Runtime::Agy)?;
     let mut cmd = std::process::Command::new(agy);
     cmd.arg("models");
     // It asks the network. One that hangs would keep an update waiting.
-    if let Some(o) = crate::runtime::health::output_within(cmd, std::time::Duration::from_secs(30)) {
-        for line in o.lines() {
-            if let Some((id, name)) = line.split_once('\t') {
-                out.push((id.trim().to_string(), name.trim().to_string()));
-            }
-        }
-    }
-    out
+    let output = crate::runtime::health::stdout_within(cmd, std::time::Duration::from_secs(30), 8 * 1024 * 1024)?;
+    parse_agy_models(&output)
+}
+
+fn parse_agy_models(output: &str) -> Option<Vec<(String, String)>> {
+    let mut models = vec![(String::new(), "기본값".to_string())];
+    models.extend(output.lines().filter_map(|line| {
+        let (id, name) = line.split_once('\t')?;
+        let (id, name) = (id.trim(), name.trim());
+        (!id.is_empty() && !name.is_empty()).then(|| (id.to_string(), name.to_string()))
+    }));
+    (models.len() > 1).then_some(models)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CODEX_CURRENT: &str = r#"{"models":[
+        {"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","description":"Current CLI description"},
+        {"slug":"hidden","display_name":"Hidden","visibility":"hide","description":"Hidden description"},
+        {"slug":"gpt-6.1-sol","description":"Default description"},
+        {"slug":""}, {"display_name":"Missing slug"}
+    ]}"#;
+    const CODEX_OLD_CACHE: &str = r#"{"models":[
+        {"slug":"gpt-6-astra","display_name":"GPT-6-Astra","description":"Old cache description"},
+        {"slug":"gpt-5.6-luna","display_name":"GPT-5.6-Luna"}
+    ]}"#;
+
+    #[test]
+    fn codex_models_parse_visible_models_and_descriptions() {
+        let models = parse_codex_models(CODEX_CURRENT).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].slug, "gpt-6.3-astra");
+        assert_eq!(models[0].label, "GPT-6.3-Astra");
+        assert_eq!(models[0].description.as_deref(), Some("Current CLI description"));
+        assert_eq!(models[1].label, "gpt-6.1-sol");
+        let options = codex_model_options(&models);
+        assert_eq!(options[0], (String::new(), "기본값 (gpt-6.1-sol)".to_string()));
+        assert_eq!(options[1], ("gpt-6.3-astra".to_string(), "GPT-6.3-Astra".to_string()));
+        assert!(!options.iter().any(|(id, _)| id == "hidden"));
+    }
+
+    #[test]
+    fn codex_models_reject_broken_json_and_empty_visible_lists() {
+        for input in [
+            "{broken",
+            "{}",
+            r#"{"models":{}}"#,
+            r#"{"models":[]}"#,
+            r#"{"models":[{"slug":"hidden","visibility":"hide"}]}"#,
+            r#"{"models":[{"description":"No id"},{"slug":" "}]}"#,
+        ] {
+            assert_eq!(parse_codex_models(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn codex_models_prefer_cli_over_old_cache_then_fall_back() {
+        let from_cli = select_codex_models(Some(CODEX_CURRENT), || panic!("CLI success must not read the old cache"));
+        assert_eq!(from_cli[0].slug, "gpt-6.3-astra");
+        assert_eq!(from_cli[0].description.as_deref(), Some("Current CLI description"));
+        for cli in
+            [None, Some("{broken"), Some(r#"{"models":[]}"#), Some(r#"{"models":[{"slug":"x","visibility":"hide"}]}"#)]
+        {
+            let from_cache = select_codex_models(cli, || Some(CODEX_OLD_CACHE.to_string()));
+            assert_eq!(from_cache[0].slug, "gpt-6-astra");
+            assert_eq!(from_cache[0].description.as_deref(), Some("Old cache description"));
+            for cache in [
+                None,
+                Some("{broken"),
+                Some(r#"{"models":[]}"#),
+                Some(r#"{"models":[{"slug":"x","visibility":"hide"}]}"#),
+            ] {
+                let builtin = select_codex_models(cli, || cache.map(String::from));
+                assert_eq!(
+                    builtin.iter().map(|model| model.slug.as_str()).collect::<Vec<_>>(),
+                    ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_models_refresh_keeps_current_catalog_when_cli_fails() {
+        let current = parse_codex_models(CODEX_CURRENT).unwrap();
+        for cli in [
+            None,
+            Some("{broken"),
+            Some("{}"),
+            Some(r#"{"models":[]}"#),
+            Some(r#"{"models":[{"slug":"hidden","visibility":"hide"}]}"#),
+            Some(r#"{"models":[{"slug":""},{"display_name":"Missing slug"}]}"#),
+        ] {
+            assert_eq!(select_refreshed_codex_models(cli, current.clone()), current);
+        }
+    }
+
+    #[test]
+    fn codex_models_refresh_replaces_catalog_when_cli_succeeds() {
+        let previous = parse_codex_models(CODEX_OLD_CACHE).unwrap();
+        let current = parse_codex_models(CODEX_CURRENT).unwrap();
+        assert_eq!(select_refreshed_codex_models(Some(CODEX_CURRENT), previous), current);
+    }
+
+    #[test]
+    fn agy_models_parse_defaults_and_reject_empty_lists() {
+        let models =
+            parse_agy_models("notice\n gemini-remote \t Remote Gemini \n\tMissing id\nmissing-name\t ").unwrap();
+        assert_eq!(models, vec![(String::new(), "기본값".into()), ("gemini-remote".into(), "Remote Gemini".into())]);
+        for output in ["", "CLI failed", "\tMissing id\nmissing-name\t "] {
+            assert_eq!(parse_agy_models(output), None);
+        }
+    }
+
+    #[test]
+    fn claude_models_include_fable() {
+        assert!(Runtime::ClaudeCli.model_options().contains(&("fable".to_string(), "Fable".to_string())));
+    }
+
+    #[test]
+    fn codex_profile_does_not_wait_for_model_fetch() {
+        let fetch = CODEX_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let profile = crate::capabilities::profile(Runtime::CodexCli, "gpt-6.3-astra", "high");
+            #[cfg(feature = "gui")]
+            let _ready = Runtime::CodexCli.model_options_ready();
+            sender.send(profile).unwrap();
+        });
+        let profile = receiver.recv_timeout(std::time::Duration::from_secs(1));
+        drop(fetch);
+        worker.join().unwrap();
+        assert!(profile.unwrap().summary.contains("Astra"));
+    }
+
+    #[test]
+    fn agy_effort_does_not_wait_for_model_fetch() {
+        let fetch = AGY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        let model = "gemini-graph-test-medium";
+        let candidate = "gemini-graph-test-high";
+        let known = Runtime::Agy.model_options_ready().unwrap_or_default();
+        let expected = if known.len() > 1 && !known.iter().any(|(id, _)| id == candidate) { model } else { candidate };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            sender.send(crate::capabilities::agy_model_with_effort(model, "high")).unwrap();
+        });
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(1));
+        drop(fetch);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), expected);
+    }
 
     #[test]
     fn names_share_a_namespace_and_ignore_outer_whitespace() {

@@ -9,15 +9,18 @@ pub(super) fn api_err(code: u16, msg: impl Into<String>) -> (u16, String) {
     (code, msg.into())
 }
 
-pub(super) fn route(
-    ctx: &Ctx,
+pub(super) fn route<'a>(
+    hub: impl FnOnce() -> &'a Hub,
     method: &tiny_http::Method,
     segs: &[&str],
     query: &[(String, String)],
     body: &Value,
 ) -> ApiResult {
     use tiny_http::Method::{Get, Post, Put};
-    let hub = &ctx.hub;
+    if matches!((method, segs), (Get, ["api", "models"])) {
+        return serde_json::to_value(crate::model::model_catalog()).map_err(|e| api_err(500, e.to_string()));
+    }
+    let hub = hub();
     let internal = |e: anyhow::Error| api_err(400, format!("{e:#}"));
     // Backend-wide routes.
     match (method, segs) {
@@ -818,4 +821,45 @@ pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod model_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn model_catalog_route_needs_no_hub_or_active_graph() {
+        let value = route(
+            || panic!("model catalogs must work without accessing a hub or an active graph"),
+            &tiny_http::Method::Get,
+            &["api", "models"],
+            &[],
+            &Value::Null,
+        )
+        .unwrap();
+        let catalog: crate::model::ModelCatalog = serde_json::from_value(value).unwrap();
+        for list in [catalog.codex, catalog.agy] {
+            if let Some((id, _)) = list.models.first() {
+                assert!(id.is_empty());
+            } else {
+                assert!(list.pending);
+            }
+        }
+    }
+
+    #[test]
+    fn model_catalog_route_requires_the_same_bearer_auth_as_other_apis() {
+        let request = |token: Option<&str>, path: &str| -> tiny_http::Request {
+            let mut request = tiny_http::TestRequest::new().with_path(path);
+            if let Some(token) = token {
+                request = request.with_header(tiny_http::Header::from_bytes("Authorization", token).unwrap());
+            }
+            request.into()
+        };
+        let allowed = |request| super::super::server::authorized(&request, "secret");
+        assert!(!allowed(request(None, "/api/models")));
+        assert!(!allowed(request(Some("Bearer wrong"), "/api/models")));
+        assert!(!allowed(request(None, "/api/models?token=secret")));
+        assert!(allowed(request(Some("Bearer secret"), "/api/models")));
+    }
 }

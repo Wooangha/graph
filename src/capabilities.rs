@@ -2,7 +2,7 @@
 //! (and what to spawn) for a job, and the UI can explain the choice to the user.
 //!
 //! Profiles are short, practical hints, not benchmarks. Codex model descriptions come from Codex's
-//! own model cache when it exists, so new models describe themselves.
+//! own model catalog when it exists, so new models describe themselves.
 
 use serde_json::{Value, json};
 
@@ -37,9 +37,13 @@ pub fn agy_model_with_effort(model: &str, effort: &str) -> String {
         return model.to_string();
     }
     let candidate = format!("{base}-{effort}");
-    // Called with the graph locked: it must not wait for an install or update of agy to end.
+    // Called with the graph locked: only consult models that are already available.
     let busy = crate::runtime::health::use_cli(Runtime::Agy).is_err();
-    let known = if busy { Vec::new() } else { Runtime::Agy.model_options() };
+    let known = Runtime::Agy.model_options_ready().unwrap_or_else(|| {
+        crate::model::warm_agy_models();
+        Vec::new()
+    });
+    let known = if busy { Vec::new() } else { known };
     if known.len() > 1 && !known.iter().any(|(id, _)| *id == candidate) {
         return model.to_string();
     }
@@ -171,7 +175,7 @@ pub fn profile(rt: Runtime, model: &str, effort: &str) -> Profile {
         Runtime::CodexCli => ("Codex (default model)".to_string(), 2, 2),
         Runtime::Agy => ("Antigravity (default model)".to_string(), 2, 2),
     };
-    if let Some(desc) = codex_description(&id).filter(|_| rt == Runtime::CodexCli) {
+    if let Some(desc) = (rt == Runtime::CodexCli).then(|| crate::model::codex_description(&id)).flatten() {
         summary = format!("Codex {model}: {desc}");
     }
     if let Some((_, hint, s, c)) = MODEL_HINTS.iter().find(|(needle, ..)| !id.is_empty() && id.contains(needle)) {
@@ -237,24 +241,6 @@ high-effort Claude/Opus-class peers; precise edits, builds and test fixing to Co
 logs, broad search and cross-checks to Antigravity/Gemini peers; small lookups to fast, cheap (low-effort or \
 Haiku/Luna/Neon) peers. Ask for help when a task is outside your own strengths (see your profile below) instead of \
 struggling alone, and say exactly what you need back. When you spawn agents, pick runtime, model and effort the same way.";
-
-/// Codex's own description of a model, from `~/.codex/models_cache.json`.
-fn codex_description(slug: &str) -> Option<String> {
-    static CACHE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-    let list = CACHE.get_or_init(|| {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|h| std::path::PathBuf::from(h).join(".codex").join("models_cache.json"))
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v["models"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|m| Some((m["slug"].as_str()?.to_string(), m["description"].as_str()?.to_string())))
-            .collect()
-    });
-    list.iter().find(|(s, _)| s == slug).map(|(_, d)| d.clone())
-}
 
 #[cfg(test)]
 mod tests {

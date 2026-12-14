@@ -15,6 +15,8 @@ mod machine_dialog;
 mod machines_ui;
 mod markdown;
 mod message_menu;
+mod model_lists;
+mod model_lists_ui;
 mod nav;
 mod palette;
 mod perf;
@@ -353,8 +355,10 @@ pub struct GraphEditor {
     cli_login: Option<cli_ui::CliLogin>,
     /// Machines where a login ended while another one was shown: checked again once they are.
     login_ended: HashSet<MachineId>,
-    /// Antigravity's version and login on this PC when its model list was last asked for.
-    agy_seen: Option<(Option<String>, crate::runtime::health::LoginState)>,
+    /// Model lookups awaiting a redraw, scoped to this window and runtime.
+    model_waiting: std::cell::RefCell<sidebar::ModelListWaits>,
+    /// Model catalogs and CLI health observations, isolated by machine and connection.
+    model_lists: model_lists::ModelLists,
     pub(super) auth_noticed: HashSet<(String, u64, u32)>,
     /// Saved agent presets (`%APPDATA%i-graphpresets.json`).
     pub(super) presets: Vec<templates::Preset>,
@@ -605,7 +609,8 @@ impl GraphEditor {
             cli_confirm: None,
             cli_login: None,
             login_ended: HashSet::new(),
-            agy_seen: None,
+            model_waiting: Default::default(),
+            model_lists: Default::default(),
             auth_noticed: HashSet::new(),
             presets: loaded_presets.presets,
             presets_writable: loaded_presets.writable,
@@ -686,6 +691,7 @@ impl GraphEditor {
         }
 
         self.watch_cli_login(cx);
+        self.poll_models(cx);
         if ticks == 1 || (ticks.is_multiple_of(25) && self.health_due(std::time::Instant::now())) {
             self.refresh_health(cx);
         }
@@ -1820,8 +1826,8 @@ impl GraphEditor {
     /// Label of the model a runtime falls back to, for "기본값" chips.
     pub(super) fn default_label(&self, rt: Runtime) -> Option<String> {
         let m = self.graph.default_models.get(&rt).filter(|m| !m.is_empty())?;
-        // Drawn every frame: without Antigravity's list yet, the id has to do.
-        let known = rt.model_options_ready().unwrap_or_default();
+        // Drawn every frame: until the CLI's list arrives, the id has to do.
+        let known = self.model_options_ready(rt).unwrap_or_default();
         Some(known.into_iter().find(|(v, _)| v == m).map(|(_, l)| l).unwrap_or_else(|| m.clone()))
     }
 

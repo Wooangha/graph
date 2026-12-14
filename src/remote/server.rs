@@ -140,7 +140,7 @@ pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
     };
     let result = body.and_then(|body| {
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        route(ctx, &method, &segs, &query, &body)
+        route(|| ctx.hub.as_ref(), &method, &segs, &query, &body)
     });
     match result {
         Ok(v) => respond_json(req, 200, &v),
