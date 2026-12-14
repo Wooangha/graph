@@ -1,4 +1,12 @@
-# AI Graph
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-ideas/wovi/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/logo-ideas/wovi/logo-light.svg">
+  <img alt="Wovi" src="docs/logo-ideas/wovi/logo-light.svg" width="320">
+</picture>
+
+# Wovi
+
+이전 이름: AI Graph
 
 A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. Each node runs Claude CLI, Codex CLI or Antigravity CLI, and agents send each other requests along the edges. The app's UI is in Korean; the [glossary](#glossary-korean-ui-labels) translates its labels.
 
@@ -13,7 +21,7 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. Each node
 
 The Mac app is new and has only been tried on build servers. It needs macOS 11 or later.
 
-1. Download the zip for your Mac: [Apple silicon](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-macos-arm64.zip) or [Intel](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-macos-x86_64.zip). Extract it and move **AI Graph** to the Applications folder.
+1. Download the zip for your Mac: [Apple silicon](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-macos-arm64.zip) or [Intel](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-macos-x86_64.zip). Extract it and move **Wovi** to the Applications folder (named **AI Graph**, or `AI Graph.app`, through version 0.2.1).
 2. Open it once. macOS blocks it, because the app is not notarized by Apple. Close the message without moving the app to the Trash.
 3. Within an hour, open **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** and confirm with your password. On macOS 14 and earlier you can also right-click the app and choose **Open**.
 

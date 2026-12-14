@@ -1,4 +1,4 @@
-# AI Graph — Multi-Agent Graph Spec
+# Wovi — Multi-Agent Graph Spec
 
 A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and lets them talk to each other.
 
