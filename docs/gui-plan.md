@@ -23,7 +23,7 @@ Stop all (visible while running + Ctrl+.), the per-node ■ stop, status pills *
 ### claude-6: activity panel (editor/activity.rs, markdown.rs)
 - A1: one summary line per turn ("명령 3개 실행, README.md 편집 … · 1분 12초 ▸"); the last Assistant message is the body; narration is faint inline when expanded; the running turn shows only its last 3 steps; failures get a red marker; the turn-end cost line is folded into the summary line.
 - A2: filter bar goes from 2 rows to a 🔍 + ⋯ menu (오류만, 에이전트 간 메시지만, 모두 펼치기, Markdown), with a single chip while a filter is active.
-- A4 (= claude-7 C1): merge the run strip, the queue box and the composer's queue notice into **one strip**: "● 실행 중 1:53 · 대기 1 ▸" (expands to queue rows with cancel). Show idle time only at ≥75%.
+- A4 (= claude-7 C1): merge the run strip, the queue box and the composer's queue notice into **one strip**: "● 실행 중 1:53 · 대기 1 ▸" (expands to queue rows with cancel). Show idle time only at ≥75%. *Superseded for the queue rows by `docs/pending-messages-spec.md`: waiting messages move to the end of the log, and the strip keeps only their count.*
 - A5: message card chrome: copy shows on hover, faint timestamp, keep the req badge.
 - C2 (composer): show To: only when the recipient differs; the session ID moves to the header ⋯ menu; the bottom row is 📎 + send.
 - P3: cache (items, stats) keyed by (graph, node, last seq, filter, limit, query); remove the per-frame `to_vec` deep copy.
