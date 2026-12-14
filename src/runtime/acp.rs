@@ -212,7 +212,7 @@ impl Acp {
                 return false;
             }
         }
-        if self.allow_shell {
+        if self.allow_shell || graph_call(tool).is_some() {
             return true;
         }
         if matches!(kind, "read" | "search" | "fetch" | "think") {
@@ -305,13 +305,16 @@ impl Acp {
             Some("tool_call") => {
                 self.flush(ev);
                 let title = update["title"].as_str().unwrap_or("tool");
-                let input = &update["rawInput"];
-                let tool = match update["kind"].as_str() {
-                    Some("read") => "Read",
-                    Some("edit") => "Edit",
-                    Some("execute") => "Bash",
-                    _ => input["ToolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or(title),
-                };
+                let (tool, input) = graph_call(update).unwrap_or_else(|| {
+                    let input = &update["rawInput"];
+                    let tool = match update["kind"].as_str() {
+                        Some("read") => "Read",
+                        Some("edit") => "Edit",
+                        Some("execute") => "Bash",
+                        _ => input["ToolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or(title),
+                    };
+                    (tool, input)
+                });
                 let line = if input.is_null() { title.to_string() } else { tool_brief(tool, input) };
                 ev.push(Ev::tool(tool, line, update["toolCallId"].as_str()));
             }
@@ -490,6 +493,15 @@ fn is_our_graph_tool(s: &str) -> bool {
     })
 }
 
+/// Our tool and its arguments, if `call` is a call to one. agy makes every MCP call with its own
+/// tool `call_mcp_tool` and reports it as `execute`, like a command. `name` is agy's word for what
+/// runs; a command's title and input are the model's, so they can't decide this.
+fn graph_call(call: &Value) -> Option<(&str, &Value)> {
+    let input = &call["rawInput"];
+    let tool = input["ToolName"].as_str().filter(|t| OUR_TOOLS.contains(t))?;
+    (call["name"] == "call_mcp_tool" && input["ServerName"] == "graph").then_some((tool, &input["Arguments"]))
+}
+
 /// Lazy MCP wrapper check (e.g. `call_mcp_tool` with `ServerName="graph"`, `ToolName="<our_tool>"`).
 fn is_lazy_graph_mcp_call(tool: &Value) -> bool {
     let raw = &tool["rawInput"];
@@ -578,6 +590,47 @@ mod tests {
             })));
         }
         assert!(!acp.approve(&json!({ "kind": "execute", "name": "shell" })));
+    }
+
+    /// Messages as agy 1.5.30 sends them.
+    #[test]
+    fn a_read_only_node_may_use_our_tools_but_no_command_that_looks_like_one() {
+        let mut acp = acp_for(false, true, &std::env::temp_dir().join("aig-store-guard-3"));
+        let call = |server: &str, tool: &str, arguments: serde_json::Value| {
+            json!({
+                "sessionUpdate": "tool_call", "toolCallId": "call_1", "status": "pending", "kind": "execute",
+                "name": "call_mcp_tool", "title": format!("MCP Tool {tool}"),
+                "rawInput": { "Arguments": arguments, "ServerName": server, "ToolName": tool }
+            })
+        };
+        for tool in super::OUR_TOOLS {
+            assert!(acp.approve(&call("graph", tool, json!({}))), "{tool}");
+        }
+        assert!(!acp.approve(&call("other", "list_peers", json!({}))), "another server's tool of the same name");
+        assert!(!acp.approve(&call("graph", "delete_all", json!({}))));
+        let command = |text: &str| {
+            json!({
+                "sessionUpdate": "tool_call", "kind": "execute", "name": "run_command", "title": text,
+                "rawInput": { "CommandLine": text, "ServerName": "graph", "ToolName": "list_peers" }
+            })
+        };
+        for text in ["list_peers ; rm -r notes", "graph/list_peers", "mcp__graph__list_peers", "call_mcp_tool"] {
+            assert!(!acp.approve(&command(text)), "{text}");
+        }
+
+        let mut logged = |update: serde_json::Value| {
+            let (events, _, _) = acp.on_message(&json!({ "method": "session/update", "params": { "update": update } }));
+            match events.as_slice() {
+                [super::Ev::LogWith(super::LogKind::Tool, line, meta)] => {
+                    (meta.tool_name.clone().unwrap(), line.clone())
+                }
+                _ => panic!("one line per call"),
+            }
+        };
+        let message = json!({ "target": "bob", "content": "hello" });
+        assert_eq!(logged(call("graph", "send_message", message)), ("send_message".into(), "→ bob: hello".into()));
+        assert_eq!(logged(call("graph", "list_peers", json!({}))).0, "list_peers");
+        assert_eq!(logged(command("list_peers")), ("Bash".into(), "$ list_peers".into()));
     }
 
     fn acp_for(allow_shell: bool, allow_web: bool, store_root: &std::path::Path) -> Acp {
