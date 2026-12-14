@@ -32,6 +32,7 @@ mod term_view;
 mod terminal_panel;
 mod theme;
 mod timeline;
+pub mod title_bar;
 mod toast;
 mod undo;
 mod update_check;
@@ -2134,7 +2135,7 @@ impl Render for GraphEditor {
         if viewport_h > 0.0 {
             self.terminal_height = clamp_terminal_height(self.terminal_height, viewport_h);
         }
-        let toolbar = perf::time("toolbar", || self.render_toolbar(cx));
+        let toolbar = perf::time("toolbar", || self.render_toolbar(window, cx));
         let overlay = self.render_overlay(cx);
         let message_menu = self.render_message_menu(cx);
         let image_view = self.render_image_view(window, cx);
@@ -2196,6 +2197,7 @@ impl Render for GraphEditor {
             .children(dialog)
             .children(folder_picker)
             .children(askpass)
+            .children(title_bar::window_buttons(window))
             .children(perf::enabled().then(|| {
                 perf::end_build();
                 // Painted after everything above: the moment the frame is drawn.

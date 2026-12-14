@@ -142,7 +142,7 @@ fn run_desktop(args: &[String]) {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(gpui::TitlebarOptions { title: Some("AI Graph".into()), ..Default::default() }),
+                    titlebar: Some(editor::title_bar::options()),
                     ..Default::default()
                 },
                 |_, cx| cx.new(|cx| editor::GraphEditor::new(backend, remote, open_workspace, cx)),

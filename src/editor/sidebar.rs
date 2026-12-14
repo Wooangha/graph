@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent, SharedString,
-    anchored, deferred, div, point, prelude::*, px, relative, rgb,
+    Window, anchored, deferred, div, point, prelude::*, px, relative, rgb,
 };
 
 use crate::model::{GroupKind, Runtime};
@@ -19,6 +19,7 @@ use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, FAINT, FS_BODY_SM, FS_META, FS_TITLE, GREEN, MUTED, PANEL, PURPLE, RAISED, RED,
     SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name, preview, status_color,
 };
+use super::title_bar;
 use super::{
     DeleteSelected, Drag, GraphEditor, NewProject, OpenPalette, OpenProject, OverviewTab, SaveProject, ShowShortcuts,
     StopAll, Tab, ToggleNav, ToggleTerminal, ToolbarMenu,
@@ -34,7 +35,7 @@ thread_local! {
 impl GraphEditor {
     // ---- toolbar ----
 
-    pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (turns, max, running) = {
             let s = self.runtime.lock();
             let running = s.nodes.values().filter(|n| n.status == Status::Running).count();
@@ -218,25 +219,15 @@ impl GraphEditor {
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle_nav(&ToggleNav, w, cx))),
             )
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .whitespace_nowrap()
-                    .child(dot(ACCENT, 9.))
-                    .child(div().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("AI Graph"))
-                    .children(remote_badge)
-                    .child(div().text_xs().text_color(rgb(FAINT)).child("/"))
-                    .child(
-                        div()
-                            .max_w(px(160.))
-                            .overflow_hidden()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
-                            .child(active_name),
-                    ),
+                div().flex_none().flex().items_center().gap_2().whitespace_nowrap().children(remote_badge).child(
+                    div()
+                        .max_w(px(260.))
+                        .overflow_hidden()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(active_name),
+                ),
             )
             // The folder is a tooltip on its icon; only a missing folder is spelled out.
             .child(
@@ -267,7 +258,8 @@ impl GraphEditor {
                             })),
                     )
                     .children(add_menu),
-            );
+            )
+            .child(title_bar::drag_area(window));
 
         // The graph-wide turn count only matters near its cap.
         let turns_warn = (max > 0 && turns as f64 >= max as f64 * 0.8).then(|| {
@@ -358,11 +350,13 @@ impl GraphEditor {
             )
             .child(run_control);
 
+        let (start, end) = title_bar::insets(window);
         div()
             .w_full()
-            .h(px(48.))
+            .h(px(title_bar::BAR_H))
             .flex_none()
-            .px_3()
+            .pl(px(start + 8.))
+            .pr(px(end + 8.))
             .flex()
             .items_center()
             .justify_between()
