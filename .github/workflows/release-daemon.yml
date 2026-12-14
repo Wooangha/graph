@@ -201,8 +201,8 @@ jobs:
           # Test what users get: the app as it comes out of the zip.
           mkdir unpacked
           ditto -x -k "dist/$ARTIFACT" unpacked
-          codesign --verify --strict --verbose=2 "unpacked/AI Graph.app"
-          vtool -show-build "unpacked/AI Graph.app/Contents/MacOS/ai-graph"
+          codesign --verify --strict --verbose=2 "unpacked/Wovi.app"
+          vtool -show-build "unpacked/Wovi.app/Contents/MacOS/ai-graph"
           ls -l dist
 
       - name: Upload desktop artifact
@@ -216,7 +216,7 @@ jobs:
         id: start
         continue-on-error: true
         timeout-minutes: 10
-        run: packaging/macos/start-check.sh "unpacked/AI Graph.app" start-check
+        run: packaging/macos/start-check.sh "unpacked/Wovi.app" start-check
 
       - name: Upload screenshots and logs
         if: always() && steps.start.outcome != 'skipped'

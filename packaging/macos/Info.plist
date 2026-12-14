@@ -4,9 +4,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>AI Graph</string>
+	<string>Wovi</string>
 	<key>CFBundleDisplayName</key>
-	<string>AI Graph</string>
+	<string>Wovi</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.wooangha.ai-graph</string>
 	<key>CFBundleExecutable</key>

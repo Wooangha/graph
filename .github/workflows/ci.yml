@@ -86,7 +86,7 @@ jobs:
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
-        run: packaging/macos/start-check.sh "dist/AI Graph.app" start-check
+        run: packaging/macos/start-check.sh "dist/Wovi.app" start-check
 
       - name: Upload screenshots and logs
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}

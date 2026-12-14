@@ -1,7 +1,7 @@
 #!/bin/bash
 # Starts the bundled app as Finder would (a bare PATH) with a store of its own, and leaves
 # screenshots, logs and report.txt in the output folder. Meant for a CI runner: it clicks and types.
-# Usage: packaging/macos/start-check.sh <AI Graph.app> <output folder>
+# Usage: packaging/macos/start-check.sh <Wovi.app> <output folder>
 set -uo pipefail
 
 app=$1
@@ -25,7 +25,7 @@ api() { # <store> <method> <path> [body]
   curl -fsS --max-time 10 -X "$2" -H "Authorization: Bearer $(field "$1" token)" \
     -H 'Content-Type: application/json' ${4:+-d "$4"} "http://127.0.0.1:$(field "$1" port)$3"
 }
-app_pid() { pgrep -f "AI Graph.app/Contents/MacOS/ai-graph" | head -n 1; }
+app_pid() { pgrep -f "Wovi.app/Contents/MacOS/ai-graph" | head -n 1; }
 
 limit() { local seconds=$1; shift; perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"; }
 
@@ -35,7 +35,7 @@ start() { # <app> <store> [folder to open]
     --stdout "$2/app.log" --stderr "$2/app.log" "$1" ${3:+--args "$3"}
 }
 stop() { # <store>
-  pkill -f "AI Graph.app/Contents/MacOS/ai-graph"
+  pkill -f "Wovi.app/Contents/MacOS/ai-graph"
   api "$1" POST /api/shutdown '{}' > /dev/null 2>&1
   sleep 3
 }
@@ -50,10 +50,10 @@ download() { # <quarantine flags>
   store="$work/store-$mark"
   copy="$work/$mark"
   mkdir -p "$store" "$copy"
-  ditto "$app" "$copy/AI Graph.app"
-  xattr -w -r com.apple.quarantine "$mark;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$copy/AI Graph.app"
+  ditto "$app" "$copy/Wovi.app"
+  xattr -w -r com.apple.quarantine "$mark;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$copy/Wovi.app"
   say "--- quarantine $mark"
-  start "$copy/AI Graph.app" "$store" >> "$report" 2>&1 &
+  start "$copy/Wovi.app" "$store" >> "$report" 2>&1 &
   sleep 20
   shot "quarantine-$mark"
   say "app process: $(ps -o command= -p "$(app_pid)" 2> /dev/null || echo none)"
@@ -104,10 +104,10 @@ check "the app starts again" start "$app" "$store" "$project"
 sleep 12
 check "the app still runs" test -n "$(app_pid)"
 shot 2-graph
-keys 'set frontmost of (first process whose name contains "ai-graph" or name contains "AI Graph") to true'
+keys 'set frontmost of (first process whose name contains "ai-graph" or name contains "Wovi") to true'
 # The runner's screen is smaller than the window, which then starts partly off the screen.
-keys 'tell (first process whose name contains "ai-graph" or name contains "AI Graph") to set position of window 1 to {0, 30}'
-keys 'tell (first process whose name contains "ai-graph" or name contains "AI Graph") to set size of window 1 to {1020, 660}'
+keys 'tell (first process whose name contains "ai-graph" or name contains "Wovi") to set position of window 1 to {0, 30}'
+keys 'tell (first process whose name contains "ai-graph" or name contains "Wovi") to set size of window 1 to {1020, 660}'
 sleep 2
 keys 'keystroke "`" using command down'
 sleep 4

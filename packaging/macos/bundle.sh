@@ -1,5 +1,5 @@
 #!/bin/bash
-# Makes "AI Graph.app" from a built binary and signs it ad hoc (no Apple account).
+# Makes "Wovi.app" from a built binary and signs it ad hoc (no Apple account).
 # Usage: packaging/macos/bundle.sh <binary> <output folder> [zip file]
 set -euo pipefail
 
@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/../../Cargo.toml" | head -n 1)
 [[ -n "$version" ]] || { echo "no version in Cargo.toml" >&2; exit 1; }
 
-app="$out/AI Graph.app"
+app="$out/Wovi.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/ai-graph"
