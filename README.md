@@ -8,6 +8,19 @@ A desktop app (GPUI, Rust) for wiring AI agents into a directed graph. Each node
 
 **1. Get the app (Windows).** Download [ai-graph-desktop-windows-x86_64.zip](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-windows-x86_64.zip), extract it and run `ai-graph.exe`. The download is not signed, so Windows may ask you to confirm the first start. To build it yourself, see [Build from source](#build-from-source).
 
+<details>
+<summary><b>macOS (experimental)</b></summary>
+
+The Mac app is new and has only been tried on build servers. It needs macOS 11 or later.
+
+1. Download the zip for your Mac: [Apple silicon](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-macos-arm64.zip) or [Intel](https://github.com/Wooangha/graph/releases/latest/download/ai-graph-desktop-macos-x86_64.zip). Extract it and move **AI Graph** to the Applications folder.
+2. Open it once. macOS blocks it, because the app is not notarized by Apple. Close the message without moving the app to the Trash.
+3. Within an hour, open **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** and confirm with your password. On macOS 14 and earlier you can also right-click the app and choose **Open**.
+
+macOS asks for this again after each new download.
+
+</details>
+
 **2. Follow the first-run screen.** It asks for a work folder (**작업 폴더**), shows which CLIs were found (**CLI 확인**) and lets you start (**시작하기**) from a template, a single agent or an empty graph.
 
 **3. Install and log in to at least one CLI.** Agents run through these, with your own account. In **CLI 확인**, press **설치** (install) and then **로그인** (log in) on a CLI's row; the login opens in the app's terminal. To do it yourself, use the vendor's own installer:

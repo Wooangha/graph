@@ -26,8 +26,11 @@ api() { # <store> <method> <path> [body]
 }
 app_pid() { pgrep -f "AI Graph.app/Contents/MacOS/ai-graph" | head -n 1; }
 
+limit() { local seconds=$1; shift; perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"; }
+
+# "open" waits for as long as macOS shows a dialog about the app.
 start() { # <app> <store> [folder to open]
-  open -n --env AI_GRAPH_STORE="$2" --env AI_GRAPH_PERF="$2/perf.log" \
+  limit 30 open -n --env AI_GRAPH_STORE="$2" --env AI_GRAPH_PERF="$2/perf.log" \
     --stdout "$2/app.log" --stderr "$2/app.log" "$1" ${3:+--args "$3"}
 }
 stop() { # <store>
@@ -90,20 +93,22 @@ for mark in 0083 00c3; do
   ditto "$app" "$copy/AI Graph.app"
   xattr -w -r com.apple.quarantine "$mark;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$copy/AI Graph.app"
   say "--- quarantine $mark"
-  start "$copy/AI Graph.app" "$store" 2>&1 | tee -a "$report"
+  start "$copy/AI Graph.app" "$store" >> "$report" 2>&1 &
   sleep 20
   shot "4-quarantine-$mark"
   say "app process: $(ps -o command= -p "$(app_pid)" 2> /dev/null || echo none)"
   if api "$store" GET /api/ping >> "$report" 2>&1; then say " backend answers"; else say "no backend"; fi
   for daemon in "$store"/daemon-bin/*; do
+    [[ -e "$daemon" ]] || continue
     say "daemon copy: $(basename "$daemon"), marks: $(xattr -l "$daemon" 2>&1 | tr '\n' ' ')"
     say "daemon copy signature: $(codesign --verify --strict "$daemon" 2>&1 | tr '\n' ' ')"
   done
   collect "$store" "log-$mark"
   stop "$store"
   killall CoreServicesUIAgent 2> /dev/null
+  wait
 done
-log show --last 10m --style compact --predicate 'process == "syspolicyd" AND composedMessage CONTAINS[c] "ai-graph"' \
+limit 60 log show --last 10m --style compact --predicate 'process == "syspolicyd" AND composedMessage CONTAINS[c] "ai-graph"' \
   2> /dev/null | tail -n 200 > "$out/syspolicyd.txt"
 
 rm -rf "$work"
