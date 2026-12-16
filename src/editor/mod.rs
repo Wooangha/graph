@@ -11,6 +11,7 @@ mod clip;
 mod components;
 mod health_ui;
 mod image_view;
+mod limits_ui;
 mod links;
 mod links_ui;
 mod machine_dialog;
@@ -196,6 +197,8 @@ enum Field {
 }
 
 pub(super) struct FieldEditor {
+    kind: Field,
+    pub(super) turns_unlimited: bool,
     pub(super) label: &'static str,
     pub(super) hint: &'static str,
     pub(super) input: Entity<TextInput>,
@@ -1424,7 +1427,7 @@ impl GraphEditor {
                     Field::GroupMaxTurns,
                     "그룹 턴 상한",
                     "멤버 전체가 사용자 메시지 하나당 쓸 수 있는 턴",
-                    g.max_turns.to_string(),
+                    limits_ui::turn_field_value(g.max_turns, g.turns_restore_value()).to_string(),
                     false,
                     "60",
                 ),
@@ -1454,7 +1457,14 @@ impl GraphEditor {
                 "이 에이전트가 하는 일",
             ),
             (Field::System, "지시사항", "시스템 프롬프트에 덧붙여요", node.system_prompt.clone(), true, "(선택)"),
-            (Field::MaxTurns, "턴 상한", "사용자 메시지 하나당 최대 턴", node.max_turns.to_string(), false, "30"),
+            (
+                Field::MaxTurns,
+                "턴 상한",
+                "사용자 메시지 하나당 최대 턴",
+                limits_ui::turn_field_value(node.max_turns, node.turns_restore_value()).to_string(),
+                false,
+                "30",
+            ),
             (
                 Field::Timeout,
                 "무응답 시간 초과 (분)",
@@ -1487,7 +1497,12 @@ impl GraphEditor {
                 cx.notify();
             });
             let in_prompt = matches!(field, Field::Name | Field::Description | Field::System);
-            self.fields.push(FieldEditor { label, hint, input, error: None, in_prompt });
+            let turns_unlimited = match field {
+                Field::MaxTurns => self.graph.node(owner).is_some_and(|n| n.turns_unlimited()),
+                Field::GroupMaxTurns => self.graph.group(owner).is_some_and(|g| g.turns_unlimited()),
+                _ => false,
+            };
+            self.fields.push(FieldEditor { kind: field, turns_unlimited, label, hint, input, error: None, in_prompt });
             self._field_subs.push(s);
         }
     }
@@ -1540,6 +1555,7 @@ impl GraphEditor {
                     Ok(x) => match field {
                         Field::MaxTurns => {
                             if let Some(n) = self.graph.node_mut(owner) {
+                                n.set_turns_unlimited(false);
                                 n.max_turns = x;
                             }
                         }
@@ -1550,6 +1566,7 @@ impl GraphEditor {
                         }
                         Field::GroupMaxTurns => {
                             if let Some(g) = self.graph.group_mut(owner) {
+                                g.set_turns_unlimited(false);
                                 g.max_turns = x;
                             }
                         }
@@ -1561,9 +1578,15 @@ impl GraphEditor {
                     },
                     Err(e) => {
                         let applied = match field {
-                            Field::MaxTurns => self.graph.node(owner).map(|n| n.max_turns),
+                            Field::MaxTurns => self
+                                .graph
+                                .node(owner)
+                                .map(|n| limits_ui::turn_field_value(n.max_turns, n.turns_restore_value())),
                             Field::Timeout => self.graph.node(owner).map(|n| n.timeout_min),
-                            Field::GroupMaxTurns => self.graph.group(owner).map(|g| g.max_turns),
+                            Field::GroupMaxTurns => self
+                                .graph
+                                .group(owner)
+                                .map(|g| limits_ui::turn_field_value(g.max_turns, g.turns_restore_value())),
                             _ => self.graph.group(owner).map(|g| g.max_members),
                         };
                         error = Some(match applied {
@@ -2125,6 +2148,7 @@ impl Focusable for GraphEditor {
 impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         perf::begin_frame();
+        self.sync_turn_fields(cx);
         // Focus changes always redraw.
         self.window_active = window.is_window_active();
         sharp_image::set_scale(window.scale_factor());

@@ -154,6 +154,12 @@ The same card has **새 버전이 나왔을 때** (on by default): at most once 
 
 ### Budgets
 
+In **개요 → 설정 → 한도와 예산**, each of the four caps has a **제한 없음** button.
+It removes that cap alone; click it again to restore the previous number. Agent and group settings
+have the same button for their turn caps. Token and cost budgets still apply. New graphs and templates
+start with the finite defaults: 16 agents, 4 children, depth 2, 200 total turns, 30 turns per agent,
+and 60 turns per group.
+
 Token and cost budgets are cumulative per graph, including across new tasks and app restarts.
 At 80% usage the app shows an amber warning; at 100% it shows a red badge and starts no new turns.
 Use **예산 늘리기** to open the budget settings, or **사용량 초기화** on the badge or budget card to

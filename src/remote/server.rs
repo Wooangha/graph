@@ -263,7 +263,12 @@ pub(super) fn respond_json(req: tiny_http::Request, code: u16, v: &Value) {
 }
 
 pub(super) fn respond_html(req: tiny_http::Request) {
-    let resp = tiny_http::Response::from_data(CONSOLE_HTML.as_bytes().to_vec())
+    req.respond(console_response()).ok();
+}
+
+fn console_response() -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let html = CONSOLE_HTML.replace("__UNLIMITED__", &crate::model::UNLIMITED.to_string());
+    tiny_http::Response::from_data(html.into_bytes())
         .with_header(header("Content-Type: text/html; charset=utf-8"))
         .with_header(header("Cache-Control: no-store"))
         .with_header(header("X-Content-Type-Options: nosniff"))
@@ -271,8 +276,7 @@ pub(super) fn respond_html(req: tiny_http::Request) {
         .with_header(header("X-Frame-Options: DENY"))
         .with_header(header(
             "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        ));
-    req.respond(resp).ok();
+        ))
 }
 
 // ───────────────────────────── web console ─────────────────────────────
@@ -447,7 +451,8 @@ function setConn(on){$("conn").className="dot "+(on?"on":"off");}
 function node(id){return st&&st.nodes.find(n=>n.id===id);}
 function renderHeader(){
   const run=st.nodes.filter(n=>n.status==="running").length;
-  $("stats").textContent=`에이전트 ${st.nodes.length} · 실행 중 ${run} · 턴 ${st.total_turns}/${st.max_total_turns} · v${st.version}`;
+  const turns=st.max_total_turns===__UNLIMITED__?`${st.total_turns}`:`${st.total_turns}/${st.max_total_turns}`;
+  $("stats").textContent=`에이전트 ${st.nodes.length} · 실행 중 ${run} · 턴 ${turns} · v${st.version}`;
 }
 function renderAgents(){
   const box=$("agents");box.replaceChildren();
@@ -557,10 +562,24 @@ poll();
 
 #[cfg(test)]
 mod tests {
-    use super::CONSOLE_HTML;
+    use super::{CONSOLE_HTML, console_response};
+    use std::io::Read;
 
     #[test]
     fn console_html_has_no_rust_visibility_tokens() {
         assert!(!CONSOLE_HTML.contains("pub(super)"));
+    }
+
+    #[test]
+    fn served_console_html_resolves_the_unlimited_marker_and_preserves_turn_labels() {
+        let mut html = String::new();
+        console_response().into_reader().read_to_string(&mut html).unwrap();
+        assert!(!html.contains("__UNLIMITED__"));
+        let header = html.split_once("function renderHeader(){").unwrap().1.split_once("\n}").unwrap().0;
+        let unlimited = crate::model::UNLIMITED;
+        assert!(header.contains(&format!(
+            "const turns=st.max_total_turns==={unlimited}?`${{st.total_turns}}`:`${{st.total_turns}}/${{st.max_total_turns}}`;"
+        )));
+        assert!(header.contains(" · 턴 ${turns} · "));
     }
 }

@@ -443,6 +443,24 @@ mod tests {
     }
 
     #[test]
+    fn new_templates_keep_finite_default_caps() {
+        for template in TEMPLATES {
+            let mut graph = Graph::default();
+            (template.build)(&mut graph);
+            for (kind, value) in [
+                (crate::model::LimitKind::Nodes, 16),
+                (crate::model::LimitKind::Children, 4),
+                (crate::model::LimitKind::Depth, 2),
+                (crate::model::LimitKind::TotalTurns, 200),
+            ] {
+                assert_eq!(graph.limits.get(kind), value, "{}", template.name);
+            }
+            assert!(graph.nodes.iter().all(|n| n.max_turns == 30));
+            assert!(graph.groups.iter().all(|g| g.max_turns == 60));
+        }
+    }
+
+    #[test]
     fn every_template_builds_a_valid_graph() {
         for t in TEMPLATES {
             let g = built(t);

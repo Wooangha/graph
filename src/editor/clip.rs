@@ -92,6 +92,7 @@ impl ClipNode {
             spawn_depth: _,
             group: _,
             max_turns,
+            max_turns_before: _,
             timeout_min,
             max_turn_wall_min,
             wait_all_replies,
@@ -138,13 +139,14 @@ impl ClipNode {
             spawn_depth: 0,
             group: None,
             // The same ranges the settings fields accept.
-            max_turns: self.max_turns.clamp(1, 1000),
+            max_turns: super::limits_ui::pasted_turn_cap(self.max_turns),
             timeout_min: self.timeout_min.clamp(1, 1440),
             max_turn_wall_min: self.max_turn_wall_min,
             wait_all_replies: self.wait_all_replies,
             x: (self.x + dx).round(),
             y: (self.y + dy).round(),
             session_id: None,
+            ..Default::default()
         }
     }
 }
@@ -252,8 +254,9 @@ impl Clip {
                 name,
                 description: x.description,
                 max_members: x.max_members.clamp(1, 64).max(members.len() as u32),
-                max_turns: x.max_turns.clamp(1, 1000),
+                max_turns: super::limits_ui::pasted_turn_cap(x.max_turns),
                 members,
+                ..Default::default()
             });
             new_ids.insert(x.id, id);
             added.insert(id);
@@ -464,6 +467,28 @@ mod tests {
     fn paste(g: &mut Graph, clip: Clip, cursor: Option<(f32, f32)>) -> HashSet<u64> {
         let offset = clip.offset(g, cursor);
         clip.insert(g, offset, str::to_string)
+    }
+
+    #[test]
+    fn pasted_unlimited_turns_keep_caps_but_not_restore_values() {
+        let (mut graph, a, _, team, _) = sample();
+        let node = graph.node_mut(a).unwrap();
+        node.max_turns = 47;
+        node.set_turns_unlimited(true);
+        let group = graph.group_mut(team).unwrap();
+        group.max_turns = 87;
+        group.set_turns_unlimited(true);
+        let clip = Clip::capture(&graph, &HashSet::from([a, team])).unwrap();
+        let mut target = Graph::default();
+        paste(&mut target, clip, None);
+        let node = target.nodes.iter_mut().find(|n| n.turns_unlimited()).unwrap();
+        assert_eq!(node.turns_restore_value(), 30);
+        node.set_turns_unlimited(false);
+        assert_eq!(node.max_turns, 30);
+        let group = target.groups.iter_mut().find(|g| g.turns_unlimited()).unwrap();
+        assert_eq!(group.turns_restore_value(), 60);
+        group.set_turns_unlimited(false);
+        assert_eq!(group.max_turns, 60);
     }
 
     #[test]

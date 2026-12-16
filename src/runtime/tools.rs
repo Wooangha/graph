@@ -80,14 +80,18 @@ impl AgentRuntime {
                     "active_request": state.and_then(|n| n.active),
                     "inbox_len": state.map_or(0, NodeState::queued),
                     "turns": state.map_or(0, |n| n.turns),
-                    "max_turns": p.max_turns,
+                    "max_turns": (!p.turns_unlimited()).then_some(p.max_turns),
                     "idle_for_s": state.map_or(0, |n| n.last_activity.elapsed().as_secs()),
                     "last_tool": last_tool,
                     "open_requests_from_me": open_requests_from_me,
                 })
             })
             .collect();
-        json!({ "peers": peers })
+        let mut result = json!({ "peers": peers });
+        if s.graph.node(node).is_some_and(|node| node.allow_spawn) {
+            result["creation_limits"] = json!(s.creation_limits());
+        }
+        result
     }
 
     pub fn tool_send(&self, node: u64, target: &str, content: &str) -> Result<Value, String> {
@@ -195,7 +199,7 @@ impl AgentRuntime {
             "leader": group.leader(),
             "members": members,
             "max_members": group.max_members,
-            "max_turns": group.max_turns,
+            "max_turns": (!group.turns_unlimited()).then_some(group.max_turns),
             "note": "Created and connected as your peer. Send requests to the group's name or id to reach its leader."
         }))
     }

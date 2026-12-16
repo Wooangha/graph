@@ -1231,13 +1231,14 @@ fn begin_turn(
     }
     let port = s.port;
 
-    s.total_turns += 1;
+    s.total_turns = s.total_turns.saturating_add(1);
     if let Some(gid) = node_cfg.group {
-        *s.group_turns.entry(gid).or_insert(0) += 1;
+        let turns = s.group_turns.entry(gid).or_insert(0);
+        *turns = turns.saturating_add(1);
     }
 
     let n = s.nodes.get_mut(&id).unwrap();
-    n.turns += 1;
+    n.turns = n.turns.saturating_add(1);
     n.status = Status::Running;
     n.turn_seq += 1;
     n.killed_at = None;
@@ -2201,6 +2202,113 @@ mod tests {
         assert!(!rt.lock().requests[&asks[0]].open);
     }
 
+    #[test]
+    fn paused_ticks_refresh_wait_clock_before_resuming_deadlines() {
+        let (rt, _, task, asks) = boss_waiting_for(1);
+        rt.lock().graph.limits.max_wait_min = Some(1);
+        let t0 = Instant::now();
+        super::expire_wait_deadlines(&mut rt.lock(), t0);
+        rt.lock().paused = true;
+        super::expire_wait_deadlines(&mut rt.lock(), t0 + Duration::from_secs(7200));
+        rt.lock().paused = false;
+        super::expire_wait_deadlines(&mut rt.lock(), t0 + Duration::from_secs(7201));
+        assert_eq!(rt.lock().requests[&task].waited_ms, 1000);
+        assert!(rt.lock().requests[&asks[0]].open);
+    }
+
+    #[test]
+    fn unlimited_edits_apply_on_next_turn_without_reviving_work_or_resetting_counts() {
+        use crate::model::LimitKind;
+        let (rt, id) = runtime_with_node();
+        let closed = {
+            let mut s = rt.lock();
+            s.graph.node_mut(id).unwrap().max_turns = 1;
+            s.graph.limits.max_total_turns = 1;
+            s.max_total_turns = 1;
+            s.total_turns = 1;
+            s.nodes.get_mut(&id).unwrap().turns = 1;
+            s.new_request(Party::User, id, "over cap".into(), None)
+        };
+        assert!(rt.collect_tick().is_empty());
+        assert_eq!(rt.lock().requests[&closed].status, RequestStatus::Error);
+        let queued = {
+            let mut s = rt.lock();
+            s.paused = true;
+            s.new_request(Party::User, id, "still queued".into(), None)
+        };
+        let mut graph = rt.lock().graph.clone();
+        graph.node_mut(id).unwrap().set_turns_unlimited(true);
+        graph.limits.set_unlimited(LimitKind::TotalTurns, true);
+        rt.sync_graph(&graph);
+        assert!(rt.collect_tick().is_empty());
+        assert!(!rt.lock().requests[&closed].open);
+        assert_eq!(rt.lock().total_turns, 1);
+        rt.continue_paused();
+        let jobs = rt.collect_tick();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(rt.lock().nodes[&id].active, Some(queued));
+        {
+            let s = rt.lock();
+            assert_eq!((s.total_turns, s.nodes[&id].turns), (2, 2));
+        }
+        graph.node_mut(id).unwrap().set_turns_unlimited(false);
+        graph.limits.set_unlimited(LimitKind::TotalTurns, false);
+        rt.sync_graph(&graph);
+        assert_eq!(rt.lock().nodes[&id].status, Status::Running);
+        assert!(rt.lock().nodes[&id].kill_reason.is_none());
+        let next = rt.lock().new_request(Party::User, id, "next".into(), None);
+        rt.finish_turn(id, jobs[0].turn_seq, super::TurnOutcome { final_text: "done".into(), ..Default::default() });
+        assert!(rt.collect_tick().is_empty());
+        assert_eq!(rt.lock().requests[&queued].status, RequestStatus::Answered);
+        assert_eq!(rt.lock().requests[&next].status, RequestStatus::Error);
+        graph.node_mut(id).unwrap().set_turns_unlimited(true);
+        graph.limits.set_unlimited(LimitKind::TotalTurns, true);
+        rt.sync_graph(&graph);
+        assert!(rt.collect_tick().is_empty());
+        assert!(!rt.lock().requests[&next].open);
+        assert_eq!(rt.lock().total_turns, 2);
+    }
+
+    #[test]
+    fn unlimited_turns_still_close_queued_work_when_token_or_cost_budget_is_spent() {
+        use crate::model::LimitKind;
+        for cost in [false, true] {
+            let (rt, id) = runtime_with_node();
+            let request = {
+                let mut s = rt.lock();
+                s.graph.limits.set_unlimited(LimitKind::TotalTurns, true);
+                s.max_total_turns = s.graph.limits.max_total_turns;
+                s.graph.node_mut(id).unwrap().set_turns_unlimited(true);
+                if cost {
+                    s.graph.limits.max_cost_usd = 1.;
+                    s.total_usage.cost_usd = 1.;
+                } else {
+                    s.graph.limits.max_tokens = 1;
+                    s.total_usage.input_tokens = 1;
+                }
+                s.new_request(Party::User, id, "over budget".into(), None)
+            };
+            assert!(rt.collect_tick().is_empty());
+            assert_eq!(rt.lock().nodes[&id].turns, 0);
+            assert_eq!(rt.lock().requests[&request].status, RequestStatus::Error);
+        }
+    }
+
+    #[test]
+    fn unlimited_turn_counters_saturate_instead_of_overflowing() {
+        use crate::model::UNLIMITED;
+        let (rt, id) = runtime_with_node();
+        let mut s = rt.lock();
+        let gid = s.graph.add_group(crate::model::GroupKind::Array, 1, Runtime::ClaudeCli, 0., 0.);
+        s.graph.node_mut(id).unwrap().group = Some(gid);
+        s.total_turns = UNLIMITED;
+        s.group_turns.insert(gid, UNLIMITED);
+        s.nodes.get_mut(&id).unwrap().turns = UNLIMITED;
+        let node = s.graph.node(id).unwrap().clone();
+        super::begin_turn(&mut s, id, node, None, "work".into(), Instant::now());
+        assert_eq!((s.total_turns, s.group_turns[&gid], s.nodes[&id].turns), (UNLIMITED, UNLIMITED, UNLIMITED));
+    }
+
     fn fail_waiting_child_at(rt: &AgentRuntime, request: u64, text: &str, now: i64, clock: Instant) {
         let mut s = rt.lock();
         let child = s.requests[&request].to;
@@ -2211,6 +2319,7 @@ mod tests {
         n.retry = None;
         n.current = Some(InboxItem::Request(request));
         let job = super::begin_turn(&mut s, child, config, Some(request), "work".into(), clock);
+        let first = s.nodes[&child].log_next_seq();
         assert!(super::finish_turn_locked_at(
             &mut s,
             child,
@@ -2218,6 +2327,9 @@ mod tests {
             super::TurnOutcome { error: Some(text.into()), ..Default::default() },
             now,
         ));
+        for entry in s.nodes.get_mut(&child).unwrap().log.iter_mut().filter(|entry| entry.seq >= first) {
+            entry.ms = (now * 1000) as u64;
+        }
         assert_eq!(s.nodes[&child].failure_kind, Some(FailureKind::Quota));
     }
 
@@ -2225,7 +2337,7 @@ mod tests {
         use chrono::TimeZone;
 
         crate::quota::with_test_codex_quota(Default::default(), || {
-            let (rt, boss, _, asks) = boss_waiting_for(1);
+            let (rt, boss, task, asks) = boss_waiting_for(1);
             let child = rt.lock().requests[&asks[0]].to;
             rt.lock().graph.node_mut(boss).unwrap().wait_all_replies = true;
             rt.lock().graph.node_mut(child).unwrap().runtime = Runtime::CodexCli;
@@ -2233,12 +2345,23 @@ mod tests {
             let t0 = Instant::now();
             for (index, elapsed) in [0, 120, 420, 1320].into_iter().enumerate() {
                 let clock = t0 + Duration::from_secs(elapsed);
+                super::expire_wait_deadlines(&mut rt.lock(), clock);
                 fail_waiting_child_at(&rt, asks[0], text, now + elapsed as i64, clock);
                 assert_eq!(rt.lock().nodes[&child].quota_retries, index as u32 + 1);
                 super::expire_wait_deadlines(&mut rt.lock(), clock);
                 assert!(rt.lock().requests[&asks[0]].open);
+                assert_eq!(rt.lock().requests[&task].waited_ms, 0);
             }
-            super::expire_wait_deadlines(&mut rt.lock(), t0 + Duration::from_secs(140 * 60));
+            for minute in 23..142 {
+                let clock = t0 + Duration::from_secs(minute * 60);
+                super::expire_wait_deadlines(&mut rt.lock(), clock);
+                if [52, 82, 112].contains(&minute) {
+                    fail_waiting_child_at(&rt, asks[0], text, now + minute as i64 * 60, clock);
+                    super::expire_wait_deadlines(&mut rt.lock(), clock);
+                }
+                assert!(rt.lock().requests[&asks[0]].open);
+            }
+            super::expire_wait_deadlines(&mut rt.lock(), t0 + Duration::from_secs(142 * 60));
             assert!(
                 !rt.lock().requests[&asks[0]].open,
                 "unresolved quota backoff must not suspend the parent forever: {text}"

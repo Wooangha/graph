@@ -896,3 +896,22 @@ mod model_catalog_tests {
         assert!(allowed(request(Some("Bearer secret"), "/api/models")));
     }
 }
+
+#[cfg(test)]
+mod unlimited_tests {
+    use super::*;
+
+    #[test]
+    fn unlimited_mirror_and_state_keep_total_turn_limit_numeric() {
+        let rt = AgentRuntime::inert();
+        let mut graph = crate::model::Graph::default();
+        graph.limits.set_unlimited(crate::model::LimitKind::TotalTurns, true);
+        rt.sync_graph(&graph);
+        let mirror = mirror_json(&rt, &json!({}));
+        assert_eq!(mirror["max_total_turns"].as_u64(), Some(u64::from(crate::model::UNLIMITED)));
+        assert_eq!(mirror["graph"]["limits"]["max_total_turns_before"], 200);
+        let terminal = TerminalRunner::new(std::env::temp_dir());
+        let state = state_json(&rt, &terminal, "unlimited");
+        assert_eq!(state["max_total_turns"].as_u64(), Some(u64::from(crate::model::UNLIMITED)));
+    }
+}

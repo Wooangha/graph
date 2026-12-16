@@ -5,7 +5,7 @@ use gpui::{
     Window, anchored, deferred, div, point, prelude::*, px, relative, rgb,
 };
 
-use crate::model::{GroupKind, Runtime};
+use crate::model::{GroupKind, LimitKind, Runtime};
 use std::rc::Rc;
 
 use crate::quota::{self, QuotaInfo};
@@ -15,6 +15,7 @@ use super::components::{
     OneLine, PARTIAL_COST_TIP, card, chip, cost_label, dot, ghost, icon_button, limit_meter, meta_text, meter_color,
     section_label, setting, status_pill, summed_usage, tab_button, tip, toggle_line, toggle_row, usage_breakdown,
 };
+use super::limits_ui::{cap_text, finite_cap, near_cap, spawn_hint, unlimited_advice, unlimited_tip};
 use super::palette::pretty_key;
 use super::shortcuts;
 use super::theme::{
@@ -281,7 +282,7 @@ impl GraphEditor {
             .child(title_bar::drag_area(window));
 
         // The graph-wide turn count only matters near its cap.
-        let turns_warn = (max > 0 && turns as f64 >= max as f64 * 0.8).then(|| {
+        let turns_warn = (max > 0 && near_cap(u64::from(turns), max)).then(|| {
             let c = meter_color(turns as f64 / max as f64);
             div()
                 .id("turns-warn")
@@ -603,58 +604,71 @@ impl GraphEditor {
             })
             .collect();
         let l = self.graph.limits;
-        let limit_specs: [(&'static str, &'static str, u32, usize); 4] = [
-            ("에이전트 수", "보관되지 않은 에이전트 전체", l.max_nodes, 0),
-            ("자식 수", "한 에이전트가 만든 살아있는 자식", l.max_children, 1),
-            ("생성 깊이", "자식의 자식… 몇 단계까지", l.max_depth, 2),
-            ("전체 턴", "사용자 메시지 하나당 그래프 전체 턴", l.max_total_turns, 3),
+        let total_used = self.runtime.lock().total_turns;
+        let limit_specs = [
+            ("에이전트 수", "보관되지 않은 에이전트 전체", LimitKind::Nodes),
+            ("자식 수", "한 에이전트가 만든 살아있는 자식", LimitKind::Children),
+            ("생성 깊이", "자식의 자식… 몇 단계까지", LimitKind::Depth),
+            ("전체 턴", "사용자 메시지 하나당 그래프 전체 턴", LimitKind::TotalTurns),
         ];
         let limit_rows: Vec<_> = limit_specs
             .into_iter()
-            .map(|(label, hint, value, idx)| {
-                let step = if idx == 3 { 10 } else { 1 };
+            .enumerate()
+            .map(|(idx, (label, hint, kind))| {
+                let on = l.is_unlimited(kind);
+                let step = if kind == LimitKind::TotalTurns { 10 } else { 1 };
                 let bump = move |this: &mut Self, delta: i64, cx: &mut Context<Self>| {
-                    let l = &mut this.graph.limits;
-                    let f = match idx {
-                        0 => &mut l.max_nodes,
-                        1 => &mut l.max_children,
-                        2 => &mut l.max_depth,
-                        _ => &mut l.max_total_turns,
-                    };
-                    *f = (i64::from(*f) + delta).clamp(if idx == 2 { 0 } else { 1 }, 10_000) as u32;
+                    let value = super::limits_ui::bumped_limit(&this.graph.limits, kind, delta);
+                    this.graph.limits.set_value(kind, value);
                     this.sync();
                     cx.notify();
                 };
-                div()
+                let controls = div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when(!on, |d| {
+                        d.child(
+                            chip(("lim-dec", idx), "−", false)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, -step, cx))),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .flex()
+                                .justify_center()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(l.get(kind).to_string()),
+                        )
+                        .child(
+                            chip(("lim-inc", idx), "+", false)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, step, cx))),
+                        )
+                    })
                     .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().text_color(rgb(TEXT)).child(label))
-                            .child(div().text_xs().text_color(rgb(FAINT)).child(hint)),
-                    )
-                    .child(
-                        chip(("lim-dec", idx), "−", false)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, -step, cx))),
-                    )
-                    .child(
-                        div()
-                            .w(px(36.))
-                            .flex()
-                            .justify_center()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
-                            .child(value.to_string()),
-                    )
-                    .child(
-                        chip(("lim-inc", idx), "+", false)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| bump(this, step, cx))),
-                    )
+                        chip(("lim-unlimited", idx), "제한 없음", on)
+                            .whitespace_nowrap()
+                            .tooltip(tip(unlimited_tip(
+                                on,
+                                l.restore_value(kind),
+                                (kind == LimitKind::TotalTurns).then_some(total_used),
+                            )))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.graph.limits.set_unlimited(kind, !on);
+                                this.sync();
+                                cx.notify();
+                            })),
+                    );
+                div().w_full().flex().flex_col().gap_2().child(super::limits_ui::limit_row(label, hint, controls)).when(
+                    kind == LimitKind::TotalTurns,
+                    |d| {
+                        d.children(unlimited_advice(&self.graph).map(|text| {
+                            div().w_full().text_xs().line_height(relative(1.45)).text_color(rgb(AMBER)).child(text)
+                        }))
+                    },
+                )
             })
             .collect();
         let mut default_rows = div().flex().flex_col().gap_2();
@@ -910,7 +924,7 @@ impl GraphEditor {
             (s.total_turns, s.max_total_turns, open, s.requests.len(), rows)
         };
         let live = self.graph.nodes.iter().filter(|n| !n.archived).count() as u64;
-        let max_nodes = u64::from(self.graph.limits.max_nodes);
+        let max_nodes = finite_cap(self.graph.limits.max_nodes);
 
         let mut per_runtime = div().flex().flex_col().gap_1p5();
         let mut any_rt = false;
@@ -972,9 +986,8 @@ impl GraphEditor {
                     ),
                 )
                 .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(FAINT)).child(format!(
-                    "턴 {}/{} · {}",
-                    r.turns,
-                    r.max_turns,
+                    "{} · {}",
+                    cap_text("턴", u64::from(r.turns), r.max_turns),
                     usage_breakdown(&r.usage, false).text
                 )))
         });
@@ -1028,13 +1041,8 @@ impl GraphEditor {
                     div()
                         .flex()
                         .gap_2()
-                        .child(stat(
-                            "턴",
-                            u64::from(total_turns),
-                            Some(u64::from(max_turns)),
-                            "메시지마다 새로 세요".into(),
-                        ))
-                        .child(stat("에이전트", live, Some(max_nodes), "살아있는 수".into()))
+                        .child(stat("턴", u64::from(total_turns), finite_cap(max_turns), "메시지마다 새로 세요".into()))
+                        .child(stat("에이전트", live, max_nodes, "살아있는 수".into()))
                         .child(stat("요청", open_reqs as u64, None, format!("진행 중 · 전체 {total_reqs}"))),
                 )
                 .when(any_rt, |d| {
@@ -1230,7 +1238,7 @@ impl GraphEditor {
         let live_children = self.graph.nodes.iter().filter(|n| n.spawned_by == Some(id) && !n.archived).count();
         let max_children = self.graph.limits.max_children;
         // One faint line of numbers; a gauge only once a limit is close.
-        let mut meta = vec![format!("턴 {turns}/{}", node.max_turns)];
+        let mut meta = vec![cap_text("턴", u64::from(turns), node.max_turns)];
         if usage.has_usage {
             meta.push(format!("{} 토큰", fmt_tokens(usage.input_tokens + usage.output_tokens)));
             if usage.has_cost {
@@ -1238,11 +1246,10 @@ impl GraphEditor {
             }
         }
         if node.allow_spawn && live_children > 0 {
-            meta.push(format!("자식 {live_children}/{max_children}"));
+            meta.push(cap_text("자식", live_children as u64, max_children));
         }
-        let near = |used: u64, max: u64| max == 0 || used as f64 >= max as f64 * 0.8;
-        let turns_near = near(u64::from(turns), u64::from(node.max_turns));
-        let children_near = node.allow_spawn && near(live_children as u64, u64::from(max_children));
+        let turns_near = near_cap(u64::from(turns), node.max_turns);
+        let children_near = node.allow_spawn && near_cap(live_children as u64, max_children);
         let usage_tip = usage.has_usage.then(|| {
             format!("입력 {} · 출력 {} 토큰", fmt_tokens(usage.input_tokens), fmt_tokens(usage.output_tokens))
         });
@@ -1548,23 +1555,15 @@ impl GraphEditor {
         }));
 
         let l = self.graph.limits;
-        let spawn = toggle_line(
-            "perm-spawn",
-            "에이전트 만들기",
-            format!(
-                "켜면 하위 에이전트(자식 {}개, 깊이 {}까지)와 새 그래프를 만들 수 있어요.",
-                l.max_children, l.max_depth
-            ),
-            None,
-            node.allow_spawn,
-        )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            if let Some(n) = this.graph.node_mut(id) {
-                n.allow_spawn = !n.allow_spawn;
-            }
-            this.sync();
-            cx.notify();
-        }));
+        let spawn = toggle_line("perm-spawn", "에이전트 만들기", spawn_hint(&l), None, node.allow_spawn).on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(n) = this.graph.node_mut(id) {
+                    n.allow_spawn = !n.allow_spawn;
+                }
+                this.sync();
+                cx.notify();
+            }),
+        );
 
         let archived = node.archived;
         let archive = toggle_line(
@@ -1648,11 +1647,24 @@ impl GraphEditor {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(TEXT))
+                                        .when(f.kind == super::Field::MaxTurns, |d| d.flex_none().whitespace_nowrap())
                                         .child(f.label),
                                 )
-                                .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(FAINT))
+                                        .when(f.kind == super::Field::MaxTurns, |d| d.flex_1().min_w_0())
+                                        .child(f.hint),
+                                )
+                                .when(f.kind == super::Field::MaxTurns, |d| {
+                                    d.child(self.turns_chip("node-turns-unlimited", id, false, cx))
+                                }),
                         )
-                        .child(f.input.clone())
+                        .when(!f.turns_unlimited, |d| d.child(f.input.clone()))
+                        .when(f.turns_unlimited, |d| {
+                            d.child(div().text_sm().text_color(rgb(FAINT)).child("제한 없이 써요"))
+                        })
                         .when(note && new_session_runtime && has_session, |d| {
                             d.child(
                                 div()
@@ -1817,7 +1829,16 @@ impl GraphEditor {
         let budgets = div()
             .flex()
             .gap_4()
-            .child(limit_meter("그룹 턴", u64::from(group_turns), u64::from(g.max_turns)).flex_1())
+            .when(!g.turns_unlimited(), |d| {
+                d.child(limit_meter("그룹 턴", u64::from(group_turns), u64::from(g.max_turns)).flex_1())
+            })
+            .when(g.turns_unlimited(), |d| {
+                d.child(div().flex_1().text_xs().text_color(rgb(FAINT)).child(cap_text(
+                    "그룹 턴",
+                    u64::from(group_turns),
+                    g.max_turns,
+                )))
+            })
             .when(g.kind == GroupKind::Vector, |d| {
                 d.child(limit_meter("멤버", g.members.len() as u64, u64::from(g.max_members)).flex_1())
             });
@@ -1952,26 +1973,44 @@ impl GraphEditor {
                 "크기가 변하는 그룹이에요. 리더 규칙은 Array와 같고, 멤버가 add_member로 새 멤버를 최대 인원까지 추가할 수 있어요."
             }
         };
-        let fields =
-            self.fields.iter().map(|f| {
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(f.label))
-                            .child(div().text_xs().text_color(rgb(FAINT)).child(f.hint)),
-                    )
-                    .child(f.input.clone())
-                    .children(f.error.clone().map(|e| {
+        let fields = self.fields.iter().map(|f| {
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .when(f.kind == super::Field::GroupMaxTurns, |d| d.flex_none().whitespace_nowrap())
+                                .child(f.label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(FAINT))
+                                .when(f.kind == super::Field::GroupMaxTurns, |d| d.flex_1().min_w_0())
+                                .child(f.hint),
+                        )
+                        .when(f.kind == super::Field::GroupMaxTurns, |d| {
+                            d.child(self.turns_chip("group-turns-unlimited", gid, true, cx))
+                        }),
+                )
+                .when(!f.turns_unlimited, |d| d.child(f.input.clone()))
+                .when(f.turns_unlimited, |d| d.child(div().text_sm().text_color(rgb(FAINT)).child("제한 없이 써요")))
+                .children(
+                    f.error.clone().map(|e| {
                         div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))
-                    }))
-            });
+                    }),
+                )
+        });
         div()
             .id("group-settings")
             .flex_1()
@@ -2281,7 +2320,7 @@ impl GraphEditor {
             .px_1()
             .text_xs()
             .text_color(rgb(FAINT))
-            .child(format!("이번 메시지 턴 {turns}/{max_turns}"))
+            .child(cap_text("이번 메시지 턴", u64::from(turns), max_turns))
             .when_some(cost_label(&usage, cost_gaps, 2), |d, cost| {
                 d.child(
                     div()

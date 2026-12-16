@@ -560,10 +560,10 @@ impl GraphEditor {
         let used = live.group_turns.get(&gid).copied().unwrap_or(0);
         let selected = self.selected == Some(gid) || self.multi.contains(&gid);
         // Turns only matter near the cap (or when the user is looking at this group).
-        let show_turns = used > 0 && (selected || u64::from(used) * 5 >= u64::from(g.max_turns) * 4);
-        let turns_color = if used >= g.max_turns {
+        let show_turns = super::limits_ui::group_badge_visible(used, g.max_turns, selected);
+        let turns_color = if !g.turns_unlimited() && used >= g.max_turns {
             RED
-        } else if u64::from(used) * 5 >= u64::from(g.max_turns) * 4 {
+        } else if super::limits_ui::near_cap(u64::from(used), g.max_turns) {
             AMBER
         } else {
             FAINT
@@ -660,7 +660,7 @@ impl GraphEditor {
                                     .flex_none()
                                     .text_size(s(FS_META))
                                     .text_color(rgb(turns_color))
-                                    .child(format!("턴 {used}/{max_turns}")),
+                                    .child(super::limits_ui::cap_text("턴", u64::from(used), max_turns)),
                             )
                         }),
                 )

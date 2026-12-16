@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 mod catalog;
+#[cfg(test)]
+mod unlimited_tests;
 pub use catalog::model_catalog;
 use catalog::{ModelCache, queue_initial, queue_refresh};
 
@@ -261,6 +263,8 @@ pub struct AgentNode {
     /// The group this agent belongs to, if any.
     pub group: Option<u64>,
     pub max_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns_before: Option<u32>,
     pub timeout_min: u32,
     /// Longest one turn may run in total, even while it keeps producing output (minutes).
     /// 0 = three times `timeout_min`.
@@ -293,6 +297,7 @@ impl Default for AgentNode {
             spawn_depth: 0,
             group: None,
             max_turns: 30,
+            max_turns_before: None,
             timeout_min: 30,
             max_turn_wall_min: 0,
             wait_all_replies: false,
@@ -342,6 +347,8 @@ pub struct Group {
     pub max_members: u32,
     /// Turns all members together may take per user task.
     pub max_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns_before: Option<u32>,
 }
 
 impl Default for Group {
@@ -354,13 +361,60 @@ impl Default for Group {
             members: Vec::new(),
             max_members: 6,
             max_turns: 60,
+            max_turns_before: None,
         }
     }
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl Group {
+    pub fn turns_unlimited(&self) -> bool {
+        is_unlimited(self.max_turns)
+    }
+
+    pub fn set_turns_unlimited(&mut self, on: bool) {
+        let restore = self.turns_restore_value();
+        toggle_unlimited(&mut self.max_turns, &mut self.max_turns_before, on, restore);
+    }
+
+    pub fn turns_restore_value(&self) -> u32 {
+        restore_limit(self.max_turns_before, 1, 1_000, Self::default().max_turns)
+    }
+
     pub fn leader(&self) -> Option<u64> {
         self.members.first().copied()
+    }
+}
+
+/// Stored sentinel for any cap whose finite value has been disabled.
+pub const UNLIMITED: u32 = u32::MAX;
+
+pub fn is_unlimited(n: u32) -> bool {
+    n == UNLIMITED
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitKind {
+    Nodes,
+    Children,
+    Depth,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    TotalTurns,
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn restore_limit(before: Option<u32>, min: u32, max: u32, fallback: u32) -> u32 {
+    before.filter(|n| (min..=max).contains(n)).unwrap_or(fallback)
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn toggle_unlimited(value: &mut u32, before: &mut Option<u32>, on: bool, restore: u32) {
+    if on && !is_unlimited(*value) {
+        *before = Some(*value);
+        *value = UNLIMITED;
+    } else if !on && is_unlimited(*value) {
+        *value = restore;
+        *before = None;
     }
 }
 
@@ -376,6 +430,14 @@ pub struct Limits {
     pub max_depth: u32,
     /// Turns across the graph per user task.
     pub max_total_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes_before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_children_before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth_before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_turns_before: Option<u32>,
     /// Cumulative graph token/cost limits, checked before a turn; 0 disables each limit.
     pub max_tokens: u64,
     pub max_cost_usd: f64,
@@ -393,6 +455,10 @@ impl Default for Limits {
             max_children: 4,
             max_depth: 2,
             max_total_turns: 200,
+            max_nodes_before: None,
+            max_children_before: None,
+            max_depth_before: None,
+            max_total_turns_before: None,
             max_tokens: 0,
             max_cost_usd: 0.0,
             max_wait_min: None,
@@ -400,11 +466,72 @@ impl Default for Limits {
     }
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+impl Limits {
+    pub fn get(&self, kind: LimitKind) -> u32 {
+        match kind {
+            LimitKind::Nodes => self.max_nodes,
+            LimitKind::Children => self.max_children,
+            LimitKind::Depth => self.max_depth,
+            LimitKind::TotalTurns => self.max_total_turns,
+        }
+    }
+
+    pub fn is_unlimited(&self, kind: LimitKind) -> bool {
+        is_unlimited(self.get(kind))
+    }
+
+    fn slot(&mut self, kind: LimitKind) -> (&mut u32, &mut Option<u32>) {
+        match kind {
+            LimitKind::Nodes => (&mut self.max_nodes, &mut self.max_nodes_before),
+            LimitKind::Children => (&mut self.max_children, &mut self.max_children_before),
+            LimitKind::Depth => (&mut self.max_depth, &mut self.max_depth_before),
+            LimitKind::TotalTurns => (&mut self.max_total_turns, &mut self.max_total_turns_before),
+        }
+    }
+
+    pub fn set_unlimited(&mut self, kind: LimitKind, on: bool) {
+        let restore = self.restore_value(kind);
+        let (value, before) = self.slot(kind);
+        toggle_unlimited(value, before, on, restore);
+    }
+
+    pub fn set_value(&mut self, kind: LimitKind, n: u32) {
+        let (value, before) = self.slot(kind);
+        *value = n.clamp(if kind == LimitKind::Depth { 0 } else { 1 }, 10_000);
+        *before = None;
+    }
+
+    pub fn restore_value(&self, kind: LimitKind) -> u32 {
+        let before = match kind {
+            LimitKind::Nodes => self.max_nodes_before,
+            LimitKind::Children => self.max_children_before,
+            LimitKind::Depth => self.max_depth_before,
+            LimitKind::TotalTurns => self.max_total_turns_before,
+        };
+        restore_limit(before, if kind == LimitKind::Depth { 0 } else { 1 }, 10_000, Self::default().get(kind))
+    }
+}
+
 /// The wait deadline of an agent with `wait_all_replies` when the graph sets none: one silent
 /// peer must not hold back everyone else's answers forever.
 pub const WAIT_ALL_DEADLINE_MIN: u32 = 120;
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl AgentNode {
+    pub fn turns_unlimited(&self) -> bool {
+        is_unlimited(self.max_turns)
+    }
+
+    pub fn set_turns_unlimited(&mut self, on: bool) {
+        let restore = self.turns_restore_value();
+        toggle_unlimited(&mut self.max_turns, &mut self.max_turns_before, on, restore);
+    }
+
+    pub fn turns_restore_value(&self) -> u32 {
+        restore_limit(self.max_turns_before, 1, 1_000, Self::default().max_turns)
+    }
+
     /// The wall-clock limit of one turn, in minutes (`max_turn_wall_min`, else 3 × the timeout).
     pub fn wall_limit_min(&self) -> u32 {
         if self.max_turn_wall_min > 0 { self.max_turn_wall_min } else { self.timeout_min.max(1).saturating_mul(3) }
@@ -836,6 +963,7 @@ impl Graph {
             spawned_by: Some(parent.id),
             spawn_depth: depth,
             max_turns: parent.max_turns,
+            max_turns_before: parent.max_turns_before,
             timeout_min: parent.timeout_min,
             max_turn_wall_min: parent.max_turn_wall_min,
             ..Default::default()
@@ -856,7 +984,7 @@ impl Graph {
                 "group members other than the leader cannot spawn nodes; in a vector group use add_member".into()
             );
         }
-        let depth = p.spawn_depth + 1;
+        let depth = p.spawn_depth.checked_add(1).ok_or("creation depth limit reached")?;
         let l = self.limits;
         if depth > l.max_depth {
             return Err(format!("creation depth limit reached (max depth {})", l.max_depth));
