@@ -689,6 +689,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rewritten_message_is_deduplicated_across_full_log_pages_without_a_server() {
+        let mut graph = Graph::default();
+        let node = graph.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        let rt = AgentRuntime::inert();
+        rt.sync_graph(&graph);
+        let request = rt.user_message(node, "queued".into()).unwrap().request_id;
+        rt.lock().nodes.get_mut(&node).unwrap().push_log(LogKind::Tool, "later work");
+        let dir = std::env::temp_dir().join(format!("wovi-log-pages-{}", std::process::id()));
+        let mut logs = GraphLogs::new(dir.clone());
+        for batch in rt.take_save().logs {
+            logs.append(batch.node, batch.clear, &batch.entries).unwrap();
+            rt.log_written(&batch);
+        }
+        let loaded = Loaded {
+            id: "test".into(),
+            rt: rt.clone(),
+            saved: AtomicU64::new(0),
+            files: Mutex::new(GraphFiles { logs, state: None, workspace: None, nodes_rev: None }),
+        };
+        let (mut all, more, _) = loaded.full_log(node, 0, 1).unwrap();
+        assert!(more);
+        assert_eq!(all[0].req_id, Some(request));
+        rt.cancel_queued(request).unwrap();
+        let mut since = all.last().unwrap().seq + 1;
+        loop {
+            let (part, more, _) = loaded.full_log(node, since, 1).unwrap();
+            since = part.last().map_or(since, |entry| entry.seq + 1);
+            all.extend(part);
+            if !more {
+                break;
+            }
+        }
+        crate::runtime::drop_superseded(&mut all);
+        let messages: Vec<_> = all.iter().filter(|entry| entry.kind == LogKind::UserIn).collect();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].sent_time.is_some());
+        drop(loaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn daemon_info_reads_legacy_metadata_and_preserves_protocol() {
         let legacy = json!({
             "pid": 42,

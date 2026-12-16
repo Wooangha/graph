@@ -14,6 +14,8 @@ pub mod cli_jobs;
 pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod health;
 mod mirror;
+mod pending;
+pub use pending::waiting_inbox;
 mod proc;
 mod saving;
 mod scheduler;
@@ -24,6 +26,8 @@ mod timeline;
 mod tools;
 mod types;
 
+#[cfg(test)]
+mod pending_tests;
 #[cfg(test)]
 mod tests;
 
@@ -316,11 +320,9 @@ impl AgentRuntime {
         }
         s.paused = false;
         let now_ms = chrono::Local::now().timestamp_millis();
-        for r in s.requests.values_mut().filter(|r| r.open) {
-            interrupt_request(r, now_ms);
-        }
         let ids: Vec<u64> = s.nodes.keys().copied().collect();
-        for id in ids {
+        for &id in &ids {
+            let queued = s.queued_requests(id);
             let n = s.nodes.get_mut(&id).unwrap();
             let had = !n.inbox.is_empty();
             n.inbox.clear();
@@ -328,6 +330,12 @@ impl AgentRuntime {
             if had {
                 n.push_log(LogKind::System, "■ 멈췄던 작업을 버렸어요");
             }
+            s.log_unstarted_stop(id, queued);
+        }
+        for r in s.requests.values_mut().filter(|r| r.open) {
+            interrupt_request(r, now_ms);
+        }
+        for id in ids {
             s.refresh_status(id);
         }
         s.total_turns = 0;
@@ -357,7 +365,36 @@ impl AgentRuntime {
 
         let now_ms = chrono::Local::now().timestamp_millis();
         let mut max_req_id = 0u64;
+        let mut legacy_started = std::collections::HashSet::new();
+        if resume {
+            let mut mark = |item: &InboxItem| {
+                let request = match item {
+                    InboxItem::Request(id) => Some(*id),
+                    reply => reply
+                        .reply_child()
+                        .and_then(|child| project.requests.iter().find(|req| req.id == child))
+                        .and_then(|req| req.parent),
+                };
+                if let Some(id) = request {
+                    legacy_started.insert(id);
+                }
+            };
+            for queue in project.queues.values() {
+                if let Some(item) = queue.running.as_ref() {
+                    mark(item);
+                }
+                if queue.quota_retry_at_ms.is_some()
+                    && let Some(item) = queue.running.as_ref().or_else(|| queue.inbox.first())
+                {
+                    mark(item);
+                }
+            }
+        }
         for mut req in project.requests.clone() {
+            req.started_ms_missing = false;
+            if resume && req.open && req.started_ms.is_none() && (legacy_started.contains(&req.id) || req.pending > 0) {
+                req.started_ms = Some(req.created_ms);
+            }
             if req.open && !resume {
                 interrupt_request(&mut req, now_ms);
             }
@@ -388,6 +425,7 @@ impl AgentRuntime {
             st.peers_seen = project.peers_seen.get(&n.id).cloned();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
+                    st.resumed = q.resumed || q.quota_retry_at_ms.is_some();
                     if let Some(item) = q.running.clone() {
                         st.inbox.push_back(item);
                         st.resumed = true;
@@ -522,6 +560,7 @@ impl AgentRuntime {
         }
         let mut s = self.lock();
         let (to, pos) = waiting_user_request(&s, request_id, "취소할")?;
+        s.record_user_request(request_id, None, true);
         if let Some(st) = s.nodes.get_mut(&to) {
             st.inbox.remove(pos);
         }
@@ -558,11 +597,16 @@ impl AgentRuntime {
         }
         let old = std::mem::replace(&mut req.content, content.clone());
         let sent_ms = req.created_ms;
+        let sent_time = req.created_at.clone();
         if let Some(n) = s.nodes.get_mut(&to) {
             n.drop_sent_message(request_id, &old, sent_ms);
         }
-        s.log(to, LogKind::System, format!("요청 #{request_id} · 대기 중인 메시지를 고쳤어요. 고친 내용만 전달돼요"));
         s.log_with(to, LogKind::UserIn, content, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
+        if let Some(node) = s.nodes.get_mut(&to) {
+            let entry = node.log.last_mut().unwrap();
+            entry.time = sent_time;
+            entry.ms = sent_ms.max(0) as u64;
+        }
         drop(s);
         self.bump();
         Ok(())
@@ -622,6 +666,7 @@ impl AgentRuntime {
         }
         let mut s = self.lock();
         let now_ms = chrono::Local::now().timestamp_millis();
+        let queued: Vec<_> = s.nodes.keys().map(|&id| (id, s.queued_requests(id))).collect();
         for n in s.nodes.values_mut() {
             n.inbox.clear();
             n.resumed = false;
@@ -638,6 +683,9 @@ impl AgentRuntime {
                 stop_turn(n);
             }
             n.push_log(LogKind::System, "■ 전체 정지");
+        }
+        for (id, requests) in queued {
+            s.log_unstarted_stop(id, requests);
         }
         for r in s.requests.values_mut() {
             if r.open {
@@ -851,11 +899,10 @@ fn waiting_user_request(s: &State, request_id: ReqId, action: &str) -> anyhow::R
     let item = InboxItem::Request(request_id);
     let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
     anyhow::ensure!(req.open && req.from == Party::User, "대기 중인 사용자 요청만 {action} 수 있어요");
-    anyhow::ensure!(req.pending == 0, "자식 요청의 답장을 기다리는 요청은 {action} 수 없어요");
+    anyhow::ensure!(req.started_ms.is_none(), STARTED);
     let st = s.nodes.get(&req.to).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요"))?;
-    anyhow::ensure!(st.current.as_ref() != Some(&item), STARTED);
     let pos = st.inbox.iter().position(|i| *i == item).ok_or_else(|| anyhow::anyhow!("대기열에 없는 요청이에요"))?;
-    anyhow::ensure!(!(st.resumed && pos == 0), STARTED);
+    anyhow::ensure!(waiting_inbox(st, &s.requests).contains(&item), STARTED);
     Ok((req.to, pos))
 }
 
@@ -867,6 +914,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
         s.detach_own_requests(target);
     }
     for &target in &targets {
+        let mut open_reqs = s.queued_requests(target);
         if let Some(n) = s.nodes.get_mut(&target) {
             n.inbox.clear();
             n.resumed = false;
@@ -886,8 +934,16 @@ fn stop_node_locked(s: &mut State, node: u64) {
             }
         }
         // Fail all open requests immediately so callers wake up and stopped parents stay closed.
-        let open_reqs: Vec<ReqId> = s.requests.values().filter(|r| r.open && r.to == target).map(|r| r.id).collect();
+        let mut rest: Vec<_> = s
+            .requests
+            .values()
+            .filter(|r| r.open && r.to == target && !open_reqs.contains(&r.id))
+            .map(|r| r.id)
+            .collect();
+        rest.sort_unstable();
+        open_reqs.extend(rest);
         for rid in open_reqs {
+            s.record_user_request(rid, None, true);
             s.deliver_reply(rid, "[system_error] 사용자가 중지했어요".into(), true);
         }
     }
@@ -943,6 +999,9 @@ fn requeue_orphans(s: &mut State) {
     orphans.sort_unstable();
     for (rid, to) in orphans {
         if let Some(n) = s.nodes.get_mut(&to) {
+            if let Some(req) = s.requests.get_mut(&rid) {
+                req.started_ms.get_or_insert(req.created_ms);
+            }
             n.inbox.push_back(InboxItem::Request(rid));
             n.resumed = true;
         }

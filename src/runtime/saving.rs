@@ -232,6 +232,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
                 queues.insert(
                     n.id,
                     SavedQueue {
+                        resumed: st.resumed,
                         running: first,
                         inbox: running.chain(st.flat_inbox()).collect(),
                         quota_retry_at_ms: st.quota_retry_at_ms,

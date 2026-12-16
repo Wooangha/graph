@@ -227,7 +227,7 @@ fn editing_a_waiting_request_keeps_its_place_and_replaces_its_text() {
     {
         let s = rt.lock();
         assert_eq!(s.requests[&second].content, "second, better ![a](<file:///C:/a.png>)");
-        assert!(s.nodes[&1].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("고쳤어요")));
+        assert!(!s.nodes[&1].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("고쳤어요")));
     }
     // The same text again changes nothing, so it logs nothing either.
     let entries = rt.lock().nodes[&1].log.len();
@@ -254,6 +254,8 @@ fn only_the_users_own_waiting_requests_can_be_edited() {
     let waiting = rt.user_message(1, "waiting".into()).unwrap().request_id;
     let peer = {
         let mut s = rt.lock();
+        let req = s.requests.get_mut(&started).unwrap();
+        req.started_ms = Some(req.created_ms);
         let n = s.nodes.get_mut(&1).unwrap();
         n.current = n.inbox.pop_front();
         n.status = Status::Running;
@@ -321,8 +323,13 @@ fn restored_running_requests_and_requests_with_children_cannot_be_cancelled() {
     }
 
     let parent = rt.user_message(3, "waiting on child".into()).unwrap().request_id;
+    {
+        let mut s = rt.lock();
+        let req = s.requests.get_mut(&parent).unwrap();
+        req.started_ms = Some(req.created_ms);
+    }
     let child = rt.lock().new_request(Party::Node(3), 2, "child".into(), Some(parent));
-    assert!(rt.cancel_queued(parent).unwrap_err().to_string().contains("자식 요청"));
+    assert!(rt.cancel_queued(parent).unwrap_err().to_string().contains("이미 시작한 요청"));
     let s = rt.lock();
     assert_eq!(s.requests[&parent].pending, 1);
     assert!(s.requests[&parent].open && s.requests[&child].open);

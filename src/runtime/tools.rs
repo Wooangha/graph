@@ -277,6 +277,7 @@ impl AgentRuntime {
         let pending: Vec<ReqId> =
             s.requests.values().filter(|r| r.open && group.members.contains(&r.to)).map(|r| r.id).collect();
         for request in pending {
+            s.record_user_request(request, None, true);
             s.deliver_reply(request, "[system_error] group was archived".into(), true);
         }
         // Replies between members may have been queued while closing their requests.

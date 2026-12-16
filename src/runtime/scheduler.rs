@@ -278,6 +278,13 @@ impl AgentRuntime {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn collect_tick(&self) -> Vec<TurnJob> {
+        let mut jobs = Vec::new();
+        self.tick_at_with(Instant::now(), |_, job| jobs.push(job));
+        jobs
+    }
+
     fn tick_at_with(&self, now: Instant, mut start_turn: impl FnMut(Self, TurnJob)) -> bool {
         let mut changed = false;
         let mut s = self.lock();
@@ -364,6 +371,7 @@ impl AgentRuntime {
 
             if node_cfg.archived {
                 if let InboxItem::Request(r) = item {
+                    s.record_user_request(r, None, true);
                     s.deliver_reply(r, "[system_error] 대상 에이전트가 보관(archived)됐어요".into(), true);
                 }
                 s.refresh_status(id);
@@ -371,6 +379,9 @@ impl AgentRuntime {
             }
 
             if let Some(reason) = check_turn_budget(&s, id, &node_cfg) {
+                if let InboxItem::Request(r) = &item {
+                    s.record_user_request(*r, None, true);
+                }
                 s.log(id, LogKind::Error, reason.clone());
                 fail_inbox_item(&mut s, item, &reason);
                 s.refresh_status(id);
@@ -937,6 +948,9 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                 return (None, format!("[request {r}] (no longer exists)"));
             };
             let sender = s.party_name(req.from);
+            if req.started_ms.is_none() && req.from == Party::User {
+                s.record_user_request(*r, turn_id, false);
+            }
             if req.from != Party::User {
                 let meta = LogMeta { turn_id, ..LogMeta::message(*r, &sender) };
                 s.log_with(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content), meta);
@@ -991,6 +1005,9 @@ fn begin_turn(
     prompt: String,
     now: Instant,
 ) -> TurnJob {
+    if let Some(req) = active.and_then(|id| s.requests.get_mut(&id)) {
+        req.started_ms.get_or_insert_with(|| chrono::Local::now().timestamp_millis());
+    }
     let system = s.system_text(&node_cfg);
     // No folder: an empty path, which the launcher refuses before starting anything.
     let workdir = s.graph.workdir_for(&node_cfg).unwrap_or_default();
@@ -1345,6 +1362,8 @@ mod tests {
                     reply: None,
                     created_at: String::new(),
                     created_ms: 0,
+                    started_ms: None,
+                    started_ms_missing: false,
                     finished_ms: Some(0),
                     late_replies: 0,
                     waited_ms: 0,

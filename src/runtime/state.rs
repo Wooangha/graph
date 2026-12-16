@@ -113,6 +113,8 @@ impl State {
                 reply: None,
                 created_at: now.format("%H:%M:%S").to_string(),
                 created_ms: now.timestamp_millis(),
+                started_ms: None,
+                started_ms_missing: false,
                 finished_ms: None,
                 late_replies: 0,
                 waited_ms: 0,

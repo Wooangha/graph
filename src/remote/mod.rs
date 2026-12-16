@@ -555,6 +555,7 @@ mod tests {
             seq: 500,
             time: "12:00:00".into(),
             ms: 1_712_345_678_901,
+            sent_time: None,
             kind: LogKind::Assistant,
             text: "kept".into(),
             req_id: Some(7),
@@ -637,7 +638,12 @@ mod tests {
         let (full, _) = mirror.fetch_full_log(f.node).unwrap();
         assert!(!full.iter().any(|e| e.text == "first"));
 
-        f.rt.lock().nodes.get_mut(&f.node).unwrap().resumed = true;
+        {
+            let mut state = f.rt.lock();
+            state.nodes.get_mut(&f.node).unwrap().resumed = true;
+            let request = state.requests.get_mut(&first).unwrap();
+            request.started_ms = Some(request.created_ms);
+        }
         let error = mirror.edit_queued(first, "too late".into()).unwrap_err().to_string();
         assert_eq!(error, "이미 시작한 요청은 중지 버튼을 사용해 주세요");
         assert!(mirror.edit_queued(second, " ".into()).is_err());

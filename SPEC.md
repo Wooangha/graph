@@ -73,6 +73,7 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 - Clicking a node shows its live log (requests received, thinking, tool calls, replies) and a chat box.
 - Saved: graph, node settings, `session_id`, logs, plus each node's running and queued inbox items (`queues`) and turn counters. After a backend restart that work is restored **paused**: the user continues it (running turns resume with a note, open requests nobody holds are re-queued) or discards it (open requests become `interrupted`). The `auto_resume` setting continues it without asking.
 - Each graph is mirrored to `<workspace>/.ai-graph/<id>.json` (`ai-graph/graph-v1`, no session ids). Opening a workspace imports graphs found there.
+- A user message is logged when it is sent and logged again, under the same request id, when its turn starts or when it leaves the queue without one; readers keep only the newest entry. The log therefore has each message where its work begins.
 
 ## 7. Roadmap
 

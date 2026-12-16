@@ -694,7 +694,7 @@ enum FeedRow {
     },
     Card(FeedItem),
     /// The streaming text of the turn in progress.
-    Draft(LogEntry, Option<(String, u32)>),
+    Draft(Box<LogEntry>, Option<(String, u32)>),
     Retry(u64, RequestStatus),
 }
 
@@ -849,12 +849,12 @@ fn find_unquoted(s: &str, is: impl Fn(char) -> bool) -> Option<usize> {
     })
 }
 
-/// The log to export and how many entries it lacks: the whole one if it could be read, up to the
-/// end of the `retained` one that was on screen.
+/// The whole log when available and nonempty; otherwise the retained snapshot and its loss count.
 fn whole_log(full: Option<(Vec<LogEntry>, u64)>, retained: Vec<LogEntry>, dropped: u64) -> (Vec<LogEntry>, u64) {
-    let Some((end, (mut log, lost))) = retained.last().map(|e| e.seq).zip(full) else { return (retained, dropped) };
-    log.retain(|e| e.seq <= end);
-    if log.is_empty() { (retained, dropped) } else { (log, lost) }
+    match full {
+        Some((log, lost)) if !log.is_empty() => (log, lost),
+        _ => (retained, dropped),
+    }
 }
 
 /// Says why the feed starts where it does.
@@ -1667,8 +1667,8 @@ impl GraphEditor {
     /// picks.
     pub(super) fn export_log_markdown(&mut self, node: u64, cx: &mut Context<Self>) {
         let Some(name) = self.graph.node(node).map(|n| n.name.clone()) else { return };
-        // Snapshot now: the dialog can stay open while another graph or node is shown, and the
-        // file must hold the log that was on screen when "내보내기" was pressed.
+        // Keep this node's retained log as a fallback: the dialog can stay open while another
+        // graph or node is shown.
         let (log, dropped) = {
             let s = self.runtime.lock();
             s.nodes.get(&node).map(|st| (st.log.clone(), st.dropped_entries)).unwrap_or_default()
@@ -1887,7 +1887,7 @@ impl GraphEditor {
             rows.push(FeedRow::Empty { title, hint });
         }
         rows.extend(feed.into_iter().map(FeedRow::Card));
-        rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(entry, meta)));
+        rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(Box::new(entry), meta)));
         rows.extend(p.retry.map(|(rid, status)| FeedRow::Retry(rid, status)));
 
         let keys: Vec<RowKey> = rows.iter().map(|r| self.row_key(r, p.live_turn)).collect();
@@ -3756,14 +3756,53 @@ mod tests {
         assert!(dropped_note(5, None).contains("삭제됐어요"));
 
         let all: Vec<LogEntry> = (0..6).map(|i| mk(i, LogKind::Assistant, &format!("항목 {i}"))).collect();
-        // Entry 5 came after the export was started.
+        // Entry 5 came after the export was started and stays in the whole log.
         let (log, lost) = whole_log(Some((all.clone(), 0)), all[3..5].to_vec(), 3);
-        assert_eq!((log.len(), lost), (5, 0));
+        assert_eq!((log.len(), lost), (6, 0));
         let md = export_markdown("lead", "t", &log, lost);
-        assert!(md.contains("항목 0") && md.contains("항목 4") && !md.contains("항목 5"));
+        assert!(md.contains("항목 0") && md.contains("항목 4") && md.contains("항목 5"));
         assert!(!md.contains("포함되지 않았어요"));
         // An older backend has no file to read.
         assert_eq!(whole_log(None, all[3..5].to_vec(), 3).1, 3);
+    }
+
+    #[test]
+    fn markdown_export_keeps_a_queued_message_that_started_after_export_was_requested_once() {
+        let queued = LogEntry { req_id: Some(42), ..mk(10, LogKind::UserIn, "내보내는 동안 시작한 요청") };
+        let work = mk(11, LogKind::Tool, "$ previous-work");
+        let retained = vec![queued.clone(), work.clone()];
+        let started = LogEntry {
+            seq: 12,
+            time: "12:01:00".into(),
+            sent_time: Some(queued.time.clone()),
+            turn_id: Some(7),
+            ..queued
+        };
+        // The full-log reader keeps only the latest entry for the request.
+        let full = vec![work, started, mk(13, LogKind::Thinking, "새 작업")];
+        let (log, lost) = whole_log(Some((full, 0)), retained, 3);
+        assert_eq!(lost, 0);
+        assert_eq!(log.iter().filter(|e| e.kind == LogKind::UserIn && e.req_id == Some(42)).count(), 1);
+        let md = export_markdown("lead", "t", &log, lost);
+        assert_eq!(md.matches("내보내는 동안 시작한 요청").count(), 1);
+        assert!(md.contains("## 12:01:00 · 나"));
+        assert!(md.find("previous-work").unwrap() < md.find("내보내는 동안 시작한 요청").unwrap());
+        assert!(md.find("내보내는 동안 시작한 요청").unwrap() < md.find("새 작업").unwrap());
+    }
+
+    #[test]
+    fn whole_log_uses_retained_only_when_full_read_failed_or_was_empty() {
+        let retained = vec![mk(3, LogKind::Assistant, "화면에 있던 항목")];
+        for full in [None, Some((Vec::new(), 99))] {
+            let (log, lost) = whole_log(full, retained.clone(), 3);
+            assert_eq!(lost, 3);
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].seq, 3);
+            assert_eq!(log[0].text, "화면에 있던 항목");
+        }
+        let (log, lost) = whole_log(Some((retained, 2)), Vec::new(), 0);
+        assert_eq!((log.len(), lost), (1, 2));
+        assert_eq!(log[0].seq, 3);
     }
 
     #[test]

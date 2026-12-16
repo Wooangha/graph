@@ -144,6 +144,8 @@ pub struct LogEntry {
     /// Epoch milliseconds for merging logs across nodes; 0 in legacy saved logs.
     #[serde(default)]
     pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_time: Option<String>,
     pub kind: LogKind,
     pub text: String,
     /// Position in the node's log, unique per node; the UI keys its views on it.
@@ -192,6 +194,7 @@ pub fn drop_superseded(log: &mut Vec<LogEntry>) {
 /// The structured part of a [`LogEntry`]. `turn_id` is filled in while a turn runs.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LogMeta {
+    pub sent_time: Option<String>,
     pub req_id: Option<ReqId>,
     pub peer: Option<String>,
     pub tool_name: Option<String>,
@@ -223,6 +226,11 @@ pub struct Request {
     pub reply: Option<String>,
     pub created_at: String,
     pub created_ms: i64,
+    #[serde(default)]
+    pub started_ms: Option<i64>,
+    /// Only mirrors of older backends use the legacy waiting heuristic.
+    #[serde(skip)]
+    pub started_ms_missing: bool,
     pub finished_ms: Option<i64>,
     pub late_replies: u32,
     /// How long the current wait for children's replies has lasted (ms), counted only while not
@@ -332,6 +340,8 @@ impl Notice {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedQueue {
+    #[serde(default)]
+    pub resumed: bool,
     /// The item the node was working on when it was saved (runs again first).
     pub running: Option<InboxItem>,
     pub inbox: Vec<InboxItem>,
@@ -520,6 +530,7 @@ impl NodeState {
         self.log.push(LogEntry {
             time: now.format("%H:%M:%S").to_string(),
             ms: now.timestamp_millis().max(0) as u64,
+            sent_time: meta.sent_time,
             kind,
             text: text.into(),
             seq,

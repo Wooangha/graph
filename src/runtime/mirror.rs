@@ -407,21 +407,13 @@ impl AgentRuntime {
     pub fn fetch_full_log(&self, node: u64) -> anyhow::Result<(Vec<LogEntry>, u64)> {
         let b = self.remote.as_ref().ok_or_else(|| anyhow::anyhow!("no backend"))?;
         let client = b.client.clone().with_timeout(Duration::from_secs(30));
-        let mut log: Vec<LogEntry> = Vec::new();
-        let mut since = 0;
-        loop {
-            let v = client.call("GET", &b.path(&format!("/node/{node}/full_log?since={since}")), None)?;
-            let entries = Vec::<LogEntry>::deserialize(&v["entries"])?;
-            let next = entries.last().map(|e| e.seq + 1);
-            log.extend(entries);
-            match next {
-                Some(next) if v["more"].as_bool() == Some(true) => since = next,
-                _ => {
-                    drop_superseded(&mut log);
-                    return Ok((log, v["lost"].as_u64().unwrap_or(0)));
-                }
-            }
-        }
+        collect_full_log(|since| client.call("GET", &b.path(&format!("/node/{node}/full_log?since={since}")), None))
+    }
+
+    /// One poll's wire payload, also used by the headless persistence tests.
+    #[cfg(test)]
+    pub(super) fn apply_test_mirror(&self, value: &Value) -> u64 {
+        self.apply_mirror(value)
     }
 
     /// Identifies this mirror's current backend baseline; local runtimes always return zero.
@@ -502,7 +494,10 @@ impl AgentRuntime {
         let graph = if rev >= known_rev { Graph::deserialize(&v["graph"]).ok() } else { None };
         let total_usage: super::Usage = decode(&v["total_usage"]);
         let group_turns: HashMap<u64, u32> = decode(&v["group_turns"]);
-        let mut requests = Vec::<Request>::deserialize(&v["requests"]).ok().map(|reqs| {
+        let mut requests = Vec::<Request>::deserialize(&v["requests"]).ok().map(|mut reqs| {
+            for (req, raw) in reqs.iter_mut().zip(v["requests"].as_array().into_iter().flatten()) {
+                req.started_ms_missing = raw.get("started_ms").is_none();
+            }
             let last = reqs.iter().map(|r| r.id).max().unwrap_or(0);
             (last, reqs.into_iter().map(|r| (r.id, r)).collect::<HashMap<_, _>>())
         });
@@ -580,6 +575,28 @@ fn record_mirror_lock(held: Duration) {
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn decode<T: serde::de::DeserializeOwned + Default>(v: &Value) -> T {
     T::deserialize(v).unwrap_or_default()
+}
+
+/// Collects all pages before dropping earlier versions, including entries read before a rewrite.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(super) fn collect_full_log(
+    mut fetch: impl FnMut(u64) -> anyhow::Result<Value>,
+) -> anyhow::Result<(Vec<LogEntry>, u64)> {
+    let mut log: Vec<LogEntry> = Vec::new();
+    let mut since = 0;
+    loop {
+        let value = fetch(since)?;
+        let entries = Vec::<LogEntry>::deserialize(&value["entries"])?;
+        let next = entries.last().map(|entry| entry.seq + 1);
+        log.extend(entries);
+        match next {
+            Some(next) if value["more"].as_bool() == Some(true) => since = next,
+            _ => {
+                drop_superseded(&mut log);
+                return Ok((log, value["lost"].as_u64().unwrap_or(0)));
+            }
+        }
+    }
 }
 
 /// One node of a mirror response, decoded before the state lock is taken.
