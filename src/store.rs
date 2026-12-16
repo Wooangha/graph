@@ -192,6 +192,19 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &bytes)
 }
 
+#[cfg(test)]
+pub(crate) fn test_store_root() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        std::env::temp_dir().join(format!(
+            "wovi-test-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ))
+    })
+    .clone()
+}
+
 /// Handle to the store folder. Cheap to clone; holds no open files.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -209,6 +222,7 @@ impl Store {
     }
 
     /// This user's own store, whatever `$AI_GRAPH_STORE` says.
+    #[cfg(not(test))]
     pub fn user_default() -> Self {
         let root = match std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             Some(appdata) => PathBuf::from(appdata).join("ai-graph"),
@@ -220,6 +234,11 @@ impl Store {
                 .join(".ai-graph"),
         };
         Self::in_dir(root)
+    }
+
+    #[cfg(test)]
+    pub fn user_default() -> Self {
+        Self::in_dir(test_store_root())
     }
 
     /// A store rooted at `root` (created on the first write).

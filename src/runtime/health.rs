@@ -306,6 +306,15 @@ pub struct Busy;
 /// dropped, and by the OS if the process dies.
 pub struct CliLock(#[allow(dead_code)] Option<std::fs::File>);
 
+impl Drop for CliLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            // A concurrent fork can keep a descriptor alive until exec even after this File closes.
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// One folder per user, whatever store a backend uses: the CLIs belong to the user.
 pub(super) fn locks_dir() -> PathBuf {
     let root =
@@ -974,6 +983,40 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         assert!(lock_cli(&file, rt).is_ok());
         std::fs::remove_file(&file).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_cli_lock_releases_it_while_a_forked_child_keeps_its_descriptor() {
+        let dir = std::env::temp_dir().join(format!("wovi-fork-lock-{}", super::super::new_token()));
+        let rt = Runtime::CodexCli;
+        let lookups = (use_cli_in(&dir, rt).unwrap(), use_cli_in(&dir, rt).unwrap());
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // Only async-signal-safe libc calls run in the child before _exit.
+            unsafe {
+                libc::close(pipe[1]);
+                let mut byte = 0u8;
+                libc::read(pipe[0], std::ptr::addr_of_mut!(byte).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(pipe[0]);
+        }
+        drop(lookups);
+        let install = lock_cli(&dir, rt);
+        unsafe {
+            libc::write(pipe[1], b"x".as_ptr().cast(), 1);
+            libc::close(pipe[1]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(install.is_ok(), "a child descriptor must not retain a finished lookup's lock");
+        drop(install);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

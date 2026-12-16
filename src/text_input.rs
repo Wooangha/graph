@@ -184,6 +184,10 @@ fn track_link_hover(
     true
 }
 
+fn restore_drawn_link_revision(revision: &mut usize, drawn_revision: usize) {
+    *revision = drawn_revision;
+}
+
 /// Additive styling for a UTF-8 byte range in selectable, read-only text.
 /// Invalid ranges are ignored; endpoints within a character are expanded to its boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -412,6 +416,7 @@ pub struct TextInput {
     style_spans: Vec<TextStyleSpan>,
     links: LinkState,
     link_revision: usize,
+    drawn_link_revision: usize,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -442,6 +447,7 @@ impl TextInput {
             style_spans: Vec::new(),
             links: LinkState::default(),
             link_revision: 0,
+            drawn_link_revision: 0,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -838,6 +844,8 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep the rendered id when hover changed immediately before this press.
+        restore_drawn_link_revision(&mut self.link_revision, self.drawn_link_revision);
         let link = self.link_at_position(event.position);
         let link_origin =
             (link.is_some() && !event.modifiers.shift && event.click_count == 1).then_some(event.position);
@@ -1697,6 +1705,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn_link_revision = self.link_revision;
         let focused = self.focus_handle.is_focused(window);
         let hovered = self.link_at_position(window.mouse_position()).map(|link| link.url);
         let tip = hovered.clone().filter(|_| {
@@ -1857,6 +1866,30 @@ mod tests {
         assert_eq!(revision, 2);
         assert!(super::track_link_hover(&mut hovered, &mut revision, None, false));
         assert_eq!(revision, 3);
+    }
+
+    #[test]
+    fn link_press_discards_only_hover_revisions_not_yet_drawn() {
+        for mut hovered in [None, Some("https://a.com/".into())] {
+            let mut revision = 7;
+            let drawn = revision;
+            let next = Some("https://b.com/".into());
+            assert!(super::track_link_hover(&mut hovered, &mut revision, next.clone(), false));
+            assert_ne!(revision, drawn);
+            super::restore_drawn_link_revision(&mut revision, drawn);
+            assert_eq!(("text-input", revision), ("text-input", drawn));
+            assert_eq!(hovered, next);
+        }
+    }
+
+    #[test]
+    fn link_press_keeps_the_revision_of_an_already_drawn_tooltip() {
+        let mut hovered = Some("https://a.com/".into());
+        let mut revision = 7;
+        assert!(super::track_link_hover(&mut hovered, &mut revision, Some("https://b.com/".into()), false));
+        let drawn = revision;
+        super::restore_drawn_link_revision(&mut revision, drawn);
+        assert_eq!(revision, 8);
     }
 
     #[test]

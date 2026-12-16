@@ -1,6 +1,6 @@
 //! Turn scheduler loop, per-node turn lifecycle, and shared process/event helpers.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command};
@@ -615,7 +615,10 @@ fn logged_quota_clock_retries(
     now: i64,
     rejection: Option<&crate::quota::ClaudeRejection>,
 ) -> Option<u32> {
-    if !crate::quota::has_reset_clock(text) || rejection.and_then(|info| info.resets_at).is_some_and(|at| at > now) {
+    if !crate::quota::has_reset_clock(text)
+        || crate::quota::reset_clock_is_near_future(text, now)
+        || rejection.and_then(|info| info.resets_at).is_some_and(|at| at > now)
+    {
         return None;
     }
     let failed: HashSet<_> =
@@ -851,26 +854,98 @@ pub(super) fn enforce_wall_clock_at(s: &mut State, id: u64, limit_min: u32, now:
     false
 }
 
-/// Counts waiting time on requests that wait for children (only while not paused) and, once a
+fn has_ready_inbox_item(s: &State, id: u64) -> bool {
+    let Some(node) = s.nodes.get(&id) else {
+        return false;
+    };
+    let wait_all = s.graph.node(id).is_some_and(|node| node.wait_all_replies);
+    node.inbox.iter().any(|item| {
+        !wait_all
+            || item.has_error()
+            || reply_parent(s, item).is_none_or(|parent| {
+                s.requests.get(&parent).is_none_or(|request| !request.open || request.pending == 0)
+            })
+    })
+}
+
+fn open_request_children(s: &State) -> HashMap<ReqId, Vec<ReqId>> {
+    let mut children: HashMap<_, Vec<_>> = HashMap::new();
+    for request in s.requests.values().filter(|request| request.open) {
+        if let Some(parent) = request.parent {
+            children.entry(parent).or_default().push(request.id);
+        }
+    }
+    children
+}
+
+fn descendants_wait_only_for_quota(s: &State, parent: ReqId, children: &HashMap<ReqId, Vec<ReqId>>) -> bool {
+    let mut seen = HashSet::from([parent]);
+    let mut pending = vec![parent];
+    let mut found_quota_leaf = false;
+    while let Some(parent) = pending.pop() {
+        for &id in children.get(&parent).into_iter().flatten() {
+            if !seen.insert(id) {
+                continue;
+            }
+            pending.push(id);
+            let request = &s.requests[&id];
+            let Some(node) = s.nodes.get(&request.to) else {
+                return false;
+            };
+            if node.status == Status::Running || node.retry.is_some_and(|retry| retry.kind != FailureKind::Quota) {
+                return false;
+            }
+            let has_children = children.contains_key(&id);
+            if node.quota_retry_at_ms.is_some() || node.retry.is_some_and(|retry| retry.kind == FailureKind::Quota) {
+                // Repeated backoff without a known reset must not suspend the parent's deadline forever.
+                if node.quota_retries as usize >= crate::quota::BACKOFF_SECS.len() {
+                    return false;
+                }
+                found_quota_leaf |= !has_children;
+                continue;
+            }
+            // Held wait-all replies do not make an intermediate request runnable.
+            if request.started_ms.is_none() || has_ready_inbox_item(s, request.to) || !has_children {
+                return false;
+            }
+        }
+    }
+    found_quota_leaf
+}
+
+/// Counts waiting time on requests that wait for children (only while not paused or entirely quota-blocked) and, once a
 /// request has waited `limits.max_wait_min` (or the default of a `wait_all_replies` agent), gives up on its children: every open child request
 /// and everything below it is interrupted, child turns still working on them are stopped, and
 /// the waiting agent gets one `[timeout]` reply so it can carry on. Returns whether anything
 /// changed.
 pub(super) fn expire_wait_deadlines(s: &mut State, now: Instant) -> bool {
+    if s.paused {
+        for node in s.nodes.values_mut() {
+            node.wait_tick = Some(now);
+        }
+        return false;
+    }
+    let children = open_request_children(s);
+    let quota_waiting: HashSet<_> = s
+        .requests
+        .values()
+        .filter(|r| r.open && r.pending > 0)
+        .filter(|r| descendants_wait_only_for_quota(s, r.id, &children))
+        .map(|r| r.id)
+        .collect();
     let ids: Vec<u64> = s.nodes.keys().copied().collect();
     for id in ids {
         let Some(n) = s.nodes.get_mut(&id) else { continue };
         let elapsed = n.wait_tick.map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64);
         n.wait_tick = Some(now);
-        if s.paused || elapsed == 0 {
+        if elapsed == 0 {
             continue;
         }
-        for r in s.requests.values_mut().filter(|r| r.to == id && r.open && r.pending > 0) {
+        for r in
+            s.requests.values_mut().filter(|r| r.to == id && r.open && r.pending > 0 && !quota_waiting.contains(&r.id))
+        {
             r.waited_ms = r.waited_ms.saturating_add(elapsed);
         }
-    }
-    if s.paused {
-        return false;
     }
     let graph_limit = s.graph.limits.max_wait_min.filter(|m| *m > 0);
     let limit_of = |node: u64| {
@@ -2021,6 +2096,341 @@ mod tests {
         assert_eq!(s.requests[&ask].late_replies, 0, "not counted twice");
     }
 
+    fn quota_wait_for_test(rt: &AgentRuntime, id: u64, legacy: bool) {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&id).unwrap();
+        let at = chrono::Utc::now().timestamp_millis() + 7 * 86400 * 1000;
+        n.status = Status::Error;
+        n.failure_kind = Some(super::FailureKind::Quota);
+        n.quota_retry_at_ms = legacy.then_some(at);
+        n.retry =
+            (!legacy).then_some(super::super::RetryState { kind: super::FailureKind::Quota, attempt: 1, at_ms: at });
+    }
+
+    #[test]
+    fn parent_wait_deadlines_pause_for_quota_only_descendants() {
+        for legacy in [false, true] {
+            for deeper in [false, true] {
+                for graph_limit in [None, Some(1)] {
+                    let (rt, boss, task, asks) = boss_waiting_for(1);
+                    let child = rt.lock().requests[&asks[0]].to;
+                    rt.lock().graph.node_mut(boss).unwrap().wait_all_replies = true;
+                    rt.lock().graph.limits.max_wait_min = graph_limit;
+                    quota_wait_for_test(&rt, child, legacy);
+                    if deeper {
+                        let grand = add_node(&rt, "quota grandchild");
+                        let mut s = rt.lock();
+                        s.new_request(Party::Node(child), grand, "deeper".into(), Some(asks[0]));
+                        s.nodes.get_mut(&grand).unwrap().inbox.clear();
+                        drop(s);
+                        quota_wait_for_test(&rt, grand, legacy);
+                    }
+                    let t0 = Instant::now();
+                    rt.tick_at(t0);
+                    rt.tick_at(t0 + Duration::from_secs(121 * 60));
+                    assert!(rt.lock().requests[&asks[0]].open);
+                    assert_eq!(rt.lock().requests[&task].waited_ms, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parent_wait_deadlines_count_running_descendants_and_nonquota_waits() {
+        for mode in ["network", "running grandchild", "other waiting child"] {
+            let (rt, _, task, asks) = boss_waiting_for(if mode == "other waiting child" { 2 } else { 1 });
+            let child = rt.lock().requests[&asks[0]].to;
+            rt.lock().graph.limits.max_wait_min = Some(1);
+            quota_wait_for_test(&rt, child, false);
+            if mode == "network" {
+                let mut s = rt.lock();
+                let n = s.nodes.get_mut(&child).unwrap();
+                n.retry.as_mut().unwrap().kind = super::FailureKind::Network;
+                n.failure_kind = Some(super::FailureKind::Network);
+            }
+            let t0 = Instant::now();
+            if mode == "running grandchild" {
+                let grand = add_node(&rt, "working grandchild");
+                let mut s = rt.lock();
+                let deeper = s.new_request(Party::Node(child), grand, "working".into(), Some(asks[0]));
+                let cfg = s.graph.node_mut(grand).unwrap();
+                cfg.timeout_min = 10_000;
+                cfg.max_turn_wall_min = 10_000;
+                let n = s.nodes.get_mut(&grand).unwrap();
+                n.inbox.clear();
+                n.status = Status::Running;
+                n.active = Some(deeper);
+                n.turn_started = Some(t0);
+                n.last_activity = t0;
+            }
+            rt.tick_at(t0);
+            rt.tick_at(t0 + Duration::from_secs(61));
+            assert!(!rt.lock().requests[&asks[0]].open, "{mode}");
+            assert_eq!(rt.lock().requests[&task].pending, 0);
+        }
+    }
+
+    #[test]
+    fn parent_wait_deadlines_resume_without_charging_quota_wait_time() {
+        let (rt, _, task, asks) = boss_waiting_for(1);
+        let child = rt.lock().requests[&asks[0]].to;
+        rt.lock().graph.limits.max_wait_min = Some(1);
+        quota_wait_for_test(&rt, child, false);
+        let t0 = Instant::now();
+        rt.tick_at(t0);
+        let resumed = t0 + Duration::from_secs(121 * 60);
+        rt.tick_at(resumed);
+        assert_eq!(rt.lock().requests[&task].waited_ms, 0);
+        {
+            let mut s = rt.lock();
+            let cfg = s.graph.node_mut(child).unwrap();
+            cfg.timeout_min = 10_000;
+            cfg.max_turn_wall_min = 10_000;
+            let n = s.nodes.get_mut(&child).unwrap();
+            n.quota_retry_at_ms = None;
+            n.retry = None;
+            n.status = Status::Running;
+            n.active = Some(asks[0]);
+            n.last_activity = resumed;
+            n.turn_started = Some(resumed);
+        }
+        rt.tick_at(resumed + Duration::from_secs(30));
+        assert_eq!(rt.lock().requests[&task].waited_ms, 30_000);
+        assert!(rt.lock().requests[&asks[0]].open);
+        rt.tick_at(resumed + Duration::from_secs(61));
+        assert!(!rt.lock().requests[&asks[0]].open);
+    }
+
+    fn fail_waiting_child_at(rt: &AgentRuntime, request: u64, text: &str, now: i64, clock: Instant) {
+        let mut s = rt.lock();
+        let child = s.requests[&request].to;
+        let config = s.graph.node(child).unwrap().clone();
+        let n = s.nodes.get_mut(&child).unwrap();
+        n.inbox.clear();
+        n.quota_retry_at_ms = None;
+        n.retry = None;
+        n.current = Some(InboxItem::Request(request));
+        let job = super::begin_turn(&mut s, child, config, Some(request), "work".into(), clock);
+        assert!(super::finish_turn_locked_at(
+            &mut s,
+            child,
+            job.turn_seq,
+            super::TurnOutcome { error: Some(text.into()), ..Default::default() },
+            now,
+        ));
+        assert_eq!(s.nodes[&child].failure_kind, Some(FailureKind::Quota));
+    }
+
+    fn assert_parent_expires_after_repeated_quota_backoff(text: &str) {
+        use chrono::TimeZone;
+
+        crate::quota::with_test_codex_quota(Default::default(), || {
+            let (rt, boss, _, asks) = boss_waiting_for(1);
+            let child = rt.lock().requests[&asks[0]].to;
+            rt.lock().graph.node_mut(boss).unwrap().wait_all_replies = true;
+            rt.lock().graph.node_mut(child).unwrap().runtime = Runtime::CodexCli;
+            let now = chrono::Local.with_ymd_and_hms(2026, 12, 15, 20, 59, 19).earliest().unwrap().timestamp();
+            let t0 = Instant::now();
+            for (index, elapsed) in [0, 120, 420, 1320].into_iter().enumerate() {
+                let clock = t0 + Duration::from_secs(elapsed);
+                fail_waiting_child_at(&rt, asks[0], text, now + elapsed as i64, clock);
+                assert_eq!(rt.lock().nodes[&child].quota_retries, index as u32 + 1);
+                super::expire_wait_deadlines(&mut rt.lock(), clock);
+                assert!(rt.lock().requests[&asks[0]].open);
+            }
+            super::expire_wait_deadlines(&mut rt.lock(), t0 + Duration::from_secs(140 * 60));
+            assert!(
+                !rt.lock().requests[&asks[0]].open,
+                "unresolved quota backoff must not suspend the parent forever: {text}"
+            );
+        });
+    }
+
+    #[test]
+    fn credit_balance_backoffs_eventually_count_the_parent_deadline() {
+        assert_parent_expires_after_repeated_quota_backoff("Credit balance is too low");
+    }
+
+    #[test]
+    fn billing_quota_backoffs_eventually_count_the_parent_deadline() {
+        assert_parent_expires_after_repeated_quota_backoff(
+            "You exceeded your current quota, please check your plan and billing details.",
+        );
+    }
+
+    #[test]
+    fn disk_quota_backoffs_eventually_count_the_parent_deadline() {
+        assert_parent_expires_after_repeated_quota_backoff("Disk quota exceeded");
+    }
+
+    #[test]
+    fn repeated_past_reset_clock_backoffs_eventually_count_the_parent_deadline() {
+        assert_parent_expires_after_repeated_quota_backoff("usage limit · resets 8:59pm");
+    }
+
+    #[test]
+    fn a_known_quota_reset_keeps_the_parent_deadline_paused_for_days() {
+        use chrono::TimeZone;
+
+        let (rt, boss, task, asks) = boss_waiting_for(1);
+        rt.lock().graph.node_mut(boss).unwrap().wait_all_replies = true;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 15, 19, 0, 0).earliest().unwrap().timestamp();
+        let t0 = Instant::now();
+        fail_waiting_child_at(&rt, asks[0], "usage limit · resets 8pm", now, t0);
+        let child = rt.lock().requests[&asks[0]].to;
+        assert_eq!(rt.lock().nodes[&child].quota_retries, 0);
+        super::expire_wait_deadlines(&mut rt.lock(), t0);
+        super::expire_wait_deadlines(&mut rt.lock(), t0 + Duration::from_secs(72 * 3600));
+        assert!(rt.lock().requests[&asks[0]].open);
+        assert_eq!(rt.lock().requests[&task].waited_ms, 0);
+    }
+
+    #[test]
+    fn running_or_unstarted_middle_requests_count_the_parent_deadline() {
+        for running in [false, true] {
+            let (rt, root, request, middle, _) = waiting_middle_and_quota_leaf();
+            let t0 = Instant::now();
+            {
+                let mut s = rt.lock();
+                if running {
+                    s.graph.node_mut(middle).unwrap().max_turn_wall_min = 10_000;
+                    let n = s.nodes.get_mut(&middle).unwrap();
+                    n.status = Status::Running;
+                    n.active = Some(request);
+                    n.turn_started = Some(t0);
+                    n.last_activity = t0;
+                } else {
+                    s.requests.get_mut(&request).unwrap().started_ms = None;
+                }
+            }
+            rt.tick_at(t0);
+            rt.tick_at(t0 + Duration::from_secs(121 * 60));
+            assert!(rt.lock().requests[&root].waited_ms >= 120 * 60 * 1000);
+            assert!(!rt.lock().requests[&request].open);
+        }
+    }
+
+    fn waiting_middle_and_quota_leaf() -> (AgentRuntime, u64, u64, u64, u64) {
+        let (rt, boss, root, asks) = boss_waiting_for(1);
+        let middle = rt.lock().requests[&asks[0]].to;
+        let leaf = add_node(&rt, "quota leaf");
+        {
+            let mut s = rt.lock();
+            s.graph.node_mut(boss).unwrap().wait_all_replies = true;
+            s.graph.node_mut(middle).unwrap().wait_all_replies = true;
+            s.requests.get_mut(&asks[0]).unwrap().started_ms = Some(1);
+            s.new_request(Party::Node(middle), leaf, "leaf work".into(), Some(asks[0]));
+            s.refresh_status(middle);
+        }
+        quota_wait_for_test(&rt, leaf, false);
+        (rt, root, asks[0], middle, leaf)
+    }
+
+    fn queue_middle_reply(rt: &AgentRuntime, middle: u64, request: u64, error: bool) {
+        let sibling = add_node(rt, "answered sibling");
+        let mut s = rt.lock();
+        let child = s.new_request(Party::Node(middle), sibling, "answer".into(), Some(request));
+        s.nodes.get_mut(&sibling).unwrap().inbox.clear();
+        s.deliver_reply(child, "ready reply".into(), error);
+    }
+
+    #[test]
+    fn waiting_middle_with_quota_leaves_pauses_the_top_deadline() {
+        for held_reply in [false, true] {
+            let (rt, root, request, middle, _) = waiting_middle_and_quota_leaf();
+            if held_reply {
+                queue_middle_reply(&rt, middle, request, false);
+            }
+            let t0 = Instant::now();
+            rt.tick_at(t0);
+            rt.tick_at(t0 + Duration::from_secs(121 * 60));
+            assert!(rt.lock().requests[&request].open, "the middle request must survive quota-only leaf waits");
+            assert_eq!(rt.lock().requests[&root].waited_ms, 0);
+            assert_eq!(rt.lock().requests[&request].waited_ms, 0);
+        }
+    }
+
+    #[test]
+    fn a_waiting_middle_with_a_working_or_network_sibling_counts_the_deadline() {
+        for network in [false, true] {
+            let (rt, root, request, middle, _) = waiting_middle_and_quota_leaf();
+            let sibling = add_node(&rt, "nonquota sibling");
+            let t0 = Instant::now();
+            {
+                let mut s = rt.lock();
+                let child = s.new_request(Party::Node(middle), sibling, "work".into(), Some(request));
+                let cfg = s.graph.node_mut(sibling).unwrap();
+                cfg.timeout_min = 10_000;
+                cfg.max_turn_wall_min = 10_000;
+                let n = s.nodes.get_mut(&sibling).unwrap();
+                n.inbox.clear();
+                if network {
+                    n.status = Status::Error;
+                    n.retry = Some(super::super::RetryState {
+                        kind: FailureKind::Network,
+                        attempt: 1,
+                        at_ms: chrono::Utc::now().timestamp_millis() + 7 * 86400 * 1000,
+                    });
+                } else {
+                    n.status = Status::Running;
+                    n.active = Some(child);
+                    n.turn_started = Some(t0);
+                    n.last_activity = t0;
+                }
+            }
+            rt.tick_at(t0);
+            rt.tick_at(t0 + Duration::from_secs(121 * 60));
+            assert!(rt.lock().requests[&root].waited_ms >= 120 * 60 * 1000);
+            assert!(!rt.lock().requests[&request].open);
+        }
+    }
+
+    #[test]
+    fn a_runnable_reply_in_the_middle_counts_the_top_deadline() {
+        for error in [false, true] {
+            let (rt, root, request, middle, _) = waiting_middle_and_quota_leaf();
+            rt.lock().graph.node_mut(middle).unwrap().wait_all_replies = error;
+            queue_middle_reply(&rt, middle, request, error);
+            let slots = rt.slots.clone();
+            slots.set_limits(crate::runtime::RuntimeLimits { claude: Some(1), ..Default::default() });
+            let _busy = crate::runtime::RuntimeSlots::try_acquire(&slots, Runtime::ClaudeCli).unwrap();
+            let t0 = Instant::now();
+            rt.tick_at(t0);
+            rt.tick_at(t0 + Duration::from_secs(121 * 60));
+            assert!(rt.lock().requests[&root].waited_ms >= 120 * 60 * 1000);
+            assert!(!rt.lock().requests[&request].open);
+        }
+    }
+
+    #[test]
+    fn quota_leaf_waits_handle_deep_chains_and_parent_cycles_without_recursion() {
+        let (rt, boss, root, asks) = boss_waiting_for(1);
+        rt.lock().graph.node_mut(boss).unwrap().wait_all_replies = true;
+        let mut request = asks[0];
+        let mut node = rt.lock().requests[&request].to;
+        for index in 0..128 {
+            let child = add_node(&rt, &format!("middle{index}"));
+            let mut s = rt.lock();
+            s.requests.get_mut(&request).unwrap().started_ms = Some(1);
+            request = s.new_request(Party::Node(node), child, "deeper".into(), Some(request));
+            s.nodes.get_mut(&child).unwrap().inbox.clear();
+            s.refresh_status(node);
+            node = child;
+        }
+        quota_wait_for_test(&rt, node, false);
+        let t0 = Instant::now();
+        rt.tick_at(t0);
+        rt.tick_at(t0 + Duration::from_secs(121 * 60));
+        assert_eq!(rt.lock().requests[&root].waited_ms, 0);
+        assert!(rt.lock().requests[&request].open);
+        let mut s = rt.lock();
+        s.requests.get_mut(&root).unwrap().parent = Some(request);
+        assert!(
+            !super::descendants_wait_only_for_quota(&s, root, &super::open_request_children(&s)),
+            "a cycle alone cannot prove a quota-blocked leaf"
+        );
+    }
+
     #[test]
     fn without_a_wait_limit_nothing_expires() {
         let (rt, boss) = runtime_with_node();
@@ -2039,6 +2449,8 @@ mod tests {
         rt.tick_at(t0);
         rt.tick_at(t0 + Duration::from_secs(24 * 3600));
         assert!(rt.lock().requests[&ask].open);
+        let task = rt.lock().requests[&ask].parent.unwrap();
+        assert_eq!(rt.lock().requests[&task].waited_ms, 24 * 3600 * 1000);
     }
 
     #[test]

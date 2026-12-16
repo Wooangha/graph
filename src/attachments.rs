@@ -61,10 +61,17 @@ pub fn is_network_or_device_path(raw: &str) -> bool {
 
 /// Persistent clipboard storage, with a temporary-directory fallback.
 pub fn attachments_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .filter(|value| !value.is_empty())
-        .map(|root| PathBuf::from(root).join("ai-graph").join("attachments"))
-        .unwrap_or_else(|| std::env::temp_dir().join("ai-graph-attachments"))
+    #[cfg(test)]
+    {
+        crate::store::test_store_root().join("attachments")
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(|root| PathBuf::from(root).join("ai-graph").join("attachments"))
+            .unwrap_or_else(|| std::env::temp_dir().join("ai-graph-attachments"))
+    }
 }
 
 /// Save image bytes under a fresh name without replacing any existing file.

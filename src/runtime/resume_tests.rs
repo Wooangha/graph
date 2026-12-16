@@ -347,3 +347,79 @@ fn weekly_clock_limits_use_tomorrow_after_the_recent_hour() {
         assert!(rt.lock().requests[&request].open);
     }
 }
+
+#[test]
+fn todays_near_future_reset_is_not_restored_from_yesterdays_unfinished_incident() {
+    for runtime in [Runtime::ClaudeCli, Runtime::CodexCli] {
+        let (rt, node) = fixture(runtime);
+        let text = "usage limit · resets 8pm";
+        let first = local(12, 15, 20, 1, 0);
+        rt.user_message(node, "task".into()).unwrap();
+        let job = start(&rt, first);
+        stream(&rt, &job, &[failure(runtime, text)], first);
+        let today = local(12, 16, 18, 0, 0);
+        let job = start(&rt, today);
+        stream(&rt, &job, &[failure(runtime, text)], today);
+        assert_eq!(rt.lock().nodes[&node].quota_retry_at_ms, Some((local(12, 16, 20, 0, 0) + 15) * 1000));
+    }
+}
+
+#[test]
+fn a_restored_reset_still_in_the_future_uses_the_reported_time() {
+    let (rt, node) = fixture(Runtime::ClaudeCli);
+    let first = local(12, 15, 9, 0, 0);
+    let text = "usage limit · resets 8pm";
+    rt.user_message(node, "task".into()).unwrap();
+    let job = start(&rt, first);
+    stream(&rt, &job, &[failure(Runtime::ClaudeCli, text)], first);
+    rt.user_message(node, "try once".into()).unwrap();
+    let job = start(&rt, first + 3600);
+    stream(&rt, &job, &[failure(Runtime::ClaudeCli, text)], first + 3600);
+    assert_eq!(rt.lock().nodes[&node].quota_retry_at_ms, Some((local(12, 15, 20, 0, 0) + 15) * 1000));
+}
+
+#[test]
+fn codex_dated_reset_ignores_five_hour_cache_in_the_turn_pipeline() {
+    let (rt, node) = fixture(Runtime::CodexCli);
+    let now = local(12, 15, 9, 0, 0);
+    let quota = crate::quota::AccountQuota {
+        windows: vec![crate::quota::LimitWindow {
+            label: crate::quota::window_label(300),
+            used_percent: 100.,
+            resets_at: Some(now + 3600),
+        }],
+        ..Default::default()
+    };
+    rt.user_message(node, "task".into()).unwrap();
+    let job = start(&rt, now);
+    crate::quota::with_test_codex_quota(quota, || {
+        stream(&rt, &job, &[failure(Runtime::CodexCli, "usage limit · Try again at Dec 18th, 2026 8:59 PM.")], now)
+    });
+    assert_eq!(rt.lock().nodes[&node].quota_retry_at_ms, Some((local(12, 18, 20, 59, 0) + 15) * 1000));
+}
+
+#[test]
+fn codex_unexhausted_windows_use_backoff_in_the_turn_pipeline() {
+    for (short, weekly, delay) in [(None, 50., 120), (None, 99., 96 * 3600 + 15), (Some(99.), 50., 3600 + 15)] {
+        let (rt, node) = fixture(Runtime::CodexCli);
+        let now = local(12, 15, 9, 0, 0);
+        let mut windows = vec![crate::quota::LimitWindow {
+            label: crate::quota::window_label(10080),
+            used_percent: weekly,
+            resets_at: Some(now + 96 * 3600),
+        }];
+        if let Some(percent) = short {
+            windows.push(crate::quota::LimitWindow {
+                label: crate::quota::window_label(300),
+                used_percent: percent,
+                resets_at: Some(now + 3600),
+            });
+        }
+        rt.user_message(node, "task".into()).unwrap();
+        let job = start(&rt, now);
+        crate::quota::with_test_codex_quota(crate::quota::AccountQuota { windows, ..Default::default() }, || {
+            stream(&rt, &job, &[failure(Runtime::CodexCli, "usage limit")], now)
+        });
+        assert_eq!(rt.lock().nodes[&node].quota_retry_at_ms, Some((now + delay) * 1000));
+    }
+}

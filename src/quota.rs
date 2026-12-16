@@ -134,6 +134,11 @@ pub(crate) fn has_reset_clock(text: &str) -> bool {
     parse_clock_hhmm(&text.to_ascii_lowercase()).is_some()
 }
 
+pub(crate) fn reset_clock_is_near_future(text: &str, now: i64) -> bool {
+    let ResetTime::Future(at) = parse_quota_reset(text, now) else { return false };
+    at > now && at - now <= 315 * 60
+}
+
 pub(crate) fn reset_clock_at_first_seen(text: &str, first_seen: i64) -> Option<i64> {
     match parse_quota_reset(text, first_seen) {
         ResetTime::Future(at) | ResetTime::RecentlyPassed(at) => Some(at),
@@ -379,9 +384,27 @@ pub(crate) struct QuotaRetry {
     pub backoff: bool,
 }
 
+pub(crate) const BACKOFF_SECS: [i64; 4] = [120, 300, 900, 1800];
+
 pub(crate) fn quota_backoff(now_secs: i64, prior_retries: u32) -> QuotaRetry {
-    const BACKOFF_SECS: [i64; 4] = [120, 300, 900, 1800];
     QuotaRetry { at_secs: now_secs + BACKOFF_SECS[(prior_retries as usize).min(BACKOFF_SECS.len() - 1)], backoff: true }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CODEX_QUOTA: std::cell::RefCell<Option<AccountQuota>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_codex_quota<T>(quota: AccountQuota, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<AccountQuota>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_CODEX_QUOTA.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(TEST_CODEX_QUOTA.with(|slot| slot.replace(Some(quota))));
+    run()
 }
 
 pub(crate) fn quota_retry_plan(
@@ -393,10 +416,16 @@ pub(crate) fn quota_retry_plan(
 ) -> QuotaRetry {
     quota_retry_plan_with(runtime, error_text, now_secs, prior_retries, rejection, || match runtime {
         crate::model::Runtime::ClaudeCli => claude_quota_latest(),
-        crate::model::Runtime::CodexCli => codex_home().and_then(|h| match read_codex_quota(&h) {
-            QuotaInfo::Available(q) => Some(q),
-            QuotaInfo::Missing(_) => None,
-        }),
+        crate::model::Runtime::CodexCli => {
+            #[cfg(test)]
+            if let Some(quota) = TEST_CODEX_QUOTA.with(|slot| slot.borrow().clone()) {
+                return Some(quota);
+            }
+            codex_home().and_then(|h| match read_codex_quota(&h) {
+                QuotaInfo::Available(q) => Some(q),
+                QuotaInfo::Missing(_) => None,
+            })
+        }
         crate::model::Runtime::Agy => None,
     })
 }
@@ -464,9 +493,7 @@ fn quota_retry_plan_with(
                 .filter(|w| w.used_percent >= 99.0)
                 .filter(|w| w.resets_at.is_some_and(|at| at > now_secs))
                 .min_by_key(|w| w.resets_at);
-            let any =
-                q.windows.iter().filter(|w| w.resets_at.is_some_and(|at| at > now_secs)).min_by_key(|w| w.resets_at);
-            if let Some(window) = exhausted.or(any) {
+            if let Some(window) = exhausted {
                 let from_window = runtime == crate::model::Runtime::CodexCli
                     && window.label == window_label(300)
                     && !error_text.to_ascii_lowercase().contains("weekly");
@@ -1283,7 +1310,7 @@ mod tests {
         for window in &mut quota.windows {
             window.used_percent = 50.;
         }
-        assert_eq!(call(quota), now + 100 + 15);
+        assert_eq!(call(quota), now + 120);
         assert_eq!(
             quota_retry_with(crate::model::Runtime::Agy, "quota exceeded", now, 0, Some(&rejection), || None),
             now + 120
@@ -1547,5 +1574,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn weekly_limit_signals_override_conflicting_text() {
+        for kind in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
+            let signal = ClaudeRejection { rate_limit_type: Some(kind.into()), resets_at: None };
+            assert!(weekly_limit("5-hour limit", Some(&signal)), "{kind}");
+        }
+        let signal = ClaudeRejection { rate_limit_type: Some("five_hour".into()), resets_at: None };
+        for text in ["weekly limit", "Opus limit", "Sonnet limit", "주간 한도"] {
+            assert!(!weekly_limit(text, Some(&signal)), "{text}");
+        }
+    }
+
+    #[test]
+    fn codex_without_an_exhausted_window_uses_backoff() {
+        use crate::model::Runtime;
+        let now = 1000;
+        let quota = AccountQuota {
+            windows: vec![LimitWindow {
+                label: window_label(10080),
+                used_percent: 50.,
+                resets_at: Some(now + 96 * 3600),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(quota_retry_with(Runtime::CodexCli, "usage limit", now, 0, None, || Some(quota)), now + 120);
     }
 }
