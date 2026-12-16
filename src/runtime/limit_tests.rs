@@ -22,7 +22,7 @@ fn start(rt: &AgentRuntime) -> TurnJob {
     jobs.remove(0)
 }
 
-fn stream(rt: &AgentRuntime, job: &TurnJob, events: &[Value]) -> TurnOutcome {
+pub(super) fn stream(rt: &AgentRuntime, job: &TurnJob, events: &[Value]) -> TurnOutcome {
     let dir = std::env::temp_dir().join(format!("wovi-limit-{}", new_token()));
     std::fs::create_dir_all(&dir).unwrap();
     let data = dir.join("stream.jsonl");

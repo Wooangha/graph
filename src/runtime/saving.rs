@@ -203,12 +203,16 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     let mut notices = HashMap::new();
     let mut peers_seen = HashMap::new();
     let mut usage = HashMap::new();
+    let mut claude_cost = HashMap::new();
     let mut dropped_entries = HashMap::new();
     for n in &mut graph.nodes {
         if let Some(st) = s.nodes.get(&n.id) {
             n.session_id = st.session_id.clone();
             next_seq.insert(n.id, st.log_next_seq());
             usage.insert(n.id, st.usage);
+            if let Some(baseline) = &st.claude_cost {
+                claude_cost.insert(n.id, baseline.clone());
+            }
             if with_logs {
                 logs.insert(n.id, st.log.clone());
                 dropped_entries.insert(n.id, st.dropped_entries);
@@ -256,6 +260,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
         group_turns: s.group_turns.clone(),
         total_usage: s.total_usage,
         usage,
+        claude_cost,
         dropped_entries,
         log_files: HashMap::new(),
     }

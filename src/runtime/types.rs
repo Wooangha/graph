@@ -119,6 +119,14 @@ impl Usage {
     }
 }
 
+/// Last cumulative Claude cost for one session; `None` means an unmeasured starting point.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeCostBaseline {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogKind {
     UserIn,
@@ -395,6 +403,7 @@ pub struct NodeState {
     pub usage: Usage,
     pub active: Option<ReqId>,
     pub session_id: Option<String>,
+    pub(super) claude_cost: Option<ClaudeCostBaseline>,
     /// Reset invalidates session events still arriving from an older turn.
     pub(super) session_epoch: u64,
     pub(super) turn_session_epoch: u64,
@@ -456,6 +465,7 @@ impl NodeState {
             usage: Usage::default(),
             active: None,
             session_id: None,
+            claude_cost: None,
             session_epoch: 0,
             turn_session_epoch: 0,
             turn_runtime: None,

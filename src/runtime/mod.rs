@@ -27,6 +27,8 @@ mod tools;
 mod types;
 
 #[cfg(test)]
+mod cost_tests;
+#[cfg(test)]
 mod limit_tests;
 #[cfg(test)]
 mod pending_tests;
@@ -36,10 +38,10 @@ mod tests;
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
 #[cfg(any(feature = "gui", test))]
-pub use timeline::{build_request_tree, format_duration_ms, subtree_usage};
+pub use timeline::{build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage};
 pub use types::{
-    InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, PeerList, ReqId, Request,
-    RequestStatus, RetryState, SavedQueue, Status,
+    ClaudeCostBaseline, InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, PeerList,
+    ReqId, Request, RequestStatus, RetryState, SavedQueue, Status,
 };
 #[allow(unused_imports)]
 pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superseded};
@@ -408,6 +410,13 @@ impl AgentRuntime {
         for n in &project.graph.nodes {
             let mut st = NodeState::new(new_token());
             st.session_id = n.session_id.clone();
+            // Legacy log costs carry no session id, so an unmeasured session starts with an unknown baseline.
+            st.claude_cost = project.claude_cost.get(&n.id).cloned().or_else(|| {
+                n.session_id
+                    .as_ref()
+                    .filter(|_| n.runtime == crate::model::Runtime::ClaudeCli)
+                    .map(|session_id| ClaudeCostBaseline { session_id: session_id.clone(), total_cost_usd: None })
+            });
             st.first_turn_done = n.session_id.is_some();
             st.status = if n.archived { Status::Archived } else { Status::Idle };
             st.log = project.logs.get(&n.id).cloned().unwrap_or_default();
@@ -716,6 +725,7 @@ impl AgentRuntime {
         if let Some(n) = s.nodes.get_mut(&node) {
             n.session_epoch = n.session_epoch.wrapping_add(1);
             n.session_id = None;
+            n.claude_cost = None;
             n.first_turn_done = false;
             n.push_log(LogKind::System, "세션을 초기화했어요. 다음 턴은 새 대화로 시작해요.");
         }
@@ -732,6 +742,7 @@ impl AgentRuntime {
         for n in s.nodes.values_mut() {
             n.session_epoch = n.session_epoch.wrapping_add(1);
             n.session_id = None;
+            n.claude_cost = None;
             n.first_turn_done = false;
             n.push_log(LogKind::System, "모든 세션을 초기화했어요.");
         }

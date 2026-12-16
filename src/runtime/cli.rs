@@ -492,11 +492,13 @@ fn parse_claude_result(v: &Value, out: &mut Vec<Ev>) {
     let tok = |k: &str| u[k].as_u64().unwrap_or(0);
     let input = tok("input_tokens") + tok("cache_read_input_tokens") + tok("cache_creation_input_tokens");
     let output = tok("output_tokens");
-    if let Some(c) = cost {
-        out.push(Ev::summary(format!("턴 종료 · 비용 ${c:.4}"), input, output, cost));
-    }
     if input > 0 || output > 0 || cost.is_some() {
-        out.push(Ev::Usage { input, output, cost });
+        out.push(Ev::ClaudeUsage {
+            session: v["session_id"].as_str().map(String::from),
+            input,
+            output,
+            cumulative: cost,
+        });
     }
     if v["is_error"] == true {
         if v["api_error_status"].as_u64() == Some(429)

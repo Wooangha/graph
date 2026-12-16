@@ -7,10 +7,12 @@ use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, relative, rgb,
 };
 
-use crate::runtime::{Party, Request, RequestStatus, Usage, build_request_tree, format_duration_ms, subtree_usage};
+use crate::runtime::{
+    Party, Request, RequestStatus, Usage, build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage,
+};
 
 use super::GraphEditor;
-use super::components::{chip, copy_button, dot, ghost};
+use super::components::{PARTIAL_COST_TIP, UsageLabel, chip, copy_button, cost_label, dot, ghost, tip};
 use super::markdown::render_markdown;
 use super::message_menu::MessageTarget;
 use super::theme::{
@@ -39,6 +41,7 @@ impl GraphEditor {
         };
         // Before filtering: a hidden child still counts.
         let totals = subtree_usage(&all_reqs);
+        let cost_gaps = subtree_cost_gaps(&all_reqs);
         let total_count = all_reqs.len();
         let open_count = all_reqs.iter().filter(|r| r.open).count();
         let error_count = all_reqs.iter().filter(|r| r.status == RequestStatus::Error).count();
@@ -118,7 +121,7 @@ impl GraphEditor {
                 let full_reply = req.reply.clone();
                 let full_content = req.content.clone();
                 let late = req.late_replies;
-                let usage = usage_label(&req.usage, totals.get(&rid).unwrap_or(&req.usage));
+                let usage = usage_label(&req.usage, totals.get(&rid).unwrap_or(&req.usage), cost_gaps.contains(&rid));
                 let indent = (depth.min(4) as f32) * 16.0;
 
                 let req_copy_key = format!("tl-req-cp-{rid}");
@@ -246,8 +249,7 @@ impl GraphEditor {
 
                 let card_body = div()
                     .id(("tl-req", rid))
-                    .flex_1()
-                    .min_w_0()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -277,7 +279,9 @@ impl GraphEditor {
                     // Header row: #id pill + route + status badge
                     .child(
                         div()
+                            .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -294,7 +298,6 @@ impl GraphEditor {
                             )
                             .child(
                                 div()
-                                    .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_sm()
@@ -307,6 +310,7 @@ impl GraphEditor {
                                 div()
                                     .flex_none()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1()
                                     .px_2()
@@ -322,40 +326,84 @@ impl GraphEditor {
                                     .child(st_label),
                             ),
                     )
-                    // Metadata row: time + duration + late replies + chevron
+                    // Full-width text rows avoid zero-width measurements in nested wrapping flex rows.
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
                             .text_xs()
                             .text_color(rgb(FAINT))
-                            .child(req.created_at.clone())
-                            .when_some(dur, |d, t| d.child(div().text_color(rgb(MUTED)).child(format!("· {t}"))))
-                            .when_some(usage, |d, t| d.child(div().flex_none().child(format!("· {t}"))))
-                            .when(late > 0, |d| {
-                                d.child(div().text_color(rgb(PURPLE)).child(format!("· 늦은 답장 {late}")))
-                            })
-                            .child(div().flex_1())
-                            .when(matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted), |d| {
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(req.created_at.clone())
+                                    .when_some(dur, |d, t| {
+                                        d.child(div().text_color(rgb(MUTED)).child(format!("· {t}")))
+                                    })
+                                    .when(late > 0, |d| {
+                                        d.child(div().text_color(rgb(PURPLE)).child(format!("· 늦은 답장 {late}")))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex_grow()
+                                            .max_w_full()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_2()
+                                            .when(
+                                                matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted),
+                                                |d| {
+                                                    d.child(
+                                                        ghost(("tl-retry", rid))
+                                                            .max_w_full()
+                                                            .whitespace_normal()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .text_xs()
+                                                            .text_color(rgb(ACCENT))
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .whitespace_normal()
+                                                                    .child("↻ 다시 보내기"),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _: &ClickEvent, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.retry_request(rid, cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                div().text_size(px(11.)).text_color(rgb(FAINT)).child(if expanded {
+                                                    "접기 ▾"
+                                                } else {
+                                                    "자세히 ▸"
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .when_some(usage, |d, t| {
                                 d.child(
-                                    ghost(("tl-retry", rid))
-                                        .px_2()
-                                        .py_0p5()
-                                        .text_xs()
-                                        .text_color(rgb(ACCENT))
-                                        .child("↻ 다시 보내기")
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.retry_request(rid, cx);
-                                        })),
+                                    div()
+                                        .id(("tl-usage", rid))
+                                        .w_full()
+                                        .whitespace_normal()
+                                        .child(format!("· {}", t.text))
+                                        .when(t.partial_cost, |d| d.tooltip(tip(PARTIAL_COST_TIP))),
                                 )
-                            })
-                            .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(if expanded {
-                                "접기 ▾"
-                            } else {
-                                "자세히 ▸"
-                            })),
+                            }),
                     )
                     // Collapsed preview
                     .when(!expanded, |d| {
@@ -388,14 +436,22 @@ impl GraphEditor {
                 Some((
                     rid,
                     div()
-                        .pl(px(indent))
+                        .w_full()
+                        .relative()
+                        .pl(px(indent + if depth > 0 { 12. } else { 0. }))
                         .flex()
+                        .flex_col()
                         .when(depth > 0, |d| {
-                            d.child(div().w(px(2.)).mr_2p5().rounded_full().bg(if req.open {
-                                alpha(st_color, 0x99)
-                            } else {
-                                rgb(BORDER_STRONG)
-                            }))
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(px(indent))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(2.))
+                                    .rounded_full()
+                                    .bg(if req.open { alpha(st_color, 0x99) } else { rgb(BORDER_STRONG) }),
+                            )
                         })
                         .child(card_body)
                         .into_any_element(),
@@ -421,6 +477,7 @@ impl GraphEditor {
             .relative()
             .child(selection)
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
@@ -525,6 +582,8 @@ impl GraphEditor {
                     .id("timeline-list")
                     .track_scroll(&self.act.tl_scroll)
                     .flex_1()
+                    .min_w_0()
+                    .w_full()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_4()
@@ -561,23 +620,24 @@ impl GraphEditor {
 
 /// What a request used, and the total with the requests it led to when those used something too.
 /// `None` when nothing was reported.
-fn usage_label(own: &Usage, total: &Usage) -> Option<String> {
-    let text = |u: &Usage| {
+fn usage_label(own: &Usage, total: &Usage, cost_gaps: bool) -> Option<UsageLabel> {
+    let text = |u: &Usage, gaps| {
         let mut t = format!("{} 토큰", fmt_tokens(u.input_tokens.saturating_add(u.output_tokens)));
-        if u.has_cost {
-            t.push_str(&format!(" · ${:.3}", u.cost_usd));
+        if let Some(cost) = cost_label(u, gaps, 3) {
+            t.push_str(&format!(" · {}", cost.text));
         }
         t
     };
-    if !total.has_usage {
-        None
+    let label = if !total.has_usage {
+        return None;
     } else if total == own {
-        Some(text(own))
+        text(total, cost_gaps)
     } else if own.has_usage {
-        Some(format!("{} (하위 포함 {})", text(own), text(total)))
+        format!("{} (하위 포함 {})", text(own, false), text(total, cost_gaps))
     } else {
-        Some(format!("하위 합계 {}", text(total)))
-    }
+        format!("하위 합계 {}", text(total, cost_gaps))
+    };
+    Some(UsageLabel { text: label, partial_cost: total.has_cost && cost_gaps })
 }
 
 /// True when no agent chip is on, or the request was sent by / to one of the chosen agents.
@@ -625,13 +685,59 @@ mod tests {
             ..Default::default()
         };
         let none = Usage::default();
-        assert_eq!(usage_label(&none, &none), None);
-        assert_eq!(usage_label(&used(950, 0.0), &used(950, 0.0)).unwrap(), "950 토큰");
+        assert_eq!(usage_label(&none, &none, false), None);
+        assert_eq!(usage_label(&used(950, 0.0), &used(950, 0.0), true).unwrap().text, "950 토큰");
         assert_eq!(
-            usage_label(&used(950, 0.01), &used(12_345, 0.25)).unwrap(),
-            "950 토큰 · $0.010 (하위 포함 12.3k 토큰 · $0.250)"
+            usage_label(&used(950, 0.01), &used(12_345, 0.25), false),
+            Some(UsageLabel {
+                text: "950 토큰 · $0.010 (하위 포함 12.3k 토큰 · $0.250)".into(), partial_cost: false
+            })
         );
-        assert_eq!(usage_label(&none, &used(10, 0.0)).unwrap(), "하위 합계 10 토큰");
+        assert_eq!(usage_label(&none, &used(10, 0.0), true).unwrap().text, "하위 합계 10 토큰");
+    }
+
+    #[test]
+    fn usage_marks_only_the_known_part_of_a_child_total() {
+        let own = Usage { input_tokens: 950, cost_usd: 0.01, has_usage: true, has_cost: true, ..Default::default() };
+        let total = Usage { input_tokens: 12_345, ..own };
+        assert_eq!(
+            usage_label(&own, &total, true),
+            Some(UsageLabel {
+                text: "950 토큰 · $0.010 (하위 포함 12.3k 토큰 · $0.010+)".into(), partial_cost: true
+            })
+        );
+    }
+
+    #[test]
+    fn usage_without_any_known_cost_stays_token_only() {
+        let own = Usage { input_tokens: 950, has_usage: true, ..Default::default() };
+        let total = Usage { input_tokens: 12_345, ..own };
+        assert_eq!(
+            usage_label(&own, &total, true),
+            Some(UsageLabel { text: "950 토큰 (하위 포함 12.3k 토큰)".into(), partial_cost: false })
+        );
+    }
+
+    #[test]
+    fn usage_without_children_keeps_the_existing_cost_label() {
+        let own = Usage { input_tokens: 950, cost_usd: 0.01, has_usage: true, has_cost: true, ..Default::default() };
+        assert_eq!(
+            usage_label(&own, &own, false),
+            Some(UsageLabel { text: "950 토큰 · $0.010".into(), partial_cost: false })
+        );
+    }
+
+    #[test]
+    fn usage_can_show_only_the_child_total_with_or_without_cost_gaps() {
+        let total = Usage { input_tokens: 950, cost_usd: 0.25, has_usage: true, has_cost: true, ..Default::default() };
+        assert_eq!(
+            usage_label(&Usage::default(), &total, false),
+            Some(UsageLabel { text: "하위 합계 950 토큰 · $0.250".into(), partial_cost: false })
+        );
+        assert_eq!(
+            usage_label(&Usage::default(), &total, true),
+            Some(UsageLabel { text: "하위 합계 950 토큰 · $0.250+".into(), partial_cost: true })
+        );
     }
 
     #[test]

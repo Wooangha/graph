@@ -5,12 +5,55 @@ use gpui::{
     rgb,
 };
 
-use crate::runtime::Status;
+use crate::runtime::{Status, Usage};
 
 use super::theme::{
     ACCENT, AMBER, BG, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, GREEN, MUTED, PANEL, RAISED, RED, SURFACE,
-    TEXT, alpha, status_color,
+    TEXT, alpha, fmt_tokens, status_color,
 };
+
+pub(super) const PARTIAL_COST_TIP: &str = "비용을 알려 주지 않는 CLI의 사용량은 빠져 있어요";
+
+#[derive(Debug, PartialEq)]
+pub(super) struct UsageLabel {
+    pub text: String,
+    pub partial_cost: bool,
+}
+
+pub(super) fn cost_label(usage: &Usage, cost_gaps: bool, precision: usize) -> Option<UsageLabel> {
+    usage.has_cost.then(|| UsageLabel {
+        text: format!("${:.*}{}", precision, usage.cost_usd, if cost_gaps { "+" } else { "" }),
+        partial_cost: cost_gaps,
+    })
+}
+
+pub(super) fn usage_breakdown(usage: &Usage, cost_gaps: bool) -> UsageLabel {
+    let mut text = if usage.has_usage {
+        format!("입력 {} · 출력 {}", fmt_tokens(usage.input_tokens), fmt_tokens(usage.output_tokens))
+    } else {
+        "토큰 기록 없음".to_string()
+    };
+    let cost = cost_label(usage, cost_gaps, 3);
+    if let Some(cost) = &cost {
+        text.push_str(&format!(" · {}", cost.text));
+    }
+    UsageLabel { text, partial_cost: cost.is_some_and(|cost| cost.partial_cost) }
+}
+
+/// Summed usage and whether any contributor reported tokens without reporting a cost.
+pub(super) fn summed_usage<'a>(usages: impl IntoIterator<Item = &'a Usage>) -> (Usage, bool) {
+    let mut total = Usage::default();
+    let mut cost_gaps = false;
+    for usage in usages {
+        total.input_tokens += usage.input_tokens;
+        total.output_tokens += usage.output_tokens;
+        total.cost_usd += usage.cost_usd;
+        total.has_usage |= usage.has_usage;
+        total.has_cost |= usage.has_cost;
+        cost_gaps |= usage.has_usage && !usage.has_cost;
+    }
+    (total, cost_gaps)
+}
 
 pub fn dot(color: u32, size: f32) -> gpui::Div {
     div().flex_none().size(px(size)).rounded_full().bg(rgb(color))
@@ -384,7 +427,46 @@ mod tests {
         assert_eq!(icons.len(), 5);
     }
 
-    use super::{AMBER, GREEN, RED, limit_text, meter_color};
+    use super::{
+        AMBER, GREEN, RED, Usage, UsageLabel, cost_label, limit_text, meter_color, summed_usage, usage_breakdown,
+    };
+
+    #[test]
+    fn cost_labels_distinguish_known_partial_unknown_and_known_zero() {
+        let known = Usage { has_usage: true, has_cost: true, cost_usd: 6.444, ..Default::default() };
+        assert_eq!(cost_label(&known, false, 3), Some(UsageLabel { text: "$6.444".into(), partial_cost: false }));
+        assert_eq!(cost_label(&known, true, 3), Some(UsageLabel { text: "$6.444+".into(), partial_cost: true }));
+        assert_eq!(cost_label(&known, true, 2), Some(UsageLabel { text: "$6.44+".into(), partial_cost: true }));
+        let unknown = Usage { has_cost: false, ..known };
+        assert_eq!(cost_label(&unknown, true, 3), None);
+        let zero = Usage { cost_usd: 0., ..known };
+        assert_eq!(cost_label(&zero, false, 3), Some(UsageLabel { text: "$0.000".into(), partial_cost: false }));
+    }
+
+    #[test]
+    fn summed_usage_marks_reported_usage_without_cost_but_not_unused_nodes() {
+        let known = Usage { input_tokens: 10, output_tokens: 20, cost_usd: 0.25, has_usage: true, has_cost: true };
+        let unknown = Usage { input_tokens: 30, output_tokens: 40, has_usage: true, ..Default::default() };
+        let idle = Usage::default();
+        let (total, gaps) = summed_usage([&known, &idle]);
+        assert_eq!(total, known);
+        assert!(!gaps);
+        assert_eq!(
+            usage_breakdown(&total, gaps),
+            UsageLabel { text: "입력 10 · 출력 20 · $0.250".into(), partial_cost: false }
+        );
+        let (total, gaps) = summed_usage([&known, &unknown, &idle]);
+        assert_eq!(total.input_tokens, 40);
+        assert_eq!(total.output_tokens, 60);
+        assert_eq!(
+            usage_breakdown(&total, gaps),
+            UsageLabel { text: "입력 40 · 출력 60 · $0.250+".into(), partial_cost: true }
+        );
+        let (total, gaps) = summed_usage([&unknown, &idle]);
+        assert_eq!(usage_breakdown(&total, gaps), UsageLabel { text: "입력 30 · 출력 40".into(), partial_cost: false });
+        assert_eq!(cost_label(&total, gaps, 2), None);
+        assert_eq!(summed_usage([]), (Usage::default(), false));
+    }
 
     #[test]
     fn limit_text_and_colors() {

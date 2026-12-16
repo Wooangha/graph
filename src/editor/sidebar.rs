@@ -12,8 +12,8 @@ use crate::quota::{self, QuotaInfo};
 use crate::runtime::{Status, Usage};
 
 use super::components::{
-    OneLine, card, chip, dot, ghost, icon_button, limit_meter, meta_text, meter_color, section_label, setting,
-    status_pill, tab_button, tip, toggle_line, toggle_row,
+    OneLine, PARTIAL_COST_TIP, card, chip, cost_label, dot, ghost, icon_button, limit_meter, meta_text, meter_color,
+    section_label, setting, status_pill, summed_usage, tab_button, tip, toggle_line, toggle_row, usage_breakdown,
 };
 use super::palette::pretty_key;
 use super::shortcuts;
@@ -912,17 +912,6 @@ impl GraphEditor {
         let live = self.graph.nodes.iter().filter(|n| !n.archived).count() as u64;
         let max_nodes = u64::from(self.graph.limits.max_nodes);
 
-        let usage_line = |u: &Usage| {
-            let mut t = if u.has_usage {
-                format!("입력 {} · 출력 {}", fmt_tokens(u.input_tokens), fmt_tokens(u.output_tokens))
-            } else {
-                "토큰 기록 없음".to_string()
-            };
-            if u.has_cost {
-                t.push_str(&format!(" · ${:.3}", u.cost_usd));
-            }
-            t
-        };
         let mut per_runtime = div().flex().flex_col().gap_1p5();
         let mut any_rt = false;
         for rt in Runtime::ALL {
@@ -930,60 +919,63 @@ impl GraphEditor {
             if mine.is_empty() {
                 continue;
             }
-            let total = mine.iter().fold(Usage::default(), |mut t, r| {
-                t.input_tokens += r.usage.input_tokens;
-                t.output_tokens += r.usage.output_tokens;
-                t.cost_usd += r.usage.cost_usd;
-                t.has_usage |= r.usage.has_usage;
-                t.has_cost |= r.usage.has_cost;
-                t
-            });
+            let (total, cost_gaps) = summed_usage(mine.iter().map(|r| &r.usage));
             let turns: u32 = mine.iter().map(|r| r.turns).sum();
             if turns == 0 && !total.has_usage {
                 continue;
             }
             any_rt = true;
+            let usage = usage_breakdown(&total, cost_gaps);
             per_runtime = per_runtime.child(
                 div()
+                    .w_full()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .child(dot(rt.color(), 7.))
+                    .child(
+                        div().flex().items_center().gap_2().child(dot(rt.color(), 7.)).child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(rt.label()),
+                        ),
+                    )
                     .child(
                         div()
-                            .flex_none()
+                            .id(SharedString::from(format!("usage-runtime-{}", rt.label())))
+                            .w_full()
+                            .whitespace_normal()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
-                            .child(rt.label()),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div().text_xs().text_color(rgb(MUTED)).child(format!("턴 {turns} · {}", usage_line(&total))),
+                            .text_color(rgb(MUTED))
+                            .child(format!("턴 {turns} · {}", usage.text))
+                            .when(usage.partial_cost, |d| d.tooltip(tip(PARTIAL_COST_TIP))),
                     ),
             );
         }
         let agent_rows = rows.iter().filter(|r| r.turns > 0 || r.usage.has_usage).map(|r| {
             div()
+                .w_full()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_2()
-                .child(dot(r.runtime.color(), 6.))
                 .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(TEXT))
-                        .child(r.name.clone()),
+                    div().flex().items_center().gap_2().child(dot(r.runtime.color(), 6.)).child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(rgb(TEXT))
+                            .child(r.name.clone()),
+                    ),
                 )
-                .child(div().flex_1())
-                .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child(format!(
+                .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(FAINT)).child(format!(
                     "턴 {}/{} · {}",
                     r.turns,
                     r.max_turns,
-                    usage_line(&r.usage)
+                    usage_breakdown(&r.usage, false).text
                 )))
         });
         let any_agent = rows.iter().any(|r| r.turns > 0 || r.usage.has_usage);
@@ -2212,10 +2204,11 @@ impl GraphEditor {
             line: String,
             line_color: u32,
         }
-        let (rows, cost, has_cost, turns, max_turns) = {
+        let (rows, usage, cost_gaps, turns, max_turns) = {
             let s = self.runtime.lock();
-            let mut cost = 0.0;
-            let mut has_cost = false;
+            let (usage, cost_gaps) = summed_usage(
+                self.graph.nodes.iter().filter(|n| !n.archived).filter_map(|n| s.nodes.get(&n.id).map(|st| &st.usage)),
+            );
             let rows: Vec<Row> = self
                 .graph
                 .nodes
@@ -2224,10 +2217,6 @@ impl GraphEditor {
                 .map(|n| {
                     let st = s.nodes.get(&n.id);
                     let status = st.map(|x| x.status).unwrap_or(Status::Idle);
-                    if let Some(st) = st {
-                        cost += st.usage.cost_usd;
-                        has_cost |= st.usage.has_cost;
-                    }
                     let (line, line_color) = match (status, st) {
                         (Status::Running, Some(st)) => {
                             (super::canvas::latest_turn_activity(&st.log).unwrap_or_else(|| "작업 중".into()), ACCENT)
@@ -2249,7 +2238,7 @@ impl GraphEditor {
                     Row { id: n.id, name: n.name.clone(), runtime: n.runtime, status, line, line_color }
                 })
                 .collect();
-            (rows, cost, has_cost, s.total_turns, s.max_total_turns)
+            (rows, usage, cost_gaps, s.total_turns, s.max_total_turns)
         };
         let count = |st: Status| rows.iter().filter(|r| r.status == st).count();
         let (running, waiting, errors) = (count(Status::Running), count(Status::Waiting), count(Status::Error));
@@ -2285,13 +2274,24 @@ impl GraphEditor {
             .child(tile("오류", errors.to_string(), RED, errors == 0))
             .child(tile("쉬는 중", idle.to_string(), MUTED, true));
         let footer = div()
+            .w_full()
             .flex()
+            .flex_col()
             .gap_3()
             .px_1()
             .text_xs()
             .text_color(rgb(FAINT))
             .child(format!("이번 메시지 턴 {turns}/{max_turns}"))
-            .when(has_cost, |d| d.child(format!("누적 비용 ${cost:.2}")));
+            .when_some(cost_label(&usage, cost_gaps, 2), |d, cost| {
+                d.child(
+                    div()
+                        .id("glance-cost")
+                        .w_full()
+                        .whitespace_normal()
+                        .child(format!("누적 비용 {}", cost.text))
+                        .when(cost.partial_cost, |d| d.tooltip(tip(PARTIAL_COST_TIP))),
+                )
+            });
 
         let mut sorted = rows;
         let rank = |s: Status| match s {

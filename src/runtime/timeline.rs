@@ -72,6 +72,21 @@ pub fn subtree_usage(requests: &[Request]) -> HashMap<ReqId, Usage> {
     total
 }
 
+/// Requests whose own work or descendants include usage without a known cost.
+pub fn subtree_cost_gaps(requests: &[Request]) -> HashSet<ReqId> {
+    let parents: HashMap<ReqId, Option<ReqId>> = requests.iter().map(|r| (r.id, r.parent)).collect();
+    let mut gaps = HashSet::new();
+    for request in requests.iter().filter(|r| r.usage.has_usage && !r.usage.has_cost) {
+        let mut at = Some(request.id);
+        let mut seen = HashSet::new();
+        while let Some(id) = at.filter(|id| parents.contains_key(id) && seen.insert(*id)) {
+            gaps.insert(id);
+            at = parents[&id];
+        }
+    }
+    gaps
+}
+
 /// Formats an elapsed duration in milliseconds for timeline badges (e.g. `420ms`, `3.2s`, `2m 15s`).
 pub fn format_duration_ms(ms: i64) -> String {
     let ms = ms.max(0);

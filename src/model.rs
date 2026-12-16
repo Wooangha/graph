@@ -1248,6 +1248,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub usage: HashMap<u64, crate::runtime::Usage>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub claude_cost: HashMap<u64, crate::runtime::ClaudeCostBaseline>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub dropped_entries: HashMap<u64, u64>,
     /// What the node log files held when this was read from a store.
     #[serde(skip)]

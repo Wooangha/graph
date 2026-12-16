@@ -92,6 +92,12 @@ pub(super) enum Ev {
     Failed(String),
     ClaudeQuotaRejected(crate::quota::ClaudeRejection),
     ClaudeQuotaAllowed,
+    ClaudeUsage {
+        session: Option<String>,
+        input: u64,
+        output: u64,
+        cumulative: Option<f64>,
+    },
     /// Tokens (and cost, when the CLI reports it) used by the turn.
     Usage {
         input: u64,
@@ -209,8 +215,46 @@ fn is_logged(node: &NodeState, turn: u64, meta: &LogMeta) -> bool {
     this_turn.into_iter().any(|e| e.kind == LogKind::Tool && e.turn_id == Some(turn) && e.call_id == meta.call_id)
 }
 
+fn normalize_claude_usage(node: &mut NodeState, events: Vec<Ev>) -> Vec<Ev> {
+    if !events.iter().any(|event| matches!(event, Ev::ClaudeUsage { .. })) {
+        return events;
+    }
+    let mut normalized = Vec::with_capacity(events.len() + 1);
+    for event in events {
+        if let Ev::ClaudeUsage { session, input, output, cumulative } = event {
+            let session = session.or_else(|| node.session_id.clone()).unwrap_or_default();
+            let cumulative = cumulative.filter(|cost| cost.is_finite() && *cost >= 0.);
+            let baseline = node.claude_cost.as_ref().filter(|baseline| baseline.session_id == session);
+            let previous = baseline.map_or(Some(0.), |baseline| baseline.total_cost_usd);
+            let current_session = node.session_epoch == node.turn_session_epoch;
+            let cost = if current_session {
+                match (cumulative, previous) {
+                    (Some(total), Some(previous)) if total >= previous => Some(total - previous),
+                    (Some(_), _) if input == 0 && output == 0 => Some(0.),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if current_session && (cumulative.is_some() || baseline.is_none()) {
+                node.claude_cost = Some(super::ClaudeCostBaseline { session_id: session, total_cost_usd: cumulative });
+            }
+            let text = cost.map_or_else(
+                || "턴 종료 · 비용을 확인하지 못했어요".into(),
+                |cost| format!("턴 종료 · 비용 ${cost:.4}"),
+            );
+            normalized.push(Ev::summary(text, input, output, cost));
+            normalized.push(Ev::Usage { input, output, cost });
+        } else {
+            normalized.push(event);
+        }
+    }
+    normalized
+}
+
 /// Applies parsed runtime events to a node's state and updates the turn outcome.
 pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &mut TurnOutcome) {
+    let events = normalize_claude_usage(node, events);
     let turn = node.turn_seq;
     let in_turn = |meta: LogMeta| LogMeta { turn_id: Some(turn), ..meta };
     for event in events {
@@ -260,6 +304,7 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                 }
             }
             Ev::ClaudeQuotaAllowed => out.claude_rejection = None,
+            Ev::ClaudeUsage { .. } => unreachable!("Claude usage is normalized before applying events"),
             Ev::Usage { input, output, cost } => node.usage.add(input, output, cost),
         }
     }
@@ -499,6 +544,7 @@ impl AgentRuntime {
             return false;
         }
         let request = s.nodes.get(&id).and_then(|n| n.active);
+        let events = normalize_claude_usage(s.nodes.get_mut(&id).unwrap(), events);
         for event in &events {
             if let Ev::Usage { input, output, cost } = event {
                 s.total_usage.add(*input, *output, *cost);
