@@ -1,6 +1,6 @@
 //! Turn scheduler loop, per-node turn lifecycle, and shared process/event helpers.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command};
@@ -342,13 +342,23 @@ impl AgentRuntime {
         jobs
     }
 
-    fn tick_at_with(&self, now: Instant, mut start_turn: impl FnMut(Self, TurnJob)) -> bool {
+    #[cfg(test)]
+    pub(super) fn collect_tick_at(&self, now_secs: i64) -> Vec<TurnJob> {
+        let mut jobs = Vec::new();
+        self.tick_with_clock(Instant::now(), now_secs * 1000, |_, job| jobs.push(job));
+        jobs
+    }
+
+    fn tick_at_with(&self, now: Instant, start_turn: impl FnMut(Self, TurnJob)) -> bool {
+        self.tick_with_clock(now, chrono::Utc::now().timestamp_millis(), start_turn)
+    }
+
+    fn tick_with_clock(&self, now: Instant, now_ms: i64, mut start_turn: impl FnMut(Self, TurnJob)) -> bool {
         let mut changed = false;
         let mut s = self.lock();
         let mut ids: Vec<u64> = s.nodes.keys().copied().collect();
         // Under a per-CLI limit the order decides who gets the next free place.
         ids.sort_unstable_by_key(|id| (s.nodes[id].last_turn_at, *id));
-        let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             if let Some(n) = s.nodes.get_mut(&id) {
                 let before = n.notices.len();
@@ -583,8 +593,12 @@ impl AgentRuntime {
 
 /// Completes a turn while the caller holds the runtime state lock. Returns whether it changed.
 pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
+    finish_turn_locked_at(s, id, seq, out, crate::quota::now_secs())
+}
+
+pub(super) fn finish_turn_locked_at(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
     let Some(first) = s.nodes.get(&id).map(NodeState::log_next_seq) else { return false };
-    let finished = end_turn(s, id, seq, out);
+    let finished = end_turn(s, id, seq, out, now_secs);
     if finished && let Some(n) = s.nodes.get_mut(&id) {
         // The node is no longer running, but its closing lines still belong to this turn.
         for e in n.log.iter_mut().rev().take_while(|e| e.seq >= first) {
@@ -594,7 +608,43 @@ pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutc
     finished
 }
 
-fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
+fn logged_quota_clock_retries(
+    node: &NodeState,
+    text: &str,
+    display: &str,
+    now: i64,
+    rejection: Option<&crate::quota::ClaudeRejection>,
+) -> Option<u32> {
+    if !crate::quota::has_reset_clock(text) || rejection.and_then(|info| info.resets_at).is_some_and(|at| at > now) {
+        return None;
+    }
+    let failed: HashSet<_> =
+        node.log.iter().filter(|entry| entry.kind == LogKind::Error).filter_map(|entry| entry.turn_id).collect();
+    // The current result's summary precedes its failure; only older completed turns end an incident.
+    let after_success = node
+        .log
+        .iter()
+        .rposition(|entry| {
+            entry.turn_id != Some(node.turn_seq)
+                && (entry.kind == LogKind::ReplyOut
+                    || (entry.kind == LogKind::System && entry.usage.is_some() && entry.turn_id.is_some()))
+                && entry.turn_id.is_none_or(|turn| !failed.contains(&turn))
+        })
+        .map_or(0, |index| index + 1);
+    let matching: Vec<_> = node.log[after_success..]
+        .iter()
+        .filter(|entry| entry.kind == LogKind::Error && entry.text == display)
+        .filter_map(|entry| i64::try_from(entry.ms / 1000).ok().filter(|&at| at > 0 && at <= now))
+        .collect();
+    let first = *matching.first()?;
+    let reset = crate::quota::reset_clock_at_first_seen(text, first)?;
+    if reset > now || (crate::quota::weekly_limit(text, rejection) && now - reset > 3600) {
+        return None;
+    }
+    Some(u32::try_from(matching.into_iter().filter(|&at| at >= reset).count()).unwrap_or(u32::MAX))
+}
+
+fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
     let Some(n) = s.nodes.get_mut(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) else {
         return false;
     };
@@ -647,23 +697,34 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
                 kind = FailureKind::Quota;
             }
             let err_display = format!("{}\n{err}", kind.hint());
-            let now_secs = crate::quota::now_secs();
+            let mut quota_backoff = true;
             // Only transient failures come back on their own: a quota waits for its reset, a
             // network error retries a few times with exponential backoff. Every retry is a new
             // turn, so the turn caps still apply.
             let retry_at_ms = match (kind, &current_item) {
                 (FailureKind::Quota, Some(_)) => {
                     let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
-                    let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
-                    Some(
-                        crate::quota::quota_retry_at_secs(
+                    let logged_retries = logged_quota_clock_retries(
+                        &s.nodes[&id],
+                        &err,
+                        &err_display,
+                        now_secs,
+                        out.claude_rejection.as_ref(),
+                    );
+                    let prior_retries = s.nodes[&id].quota_retries.max(logged_retries.unwrap_or(0));
+                    let plan = if logged_retries.is_some() {
+                        crate::quota::quota_backoff(now_secs, prior_retries)
+                    } else {
+                        crate::quota::quota_retry_plan(
                             runtime,
                             &err,
                             now_secs,
                             prior_retries,
                             out.claude_rejection.as_ref(),
-                        ) * 1000,
-                    )
+                        )
+                    };
+                    quota_backoff = plan.backoff;
+                    Some(plan.at_secs * 1000)
                 }
                 (FailureKind::Network, Some(_)) => {
                     let done = s.nodes.get(&id).map_or(0, |n| n.net_retries);
@@ -675,8 +736,9 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
                 let mut attempt = 0;
                 if let Some(n) = s.nodes.get_mut(&id) {
                     attempt = if kind == FailureKind::Quota {
-                        n.quota_retries = n.quota_retries.saturating_add(1);
-                        n.quota_retries
+                        let attempt = n.quota_retries.saturating_add(1);
+                        n.quota_retries = if quota_backoff { attempt } else { 0 };
+                        attempt
                     } else {
                         n.net_retries = n.net_retries.saturating_add(1);
                         n.net_retries

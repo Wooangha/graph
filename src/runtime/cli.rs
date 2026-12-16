@@ -435,7 +435,9 @@ pub(super) fn parse_claude(v: &Value) -> Vec<Ev> {
                     rate_limit_type: info["rateLimitType"].as_str().map(String::from),
                     resets_at: info["resetsAt"].as_i64(),
                 }));
-            } else if matches!(info["status"].as_str(), Some("allowed" | "allowed_warning")) {
+            } else if matches!(info["status"].as_str(), Some("allowed" | "allowed_warning"))
+                || (info["status"] == "rejected" && info["isUsingOverage"] == true)
+            {
                 out.push(Ev::ClaudeQuotaAllowed);
             }
         }

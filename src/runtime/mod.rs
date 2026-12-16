@@ -33,6 +33,8 @@ mod limit_tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
+mod resume_tests;
+#[cfg(test)]
 mod tests;
 
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
@@ -539,6 +541,14 @@ impl AgentRuntime {
             n.status = Status::Idle;
         }
         let request_id = s.new_request(Party::User, node, text.clone(), None);
+        if let Some(n) = s.nodes.get_mut(&node)
+            && (n.quota_retry_at_ms.is_some() || n.retry.is_some_and(|retry| retry.kind == health::FailureKind::Quota))
+        {
+            n.quota_retry_at_ms = None;
+            n.retry = None;
+            n.net_retries = 0;
+            n.failure_kind = None;
+        }
         s.log_with(node, LogKind::UserIn, text, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
         drop(s);
         self.bump();
