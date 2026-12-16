@@ -740,8 +740,7 @@ pub(super) fn read_allowed_attachment_bytes(
     if raw_path.chars().any(char::is_control) {
         return Err(api_err(400, "invalid attachment path"));
     }
-    let canonical =
-        PathBuf::from(raw_path).canonicalize().map_err(|e| api_err(404, format!("attachment not found: {e}")))?;
+    let canonical = canonicalize_attachment_path_with(raw_path, Path::canonicalize)?;
     if !canonical.is_file() {
         return Err(api_err(400, "attachment path is not a file"));
     }
@@ -755,6 +754,16 @@ pub(super) fn read_allowed_attachment_bytes(
     }
     let bytes = std::fs::read(&canonical).map_err(|e| api_err(500, format!("reading attachment: {e}")))?;
     Ok((bytes, content_type_for_path(&canonical)))
+}
+
+fn canonicalize_attachment_path_with(
+    raw_path: &str,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, (u16, String)> {
+    if crate::attachments::is_network_or_device_path(raw_path) {
+        return Err(api_err(400, "invalid attachment path"));
+    }
+    canonicalize(Path::new(raw_path)).map_err(|e| api_err(404, format!("attachment not found: {e}")))
 }
 
 pub(super) fn upload_attachment(body: &Value) -> ApiResult {
@@ -821,6 +830,30 @@ pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod attachment_path_tests {
+    use super::*;
+
+    #[test]
+    fn network_attachment_paths_are_rejected_before_canonicalization() {
+        let calls = std::cell::Cell::new(0);
+        for raw in [r"\\server\share\a.png", "//server/share/a.png", r"\??\UNC\server\share\a.png"] {
+            let result = canonicalize_attachment_path_with(raw, |_| {
+                calls.set(calls.get() + 1);
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            });
+            assert_eq!(result, Err(api_err(400, "invalid attachment path")), "{raw:?}");
+        }
+        assert_eq!(calls.get(), 0);
+        let result = canonicalize_attachment_path_with("a.png", |_| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(result.unwrap_err().0, 404);
+        assert_eq!(calls.get(), 1);
+    }
 }
 
 #[cfg(test)]

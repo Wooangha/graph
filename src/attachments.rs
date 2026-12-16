@@ -17,6 +17,48 @@ pub fn is_image_path(path: &Path) -> bool {
     })
 }
 
+/// Identifies network or device destinations without accessing the filesystem, on every OS.
+/// Percent escapes are decoded once; double-encoded escapes are not decoded a second time.
+/// Malformed escapes remain literal so local filenames containing '%' stay usable.
+pub fn is_network_or_device_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'%'
+            && let Some(high) = bytes.get(cursor + 1).and_then(|byte| char::from(*byte).to_digit(16))
+            && let Some(low) = bytes.get(cursor + 2).and_then(|byte| char::from(*byte).to_digit(16))
+        {
+            decoded.push((high * 16 + low) as u8);
+            cursor += 3;
+        } else {
+            decoded.push(bytes[cursor]);
+            cursor += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&decoded);
+    if decoded.chars().any(char::is_control) {
+        return true;
+    }
+    let normalized = decoded.replace('\\', "/");
+    let path = if normalized.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
+        let remainder = &normalized[5..];
+        if let Some(remainder) = remainder.strip_prefix("//") {
+            let boundary = remainder.find('/').unwrap_or(remainder.len());
+            let authority = &remainder[..boundary];
+            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            &remainder[boundary..]
+        } else {
+            remainder
+        }
+    } else {
+        &normalized
+    };
+    path.starts_with("//") || path.starts_with("/??/")
+}
+
 /// Persistent clipboard storage, with a temporary-directory fallback.
 pub fn attachments_dir() -> PathBuf {
     std::env::var_os("APPDATA")
@@ -215,8 +257,15 @@ fn skip_title(bytes: &[u8], mut cursor: usize) -> Option<usize> {
 }
 
 fn existing_image_path(target: &str) -> Option<PathBuf> {
+    existing_image_path_with(target, Path::is_file)
+}
+
+fn existing_image_path_with(target: &str, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if is_network_or_device_path(target) {
+        return None;
+    }
     let path = local_path(target);
-    if let Some(path) = path.filter(|path| is_image_path(path) && path.is_file()) {
+    if let Some(path) = path.filter(|path| is_image_path(path) && is_file(path)) {
         return Some(path);
     }
     // A raw destination can optionally end in a Markdown image title.
@@ -227,7 +276,7 @@ fn existing_image_path(target: &str) -> Option<PathBuf> {
                 && end == suffix.len()
             {
                 let path = local_path(target[..index].trim())?;
-                if is_image_path(&path) && path.is_file() {
+                if is_image_path(&path) && is_file(&path) {
                     return Some(path);
                 }
             }
@@ -237,7 +286,7 @@ fn existing_image_path(target: &str) -> Option<PathBuf> {
 }
 
 fn local_path(target: &str) -> Option<PathBuf> {
-    if target.is_empty() || target.chars().any(char::is_control) {
+    if target.is_empty() || is_network_or_device_path(target) {
         return None;
     }
     if target.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
@@ -299,6 +348,109 @@ fn percent_decode(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REJECTED_DESTINATIONS: &[&str] = &[
+        r"\\서버\공유\a.png",
+        "//서버/공유/a.png",
+        r"\/서버/공유/a.png",
+        r"/\서버/공유/a.png",
+        r"\\?\UNC\서버\공유\a.png",
+        r"\\?\C:\a.png",
+        r"\??\UNC\server\share\a.png",
+        "%5C??%5CUNC%5Cserver%5Cshare%5Ca.png",
+        r"\%3F%3F\UNC\server\share\a.png",
+        r"\??\C:\a.png",
+        r"\\.\pipe\a.png",
+        "//?/C:/a.png",
+        "//./pipe/a.png",
+        "file://서버/공유/a.png",
+        "FILE://server/a.png",
+        "file://server",
+        "file:////서버/공유/a.png",
+        r"file:///\\서버\공유\a.png",
+        "file://localhost//server/a.png",
+        "file://localhost/%5Cserver/a.png",
+        "%5C%5Cserver/share/a.png",
+        "%5c%2Fserver/share/a.png",
+        "%2F%5Cserver/share/a.png",
+        "%2f%2fserver/share/a.png",
+        "file:///%5C%5Cserver/share/a.png",
+        "file:///%2Fserver/share/a.png",
+        "%66ile:%2f%2fserver/a.png",
+        "%5C%5Cserver/bad%ZZ.png",
+        "a%00.png",
+        "a%0A.png",
+        "a%7F.png",
+        "a%C2%85.png",
+        "a\0.png",
+        "a\n.png",
+        r#"\\server\share\a.png "caption""#,
+        r#"file://server/share/a.png 'caption'"#,
+    ];
+
+    #[test]
+    fn network_or_device_destinations_are_rejected_on_every_os() {
+        for raw in REJECTED_DESTINATIONS {
+            assert!(is_network_or_device_path(raw), "{raw:?}");
+            assert!(local_path(raw).is_none(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn local_destinations_stay_local_and_percent_escapes_are_decoded_once() {
+        for raw in [
+            "file:///C:/a.png",
+            "file:///home/me/a.png",
+            "file://localhost/home/me/a.png",
+            "FILE://LOCALHOST/C:/a.png",
+            "file:///tmp/a.png",
+            "/home/me/a.png",
+            r"C:\a.png",
+            "C:/a.png",
+            "a.png",
+            "folder/a.png",
+            "한글 폴더/a.png",
+            "literal %.png",
+            "literal%20.png",
+            "%255C%255Cserver/a.png",
+            "file:///%255C%255Cserver/a.png",
+        ] {
+            assert!(!is_network_or_device_path(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn rejected_destinations_never_probe_the_filesystem() {
+        let calls = std::cell::Cell::new(0);
+        for raw in REJECTED_DESTINATIONS {
+            assert!(
+                existing_image_path_with(raw, |_| {
+                    calls.set(calls.get() + 1);
+                    true
+                })
+                .is_none(),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            existing_image_path_with("a.png", |_| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Some(PathBuf::from("a.png"))
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn messages_with_network_or_device_images_have_no_attachments() {
+        let message = r"![unc](\\서버\공유\a.png) ![url](file://서버/공유/a.png) ![hidden](file:///%5C%5Cserver/a.png)";
+        assert!(extract_image_paths(message).is_empty());
+        for raw in REJECTED_DESTINATIONS {
+            assert!(extract_image_paths(&format!("![a](<{raw}>)")).is_empty(), "{raw:?}");
+        }
+    }
 
     #[test]
     fn a_remote_backends_upload_path_stays_its_own_absolute_path() {

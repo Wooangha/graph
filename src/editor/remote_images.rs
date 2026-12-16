@@ -45,14 +45,28 @@ pub(super) fn version() -> u64 {
     VERSION.load(Ordering::Relaxed)
 }
 
-/// Where to show `path` from: the cached copy of a remote machine's file, fetched in the
-/// background the first time (`None` until it is there).
-pub(super) fn resolve(path: &Path) -> Option<PathBuf> {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    // Only remote (POSIX) absolute paths; this PC's own files are shown directly.
-    if !raw.starts_with('/') || raw.starts_with("//") {
+pub(super) fn is_remote() -> bool {
+    REMOTE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+pub(super) fn is_network_or_device_target(target: &str) -> bool {
+    // Strip Markdown delimiters without decoding escapes a second time.
+    crate::attachments::is_network_or_device_path(target)
+        || crate::attachments::is_network_or_device_path(target.trim().trim_start_matches('<').trim_end_matches('>'))
+}
+
+fn remote_image_path(target: &str, path: &Path) -> Option<String> {
+    if is_network_or_device_target(target) {
         return None;
     }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    (raw.starts_with('/') && !raw.starts_with("//")).then_some(raw)
+}
+
+/// Where to show `path` from: the cached copy of a remote machine's file, fetched in the
+/// background the first time (`None` until it is there).
+pub(super) fn resolve(target: &str, path: &Path) -> Option<PathBuf> {
+    let raw = remote_image_path(target, path)?;
     let mut guard = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
     let r = guard.as_mut()?;
     let cached = r.dir.join(cache_name(&raw));
@@ -109,8 +123,32 @@ mod tests {
 
     #[test]
     fn this_pcs_paths_are_never_fetched() {
-        assert!(resolve(Path::new(r"C:\Users\me\a.png")).is_none());
-        assert!(resolve(Path::new("//server/share/a.png")).is_none());
+        assert!(resolve(r"C:\Users\me\a.png", Path::new(r"C:\Users\me\a.png")).is_none());
+        assert!(resolve("//server/share/a.png", Path::new("//server/share/a.png")).is_none());
+    }
+
+    #[test]
+    fn remote_image_paths_are_checked_before_cache_access() {
+        for target in [
+            r"\\server\share\a.png",
+            r"\\?\UNC\server\share\a.png",
+            r"\\.\pipe\a.png",
+            "file://server/share/a.png",
+            "file:///%5C%5Cserver/a.png",
+            "%5C%5Cserver/a.png",
+            r"/\server/a.png",
+            "<file://server/share/a.png>",
+        ] {
+            assert_eq!(remote_image_path(target, Path::new("/otherwise-valid.png")), None, "{target:?}");
+        }
+        assert_eq!(
+            remote_image_path("file:///home/me/a.png", Path::new("/home/me/a.png")),
+            Some("/home/me/a.png".into())
+        );
+        assert_eq!(
+            remote_image_path("file:///%255C%255Cserver/a.png", Path::new("/%5C%5Cserver/a.png")),
+            Some("/%5C%5Cserver/a.png".into())
+        );
     }
 
     #[test]

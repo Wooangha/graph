@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
@@ -590,13 +590,39 @@ fn decode_path(raw: &str) -> Option<PathBuf> {
 }
 
 fn local_image_path(target: &str) -> Option<PathBuf> {
+    local_image_path_with(
+        target,
+        super::remote_images::is_remote(),
+        &crate::attachments::attachments_dir(),
+        Path::is_file,
+        |path| super::remote_images::resolve(target, path),
+    )
+}
+
+fn read_image_locally(remote: bool, path: &Path, attachments: &Path) -> bool {
+    !remote
+        || path.strip_prefix(attachments).is_ok_and(|relative| {
+            !relative.as_os_str().is_empty() && relative.components().all(|part| matches!(part, Component::Normal(_)))
+        })
+}
+
+fn local_image_path_with(
+    target: &str,
+    remote: bool,
+    attachments: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    fetch: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if super::remote_images::is_network_or_device_target(target) {
+        return None;
+    }
     let path = decode_path(target)?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
         return None;
     }
     // A remote machine's file is shown from its local cached copy.
-    if path.is_file() { Some(path) } else { super::remote_images::resolve(&path) }
+    if read_image_locally(remote, &path, attachments) && is_file(&path) { Some(path) } else { fetch(&path) }
 }
 
 fn find_bare_url_end(s: &str) -> Option<usize> {
@@ -1290,6 +1316,139 @@ mod tests {
         assert_eq!(decode_path("file:///C:/bad%00name.png"), None);
         assert!(local_image_path("Cargo.toml").is_none());
         assert!(local_image_path("this-image-does-not-exist.png").is_none());
+    }
+
+    #[test]
+    fn rejected_image_targets_never_check_files_or_resolve_remote_images() {
+        let local_calls = std::cell::Cell::new(0);
+        let remote_calls = std::cell::Cell::new(0);
+        for target in [
+            r"\\서버\공유\a.png",
+            "//서버/공유/a.png",
+            r"\\?\UNC\서버\공유\a.png",
+            r"\\.\pipe\a.png",
+            "file://서버/공유/a.png",
+            "file:///%5C%5Cserver/a.png",
+            "%5C%5Cserver/a.png",
+            r"/\서버/a.png",
+            "<file://서버/공유/a.png>",
+            r" <\\서버\공유\a.png> ",
+            "<file:///%5C%5Cserver/a.png>",
+            "file:///tmp/a%00.png",
+            "file:///tmp/a%0A.png",
+            "\n/tmp/a.png",
+        ] {
+            assert_eq!(
+                local_image_path_with(
+                    target,
+                    false,
+                    Path::new("/local/attachments"),
+                    |_| {
+                        local_calls.set(local_calls.get() + 1);
+                        true
+                    },
+                    |_| {
+                        remote_calls.set(remote_calls.get() + 1);
+                        Some(PathBuf::from("cached.png"))
+                    },
+                ),
+                None,
+                "{target:?}"
+            );
+        }
+        assert_eq!(local_calls.get(), 0);
+        assert_eq!(remote_calls.get(), 0);
+    }
+
+    #[test]
+    fn local_image_targets_keep_their_paths_and_can_resolve_remotely() {
+        for (target, expected) in [
+            ("file:///C:/my%20folder/a.png", "C:/my folder/a.png"),
+            ("file:///home/me/a.png", "/home/me/a.png"),
+            ("/home/me/a.png", "/home/me/a.png"),
+            (r"C:\my folder\a.png", r"C:\my folder\a.png"),
+            ("file://localhost/home/me/a.png", "localhost/home/me/a.png"),
+            ("<file:///tmp/a%20b.png>", "/tmp/a b.png"),
+            ("%255C%255Cserver/a.png", "%5C%5Cserver/a.png"),
+            ("file:///%255C%255Cserver/a.png", "/%5C%5Cserver/a.png"),
+        ] {
+            let expected = PathBuf::from(expected);
+            let local_calls = std::cell::Cell::new(0);
+            let remote_calls = std::cell::Cell::new(0);
+            for exists in [true, false] {
+                assert_eq!(
+                    local_image_path_with(
+                        target,
+                        false,
+                        Path::new("/local/attachments"),
+                        |path| {
+                            assert_eq!(path, expected);
+                            local_calls.set(local_calls.get() + 1);
+                            exists
+                        },
+                        |path| {
+                            assert_eq!(path, expected);
+                            remote_calls.set(remote_calls.get() + 1);
+                            Some(PathBuf::from("cached.png"))
+                        },
+                    ),
+                    Some(if exists { expected.clone() } else { PathBuf::from("cached.png") }),
+                    "{target:?}"
+                );
+            }
+            assert_eq!(local_calls.get(), 2);
+            assert_eq!(remote_calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn remote_graphs_only_read_this_pcs_attachment_paths_locally() {
+        let attachments = Path::new("/local/attachments");
+        for (path, local_on_remote) in [
+            ("/local/attachments/paste-1.png", true),
+            ("/local/attachments/nested/paste-1.png", true),
+            ("/local/attachments/../private.png", false),
+            ("/local/attachments/nested/../../private.png", false),
+            ("/local/attachments-other/paste-1.png", false),
+            ("/remote/attachments/paste-1.png", false),
+            ("/home/me/same-path-on-both-pcs.png", false),
+            ("relative.png", false),
+        ] {
+            assert!(read_image_locally(false, Path::new(path), attachments), "{path}");
+            assert_eq!(read_image_locally(true, Path::new(path), attachments), local_on_remote, "{path}");
+        }
+    }
+
+    #[test]
+    fn remote_graph_images_do_not_probe_colliding_local_paths() {
+        let attachments = Path::new("/local/attachments");
+        for (remote, target, expected_path, expected_local_calls, expected_remote_calls) in [
+            (true, "file:///home/me/same.png", "cached.png", 0, 1),
+            (true, "file:///local/attachments/paste-1.png", "/local/attachments/paste-1.png", 1, 0),
+            (false, "file:///home/me/same.png", "/home/me/same.png", 1, 0),
+        ] {
+            let local_calls = std::cell::Cell::new(0);
+            let remote_calls = std::cell::Cell::new(0);
+            assert_eq!(
+                local_image_path_with(
+                    target,
+                    remote,
+                    attachments,
+                    |_| {
+                        local_calls.set(local_calls.get() + 1);
+                        true
+                    },
+                    |_| {
+                        remote_calls.set(remote_calls.get() + 1);
+                        Some(PathBuf::from("cached.png"))
+                    },
+                ),
+                Some(PathBuf::from(expected_path)),
+                "remote={remote}, target={target}"
+            );
+            assert_eq!(local_calls.get(), expected_local_calls, "remote={remote}, target={target}");
+            assert_eq!(remote_calls.get(), expected_remote_calls, "remote={remote}, target={target}");
+        }
     }
 
     #[test]
