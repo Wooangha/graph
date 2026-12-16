@@ -11,6 +11,8 @@ mod clip;
 mod components;
 mod health_ui;
 mod image_view;
+mod links;
+mod links_ui;
 mod machine_dialog;
 mod machines_ui;
 mod markdown;
@@ -33,6 +35,7 @@ mod templates;
 mod term_view;
 mod terminal_panel;
 pub mod theme;
+pub(crate) use components::tip as link_tooltip;
 mod timeline;
 pub mod title_bar;
 mod toast;
@@ -1253,10 +1256,9 @@ impl GraphEditor {
                 self.notice_with(toast::Severity::Info, "클립보드에 복사했어요.");
             }
             toast::ToastAction::OpenUrl(url) => {
-                if let Err(e) = remote_panel::open_url_in_browser(url) {
-                    self.notice_error(format!("브라우저를 열지 못했어요: {e:#}"));
-                }
+                self.open_web_link(url, false, cx);
             }
+            toast::ToastAction::OpenUrlConfirmed(url) => self.open_web_link(url, true, cx),
             toast::ToastAction::OpenHealth(rt, backend) if *backend == self.backend_key() => {
                 self.open_health(*rt, cx);
                 // The last check may be from before the login ran out.

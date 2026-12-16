@@ -151,10 +151,7 @@ impl GraphEditor {
                                             .text_color(rgb(ACCENT))
                                             .child("↗ 브라우저")
                                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                if let Err(e) = open_url_in_browser(&url) {
-                                                    this.notice(format!("브라우저를 열지 못했어요: {e:#}"));
-                                                    cx.notify();
-                                                }
+                                                this.open_web_link(&url, true, cx);
                                             })),
                                     ),
                             )

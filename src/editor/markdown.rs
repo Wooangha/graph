@@ -8,13 +8,16 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
+use gpui::{
+    AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, div, prelude::*, px, relative, rgb,
+};
 
 use crate::text_input::select::{Piece, TextGroup};
-use crate::text_input::{TextInput, TextStyleSpan};
+use crate::text_input::{LinkClicked, TextInput, TextLink, TextStyleSpan};
 
 use super::GraphEditor;
 use super::components::copy_button;
+use super::links::{self, WebLink};
 use super::theme::{
     ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, FS_TITLE,
     INLINE_CODE_BG, MONO, MUTED, RAISED, TEXT, alpha,
@@ -27,6 +30,12 @@ pub enum InlineStyle {
     Italic,
     Code,
     Link,
+    BoldLink,
+    ItalicLink,
+    StrikethroughLink,
+    CodeLink,
+    BoldCodeLink,
+    HostNote,
     FileLink,
     Strikethrough,
 }
@@ -41,6 +50,12 @@ pub struct StyledSpan {
 pub struct RichText {
     pub plain: String,
     pub spans: Vec<StyledSpan>,
+    pub links: Vec<WebLink>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineOptions {
+    pub draft: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,11 +82,16 @@ pub(crate) struct MarkdownTextCache {
 #[derive(Default)]
 struct MarkdownTextCacheState {
     scope: String,
-    views: HashMap<String, Entity<TextInput>>,
+    views: HashMap<String, CachedText>,
     visible: HashSet<String>,
     blocks: BlockCache,
     /// Lowercased search text whose occurrences get a highlight this frame (empty = none).
     highlight: String,
+}
+
+struct CachedText {
+    view: Entity<TextInput>,
+    _link: Subscription,
 }
 
 impl MarkdownTextCacheState {
@@ -182,12 +202,15 @@ impl MarkdownTextCache {
     }
 
     /// The parsed blocks of `text`, cached under `key` until the text changes.
-    fn blocks(&self, key: &str, text: &str) -> Rc<Vec<MdBlock>> {
-        self.state.borrow_mut().blocks.get(key, text, parse_markdown)
+    fn blocks(&self, key: &str, text: &str, options: InlineOptions) -> Rc<Vec<MdBlock>> {
+        let key = format!("{key}:draft={}", options.draft);
+        self.state.borrow_mut().blocks.get(&key, text, |text| {
+            if options.draft { parse_markdown_with_options(text, options) } else { parse_markdown(text) }
+        })
     }
 
     pub fn plain(&self, key: &str, text: &str, cx: &mut Context<GraphEditor>) -> Entity<TextInput> {
-        self.styled(key, text, Vec::new(), Piece::Block, cx)
+        self.styled(key, text, Vec::new(), Vec::new(), Piece::Block, cx)
     }
 
     fn styled(
@@ -195,6 +218,7 @@ impl MarkdownTextCache {
         key: &str,
         text: &str,
         spans: Vec<TextStyleSpan>,
+        links: Vec<TextLink>,
         piece: Piece,
         cx: &mut Context<GraphEditor>,
     ) -> Entity<TextInput> {
@@ -212,13 +236,18 @@ impl MarkdownTextCache {
             }
         }
         if let Some(view) = state.views.get(key) {
-            view.update(cx, |input, cx| input.set_read_only_styled(text, spans, cx));
-            self.group.add(view, piece);
-            return view.clone();
+            view.view.update(cx, |input, cx| {
+                input.set_read_only_styled(text, spans, cx);
+                input.set_links(links, cx);
+            });
+            self.group.add(&view.view, piece);
+            return view.view.clone();
         }
         let view = cx.new(|cx| TextInput::read_only_styled(cx, text, spans).in_group(&self.group));
+        view.update(cx, |input, cx| input.set_links(links, cx));
+        let link = cx.subscribe(&view, |this, _, event: &LinkClicked, cx| this.open_web_link(&event.0, false, cx));
         self.group.add(&view, piece);
-        state.views.insert(key.to_string(), view.clone());
+        state.views.insert(key.to_string(), CachedText { view: view.clone(), _link: link });
         view
     }
 }
@@ -255,29 +284,114 @@ fn looks_like_raw_path(s: &str) -> bool {
         || t.matches('\\').count() >= 2
 }
 
-/// Parses inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`,
-/// bare `file:///...` links) into plain text + non-overlapping sorted byte ranges.
+/// Parses inline Markdown into visible text, style ranges and independent web destinations.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_inline(input: &str) -> RichText {
-    let mut plain = String::with_capacity(input.len());
-    let mut spans = Vec::new();
+    parse_inline_with_options(input, InlineOptions::default())
+}
+
+// The block parser shares its link budget; drafts will use this standalone entry point.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_inline_with_options(input: &str, options: InlineOptions) -> RichText {
+    let mut budget = links::MAX_LINKS;
+    parse_inline_inner(input, options, None, &mut budget)
+}
+
+fn append_styled(rt: &mut RichText, text: &str, style: Option<InlineStyle>) {
+    let start = rt.plain.len();
+    rt.plain.push_str(text);
+    if start == rt.plain.len() {
+        return;
+    }
+    if let Some(style) = style {
+        if let Some(last) = rt.spans.last_mut()
+            && last.style == style
+            && last.range.end == start
+        {
+            last.range.end = rt.plain.len();
+        } else {
+            rt.spans.push(StyledSpan { range: start..rt.plain.len(), style });
+        }
+    }
+}
+
+fn append_rich(rt: &mut RichText, mut inner: RichText) {
+    let offset = rt.plain.len();
+    rt.plain.push_str(&inner.plain);
+    for span in &mut inner.spans {
+        span.range = span.range.start + offset..span.range.end + offset;
+    }
+    for link in &mut inner.links {
+        link.range = link.range.start + offset..link.range.end + offset;
+    }
+    rt.spans.extend(inner.spans);
+    rt.links.extend(inner.links);
+}
+
+fn append_web_link(
+    rt: &mut RichText,
+    display: &str,
+    url: String,
+    base: Option<InlineStyle>,
+    note: Option<String>,
+    budget: &mut usize,
+) {
+    if *budget == 0 || display.is_empty() {
+        append_styled(rt, display, base);
+        return;
+    }
+    *budget -= 1;
+    let style = match base {
+        Some(InlineStyle::Bold) => InlineStyle::BoldLink,
+        Some(InlineStyle::Italic) => InlineStyle::ItalicLink,
+        Some(InlineStyle::Strikethrough) => InlineStyle::StrikethroughLink,
+        Some(InlineStyle::Code) => InlineStyle::CodeLink,
+        Some(InlineStyle::BoldCode) => InlineStyle::BoldCodeLink,
+        _ => InlineStyle::Link,
+    };
+    let start = rt.plain.len();
+    append_styled(rt, display, Some(style));
+    rt.links.push(WebLink { range: start..rt.plain.len(), url, host_note: note.clone() });
+    if let Some(note) = note {
+        append_styled(rt, &format!(" {note}"), Some(InlineStyle::HostNote));
+    }
+}
+
+fn append_code(rt: &mut RichText, content: &str, style: InlineStyle, budget: &mut usize) {
+    append_styled(rt, " ", Some(style));
+    let mut offset = 0;
+    for link in links::find_bare_web_urls(content, true) {
+        append_styled(rt, &content[offset..link.range.start], Some(style));
+        let display = content[link.range.clone()].replace("\\_", "_");
+        append_web_link(rt, &display, link.url, Some(style), None, budget);
+        offset = link.range.end;
+    }
+    append_styled(rt, &content[offset..], Some(style));
+    append_styled(rt, " ", Some(style));
+}
+
+fn parse_inline_inner(input: &str, options: InlineOptions, base: Option<InlineStyle>, budget: &mut usize) -> RichText {
+    let mut rt = RichText { plain: String::with_capacity(input.len()), spans: Vec::new(), links: Vec::new() };
+    let bare = links::find_bare_web_urls(input, !options.draft);
+    let mut next_bare = 0;
     let bytes = input.as_bytes();
     let mut i = 0;
-
     while i < bytes.len() {
         let rest = &input[i..];
+        while bare.get(next_bare).is_some_and(|link| link.range.start < i) {
+            next_bare += 1;
+        }
 
-        // Escaped markdown punctuation.
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        if base.is_none() && bytes[i] == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             if matches!(next, b'\\' | b'`' | b'*' | b'_' | b'[' | b']' | b'(' | b')' | b'~' | b'#') {
-                plain.push(next as char);
+                append_styled(&mut rt, &char::from(next).to_string(), base);
                 i += 2;
                 continue;
             }
         }
 
-        // Inline code: ``code`` or `code`
-        if bytes[i] == b'`' {
+        if base.is_none() && bytes[i] == b'`' {
             let ticks = rest.bytes().take_while(|&b| b == b'`').count();
             let after_open = i + ticks;
             let delim = &input[i..after_open];
@@ -290,72 +404,80 @@ pub fn parse_inline(input: &str) -> RichText {
                         } else {
                             code_raw
                         };
-                    let start = plain.len();
-                    plain.push(' ');
-                    plain.push_str(content);
-                    plain.push(' ');
-                    spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Code });
+                    append_code(&mut rt, content, InlineStyle::Code, budget);
                     i = after_open + rel_end + ticks;
                     continue;
                 }
             }
         }
 
-        // Markdown link: [label](url)
         if bytes[i] == b'['
-            && let Some((label, url, consumed)) = parse_md_link(rest)
+            && let Some((label, destination, consumed)) = parse_md_link(rest)
         {
-            let is_file = url.starts_with("file://") || url.starts_with("FILE://");
-            let display = if is_file {
-                if label.trim().is_empty() || looks_like_raw_path(label) {
+            let url = md_link_destination(destination).unwrap_or(destination);
+            let is_file = url.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
+            if is_file {
+                let display = if label.trim().is_empty() || looks_like_raw_path(label) {
                     shorten_file_ref(url)
                 } else {
                     label.trim().to_string()
+                };
+                append_styled(&mut rt, &format!(" {display} "), Some(InlineStyle::FileLink));
+            } else {
+                let label = links::clean_link_text(label.trim());
+                let display = if label.is_empty() { url.to_string() } else { label };
+                if let Some(actual) = links::check_web_url(url) {
+                    let note = links::host_note(&display, &actual);
+                    append_web_link(&mut rt, &display, actual, base, note, budget);
+                } else {
+                    append_styled(&mut rt, &format!("{display} ({url})"), base);
                 }
-            } else if label.trim().is_empty() {
-                url.to_string()
-            } else {
-                label.trim().to_string()
-            };
-            let start = plain.len();
-            if is_file {
-                plain.push(' ');
-                plain.push_str(&display);
-                plain.push(' ');
-            } else {
-                plain.push_str(&display);
             }
-            spans.push(StyledSpan {
-                range: start..plain.len(),
-                style: if is_file { InlineStyle::FileLink } else { InlineStyle::Link },
-            });
             i += consumed;
             continue;
         }
 
-        // Bare file:///... URL
+        if rest.starts_with('<')
+            && let Some(end) = rest.find('>')
+        {
+            let destination = &rest[1..end];
+            if destination.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                || destination.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+            {
+                if let Some(url) = links::check_web_url(destination) {
+                    append_web_link(&mut rt, destination, url, base, None, budget);
+                } else {
+                    append_styled(&mut rt, &rest[..end + 1], base);
+                }
+                i += end + 1;
+                continue;
+            }
+        }
+
+        if let Some(link) = bare.get(next_bare)
+            && link.range.start == i
+        {
+            let display = input[link.range.clone()].replace("\\_", "_");
+            append_web_link(&mut rt, &display, link.url.clone(), base, None, budget);
+            i = link.range.end;
+            next_bare += 1;
+            continue;
+        }
+
         if (rest.starts_with("file:///") || rest.starts_with("FILE:///"))
             && let Some(end_rel) = find_bare_url_end(rest)
         {
-            let raw_url = &rest[..end_rel];
-            let label = shorten_file_ref(raw_url);
-            let start = plain.len();
-            plain.push(' ');
-            plain.push_str(&label);
-            plain.push(' ');
-            spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::FileLink });
+            let label = shorten_file_ref(&rest[..end_rel]);
+            append_styled(&mut rt, &format!(" {label} "), Some(InlineStyle::FileLink));
             i += end_rel;
             continue;
         }
 
-        // Bold: **text** or __text__ (including **`code`**).
-        // Per CommonMark, `__` only opens/closes outside word characters so identifiers like
-        // `mcp__graph__send_message` remain intact, while `**` allows intraword emphasis.
-        if (rest.starts_with("**") || rest.starts_with("__")) && rest.len() > 4 {
+        // Emphasis keeps its existing text treatment; only links inside are parsed again.
+        if base.is_none() && (rest.starts_with("**") || rest.starts_with("__")) && rest.len() > 4 {
             let marker = &rest[..2];
-            let is_underscore = marker == "__";
             let prev_is_word = input[..i].chars().next_back().is_some_and(is_word_char);
-            let rel_end = if is_underscore {
+            let rel_end = if marker == "__" {
                 if prev_is_word { None } else { find_underscore_bold_closing(&rest[2..]) }
             } else {
                 find_inline_closing(&rest[2..], marker)
@@ -363,19 +485,17 @@ pub fn parse_inline(input: &str) -> RichText {
             if let Some(rel_end) = rel_end {
                 let inner = &rest[2..2 + rel_end];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    let start = plain.len();
                     if inner.starts_with('`')
                         && inner.ends_with('`')
                         && inner.len() > 2
                         && !inner[1..inner.len() - 1].contains('`')
                     {
-                        plain.push(' ');
-                        plain.push_str(&inner[1..inner.len() - 1]);
-                        plain.push(' ');
-                        spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::BoldCode });
+                        append_code(&mut rt, &inner[1..inner.len() - 1], InlineStyle::BoldCode, budget);
                     } else {
-                        plain.push_str(inner);
-                        spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Bold });
+                        append_rich(
+                            &mut rt,
+                            parse_inline_inner(inner, InlineOptions::default(), Some(InlineStyle::Bold), budget),
+                        );
                     }
                     i += 2 + rel_end + 2;
                     continue;
@@ -383,43 +503,61 @@ pub fn parse_inline(input: &str) -> RichText {
             }
         }
 
-        // Strikethrough: ~~text~~
-        if rest.starts_with("~~")
+        if base.is_none()
+            && rest.starts_with("~~")
             && rest.len() > 4
             && let Some(rel_end) = find_inline_closing(&rest[2..], "~~")
         {
             let inner = &rest[2..2 + rel_end];
             if !inner.is_empty() {
-                let start = plain.len();
-                plain.push_str(inner);
-                spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Strikethrough });
+                append_rich(
+                    &mut rt,
+                    parse_inline_inner(inner, InlineOptions::default(), Some(InlineStyle::Strikethrough), budget),
+                );
                 i += 2 + rel_end + 2;
                 continue;
             }
         }
 
-        // Italic: *text* (single asterisk, not followed by space)
-        if bytes[i] == b'*'
+        if base.is_none()
+            && bytes[i] == b'*'
             && !rest.starts_with("**")
             && rest.len() > 2
             && let Some(rel_end) = find_inline_closing(&rest[1..], "*")
         {
             let inner = &rest[1..1 + rel_end];
             if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                let start = plain.len();
-                plain.push_str(inner);
-                spans.push(StyledSpan { range: start..plain.len(), style: InlineStyle::Italic });
+                append_rich(
+                    &mut rt,
+                    parse_inline_inner(inner, InlineOptions::default(), Some(InlineStyle::Italic), budget),
+                );
                 i += 1 + rel_end + 1;
                 continue;
             }
         }
 
         let ch = rest.chars().next().unwrap();
-        plain.push(ch);
+        append_styled(&mut rt, &ch.to_string(), base);
         i += ch.len_utf8();
     }
+    rt
+}
 
-    RichText { plain, spans }
+fn md_link_destination(destination: &str) -> Option<&str> {
+    if let Some(inner) = destination.strip_prefix('<') {
+        let end = inner.find('>')?;
+        let suffix = inner[end + 1..].trim();
+        return (suffix.is_empty() || (suffix.starts_with('"') && suffix.ends_with('"'))).then_some(&inner[..end]);
+    }
+    for (index, ch) in destination.char_indices() {
+        if ch.is_whitespace() {
+            let suffix = destination[index..].trim();
+            if suffix.len() >= 2 && suffix.starts_with('"') && suffix.ends_with('"') {
+                return Some(destination[..index].trim_end());
+            }
+        }
+    }
+    Some(destination)
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -461,9 +599,33 @@ fn parse_md_link(s: &str) -> Option<(&str, &str, usize)> {
     let url_part = &after[1..];
     let mut depth = 0usize;
     let mut close_paren = None;
+    let mut in_angle = false;
+    let mut in_title = false;
+    let mut escaped = false;
     for (idx, ch) in url_part.char_indices() {
+        if ch == '\n' {
+            return None;
+        }
+        if in_title {
+            if ch == '"' && !escaped {
+                in_title = false;
+            }
+            escaped = ch == '\\' && !escaped;
+            continue;
+        }
+        if in_angle {
+            in_angle = ch != '>';
+            continue;
+        }
+        if ch == '<' && idx == 0 {
+            in_angle = true;
+            continue;
+        }
+        if ch == '"' && depth == 0 && url_part[..idx].chars().next_back().is_some_and(char::is_whitespace) {
+            in_title = true;
+            continue;
+        }
         match ch {
-            '\n' => return None,
             '(' => depth += 1,
             ')' => {
                 if depth == 0 {
@@ -772,9 +934,19 @@ fn is_block_starter(lines: &[&str], idx: usize) -> bool {
 
 /// Parses a Markdown document into structured blocks ready for GPUI rendering.
 pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
+    parse_markdown_with_options(input, InlineOptions::default())
+}
+
+pub fn parse_markdown_with_options(input: &str, options: InlineOptions) -> Vec<MdBlock> {
     let normalized = input.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
+    let mut budget = links::MAX_LINKS;
+    let trailing_space = normalized.chars().next_back().is_some_and(char::is_whitespace);
+    let mut inline = |text: &str, at_end: bool| {
+        let options = InlineOptions { draft: options.draft && at_end && !trailing_space };
+        parse_inline_inner(text, options, None, &mut budget)
+    };
     let mut i = 0;
 
     while i < lines.len() {
@@ -816,14 +988,18 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
 
         // Heading
         if let Some((level, title)) = parse_heading(trimmed) {
-            blocks.push(MdBlock::Heading { level, text: parse_inline(title) });
+            blocks.push(MdBlock::Heading {
+                level,
+                text: inline(title, i + 1 == lines.len() && normalized.ends_with(title)),
+            });
             i += 1;
             continue;
         }
 
         // Table
         if i + 1 < lines.len() && trimmed.contains('|') && is_table_separator(lines[i + 1]) {
-            let headers: Vec<RichText> = split_table_cells(trimmed).into_iter().map(parse_inline).collect();
+            let headers: Vec<RichText> =
+                split_table_cells(trimmed).into_iter().map(|cell| inline(cell, false)).collect();
             let col_count = headers.len();
             i += 2;
             let mut rows = Vec::new();
@@ -832,10 +1008,18 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
                 if row_trim.is_empty() || !row_trim.contains('|') {
                     break;
                 }
-                let mut cells: Vec<RichText> = split_table_cells(row_trim).into_iter().map(parse_inline).collect();
+                let row_cells = split_table_cells(row_trim);
+                let row_count = row_cells.len();
+                let mut cells: Vec<RichText> = row_cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(column, cell)| {
+                        inline(cell, i + 1 == lines.len() && column + 1 == row_count && normalized.ends_with(cell))
+                    })
+                    .collect();
                 cells.truncate(col_count);
                 while cells.len() < col_count {
-                    cells.push(RichText { plain: String::new(), spans: Vec::new() });
+                    cells.push(RichText { plain: String::new(), spans: Vec::new(), links: Vec::new() });
                 }
                 rows.push(cells);
                 i += 1;
@@ -856,20 +1040,20 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
                     break;
                 }
             }
-            blocks.push(MdBlock::Quote(parse_inline(&q_lines.join("\n"))));
+            blocks.push(MdBlock::Quote(inline(&q_lines.join("\n"), i == lines.len())));
             continue;
         }
 
         // Bullet list item
         if let Some((indent, marker, body)) = parse_bullet(line) {
-            blocks.push(MdBlock::BulletItem { indent, marker, text: parse_inline(body) });
+            blocks.push(MdBlock::BulletItem { indent, marker, text: inline(body, i + 1 == lines.len()) });
             i += 1;
             continue;
         }
 
         // Ordered list item
         if let Some((indent, number, body)) = parse_numbered(line) {
-            blocks.push(MdBlock::NumberedItem { indent, number, text: parse_inline(body) });
+            blocks.push(MdBlock::NumberedItem { indent, number, text: inline(body, i + 1 == lines.len()) });
             i += 1;
             continue;
         }
@@ -881,7 +1065,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
             para.push(lines[i].trim_end());
             i += 1;
         }
-        blocks.push(MdBlock::Paragraph(parse_inline(&para.join("\n"))));
+        blocks.push(MdBlock::Paragraph(inline(&para.join("\n"), i == lines.len())));
     }
 
     blocks
@@ -919,6 +1103,27 @@ fn rich_text_element(
                 InlineStyle::Link => {
                     TextStyleSpan { color: Some(rgb(BLUE).into()), underline: true, ..Default::default() }
                 }
+                InlineStyle::BoldLink => {
+                    TextStyleSpan { bold: true, color: Some(rgb(BLUE).into()), underline: true, ..Default::default() }
+                }
+                InlineStyle::ItalicLink => {
+                    TextStyleSpan { italic: true, color: Some(rgb(BLUE).into()), underline: true, ..Default::default() }
+                }
+                InlineStyle::StrikethroughLink => TextStyleSpan {
+                    strikethrough: true,
+                    color: Some(rgb(BLUE).into()),
+                    underline: true,
+                    ..Default::default()
+                },
+                InlineStyle::CodeLink | InlineStyle::BoldCodeLink => TextStyleSpan {
+                    bold: s.style == InlineStyle::BoldCodeLink,
+                    monospace: true,
+                    color: Some(rgb(AMBER).into()),
+                    bg: Some(rgb(INLINE_CODE_BG).into()),
+                    underline: true,
+                    ..Default::default()
+                },
+                InlineStyle::HostNote => TextStyleSpan { color: Some(rgb(MUTED).into()), ..Default::default() },
                 InlineStyle::FileLink => TextStyleSpan {
                     color: Some(rgb(BLUE).into()),
                     bg: Some(alpha(BLUE, 0x22).into()),
@@ -932,7 +1137,9 @@ fn rich_text_element(
             TextStyleSpan { range: s.range.clone(), ..style }
         })
         .collect();
-    cache.styled(key, &rt.plain, spans, piece, cx)
+    let links =
+        rt.links.iter().map(|link| TextLink { range: link.range.clone(), url: link.url.clone().into() }).collect();
+    cache.styled(key, &rt.plain, spans, links, piece, cx)
 }
 
 /// Renders Markdown into structured GPUI elements with copy buttons on code blocks.
@@ -943,7 +1150,18 @@ pub fn render_markdown(
     cache: &MarkdownTextCache,
     cx: &mut Context<GraphEditor>,
 ) -> AnyElement {
-    let blocks = cache.blocks(id_prefix, text);
+    render_markdown_with_options(id_prefix, text, copied_key, cache, InlineOptions::default(), cx)
+}
+
+pub fn render_markdown_with_options(
+    id_prefix: &str,
+    text: &str,
+    copied_key: Option<&str>,
+    cache: &MarkdownTextCache,
+    options: InlineOptions,
+    cx: &mut Context<GraphEditor>,
+) -> AnyElement {
+    let blocks = cache.blocks(id_prefix, text, options);
     if blocks.is_empty() {
         return div()
             .text_size(px(FS_BODY))
@@ -1509,6 +1727,249 @@ fn hello() {
         assert!(rt.plain.contains("text_input.rs"));
         let file_spans: Vec<_> = rt.spans.iter().filter(|s| s.style == InlineStyle::FileLink).collect();
         assert_eq!(file_spans.len(), 2);
+        assert!(rt.links.is_empty());
+    }
+
+    #[test]
+    fn web_links_keep_visible_byte_ranges_and_normalized_destinations() {
+        for (input, visible, linked, url, style) in [
+            (
+                "앞 https://a.com/b. 뒤",
+                "앞 https://a.com/b. 뒤",
+                "https://a.com/b",
+                "https://a.com/b",
+                InlineStyle::Link,
+            ),
+            (r"https://a.com/a\_b", "https://a.com/a_b", "https://a.com/a_b", "https://a.com/a_b", InlineStyle::Link),
+            ("[글](https://a.com)", "글", "글", "https://a.com/", InlineStyle::Link),
+            ("[글](<https://a.com> \"제목\")", "글", "글", "https://a.com/", InlineStyle::Link),
+            ("[글](https://a.com \"닫는 ) 제목\")", "글", "글", "https://a.com/", InlineStyle::Link),
+            (
+                "<https://a.com/한국어>",
+                "https://a.com/한국어",
+                "https://a.com/한국어",
+                "https://a.com/%ED%95%9C%EA%B5%AD%EC%96%B4",
+                InlineStyle::Link,
+            ),
+            ("**[글](https://a.com)**", "글", "글", "https://a.com/", InlineStyle::BoldLink),
+            ("**https://a.com**", "https://a.com", "https://a.com", "https://a.com/", InlineStyle::BoldLink),
+            ("*[글](https://a.com)*", "글", "글", "https://a.com/", InlineStyle::ItalicLink),
+            ("~~https://a.com~~", "https://a.com", "https://a.com", "https://a.com/", InlineStyle::StrikethroughLink),
+            (
+                "`curl https://a.com/x`",
+                " curl https://a.com/x ",
+                "https://a.com/x",
+                "https://a.com/x",
+                InlineStyle::CodeLink,
+            ),
+            (
+                "**`curl https://a.com/x`**",
+                " curl https://a.com/x ",
+                "https://a.com/x",
+                "https://a.com/x",
+                InlineStyle::BoldCodeLink,
+            ),
+        ] {
+            let rt = parse_inline(input);
+            assert_eq!(rt.plain, visible, "{input}");
+            assert_eq!(rt.links.len(), 1, "{input}");
+            let start = visible.find(linked).unwrap();
+            assert_eq!(rt.links[0].range, start..start + linked.len(), "{input}");
+            assert_eq!(rt.links[0].url, url, "{input}");
+            assert!(rt.spans.iter().any(|s| s.range == rt.links[0].range && s.style == style), "{input}");
+        }
+    }
+
+    #[test]
+    fn markdown_block_kinds_all_keep_web_destinations() {
+        for input in [
+            "앞 https://a.com/b 뒤",
+            "# 앞 https://a.com/b 뒤",
+            "- 앞 https://a.com/b 뒤",
+            "1. 앞 https://a.com/b 뒤",
+            "> 앞 https://a.com/b 뒤",
+            "| 앞 https://a.com/b 뒤 |\n| --- |\n| 앞 https://a.com/b 뒤 |",
+        ] {
+            let blocks = parse_markdown(input);
+            let texts: Vec<_> = blocks
+                .iter()
+                .flat_map(|block| match block {
+                    MdBlock::Paragraph(text)
+                    | MdBlock::Heading { text, .. }
+                    | MdBlock::BulletItem { text, .. }
+                    | MdBlock::NumberedItem { text, .. }
+                    | MdBlock::Quote(text) => vec![text],
+                    MdBlock::Table { headers, rows } => headers.iter().chain(rows.iter().flatten()).collect(),
+                    _ => panic!("unexpected block: {block:?}"),
+                })
+                .collect();
+            assert!(!texts.is_empty());
+            for rt in texts {
+                assert_eq!(rt.links.len(), 1, "{input}");
+                assert_eq!(&rt.plain[rt.links[0].range.clone()], "https://a.com/b");
+                assert_eq!(rt.links[0].url, "https://a.com/b");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_destinations_remain_visible_without_link_styling() {
+        for (input, visible) in [
+            ("[글](javascript:alert(1))", "글 (javascript:alert(1))"),
+            ("[글](mailto:a@b.com)", "글 (mailto:a@b.com)"),
+            ("[글](https://a.com/a b)", "글 (https://a.com/a b)"),
+            ("[글](https://github.com@evil.com)", "글 (https://github.com@evil.com)"),
+        ] {
+            let rt = parse_inline(input);
+            assert_eq!(rt.plain, visible);
+            assert!(rt.links.is_empty());
+            assert!(rt.spans.is_empty());
+        }
+    }
+
+    #[test]
+    fn labels_are_not_linkified_and_host_notes_are_visible_separate_text() {
+        let rt = parse_inline("[https://github.com](https://evil.com)");
+        assert_eq!(rt.plain, "https://github.com (evil.com)");
+        assert_eq!(rt.links.len(), 1);
+        assert_eq!(&rt.plain[rt.links[0].range.clone()], "https://github.com");
+        assert_eq!(rt.links[0].url, "https://evil.com/");
+        assert_eq!(rt.links[0].host_note.as_deref(), Some("(evil.com)"));
+        assert!(
+            rt.spans
+                .iter()
+                .any(|span| span.style == InlineStyle::HostNote && &rt.plain[span.range.clone()] == " (evil.com)")
+        );
+        let cleaned = parse_inline("[git\u{200b}hub.com](https://evil.com)");
+        assert_eq!(cleaned.plain, "github.com (evil.com)");
+        let changed = parse_inline("[https://github.com](https://other.com)");
+        assert_ne!(rt.links, changed.links);
+    }
+
+    #[test]
+    fn draft_inline_options_delay_only_bare_addresses_at_the_end() {
+        let options = InlineOptions { draft: true };
+        assert!(parse_inline_with_options("앞 https://a.com/b", options).links.is_empty());
+        assert_eq!(parse_inline_with_options("앞 https://a.com/b ", options).links.len(), 1);
+        assert_eq!(parse_inline_with_options("앞 https://a.com/b\n", options).links.len(), 1);
+        assert_eq!(parse_inline_with_options("[글](https://a.com/b)", options).links.len(), 1);
+        assert_eq!(parse_inline_with_options("<https://a.com/b>", options).links.len(), 1);
+        assert_eq!(parse_inline("앞 https://a.com/b").links.len(), 1);
+        assert_eq!(parse_inline(&"[글](https://a.com/) ".repeat(501)).links.len(), 500);
+        let blocks = parse_markdown(&"https://a.com/\n\n".repeat(501));
+        let count: usize = blocks
+            .iter()
+            .map(|block| match block {
+                MdBlock::Paragraph(text) => text.links.len(),
+                _ => unreachable!(),
+            })
+            .sum();
+        assert_eq!(count, 500);
+    }
+
+    #[test]
+    fn draft_blocks_delay_only_the_document_end_and_cache_options_separately() {
+        let draft = InlineOptions { draft: true };
+        for input in ["https://a.com/b", "# https://a.com/b", "- https://a.com/b", "> https://a.com/b"] {
+            let cache = MarkdownTextCache::default();
+            let unfinished = cache.blocks("same", input, draft);
+            let completed = cache.blocks("same", input, InlineOptions::default());
+            let text = |block: &MdBlock| match block {
+                MdBlock::Paragraph(text)
+                | MdBlock::Heading { text, .. }
+                | MdBlock::BulletItem { text, .. }
+                | MdBlock::Quote(text) => text.links.len(),
+                _ => unreachable!(),
+            };
+            assert_eq!(text(&unfinished[0]), 0, "{input}");
+            assert_eq!(text(&completed[0]), 1, "{input}");
+            assert_eq!(text(&parse_markdown_with_options(&format!("{input} "), draft)[0]), 1);
+        }
+        let blocks = parse_markdown_with_options("https://a.com/\n\nhttps://a.com/", draft);
+        assert!(matches!(&blocks[0], MdBlock::Paragraph(text) if text.links.len() == 1));
+        assert!(matches!(&blocks[1], MdBlock::Paragraph(text) if text.links.is_empty()));
+    }
+
+    #[test]
+    fn draft_table_uses_the_unfinished_rows_actual_last_cell() {
+        let base = "| PR | 상태 | 비고 |\n| --- | --- | --- |\n| https://github.com/ab";
+        let count = |input: &str, draft| {
+            let blocks = parse_markdown_with_options(input, InlineOptions { draft });
+            let MdBlock::Table { rows, .. } = &blocks[0] else { panic!("expected table") };
+            assert_eq!(rows[0].len(), 3);
+            rows.iter().flatten().map(|text| text.links.len()).sum::<usize>()
+        };
+        assert_eq!(count(base, true), 0);
+        assert_eq!(count(base, false), 1);
+        for suffix in [" |", " | 대기", "\n", " "] {
+            assert_eq!(count(&format!("{base}{suffix}"), true), 1, "{suffix:?}");
+        }
+        let second = format!("{base} | https://a.com/new");
+        assert_eq!(count(&second, true), 1);
+        assert_eq!(count(&second, false), 2);
+        assert_eq!(count(&format!("{second} |"), true), 2);
+    }
+
+    #[test]
+    fn random_inline_text_keeps_utf8_boundaries_without_panics() {
+        let start = std::time::Instant::now();
+        let pieces = [
+            "한글",
+            "서버",
+            "é",
+            "і",
+            "😀",
+            "[",
+            "]",
+            "(",
+            ")",
+            "*",
+            "_",
+            "`",
+            "~",
+            "\\",
+            "<",
+            ">",
+            " ",
+            "\n",
+            "…",
+            "a.com",
+            "https://",
+            "http://",
+            "github.com",
+            "\u{202e}",
+            "/wiki/도로",
+            "/를",
+            "{id}",
+        ];
+        let mut seed = 0x912a_8aee_4101_bccdu64;
+        for index in 0..100_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let count = (seed % 12) as usize;
+            let mut text = match index % 3 {
+                0 => "http://서버:3000/",
+                1 => "https://한글.kr/",
+                _ => "",
+            }
+            .to_string();
+            for _ in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push_str(pieces[(seed as usize) % pieces.len()]);
+            }
+            let rt = parse_inline_with_options(&text, InlineOptions { draft: index % 2 == 0 });
+            for range in rt.spans.iter().map(|span| &span.range).chain(rt.links.iter().map(|link| &link.range)) {
+                assert!(range.start < range.end && range.end <= rt.plain.len());
+                assert!(rt.plain.is_char_boundary(range.start) && rt.plain.is_char_boundary(range.end));
+            }
+            for link in links::find_bare_web_urls(&text, true) {
+                assert!(text.is_char_boundary(link.range.start) && text.is_char_boundary(link.range.end));
+            }
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]

@@ -11,11 +11,11 @@ use std::{
 };
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight,
-    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    App, AvailableSpace, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
+    DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -111,6 +111,78 @@ pub struct Submit;
 
 /// Emitted for each clipboard image pasted into an editable chat composer.
 pub struct PasteImage(pub gpui::Image);
+
+pub struct LinkClicked(pub SharedString);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextLink {
+    pub range: Range<usize>,
+    pub url: SharedString,
+}
+
+struct PressedLink {
+    link: TextLink,
+    drag: Option<select::LinkDrag>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    targets: Vec<TextLink>,
+    pressed: Option<PressedLink>,
+    hovered: Option<SharedString>,
+}
+
+impl LinkState {
+    fn replace(&mut self, targets: Vec<TextLink>) -> bool {
+        if self.targets == targets {
+            return false;
+        }
+        self.targets = targets;
+        self.pressed = None;
+        self.hovered = None;
+        true
+    }
+
+    fn at_index(&self, index: usize) -> Option<&TextLink> {
+        self.targets.iter().find(|link| link.range.contains(&index))
+    }
+}
+
+fn opens_link(
+    pressed: Option<&str>,
+    released: Option<&str>,
+    shift: bool,
+    click_count: usize,
+    exceeded: bool,
+    distance: f64,
+) -> bool {
+    pressed.is_some() && pressed == released && !shift && click_count == 1 && !exceeded && distance <= 4.
+}
+
+fn link_tooltip_text(url: &str) -> String {
+    let mut chars = url.chars();
+    let mut text: String = chars.by_ref().take(300).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+fn track_link_hover(
+    current: &mut Option<SharedString>,
+    revision: &mut usize,
+    next: Option<SharedString>,
+    pressed: bool,
+) -> bool {
+    if *current == next {
+        return false;
+    }
+    if !pressed {
+        *revision = revision.wrapping_add(1);
+    }
+    *current = next;
+    true
+}
 
 /// Additive styling for a UTF-8 byte range in selectable, read-only text.
 /// Invalid ranges are ignored; endpoints within a character are expanded to its boundaries.
@@ -338,6 +410,8 @@ pub struct TextInput {
     /// Read-only texts that are selected together with their neighbours.
     group: Option<select::TextGroup>,
     style_spans: Vec<TextStyleSpan>,
+    links: LinkState,
+    link_revision: usize,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -351,6 +425,7 @@ pub struct TextInput {
 impl EventEmitter<Changed> for TextInput {}
 impl EventEmitter<Submit> for TextInput {}
 impl EventEmitter<PasteImage> for TextInput {}
+impl EventEmitter<LinkClicked> for TextInput {}
 
 impl TextInput {
     pub fn new(cx: &mut Context<Self>, text: impl Into<String>, placeholder: &str) -> Self {
@@ -365,6 +440,8 @@ impl TextInput {
             read_only: false,
             group: None,
             style_spans: Vec::new(),
+            links: LinkState::default(),
+            link_revision: 0,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -398,6 +475,29 @@ impl TextInput {
         self
     }
 
+    pub fn set_links(&mut self, links: Vec<TextLink>, cx: &mut Context<Self>) {
+        let links = links
+            .into_iter()
+            .filter(|link| {
+                link.range.start < link.range.end
+                    && link.range.end <= self.content.len()
+                    && self.content.is_char_boundary(link.range.start)
+                    && self.content.is_char_boundary(link.range.end)
+            })
+            .collect();
+        if self.links.replace(links) {
+            self.link_revision = self.link_revision.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn clear_link_press(&mut self, cx: &mut Context<Self>) {
+        if self.links.pressed.take().is_some() {
+            self.is_selecting = false;
+            cx.notify();
+        }
+    }
+
     fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let range = floor_char_boundary(&self.content, range.start)..floor_char_boundary(&self.content, range.end);
         if self.selected_range != range {
@@ -414,6 +514,10 @@ impl TextInput {
             return;
         }
         if self.content != text {
+            if !self.links.targets.is_empty() {
+                self.link_revision = self.link_revision.wrapping_add(1);
+            }
+            self.links = LinkState::default();
             self.content = text;
             self.selected_range = floor_char_boundary(&self.content, self.selected_range.start)
                 ..floor_char_boundary(&self.content, self.selected_range.end);
@@ -734,10 +838,14 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.link_at_position(event.position);
+        let link_origin =
+            (link.is_some() && !event.modifiers.shift && event.click_count == 1).then_some(event.position);
+        self.links.pressed = link.map(|link| PressedLink { link, drag: link_origin.map(select::LinkDrag::new) });
         if let Some(group) = self.group.clone() {
             group.focus(window, cx);
             let (id, ix, shift) = (cx.entity_id(), self.index_for_position(event.position), event.modifiers.shift);
-            cx.defer(move |cx| group.press(id, ix, shift, cx));
+            cx.defer(move |cx| group.press(id, ix, shift, link_origin, cx));
             cx.stop_propagation();
             return;
         }
@@ -753,16 +861,75 @@ impl TextInput {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
+        let link_click = self.links.pressed.as_ref().is_some_and(|press| press.drag.is_some_and(|drag| !drag.exceeded));
+        if self.is_selecting && !link_click {
             cx.stop_propagation();
         }
         self.is_selecting = false;
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let hovered = self.link_at_position(event.position).map(|link| link.url);
+        if track_link_hover(&mut self.links.hovered, &mut self.link_revision, hovered, event.pressed_button.is_some()) {
+            cx.notify();
+        }
         if self.is_selecting {
+            if self
+                .links
+                .pressed
+                .as_mut()
+                .and_then(|press| press.drag.as_mut())
+                .is_some_and(|drag| !drag.advance(event.position))
+            {
+                return;
+            }
             self.select_to(self.index_for_position(event.position), cx);
         }
+    }
+
+    fn on_link_click(&mut self, event: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let pressed = self.links.pressed.take();
+        if pressed.is_some() {
+            self.is_selecting = false;
+        }
+        cx.notify();
+        let (Some(press), ClickEvent::Mouse(event)) = (pressed, event) else { return };
+        if event.down.button != MouseButton::Left || event.up.button != MouseButton::Left {
+            return;
+        }
+        let released = self.link_at_position(event.up.position);
+        let same_place = released.as_ref() == Some(&press.link)
+            && self.link_at_position(event.down.position).as_ref() == Some(&press.link);
+        let exceeded = press.drag.is_some_and(|drag| drag.exceeded)
+            || self.group.as_ref().is_some_and(select::TextGroup::link_drag_exceeded);
+        if same_place
+            && opens_link(
+                Some(&press.link.url),
+                released.as_ref().map(|link| link.url.as_ref()),
+                event.down.modifiers.shift,
+                event.down.click_count,
+                exceeded,
+                (event.up.position - event.down.position).magnitude(),
+            )
+        {
+            cx.emit(LinkClicked(press.link.url));
+        }
+    }
+
+    fn link_at_position(&self, position: Point<Pixels>) -> Option<TextLink> {
+        if !self.read_only || self.links.targets.is_empty() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let local = position - layout.origin;
+        for (start, y, line) in &layout.paragraphs {
+            if local.y >= *y && local.y < *y + line.size(layout.line_height).height {
+                let index = line.index_for_position(point(local.x, local.y - *y), layout.line_height).ok()?;
+                return self.links.at_index(start + index).cloned();
+            }
+        }
+        None
     }
 
     // ---- helpers ----
@@ -1462,6 +1629,16 @@ impl Element for TextElement {
             None => focus_handle.is_focused(window),
         };
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
+        if read_only && !self.input.read(cx).links.targets.is_empty() {
+            let input = self.input.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let input = input.clone();
+                    // Cleanup runs after on_click, even when release happened outside this text.
+                    cx.defer(move |cx| input.update(cx, |input, cx| input.clear_link_press(cx)));
+                }
+            });
+        }
         if self.input.read(cx).is_selecting {
             // Element mouse-move handlers only run while hovered. Keep extending the selection
             // when a drag leaves the text, and consume its release before a card can toggle.
@@ -1521,11 +1698,19 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let hovered = self.link_at_position(window.mouse_position()).map(|link| link.url);
+        let tip = hovered.clone().filter(|_| {
+            self.links.pressed.is_none()
+                && !self.is_selecting
+                && !self.group.as_ref().is_some_and(select::TextGroup::is_dragging)
+        });
         div()
-            .id("text-input")
+            // A destination-only update must discard GPUI's cached tooltip and mouse-down state.
+            .id(("text-input", self.link_revision))
             .key_context("TextInput")
             .when(self.group.is_none(), |d| d.track_focus(&self.focus_handle(cx)))
-            .cursor(CursorStyle::IBeam)
+            .cursor(if hovered.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .when_some(tip, |d, url| d.tooltip(crate::editor::link_tooltip(link_tooltip_text(&url))))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -1559,7 +1744,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .when(self.read_only, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
+            .when(self.read_only, |d| d.on_click(cx.listener(Self::on_link_click)))
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -1620,6 +1805,59 @@ mod tests {
     use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
     use std::ops::Range;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn link_clicks_require_one_unshifted_click_without_a_drag() {
+        let url = Some("https://a.com/");
+        assert!(super::opens_link(url, url, false, 1, false, 0.));
+        assert!(super::opens_link(url, url, false, 1, false, 3.));
+        assert!(super::opens_link(url, url, false, 1, false, 4.));
+        assert!(!super::opens_link(url, url, false, 1, true, 0.));
+        assert!(!super::opens_link(url, url, false, 1, false, 5.));
+        assert!(!super::opens_link(url, url, true, 1, false, 0.));
+        assert!(!super::opens_link(url, url, false, 2, false, 0.));
+        assert!(!super::opens_link(url, Some("https://b.com/"), false, 1, false, 0.));
+        assert!(!super::opens_link(None, None, false, 1, false, 0.));
+        assert!(!super::opens_link(url, None, false, 1, false, 0.));
+    }
+
+    #[test]
+    fn replacing_only_link_destinations_changes_the_link_state() {
+        let mut links = super::LinkState::default();
+        let target = |url: &str| super::TextLink { range: 0..5, url: url.to_string().into() };
+        assert!(links.replace(vec![target("https://a.com/")]));
+        assert!(!links.replace(vec![target("https://a.com/")]));
+        assert!(links.replace(vec![target("https://b.com/")]));
+        assert_eq!(links.at_index(2).unwrap().url.as_ref(), "https://b.com/");
+        assert!(super::opens_link(Some("https://b.com/"), Some(&links.at_index(2).unwrap().url), false, 1, false, 0.));
+    }
+
+    #[test]
+    fn link_tooltips_limit_characters_without_splitting_utf8() {
+        assert_eq!(super::link_tooltip_text("https://a.com/"), "https://a.com/");
+        let text = "한".repeat(301);
+        assert_eq!(super::link_tooltip_text(&text), format!("{}…", "한".repeat(300)));
+    }
+
+    #[test]
+    fn link_tooltips_refresh_on_idle_hover_changes_but_not_while_pressed() {
+        let mut hovered = None;
+        let mut revision = 0;
+        let a = Some("https://a.com/".into());
+        let b = Some("https://b.com/".into());
+        assert!(super::track_link_hover(&mut hovered, &mut revision, a.clone(), false));
+        assert_eq!(revision, 1);
+        assert!(!super::track_link_hover(&mut hovered, &mut revision, a, false));
+        assert!(super::track_link_hover(&mut hovered, &mut revision, b.clone(), false));
+        assert_eq!(hovered, b);
+        assert_eq!(revision, 2);
+        assert!(super::track_link_hover(&mut hovered, &mut revision, None, true));
+        assert_eq!(revision, 2);
+        assert!(super::track_link_hover(&mut hovered, &mut revision, b, true));
+        assert_eq!(revision, 2);
+        assert!(super::track_link_hover(&mut hovered, &mut revision, None, false));
+        assert_eq!(revision, 3);
+    }
 
     #[test]
     fn clipboard_chat_paste_prefers_all_images_over_mixed_text() {
@@ -1747,6 +1985,26 @@ mod tests {
         assert!(decorated.strikethrough.is_some());
         assert_eq!(runs[0], TextRun { len: 1, ..base_run() });
         assert_eq!(runs[4], TextRun { len: 1, ..base_run() });
+    }
+
+    #[test]
+    fn search_highlighting_keeps_link_ranges_and_underlines() {
+        let text = "https://a.com/";
+        let mut links = super::LinkState::default();
+        let target = super::TextLink { range: 0..text.len(), url: text.into() };
+        links.replace(vec![target.clone()]);
+        let spans = vec![
+            TextStyleSpan { range: target.range.clone(), underline: true, ..Default::default() },
+            TextStyleSpan {
+                range: 8..9,
+                color: Some(rgb(0xffffff).into()),
+                bg: Some(rgb(0xffbb33).into()),
+                ..Default::default()
+            },
+        ];
+        let runs = styled_text_runs(text, &spans, None, base_run());
+        assert!(runs.iter().all(|run| run.underline.is_some()));
+        assert_eq!(links.targets, vec![target]);
     }
 
     #[test]

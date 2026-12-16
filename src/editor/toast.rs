@@ -76,6 +76,8 @@ pub enum ToastAction {
     OpenHealth(crate::model::Runtime, String),
     /// Opens a web page in the browser.
     OpenUrl(String),
+    /// Opens an address after the remote-machine warning was accepted.
+    OpenUrlConfirmed(String),
 }
 
 /// Input specification for pushing a toast onto [`ToastStack`].

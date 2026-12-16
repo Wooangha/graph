@@ -33,6 +33,27 @@ struct Member {
 /// A byte offset in one of the texts.
 type Spot = (EntityId, usize);
 
+#[derive(Clone, Copy)]
+pub(super) struct LinkDrag {
+    origin: Point<Pixels>,
+    pub exceeded: bool,
+}
+
+impl LinkDrag {
+    pub fn new(origin: Point<Pixels>) -> Self {
+        Self { origin, exceeded: false }
+    }
+
+    pub fn advance(&mut self, at: Point<Pixels>) -> bool {
+        self.exceeded |= (at - self.origin).magnitude() > 4.;
+        self.exceeded
+    }
+}
+
+fn drag_can_select(drag: &mut Option<LinkDrag>, at: Point<Pixels>) -> bool {
+    drag.as_mut().is_none_or(|drag| drag.advance(at))
+}
+
 #[derive(Default)]
 struct State {
     /// Holds the keyboard focus for the whole group, so Ctrl+C works even after the text the drag
@@ -49,6 +70,8 @@ struct State {
     anchor: Option<Spot>,
     head: Option<Spot>,
     dragging: bool,
+    link_drag: Option<LinkDrag>,
+    press_owner: Option<EntityId>,
     /// When the drag last scrolled the texts by itself.
     scrolled_at: Option<Instant>,
 }
@@ -127,7 +150,7 @@ impl TextGroup {
     }
 
     /// The mouse went down in `id` at offset `ix`; with Shift it moves the end of the selection.
-    pub(super) fn press(&self, id: EntityId, ix: usize, shift: bool, cx: &mut App) {
+    pub(super) fn press(&self, id: EntityId, ix: usize, shift: bool, link_origin: Option<Point<Pixels>>, cx: &mut App) {
         {
             let mut s = self.0.borrow_mut();
             if !(shift && s.anchor.is_some_and(|(a, _)| s.order(a).is_some())) {
@@ -135,6 +158,8 @@ impl TextGroup {
             }
             s.head = Some((id, ix));
             s.dragging = true;
+            s.link_drag = link_origin.map(LinkDrag::new);
+            s.press_owner = Some(id);
         }
         self.apply(cx);
         // Redraw even if nothing got selected yet: the drag is followed from the next frame on.
@@ -143,7 +168,10 @@ impl TextGroup {
 
     fn drag_to(&self, at: Point<Pixels>, cx: &mut App) {
         let target = {
-            let s = self.0.borrow();
+            let mut s = self.0.borrow_mut();
+            if !drag_can_select(&mut s.link_drag, at) {
+                return;
+            }
             let id = if s.dragging { nearest(&s.painted, at) } else { None };
             id.and_then(|id| Some((id, s.members.get(&id)?.view.upgrade()?)))
         };
@@ -152,6 +180,25 @@ impl TextGroup {
         if self.0.borrow().head != head {
             self.0.borrow_mut().head = head;
             self.apply(cx);
+        }
+    }
+
+    pub(super) fn link_drag_exceeded(&self) -> bool {
+        self.0.borrow().link_drag.is_some_and(|drag| drag.exceeded)
+    }
+
+    pub(super) fn is_dragging(&self) -> bool {
+        self.0.borrow().dragging
+    }
+
+    fn release_link(&self, cx: &mut App) {
+        let owner = {
+            let mut s = self.0.borrow_mut();
+            s.link_drag = None;
+            s.press_owner.take().and_then(|id| s.members.get(&id)?.view.upgrade())
+        };
+        if let Some(owner) = owner {
+            owner.update(cx, |input, cx| input.clear_link_press(cx));
         }
     }
 
@@ -279,12 +326,13 @@ pub fn selection_layer(group: &TextGroup, scroll: impl Fn(Pixels) + 'static, cx:
                     on_down.clear(cx);
                 }
             });
-            if !g.0.borrow().dragging {
-                return;
-            }
+            let following = g.0.borrow().dragging;
             let on_move = g.clone();
             window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                if phase != DispatchPhase::Capture || !on_move.0.borrow().dragging {
+                let s = on_move.0.borrow();
+                let active = s.dragging && (following || s.link_drag.is_some());
+                drop(s);
+                if phase != DispatchPhase::Capture || !active {
                     return;
                 }
                 if e.pressed_button == Some(MouseButton::Left) {
@@ -293,19 +341,29 @@ pub fn selection_layer(group: &TextGroup, scroll: impl Fn(Pixels) + 'static, cx:
                 } else {
                     // Released outside the window.
                     on_move.0.borrow_mut().dragging = false;
+                    on_move.release_link(cx);
                 }
             });
             let on_up = g.clone();
             window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                     let mut s = on_up.0.borrow_mut();
+                    let active = following || s.link_drag.is_some();
+                    let exceeded = s.link_drag.is_some_and(|drag| drag.exceeded);
                     // The end of a drag is not a click on whatever is under it.
-                    if std::mem::take(&mut s.dragging) && s.anchor != s.head {
+                    let stop = active && std::mem::take(&mut s.dragging) && (s.anchor != s.head || exceeded);
+                    drop(s);
+                    let group = on_up.clone();
+                    cx.defer(move |cx| group.release_link(cx));
+                    if stop {
                         cx.stop_propagation();
                     }
                 }
             });
 
+            if !following {
+                return;
+            }
             let mouse = window.mouse_position();
             let past = (mouse.y - bounds.bottom()).max(px(0.)) + (mouse.y - bounds.top()).min(px(0.));
             if past != px(0.) {
@@ -345,8 +403,22 @@ pub fn selection_layer(group: &TextGroup, scroll: impl Fn(Pixels) + 'static, cx:
 
 #[cfg(test)]
 mod tests {
-    use super::{Piece, join, nearest, part_of};
+    use super::{LinkDrag, Piece, drag_can_select, join, nearest, part_of};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn only_link_drags_wait_for_four_pixels_and_remember_crossing() {
+        let at = |x| point(px(x), px(0.));
+        let mut plain = None;
+        assert!(drag_can_select(&mut plain, at(0.)));
+        assert!(drag_can_select(&mut plain, at(3.)));
+        let mut link = Some(LinkDrag::new(at(0.)));
+        assert!(!drag_can_select(&mut link, at(3.)));
+        assert!(!drag_can_select(&mut link, at(4.)));
+        assert!(drag_can_select(&mut link, at(5.)));
+        assert!(drag_can_select(&mut link, at(0.)));
+        assert!(link.unwrap().exceeded);
+    }
 
     #[test]
     fn a_selection_takes_the_ends_partly_and_everything_between_whole() {

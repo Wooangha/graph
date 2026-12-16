@@ -19,7 +19,7 @@ use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
-use super::markdown::render_markdown;
+use super::markdown::{InlineOptions, render_markdown, render_markdown_with_options};
 use super::message_menu::{MessageTarget, Rewrite};
 use super::palette::pretty_key;
 use super::theme::{
@@ -1591,7 +1591,14 @@ impl GraphEditor {
     fn render_draft_card(&self, entry: &LogEntry, meta: Option<&(String, u32)>, cx: &mut Context<Self>) -> AnyElement {
         let (name, color) = meta.cloned().unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
         let key = format!("draft-{}", self.selected.unwrap_or(0));
-        let md = render_markdown(&key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx);
+        let md = render_markdown_with_options(
+            &key,
+            &entry.text,
+            self.copied_key.as_deref(),
+            &self.log_views,
+            InlineOptions { draft: true },
+            cx,
+        );
         div()
             .w_full()
             .px_4()
