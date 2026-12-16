@@ -43,7 +43,7 @@ impl AgentRuntime {
             });
         }
 
-        let mut out = TurnOutcome { final_text: String::new(), error: None };
+        let mut out = TurnOutcome::default();
         let mut last_touch = Instant::now();
         let mut ended = false;
         if let Some(stdout) = stdout {
@@ -427,7 +427,18 @@ pub(super) fn parse_claude(v: &Value) -> Vec<Ev> {
         Some("assistant") => parse_claude_assistant(v, &mut out),
         Some("user") => parse_claude_user(v, &mut out),
         Some("result") => parse_claude_result(v, &mut out),
-        Some("rate_limit_event") => crate::quota::record_claude_rate_limit(&v["rate_limit_info"]),
+        Some("rate_limit_event") => {
+            let info = &v["rate_limit_info"];
+            crate::quota::record_claude_rate_limit(info);
+            if info["status"] == "rejected" && info["isUsingOverage"] != true {
+                out.push(Ev::ClaudeQuotaRejected(crate::quota::ClaudeRejection {
+                    rate_limit_type: info["rateLimitType"].as_str().map(String::from),
+                    resets_at: info["resetsAt"].as_i64(),
+                }));
+            } else if matches!(info["status"].as_str(), Some("allowed" | "allowed_warning")) {
+                out.push(Ev::ClaudeQuotaAllowed);
+            }
+        }
         _ => {}
     }
     out
@@ -488,6 +499,12 @@ fn parse_claude_result(v: &Value, out: &mut Vec<Ev>) {
         out.push(Ev::Usage { input, output, cost });
     }
     if v["is_error"] == true {
+        if v["api_error_status"].as_u64() == Some(429)
+            || v["api_error_type"] == "rate_limit_error"
+            || v["error"]["type"] == "rate_limit_error"
+        {
+            out.push(Ev::ClaudeQuotaRejected(crate::quota::ClaudeRejection::default()));
+        }
         let msg = v["result"].as_str().unwrap_or("error").to_string();
         out.push(Ev::Failed(msg));
     } else if let Some(r) = v["result"].as_str() {

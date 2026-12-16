@@ -344,7 +344,7 @@ fn log_cursor_and_draft_sequences_keep_increasing_after_clear() {
     node.clear_log();
     assert!(node.log_next_seq() > old_cursor);
     let cleared_cursor = node.log_next_seq();
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     apply_events_to_node(&mut node, vec![Ev::Draft("draft".into())], &mut out);
     assert_eq!(node.draft.as_ref().unwrap().seq, cleared_cursor);
     apply_events_to_node(&mut node, vec![Ev::Text("after".into())], &mut out);
@@ -851,7 +851,11 @@ fn archive_group_tool_closes_running_and_queued_requests_without_duplicate_repli
         [state.requests[&active].reply.clone(), state.requests[&queued].reply.clone()]
     };
 
-    rt.finish_turn(member, rt.turn_seq_of(member), TurnOutcome { final_text: "late result".into(), error: None });
+    rt.finish_turn(
+        member,
+        rt.turn_seq_of(member),
+        TurnOutcome { final_text: "late result".into(), error: None, ..Default::default() },
+    );
     let state = rt.lock();
     assert_eq!(state.nodes[&member].status, Status::Archived);
     assert_eq!(state.nodes[&member].active, None);
@@ -1162,7 +1166,11 @@ fn early_child_reply_keeps_parent_open() {
         s.deliver_reply(child, "391".into(), false);
         (task, child)
     };
-    rt.finish_turn(boss, rt.turn_seq_of(boss), TurnOutcome { final_text: "waiting for calc".into(), error: None });
+    rt.finish_turn(
+        boss,
+        rt.turn_seq_of(boss),
+        TurnOutcome { final_text: "waiting for calc".into(), error: None, ..Default::default() },
+    );
     let s = rt.lock();
     assert!(s.requests[&task].open, "the interim text must not close the user's request");
     assert!(!s.requests[&child].open);
@@ -1314,7 +1322,7 @@ fn a_turns_usage_goes_to_the_request_it_works_on() {
     };
     let spend = |active: Option<u64>, input: u64| {
         rt.lock().nodes.get_mut(&1).unwrap().active = active;
-        let mut out = TurnOutcome { final_text: String::new(), error: None };
+        let mut out = TurnOutcome::default();
         let events = vec![Ev::Usage { input, output: 1, cost: Some(0.1) }];
         assert!(rt.apply_turn_events(1, rt.turn_seq_of(1), events, &mut out, &mut Instant::now()));
     };
@@ -1348,7 +1356,7 @@ fn a_turns_usage_goes_to_the_request_it_works_on() {
 #[test]
 fn apply_events_updates_node_state_and_outcome() {
     let mut node = NodeState::new("tok".into());
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
 
     apply_events_to_node(
         &mut node,
@@ -1455,7 +1463,7 @@ fn cli_keeps_long_tool_results_and_thinking_without_splitting_utf8() {
 #[test]
 fn budgets_and_usage_survive_project_roundtrip() {
     let rt = offline(state().graph);
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     rt.apply_turn_events(
         1,
         rt.turn_seq_of(1),
@@ -1599,7 +1607,7 @@ fn budget_fraction_uses_usage_and_current_limits_instead_of_backend_hints() {
 #[test]
 fn drafts_update_one_bubble_and_commit_once() {
     let mut node = NodeState::new("token".into());
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     apply_events_to_node(&mut node, vec![Ev::Draft("hello".into()), Ev::Draft("hello world".into())], &mut out);
     assert!(node.log.is_empty());
     assert_eq!(node.draft.as_ref().unwrap().text, "hello world");
@@ -1670,7 +1678,7 @@ fn apply_turn_events_refreshes_activity_on_empty_batches_without_bumping() {
     rt.lock().nodes.get_mut(&a).unwrap().last_activity = stale;
     let ver_before = rt.version();
 
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     let mut last_touch = Instant::now() - Duration::from_secs(2);
     assert!(rt.apply_turn_events(a, rt.turn_seq_of(a), vec![], &mut out, &mut last_touch));
     assert_eq!(rt.version(), ver_before, "empty event batch must not bump UI version");
@@ -1819,7 +1827,7 @@ fn stop_running_node_closes_active_and_queued_requests_without_duplicate_replies
         assert_eq!(reply_ids, vec![req1, req2]);
     }
 
-    rt.finish_turn(b, rt.turn_seq_of(b), TurnOutcome { final_text: "x".into(), error: None });
+    rt.finish_turn(b, rt.turn_seq_of(b), TurnOutcome { final_text: "x".into(), error: None, ..Default::default() });
     let s = rt.lock();
     assert_eq!(s.nodes[&a].inbox.len(), 2, "finish_turn must not deliver duplicate replies");
     assert_eq!(s.nodes[&b].status, Status::Idle);
@@ -1872,7 +1880,11 @@ fn stop_cascades_to_running_descendants_without_requeueing_replies() {
     }
 
     for node in [b, a] {
-        rt.finish_turn(node, rt.turn_seq_of(node), TurnOutcome { final_text: "x".into(), error: None });
+        rt.finish_turn(
+            node,
+            rt.turn_seq_of(node),
+            TurnOutcome { final_text: "x".into(), error: None, ..Default::default() },
+        );
     }
     let s = rt.lock();
     for node in [a, b] {
@@ -1950,7 +1962,7 @@ fn claude_rate_limit_event_is_recorded_not_logged() {
     let ev = json!({"type":"rate_limit_event","rate_limit_info":{
         "status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1}}
     }});
-    assert!(parse_claude(&ev).is_empty());
+    assert!(matches!(parse_claude(&ev).as_slice(), [Ev::ClaudeQuotaAllowed]));
     let crate::quota::QuotaInfo::Available(q) = crate::quota::claude_quota() else { panic!("not recorded") };
     assert_eq!(q.windows[0].label, "5시간");
 }
@@ -2080,7 +2092,11 @@ fn suspended_turn_keeps_its_request_open() {
         n.kill_reason = Some(KillReason::Suspended);
         task
     };
-    rt.finish_turn(a, rt.turn_seq_of(a), TurnOutcome { final_text: String::new(), error: Some("killed".into()) });
+    rt.finish_turn(
+        a,
+        rt.turn_seq_of(a),
+        TurnOutcome { final_text: String::new(), error: Some("killed".into()), ..Default::default() },
+    );
     let s = rt.lock();
     assert!(s.requests[&task].open);
     assert_eq!(s.requests[&task].status, RequestStatus::Open);
@@ -2286,11 +2302,11 @@ fn a_turn_finishes_once_and_an_older_turn_cannot_touch_the_next() {
         n.turn_seq = 1;
         n.status = Status::Running;
     }
-    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("forced".into()) });
+    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("forced".into()), ..Default::default() });
     assert_eq!(rt.lock().nodes[&a].status, Status::Error);
     // The real exit of that turn comes later; it must not log or change anything again.
     let logs = rt.lock().nodes[&a].log.len();
-    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("late".into()) });
+    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("late".into()), ..Default::default() });
     assert_eq!(rt.lock().nodes[&a].log.len(), logs);
 
     // Turn 2 runs; turn 1's leftovers can't stream into it or end it.
@@ -2300,9 +2316,9 @@ fn a_turn_finishes_once_and_an_older_turn_cannot_touch_the_next() {
         n.turn_seq = 2;
         n.status = Status::Running;
     }
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     assert!(!rt.apply_turn_events(a, 1, vec![Ev::Text("stale".into())], &mut out, &mut Instant::now()));
-    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("stale".into()) });
+    rt.finish_turn(a, 1, TurnOutcome { final_text: String::new(), error: Some("stale".into()), ..Default::default() });
     assert_eq!(rt.lock().nodes[&a].status, Status::Running);
     assert!(rt.apply_turn_events(a, 2, vec![Ev::Text("live".into())], &mut out, &mut Instant::now()));
 }
@@ -2527,7 +2543,7 @@ fn a_turn_fills_the_structured_log_fields() {
     ]}}));
     let result = parse_claude(&json!({"type": "result", "result": "done", "total_cost_usd": 0.5,
         "usage": {"input_tokens": 10, "output_tokens": 3}}));
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     for events in [tool, result] {
         assert!(rt.apply_turn_events(b, 5, events, &mut out, &mut Instant::now()));
     }
@@ -2597,7 +2613,7 @@ fn a_codex_command_is_logged_when_it_starts_and_only_once() {
             "command": "cargo build", "aggregated_output": output}}))
     };
     let mut node = NodeState::new("t".into());
-    let mut out = TurnOutcome { final_text: String::new(), error: None };
+    let mut out = TurnOutcome::default();
     let kinds = |node: &NodeState| node.log.iter().map(|e| e.kind).collect::<Vec<_>>();
     node.turn_seq = 1;
     apply_events_to_node(&mut node, event("item.started", ""), &mut out);
@@ -2794,7 +2810,11 @@ fn a_failed_turn_and_a_restart_keep_unread_notices() {
     };
     assert_eq!(contents(&again), ["a fact", "newer"]);
     // A turn that failed may never have shown them to the agent.
-    rt.finish_turn(amy, 1, TurnOutcome { final_text: String::new(), error: Some("connection reset by peer".into()) });
+    rt.finish_turn(
+        amy,
+        1,
+        TurnOutcome { final_text: String::new(), error: Some("connection reset by peer".into()), ..Default::default() },
+    );
     assert_eq!(contents(&rt), ["a fact", "newer"]);
 
     // Waiting notices alone are not unfinished work to resume.
@@ -2875,7 +2895,11 @@ fn a_peer_change_is_said_again_after_a_failed_turn_or_a_restart() {
         let n = s.nodes.get_mut(&ann).unwrap();
         (n.status, n.turn_seq) = (Status::Running, 1);
     }
-    rt.finish_turn(ann, 1, TurnOutcome { final_text: String::new(), error: Some("login required".into()) });
+    rt.finish_turn(
+        ann,
+        1,
+        TurnOutcome { final_text: String::new(), error: Some("login required".into()), ..Default::default() },
+    );
     assert!(next_prompt(&rt, ann).contains("- gone: cat"));
 
     let again = offline(Graph::default());
@@ -3034,7 +3058,7 @@ fn asked_after_answering() -> (AgentRuntime, u64, u64) {
     rt.tool_reply(1, task, "done").unwrap();
     let sent = rt.tool_send(1, "2", "and one more thing").unwrap();
     let seq = rt.turn_seq_of(1);
-    rt.finish_turn(1, seq, TurnOutcome { final_text: "bye".into(), error: None });
+    rt.finish_turn(1, seq, TurnOutcome { final_text: "bye".into(), error: None, ..Default::default() });
     (rt, task, sent["request_id"].as_u64().unwrap())
 }
 

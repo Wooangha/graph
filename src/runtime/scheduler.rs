@@ -73,9 +73,11 @@ impl TurnJob {
     }
 }
 
+#[derive(Default)]
 pub(super) struct TurnOutcome {
     pub(super) final_text: String,
     pub(super) error: Option<String>,
+    pub(super) claude_rejection: Option<crate::quota::ClaudeRejection>,
 }
 
 pub(super) enum Ev {
@@ -88,6 +90,8 @@ pub(super) enum Ev {
     Draft(String),
     Final(String),
     Failed(String),
+    ClaudeQuotaRejected(crate::quota::ClaudeRejection),
+    ClaudeQuotaAllowed,
     /// Tokens (and cost, when the CLI reports it) used by the turn.
     Usage {
         input: u64,
@@ -248,6 +252,14 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                 }
             }
             Ev::Failed(msg) => out.error = Some(msg),
+            Ev::ClaudeQuotaRejected(info) => {
+                let current = out.claude_rejection.get_or_insert_with(Default::default);
+                current.resets_at = current.resets_at.max(info.resets_at);
+                if info.rate_limit_type.is_some() {
+                    current.rate_limit_type = info.rate_limit_type;
+                }
+            }
+            Ev::ClaudeQuotaAllowed => out.claude_rejection = None,
             Ev::Usage { input, output, cost } => node.usage.add(input, output, cost),
         }
     }
@@ -322,8 +334,7 @@ impl AgentRuntime {
                     && n.killed_at.is_some_and(|killed| now.saturating_duration_since(killed) >= KILL_GRACE)
                 {
                     let seq = n.turn_seq;
-                    changed |=
-                        finish_turn_locked(&mut s, id, seq, TurnOutcome { final_text: String::new(), error: None });
+                    changed |= finish_turn_locked(&mut s, id, seq, TurnOutcome::default());
                 }
                 continue;
             }
@@ -414,7 +425,11 @@ impl AgentRuntime {
             match spawn_cli(&job) {
                 // The turn's files (its MCP config) stay until the CLI has exited.
                 Ok((child, prompt, _files)) => self.drive_cli(id, seq, job.node.runtime, child, prompt),
-                Err(e) => TurnOutcome { final_text: String::new(), error: Some(format!("실행 실패: {e:#}")) },
+                Err(e) => TurnOutcome {
+                    final_text: String::new(),
+                    error: Some(format!("실행 실패: {e:#}")),
+                    ..Default::default()
+                },
             }
         };
         self.finish_turn(id, seq, outcome);
@@ -578,7 +593,13 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
             }
         }
         (None, Some(err)) => {
-            let kind = super::health::classify_failure(&err);
+            let mut kind = super::health::classify_failure(&err);
+            if out.claude_rejection.is_some()
+                && !super::health::nonrenewing_limit(&err)
+                && matches!(kind, FailureKind::Other | FailureKind::Network)
+            {
+                kind = FailureKind::Quota;
+            }
             let err_display = format!("{}\n{err}", kind.hint());
             let now_secs = crate::quota::now_secs();
             // Only transient failures come back on their own: a quota waits for its reset, a
@@ -588,7 +609,15 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {
                 (FailureKind::Quota, Some(_)) => {
                     let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
                     let prior_retries = s.nodes.get(&id).map_or(0, |n| n.quota_retries);
-                    Some(crate::quota::quota_retry_at_secs(runtime, &err, now_secs, prior_retries) * 1000)
+                    Some(
+                        crate::quota::quota_retry_at_secs(
+                            runtime,
+                            &err,
+                            now_secs,
+                            prior_retries,
+                            out.claude_rejection.as_ref(),
+                        ) * 1000,
+                    )
                 }
                 (FailureKind::Network, Some(_)) => {
                     let done = s.nodes.get(&id).map_or(0, |n| n.net_retries);
@@ -1154,7 +1183,11 @@ mod tests {
             rt.finish_turn(
                 id,
                 seq,
-                super::TurnOutcome { final_text: "discarded".into(), error: Some("process killed".into()) },
+                super::TurnOutcome {
+                    final_text: "discarded".into(),
+                    error: Some("process killed".into()),
+                    ..Default::default()
+                },
             );
             assert_eq!(rt.version(), version + 1, "accepted completion must bump, including suspension");
             let log_len = {
@@ -1181,7 +1214,11 @@ mod tests {
                 n.log.len()
             };
             let version = rt.version();
-            rt.finish_turn(id, seq, super::TurnOutcome { final_text: "late completion".into(), error: None });
+            rt.finish_turn(
+                id,
+                seq,
+                super::TurnOutcome { final_text: "late completion".into(), error: None, ..Default::default() },
+            );
             assert_eq!(rt.version(), version, "duplicate completion must not bump");
             assert_eq!(rt.lock().nodes[&id].log.len(), log_len);
         }
@@ -1260,12 +1297,12 @@ mod tests {
         let (seq, request) = prepare_request_turn(&rt, id, Instant::now());
         rt.suspend();
         assert_eq!(rt.lock().nodes[&id].kill_reason, Some(KillReason::Suspended));
-        rt.finish_turn(id, seq, super::TurnOutcome { final_text: String::new(), error: None });
+        rt.finish_turn(id, seq, super::TurnOutcome::default());
         assert!(rt.lock().requests[&request].open);
     }
 
     fn emit_session(rt: &AgentRuntime, id: u64, session: &str) {
-        let mut outcome = super::TurnOutcome { final_text: String::new(), error: None };
+        let mut outcome = super::TurnOutcome::default();
         assert!(rt.apply_turn_events(
             id,
             rt.turn_seq_of(id),
@@ -1290,7 +1327,7 @@ mod tests {
         }
         rt.stop_node(id);
         rt.reset_session(id);
-        rt.finish_turn(id, rt.turn_seq_of(id), super::TurnOutcome { final_text: String::new(), error: None });
+        rt.finish_turn(id, rt.turn_seq_of(id), super::TurnOutcome::default());
         let next = prepare_test_turn(&rt, id);
         assert_eq!(next.node.runtime, Runtime::CodexCli);
         assert!(next.session.is_none() && next.first_turn);
@@ -1316,7 +1353,7 @@ mod tests {
                 assert!(s.nodes[&id].session_id.is_none());
                 assert!(!s.nodes[&id].first_turn_done);
             }
-            rt.finish_turn(id, rt.turn_seq_of(id), super::TurnOutcome { final_text: String::new(), error: None });
+            rt.finish_turn(id, rt.turn_seq_of(id), super::TurnOutcome::default());
             let next = prepare_test_turn(&rt, id);
             assert!(next.session.is_none() && next.first_turn);
             emit_session(&rt, id, "fresh-after-reset");
@@ -1411,6 +1448,7 @@ mod tests {
             super::TurnOutcome {
                 final_text: String::new(),
                 error: Some("You've hit your usage limit. Try again in 30 minutes.".into()),
+                ..Default::default()
             },
         );
 
@@ -1463,7 +1501,11 @@ mod tests {
     }
 
     fn fail_turn(rt: &AgentRuntime, id: u64, seq: u64, error: &str) {
-        rt.finish_turn(id, seq, super::TurnOutcome { final_text: String::new(), error: Some(error.into()) });
+        rt.finish_turn(
+            id,
+            seq,
+            super::TurnOutcome { final_text: String::new(), error: Some(error.into()), ..Default::default() },
+        );
     }
 
     fn retry_waiting_runtime() -> (AgentRuntime, u64) {
@@ -1487,7 +1529,11 @@ mod tests {
         assert!(jobs[0].prompt.contains("fresh turn"));
         assert!(!jobs[0].prompt.contains(super::RESUME_NOTE));
         assert_eq!(rt.lock().nodes[&id].active, Some(next));
-        rt.finish_turn(id, jobs[0].turn_seq, super::TurnOutcome { final_text: "done".into(), error: None });
+        rt.finish_turn(
+            id,
+            jobs[0].turn_seq,
+            super::TurnOutcome { final_text: "done".into(), error: None, ..Default::default() },
+        );
     }
 
     #[test]
@@ -1579,7 +1625,11 @@ mod tests {
         assert!(restored.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
         assert_eq!(jobs.len(), 1);
         assert!(jobs[0].prompt.contains(super::RESUME_NOTE));
-        restored.finish_turn(id, jobs[0].turn_seq, super::TurnOutcome { final_text: "done".into(), error: None });
+        restored.finish_turn(
+            id,
+            jobs[0].turn_seq,
+            super::TurnOutcome { final_text: "done".into(), error: None, ..Default::default() },
+        );
         jobs.clear();
         assert!(restored.tick_at_with(Instant::now(), |_, job| jobs.push(job)));
         assert_eq!(jobs.len(), 1);
@@ -1845,7 +1895,8 @@ mod tests {
             s.nodes.get_mut(&boss).unwrap().current = Some(item);
             let config = s.graph.node(boss).unwrap().clone();
             let job = super::begin_turn(&mut s, boss, config, active, prompt, late);
-            let out = super::TurnOutcome { final_text: "done without the detail".into(), error: None };
+            let out =
+                super::TurnOutcome { final_text: "done without the detail".into(), error: None, ..Default::default() };
             assert!(super::finish_turn_locked(&mut s, boss, job.turn_seq, out));
             assert_eq!(s.requests[&task].status, RequestStatus::Answered);
             assert_eq!(s.requests[&task].reply.as_deref(), Some("done without the detail"));
@@ -1914,7 +1965,7 @@ mod tests {
             s.nodes[&b].turn_seq
         };
         // However b's turn ends, its place is free again.
-        rt.finish_turn(b, seq, super::TurnOutcome { final_text: "ok".into(), error: None });
+        rt.finish_turn(b, seq, super::TurnOutcome { final_text: "ok".into(), error: None, ..Default::default() });
         rt.tick_at(t0);
         assert_eq!(rt.lock().nodes[&a].turns, 1);
     }
@@ -1994,7 +2045,11 @@ mod tests {
         s.nodes.get_mut(&boss).unwrap().current = Some(batch.clone());
         let config = s.graph.node(boss).unwrap().clone();
         let job = super::begin_turn(&mut s, boss, config, active, prompt, Instant::now());
-        let out = super::TurnOutcome { final_text: String::new(), error: Some("connection reset by peer".into()) };
+        let out = super::TurnOutcome {
+            final_text: String::new(),
+            error: Some("connection reset by peer".into()),
+            ..Default::default()
+        };
         assert!(super::finish_turn_locked(&mut s, boss, job.turn_seq, out));
         assert_eq!(inbox(&s, boss), vec![batch], "every reply comes back");
         assert!(super::has_unread_reply_for(&s, boss, task));

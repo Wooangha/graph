@@ -27,6 +27,8 @@ mod tools;
 mod types;
 
 #[cfg(test)]
+mod limit_tests;
+#[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
 mod tests;

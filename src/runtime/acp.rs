@@ -23,7 +23,7 @@ impl AgentRuntime {
     /// requests, and stop the process once the prompt finishes.
     pub(super) fn drive_acp(&self, job: &TurnJob) -> TurnOutcome {
         let id = job.node.id;
-        let mut out = TurnOutcome { final_text: String::new(), error: None };
+        let mut out = TurnOutcome::default();
         if job.workdir.as_os_str().is_empty() {
             out.error = Some(super::health::NO_FOLDER.to_string());
             return out;

@@ -41,6 +41,13 @@ pub enum QuotaInfo {
 
 static CLAUDE_LATEST: Mutex<Option<AccountQuota>> = Mutex::new(None);
 
+/// A refusal observed only in the current Claude turn, never persisted as scheduler state.
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeRejection {
+    pub rate_limit_type: Option<String>,
+    pub resets_at: Option<i64>,
+}
+
 pub fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -128,11 +135,19 @@ pub fn parse_quota_reset_secs(text: &str, now_secs: i64) -> Option<i64> {
         return Some(now_secs + delta);
     }
 
-    // 3. Wall-clock time: "at 5:38 AM", "at 5:38 PM", "at 17:38", "5:38 am".
-    if let Some((hour24, min)) = parse_clock_hhmm(&lower)
-        && let Some(ts) = next_local_clock_secs(hour24, min, now_secs)
-    {
-        return Some(ts);
+    // Named regions with fixed modern offsets can be read without changing the process's TZ.
+    if let Some((hour24, min)) = parse_clock_hhmm(&lower) {
+        let date = parse_reset_date(&lower);
+        let zone = lower.rsplit_once('(').and_then(|(_, zone)| zone.split_once(')')).map(|(zone, _)| zone.trim());
+        let offset = match zone {
+            Some("asia/seoul") => chrono::FixedOffset::east_opt(9 * 3600),
+            Some("utc" | "etc/utc" | "gmt") => chrono::FixedOffset::east_opt(0),
+            _ => None,
+        };
+        return match offset {
+            Some(zone) => next_clock_secs(&zone, hour24, min, date, now_secs),
+            None => next_clock_secs(&chrono::Local, hour24, min, date, now_secs),
+        };
     }
 
     None
@@ -201,7 +216,7 @@ fn parse_clock_hhmm(lower: &str) -> Option<(u32, u32)> {
         } else {
             (clean, None)
         };
-        let Some((h_str, m_str)) = hm.split_once(':') else { continue };
+        let (h_str, m_str) = hm.split_once(':').unwrap_or((hm, "0"));
         let Ok(h) = h_str.parse::<u32>() else { continue };
         let Ok(m) = m_str.parse::<u32>() else { continue };
         if m >= 60 {
@@ -210,9 +225,12 @@ fn parse_clock_hhmm(lower: &str) -> Option<(u32, u32)> {
         let next_ampm = inline_ampm.or_else(|| {
             tokens
                 .get(i + 1)
-                .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic()))
+                .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
                 .filter(|t| matches!(*t, "am" | "pm"))
         });
+        if !hm.contains(':') && next_ampm.is_none() {
+            continue;
+        }
         let hour24 = match next_ampm {
             Some("am") if (1..=12).contains(&h) => h % 12,
             Some("pm") if (1..=12).contains(&h) => (h % 12) + 12,
@@ -224,48 +242,159 @@ fn parse_clock_hhmm(lower: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn next_local_clock_secs(hour24: u32, min: u32, now_secs: i64) -> Option<i64> {
-    use chrono::{Local, TimeZone};
-    let now_local = chrono::DateTime::from_timestamp(now_secs, 0)?.with_timezone(&Local);
+fn parse_reset_date(lower: &str) -> Option<(u32, u32, Option<i32>)> {
+    let tokens: Vec<_> = lower.split_whitespace().collect();
+    let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    for (index, pair) in tokens.windows(2).enumerate() {
+        if let Some(month) =
+            months.iter().position(|month| *month == pair[0].trim_matches(|c: char| !c.is_ascii_alphabetic()))
+        {
+            let Some(day) = pair[1]
+                .trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u32>()
+                .ok()
+                .filter(|day| (1..=31).contains(day))
+            else {
+                continue;
+            };
+            let year = tokens
+                .get(index + 2)
+                .map(|token| token.trim_matches(|c: char| !c.is_ascii_digit()))
+                .filter(|token| token.len() == 4)
+                .and_then(|token| token.parse().ok());
+            return Some((month as u32 + 1, day, year));
+        }
+    }
+    None
+}
+
+fn next_clock_secs<T: chrono::TimeZone>(
+    zone: &T,
+    hour24: u32,
+    min: u32,
+    date: Option<(u32, u32, Option<i32>)>,
+    now_secs: i64,
+) -> Option<i64> {
+    use chrono::Datelike;
+    let now_local = chrono::DateTime::from_timestamp(now_secs, 0)?.with_timezone(zone);
+    if let Some((month, day, explicit_year)) = date {
+        let at_year = |year| {
+            let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour24, min, 0)?;
+            Some(zone.from_local_datetime(&date).earliest()?.timestamp())
+        };
+        let year = explicit_year.unwrap_or_else(|| now_local.year());
+        if let Some(at) = at_year(year).filter(|&at| at > now_secs) {
+            return Some(at);
+        }
+        if explicit_year.is_some() {
+            return None;
+        }
+        // Only infer a missing year around New Year; a stale reset must fall back instead.
+        return at_year(year + 1).filter(|&at| at > now_secs && at - now_secs <= 60 * 86_400);
+    }
     let today = now_local.date_naive().and_hms_opt(hour24, min, 0)?;
-    let candidate = Local.from_local_datetime(&today).earliest()?;
+    let candidate = zone.from_local_datetime(&today).earliest()?;
     if candidate.timestamp() > now_secs {
         return Some(candidate.timestamp());
     }
     let tomorrow = (now_local.date_naive() + chrono::Duration::days(1)).and_hms_opt(hour24, min, 0)?;
-    Some(Local.from_local_datetime(&tomorrow).earliest()?.timestamp())
+    Some(zone.from_local_datetime(&tomorrow).earliest()?.timestamp())
 }
 
 /// Computes the Unix timestamp (seconds) when a quota-limited node should automatically revive.
-/// Uses the error text first, then the runtime's local quota window `resets_at`, then progressive backoff.
-pub fn quota_retry_at_secs(runtime: crate::model::Runtime, error_text: &str, now_secs: i64, prior_retries: u32) -> i64 {
-    const BUFFER_SECS: i64 = 15;
-    if let Some(ts) = parse_quota_reset_secs(error_text, now_secs) {
-        return ts + BUFFER_SECS;
-    }
-    let account_quota = match runtime {
+/// Uses a Claude rejection's reset first, then error text, local quota windows, and progressive backoff.
+pub fn quota_retry_at_secs(
+    runtime: crate::model::Runtime,
+    error_text: &str,
+    now_secs: i64,
+    prior_retries: u32,
+    rejection: Option<&ClaudeRejection>,
+) -> i64 {
+    quota_retry_with(runtime, error_text, now_secs, prior_retries, rejection, || match runtime {
         crate::model::Runtime::ClaudeCli => claude_quota_latest(),
         crate::model::Runtime::CodexCli => codex_home().and_then(|h| match read_codex_quota(&h) {
             QuotaInfo::Available(q) => Some(q),
             QuotaInfo::Missing(_) => None,
         }),
         crate::model::Runtime::Agy => None,
-    };
-    if let Some(q) = account_quota {
-        let exhausted_reset = q
-            .windows
-            .iter()
-            .filter(|w| w.used_percent >= 99.0)
-            .filter_map(|w| w.resets_at)
-            .filter(|&ts| ts > now_secs)
-            .min();
-        let any_reset = q.windows.iter().filter_map(|w| w.resets_at).filter(|&ts| ts > now_secs).min();
-        if let Some(ts) = exhausted_reset.or(any_reset) {
-            return ts + BUFFER_SECS;
+    })
+}
+
+fn quota_retry_with(
+    runtime: crate::model::Runtime,
+    error_text: &str,
+    now_secs: i64,
+    prior_retries: u32,
+    rejection: Option<&ClaudeRejection>,
+    account: impl FnOnce() -> Option<AccountQuota>,
+) -> i64 {
+    const BUFFER_SECS: i64 = 15;
+    if runtime == crate::model::Runtime::ClaudeCli
+        && let Some(reset) = rejection.and_then(|info| info.resets_at).filter(|&reset| reset > now_secs)
+    {
+        return reset + BUFFER_SECS;
+    }
+    if let Some(ts) = parse_quota_reset_secs(error_text, now_secs) {
+        return ts + BUFFER_SECS;
+    }
+    if let Some(q) = account() {
+        if runtime == crate::model::Runtime::ClaudeCli {
+            if let Some(reset) =
+                claude_reset(&q, error_text, rejection.and_then(|info| info.rate_limit_type.as_deref()), now_secs)
+            {
+                return reset + BUFFER_SECS;
+            }
+        } else {
+            let exhausted_reset = q
+                .windows
+                .iter()
+                .filter(|w| w.used_percent >= 99.0)
+                .filter_map(|w| w.resets_at)
+                .filter(|&ts| ts > now_secs)
+                .min();
+            let any_reset = q.windows.iter().filter_map(|w| w.resets_at).filter(|&ts| ts > now_secs).min();
+            if let Some(ts) = exhausted_reset.or(any_reset) {
+                return ts + BUFFER_SECS;
+            }
         }
     }
     const BACKOFF_SECS: [i64; 4] = [120, 300, 900, 1800];
     now_secs + BACKOFF_SECS[(prior_retries as usize).min(BACKOFF_SECS.len() - 1)]
+}
+
+fn claude_reset(quota: &AccountQuota, text: &str, kind: Option<&str>, now: i64) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let label = kind.map(claude_window_label).or_else(|| {
+        if lower.contains("5-hour") || lower.contains("session limit") {
+            Some("5시간".into())
+        } else if lower.contains("opus") {
+            Some("주간 · Opus".into())
+        } else if lower.contains("sonnet") {
+            Some("주간 · Sonnet".into())
+        } else if lower.contains("weekly") || lower.contains("주간") {
+            Some("주간".into())
+        } else {
+            None
+        }
+    });
+    let matching = label.as_ref().and_then(|label| {
+        quota
+            .windows
+            .iter()
+            .filter(|window| &window.label == label)
+            .filter_map(|window| window.resets_at)
+            .filter(|&at| at > now)
+            .max()
+    });
+    matching.or_else(|| {
+        quota
+            .windows
+            .iter()
+            .filter(|window| window.used_percent >= 99.)
+            .filter_map(|window| window.resets_at)
+            .filter(|&at| at > now)
+            .max()
+    })
 }
 
 /// "방금", "12분 전", "3시간 전", "2일 전".
@@ -883,8 +1012,180 @@ mod tests {
         let at = parse_quota_reset_secs("You've hit your usage limit. try again at 5:38 AM.", now).unwrap();
         assert!(at > now && at <= now + 86_400);
         // Backoff fallback when no reset time is present
-        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 0), now + 120);
-        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 1), now + 300);
-        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 9), now + 1800);
+        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 0, None), now + 120);
+        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 1, None), now + 300);
+        assert_eq!(quota_retry_at_secs(crate::model::Runtime::Agy, "quota exceeded", now, 9, None), now + 1800);
+    }
+
+    fn timestamp(text: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp()
+    }
+
+    #[test]
+    fn claude_reset_clocks_accept_minuteless_and_dated_forms() {
+        let now = timestamp("2026-12-15T01:35:00+09:00");
+        for (text, expected) in [
+            ("resets 3am (Asia/Seoul)", "2026-12-15T03:00:00+09:00"),
+            ("resets 3pm (Asia/Seoul)", "2026-12-15T15:00:00+09:00"),
+            ("resets 2:30am (Asia/Seoul)", "2026-12-15T02:30:00+09:00"),
+            ("resets Dec 18 at 3am (Asia/Seoul)", "2026-12-18T03:00:00+09:00"),
+            ("resets Dec 18, 2:30am (Asia/Seoul)", "2026-12-18T02:30:00+09:00"),
+            ("resets Dec 18 at 3am (UTC)", "2026-12-18T03:00:00Z"),
+        ] {
+            assert_eq!(parse_quota_reset_secs(text, now), Some(timestamp(expected)), "{text}");
+        }
+    }
+
+    #[test]
+    fn claude_dated_resets_roll_over_the_year() {
+        let now = timestamp("2026-12-31T23:00:00+09:00");
+        assert_eq!(
+            parse_quota_reset_secs("resets Jan 1 at 3am (Asia/Seoul)", now),
+            Some(timestamp("2027-01-01T03:00:00+09:00"))
+        );
+        assert_eq!(
+            parse_quota_reset_secs("resets Jan 1, 2:30am (Asia/Seoul)", now),
+            Some(timestamp("2027-01-01T02:30:00+09:00"))
+        );
+        assert_eq!(
+            parse_quota_reset_secs("resets 3am (Asia/Seoul)", now),
+            Some(timestamp("2027-01-01T03:00:00+09:00"))
+        );
+    }
+
+    #[test]
+    fn claude_rejection_reset_precedes_text_and_past_reset_uses_text() {
+        let now = timestamp("2026-12-15T01:35:00+09:00");
+        let mut rejection = ClaudeRejection { rate_limit_type: Some("five_hour".into()), resets_at: Some(now + 3600) };
+        let call = |rejection: &ClaudeRejection| {
+            quota_retry_with(
+                crate::model::Runtime::ClaudeCli,
+                "resets 3am (Asia/Seoul)",
+                now,
+                0,
+                Some(rejection),
+                || panic!("explicit reset must not read a quota cache"),
+            )
+        };
+        assert_eq!(call(&rejection), now + 3600 + 15);
+        rejection.resets_at = Some(now - 1);
+        assert_eq!(call(&rejection), timestamp("2026-12-15T03:00:00+09:00") + 15);
+    }
+
+    fn windows(now: i64) -> AccountQuota {
+        AccountQuota {
+            windows: [("5시간", 100), ("주간", 700), ("주간 · Opus", 900), ("주간 · Sonnet", 800)]
+                .map(|(label, seconds)| LimitWindow {
+                    label: label.into(),
+                    used_percent: 100.,
+                    resets_at: Some(now + seconds),
+                })
+                .into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn claude_reset_uses_the_named_window_and_latest_exhausted_fallback() {
+        let now = 1000;
+        let quota = windows(now);
+        for (text, kind, seconds) in [
+            ("weekly limit", None, 700),
+            ("Opus limit", None, 900),
+            ("Sonnet limit", None, 800),
+            ("5-hour limit", None, 100),
+            ("5-hour limit on Opus", None, 100),
+            ("You've hit your limit", None, 900),
+            ("unknown", Some("seven_day"), 700),
+            ("unknown", Some("seven_day_opus"), 900),
+            ("unknown", Some("seven_day_sonnet"), 800),
+            ("weekly limit", Some("five_hour"), 100),
+        ] {
+            assert_eq!(claude_reset(&quota, text, kind, now), Some(now + seconds), "{text} {kind:?}");
+            let rejection = kind.map(|kind| ClaudeRejection { rate_limit_type: Some(kind.into()), resets_at: None });
+            assert_eq!(
+                quota_retry_with(crate::model::Runtime::ClaudeCli, text, now, 0, rejection.as_ref(), || Some(
+                    quota.clone()
+                )),
+                now + seconds + 15
+            );
+        }
+        let mut unexhausted = quota;
+        for window in &mut unexhausted.windows {
+            window.used_percent = 50.;
+        }
+        assert_eq!(claude_reset(&unexhausted, "unknown", None, now), None);
+    }
+
+    #[test]
+    fn other_runtimes_keep_their_earliest_window_and_backoff_policy() {
+        let now = 1000;
+        let mut quota = windows(now);
+        let rejection = ClaudeRejection { rate_limit_type: Some("seven_day".into()), resets_at: Some(now + 9999) };
+        let call = |quota: AccountQuota| {
+            quota_retry_with(crate::model::Runtime::CodexCli, "quota exceeded", now, 0, Some(&rejection), || {
+                Some(quota)
+            })
+        };
+        assert_eq!(call(quota.clone()), now + 100 + 15);
+        for window in &mut quota.windows {
+            window.used_percent = 50.;
+        }
+        assert_eq!(call(quota), now + 100 + 15);
+        assert_eq!(
+            quota_retry_with(crate::model::Runtime::Agy, "quota exceeded", now, 0, Some(&rejection), || None),
+            now + 120
+        );
+    }
+
+    #[test]
+    fn claude_past_dated_reset_uses_window_or_backoff() {
+        let now = timestamp("2026-12-15T01:00:30+09:00");
+        let text = "You've hit your weekly limit · resets Dec 15 at 1am (Asia/Seoul)";
+        assert_eq!(parse_quota_reset_secs(text, now), None);
+        let rejection = ClaudeRejection { rate_limit_type: Some("seven_day".into()), resets_at: Some(now - 30) };
+        for signal in [None, Some(&rejection)] {
+            assert_eq!(
+                quota_retry_with(crate::model::Runtime::ClaudeCli, text, now, 0, signal, || Some(windows(now))),
+                now + 700 + 15
+            );
+            assert_eq!(quota_retry_with(crate::model::Runtime::ClaudeCli, text, now, 0, signal, || None), now + 120);
+        }
+    }
+
+    #[test]
+    fn codex_past_explicit_dated_reset_uses_window_or_backoff() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 15, 1, 0, 30).earliest().unwrap().timestamp();
+        let text = "Try again at Dec 15th, 2026 1:00 AM.";
+        assert_eq!(parse_quota_reset_secs(text, now), None);
+        assert_eq!(
+            quota_retry_with(crate::model::Runtime::CodexCli, text, now, 0, None, || Some(windows(now))),
+            now + 100 + 15
+        );
+        assert_eq!(quota_retry_with(crate::model::Runtime::CodexCli, text, now, 0, None, || None), now + 120);
+    }
+
+    #[test]
+    fn dated_resets_respect_explicit_year_and_nearby_year_rollover() {
+        let now = timestamp("2026-12-15T01:00:30+09:00");
+        for (text, expected) in [
+            ("resets Jan 2 at 3am (Asia/Seoul)", Some("2027-01-02T03:00:00+09:00")),
+            ("resets Dec 18 at 3am (Asia/Seoul)", Some("2026-12-18T03:00:00+09:00")),
+            ("resets Dec 18, 2028 at 3am (Asia/Seoul)", Some("2028-12-18T03:00:00+09:00")),
+            ("resets Jan 2, 2026 at 3am (Asia/Seoul)", None),
+            ("resets Mar 2 at 3am (Asia/Seoul)", None),
+        ] {
+            assert_eq!(parse_quota_reset_secs(text, now), expected.map(timestamp), "{text}");
+        }
+    }
+
+    #[test]
+    fn reset_date_skips_month_words_without_a_valid_day() {
+        let now = timestamp("2026-12-15T01:00:30+09:00");
+        for prefix in ["You may try again later.", "mar this", "may 0", "may 32"] {
+            let text = format!("{prefix} resets Dec 18 at 3am (Asia/Seoul)");
+            assert_eq!(parse_quota_reset_secs(&text, now), Some(timestamp("2026-12-18T03:00:00+09:00")), "{text}");
+        }
     }
 }

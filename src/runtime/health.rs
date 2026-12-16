@@ -85,6 +85,8 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "로그인",
     ]) {
         FailureKind::Auth
+    } else if nonrenewing_limit(&text) {
+        FailureKind::Other
     } else if has(&[
         "quota",
         "rate limit",
@@ -93,6 +95,13 @@ pub fn classify_failure(text: &str) -> FailureKind {
         "429",
         "usage limit",
         "session limit",
+        "5-hour limit",
+        "weekly limit",
+        "opus limit",
+        "sonnet limit",
+        "fable limit",
+        "hit your limit",
+        "fast limit",
         "credit balance",
         "billing",
         "한도",
@@ -125,6 +134,21 @@ pub fn classify_failure(text: &str) -> FailureKind {
     } else {
         FailureKind::Other
     }
+}
+
+pub(super) fn nonrenewing_limit(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "monthly spend limit",
+        "out of usage credits",
+        "out of credits",
+        "out of extra usage",
+        "credits exhausted",
+        "credits depleted",
+        "크레딧 소진",
+    ]
+    .iter()
+    .any(|needle| has_word(&lower, needle))
 }
 
 /// Whether a CLI is signed in to its account.

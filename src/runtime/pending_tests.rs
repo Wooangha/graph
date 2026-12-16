@@ -29,7 +29,7 @@ fn finish(rt: &AgentRuntime, job: &scheduler::TurnJob, error: Option<&str>) {
     rt.finish_turn(
         job.node.id,
         job.turn_seq,
-        scheduler::TurnOutcome { final_text: "done".into(), error: error.map(String::from) },
+        scheduler::TurnOutcome { final_text: "done".into(), error: error.map(String::from), ..Default::default() },
     );
 }
 
