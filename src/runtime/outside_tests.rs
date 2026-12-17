@@ -2,9 +2,6 @@
 //! (quota-routing spec 2.4 API, 2.5, 7, §11 stage 1 tests 9, 12, 13).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use serde_json::{Value, json};
 
 use super::health::FailureKind;
 use super::{AgentRuntime, BlockKey, LogKind, NodeState, Party, RetryState, RuntimeBlocks, Status};
@@ -213,6 +210,10 @@ fn waiting_out_a_block_is_saved_with_it_and_goes_with_it() {
 
 #[cfg(unix)]
 mod api {
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::daemon::Hub;
     use crate::remote::{RemoteClient, RemoteServer};
