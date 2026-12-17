@@ -316,6 +316,13 @@ pub(super) fn make_directory(body: &Value) -> ApiResult {
 /// About how much of a log one `full_log` answer carries; clients take at most 16 MiB.
 const FULL_LOG_PIECE: usize = 4 * 1024 * 1024;
 
+/// Whether some node has log entries this client has not been sent yet (`body.logs` holds the
+/// next sequence number the client wants per node).
+fn client_is_behind(rt: &AgentRuntime, body: &Value) -> bool {
+    let s = rt.lock();
+    s.nodes.iter().any(|(id, st)| body["logs"][id.to_string()].as_u64().is_some_and(|have| have < st.log_next_seq()))
+}
+
 /// Long-poll for a client mirroring a graph: waits (up to `wait_ms`, at most 25 s) until the
 /// runtime version differs from `version`, then returns everything a UI shows. Logs are sent
 /// incrementally from each node's `logs[id]` (next seq the client lacks); `reset` means the client
@@ -323,11 +330,16 @@ const FULL_LOG_PIECE: usize = 4 * 1024 * 1024;
 pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
     let known = body["version"].as_u64();
     let wait = Duration::from_millis(body["wait_ms"].as_u64().unwrap_or(0).min(25_000));
-    if let Some(known) = known {
+    // A client that is still catching up on a long log asks again at once.
+    if let Some(known) = known
+        && !client_is_behind(rt, body)
+    {
         rt.wait_change(known, wait);
     }
     let version = rt.version();
     let s = rt.lock();
+    // Per node: whether the client starts over, and the entries it is missing.
+    let mut missing: Vec<(bool, Vec<&crate::runtime::LogEntry>)> = Vec::new();
     let nodes: Vec<Value> = s
         .nodes
         .iter()
@@ -339,6 +351,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 Some(h) if h >= first && h <= next => (false, st.log.iter().filter(|e| e.seq >= h).collect()),
                 _ => (true, st.log.iter().collect()),
             };
+            missing.push((reset, entries));
             let (current, current_more) = flat_current(st);
             json!({
                 "id": id,
@@ -368,14 +381,14 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "next_seq": next,
                 "idle_ms": st.idle_ms(),
                 "reset": reset,
-                "log": entries,
+                "log": [],
                 "draft": st.draft,
             })
         })
         .collect();
     let mut requests: Vec<&crate::runtime::Request> = s.requests.values().collect();
     requests.sort_by_key(|r| r.id);
-    json!({
+    let mut out = json!({
         "version": version,
         "graph_rev": s.graph_rev,
         "graph": s.graph,
@@ -388,7 +401,44 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
         "group_turns": s.group_turns,
         "nodes": nodes,
         "requests": requests,
-    })
+    });
+    fill_mirror_logs(&mut out, &missing);
+    out
+}
+
+/// Puts each node's missing log entries into the answer, within a total size shared fairly
+/// between the nodes. A node that starts over gets its newest entries; one that is catching up
+/// gets the oldest it is missing, with `next_seq` at the end of what was sent so that its next
+/// poll continues there. Older clients read exactly that.
+fn fill_mirror_logs(out: &mut Value, missing: &[(bool, Vec<&crate::runtime::LogEntry>)]) {
+    use super::mirror_log::{LOG_BUDGET_MAX, fair_shares, log_budget, pick, shrink_entry, upper_bound, wire_size};
+    let small = missing.iter().map(|(_, entries)| upper_bound(entries)).sum::<usize>() <= LOG_BUDGET_MAX;
+    let picked: Vec<std::ops::Range<usize>> = if small {
+        missing.iter().map(|(_, entries)| 0..entries.len()).collect()
+    } else {
+        let budget = log_budget(serde_json::to_vec(&*out).map_or(0, |bytes| bytes.len()));
+        let sizes: Vec<Vec<usize>> =
+            missing.iter().map(|(_, entries)| entries.iter().map(|e| wire_size(&shrink_entry(e))).collect()).collect();
+        let needs: Vec<usize> = sizes.iter().map(|s| s.iter().sum()).collect();
+        let shares = fair_shares(&needs, budget);
+        missing
+            .iter()
+            .zip(&sizes)
+            .zip(&shares)
+            .map(|(((reset, _), sizes), &share)| pick(sizes, share, *reset))
+            .collect()
+    };
+    let Some(nodes) = out["nodes"].as_array_mut() else { return };
+    for ((node, (reset, entries)), range) in nodes.iter_mut().zip(missing).zip(picked) {
+        let sent: Vec<_> = entries[range.clone()].iter().map(|e| shrink_entry(e)).collect();
+        node["log"] = serde_json::to_value(&sent).unwrap_or_else(|_| json!([]));
+        if *reset && range.start > 0 {
+            // The backend still has these; the client may ask for them later.
+            node["omitted_older"] = json!(range.start);
+        } else if !*reset && range.end < entries.len() {
+            node["next_seq"] = json!(entries[range.end - 1].seq + 1);
+        }
+    }
 }
 
 /// A client's edited graph: folds in what agents changed since `seen_rev` (like the desktop

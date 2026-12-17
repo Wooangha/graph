@@ -41,6 +41,7 @@ const MAX_FS_DIRS: usize = 200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod client;
+mod mirror_log;
 mod routes;
 mod server;
 mod tunnel;
@@ -77,11 +78,25 @@ mod tests {
 
     /// One agent with `max_turns = 0`, so messages are recorded but no CLI is ever launched.
     fn fixture() -> Fixture {
+        fixture_with_nodes(0).0
+    }
+
+    /// The same, with `extra` more agents; returns their ids.
+    fn fixture_with_nodes(extra: usize) -> (Fixture, Vec<u64>) {
         let mut g = Graph::default();
         let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
         let n = g.node_mut(node).unwrap();
         n.name = "boss".into();
         n.max_turns = 0;
+        let others: Vec<u64> = (0..extra)
+            .map(|i| {
+                let id = g.add_agent(Runtime::ClaudeCli, 0.0, 100.0 * (i + 1) as f32);
+                let n = g.node_mut(id).unwrap();
+                n.name = format!("agent-{i}");
+                n.max_turns = 0;
+                id
+            })
+            .collect();
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "aig-remote-{}-{}",
@@ -96,7 +111,7 @@ mod tests {
         let hub = Hub::open(store).expect("hub");
         let rt = hub.active().unwrap().rt.clone();
         let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).expect("server");
-        Fixture { rt, server, node, hub, dir }
+        (Fixture { rt, server, node, hub, dir }, others)
     }
 
     fn client(f: &Fixture) -> RemoteClient {
@@ -725,6 +740,196 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         false
+    }
+
+    /// Appends `count` entries of about `bytes` bytes each to a node's log.
+    fn fill_log(f: &Fixture, node: u64, count: usize, bytes: usize) {
+        let mut s = f.rt.lock();
+        let n = s.nodes.get_mut(&node).unwrap();
+        for i in 0..count {
+            n.push_log(LogKind::Assistant, format!("{i:06} {}", "x".repeat(bytes)));
+        }
+    }
+
+    fn mirror(f: &Fixture, body: Value) -> Value {
+        let gid = f.hub.active().unwrap().id.clone();
+        client(f).call("POST", &format!("/api/g/{gid}/mirror"), Some(&body)).unwrap()
+    }
+
+    fn node_of(v: &Value, id: u64) -> &Value {
+        v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap()
+    }
+
+    fn seqs(node: &Value) -> Vec<u64> {
+        node["log"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect()
+    }
+
+    fn wire_len(v: &Value) -> usize {
+        serde_json::to_vec(v).unwrap().len()
+    }
+
+    /// Four agents with 16 MiB of log between them, as one real graph had.
+    fn fixture_with_a_huge_log() -> (Fixture, Vec<u64>) {
+        let (f, others) = fixture_with_nodes(3);
+        let ids: Vec<u64> = std::iter::once(f.node).chain(others).collect();
+        for &id in &ids {
+            fill_log(&f, id, crate::runtime::MAX_LOG_ENTRIES + 100, 4000);
+        }
+        (f, ids)
+    }
+
+    #[test]
+    fn a_graph_with_more_log_than_a_client_takes_still_opens_on_every_kind_of_first_poll() {
+        let (f, ids) = fixture_with_a_huge_log();
+        let backend_len = f.rt.lock().nodes[&f.node].log.len();
+        let all_zero: serde_json::Map<String, Value> = ids.iter().map(|id| (id.to_string(), json!(0))).collect();
+        for body in [
+            json!({}),
+            json!({ "logs": { ids[0].to_string(): 3, ids[1].to_string(): 99_999_999 } }),
+            json!({ "version": 0, "wait_ms": 0, "logs": all_zero }),
+        ] {
+            let v = mirror(&f, body);
+            assert!(wire_len(&v) < 8 * 1024 * 1024, "{} bytes", wire_len(&v));
+            for &id in &ids {
+                let node = node_of(&v, id);
+                let next = node["next_seq"].as_u64().unwrap();
+                assert_eq!(node["reset"], true);
+                assert_eq!(seqs(node).last(), Some(&(next - 1)), "the newest entry is always there");
+                assert!(node["omitted_older"].as_u64().unwrap() > 0, "the rest is said to exist");
+                let on_backend = f.rt.lock().nodes[&id].dropped_entries;
+                assert_eq!(node["dropped_entries"], on_backend, "the backend's own count, nothing more");
+            }
+        }
+        // The full log is still on the backend.
+        assert_eq!(f.rt.lock().nodes[&f.node].log.len(), backend_len, "asking does not change the backend's log");
+    }
+
+    #[test]
+    fn a_noisy_node_does_not_push_out_the_newest_entries_of_the_quiet_ones() {
+        let (f, others) = fixture_with_nodes(2);
+        fill_log(&f, f.node, crate::runtime::MAX_LOG_ENTRIES, 8000);
+        fill_log(&f, others[0], 12, 100);
+        fill_log(&f, others[1], 300, 1000);
+        let v = mirror(&f, json!({}));
+        assert_eq!(seqs(node_of(&v, others[0])).len(), 12, "a quiet node is sent whole");
+        assert!(node_of(&v, others[0]).get("omitted_older").is_none());
+        assert_eq!(seqs(node_of(&v, others[1])).len(), 300);
+        let noisy = node_of(&v, f.node);
+        assert!(noisy["omitted_older"].as_u64().unwrap() > 0);
+        assert_eq!(seqs(noisy).last(), Some(&(crate::runtime::MAX_LOG_ENTRIES as u64 - 1)));
+        assert!(wire_len(&v) < 6 * 1024 * 1024);
+    }
+
+    #[test]
+    fn one_enormous_entry_is_cut_on_the_wire_and_the_answer_stays_small() {
+        let f = fixture();
+        fill_log(&f, f.node, 3, 10);
+        f.rt.lock().nodes.get_mut(&f.node).unwrap().push_log(LogKind::ToolResult, "한".repeat(2_000_000));
+        let v = mirror(&f, json!({}));
+        let node = node_of(&v, f.node);
+        let last = node["log"].as_array().unwrap().last().unwrap();
+        assert!(last["text"].as_str().unwrap().len() < 300_000);
+        assert!(last["text"].as_str().unwrap().contains("바이트 생략"));
+        assert!(wire_len(&v) < 1_000_000);
+        let kept = f.rt.lock().nodes[&f.node].log.last().unwrap().text.chars().count();
+        assert_eq!(kept, 2_000_000, "the backend keeps it all");
+    }
+
+    #[test]
+    fn a_client_that_fell_behind_is_caught_up_in_pieces_without_gaps_or_repeats_and_never_made_to_wait() {
+        let (f, ids) = fixture_with_a_huge_log();
+        let id = ids[0];
+        // Starts level with the backend, then the node writes far more than one answer holds.
+        let mut have = f.rt.lock().nodes[&id].log_next_seq();
+        fill_log(&f, id, 1500, 6000);
+        let end = f.rt.lock().nodes[&id].log_next_seq();
+        let mut got = Vec::new();
+        let mut answers = 0;
+        while have < end {
+            let started = Instant::now();
+            let version = f.rt.version();
+            let v = mirror(&f, json!({ "version": version, "wait_ms": 20_000, "logs": { id.to_string(): have } }));
+            assert!(started.elapsed() < Duration::from_secs(5), "waited although more was pending");
+            assert!(wire_len(&v) < 8 * 1024 * 1024);
+            let node = node_of(&v, id);
+            assert_eq!(node["reset"], false);
+            got.extend(seqs(node));
+            let next = node["next_seq"].as_u64().unwrap();
+            assert!(next > have, "every answer moves on");
+            have = next;
+            answers += 1;
+        }
+        assert!(answers > 1, "it did not fit in one answer");
+        assert_eq!(got, (end - 1500..end).collect::<Vec<u64>>());
+    }
+
+    /// What a client from before the limit does: it replaces its log on `reset` and goes on from
+    /// `next_seq`. Several of its polls are all the same code as that client's.
+    #[test]
+    fn an_old_client_opens_the_graph_and_follows_it_on_without_gaps_or_repeated_messages() {
+        let (f, ids) = fixture_with_a_huge_log();
+        let id = ids[1];
+        {
+            // The same message twice under one request, the older copy far back.
+            let mut s = f.rt.lock();
+            let n = s.nodes.get_mut(&id).unwrap();
+            let old_seq = n.log.first().unwrap().seq + 3;
+            n.log[3].kind = LogKind::UserIn;
+            n.log[3].req_id = Some(7);
+            let seq = n.log_next_seq();
+            let mut again = n.log[3].clone();
+            again.seq = seq;
+            n.log.push(again);
+            assert!(old_seq < seq);
+        }
+        let gid = f.hub.active().unwrap().id.clone();
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        let log_of = |id: u64| mirror.lock().nodes[&id].log.clone();
+        assert!(wait_for(|| mirror.lock().nodes.get(&id).is_some_and(|n| !n.log.is_empty())));
+        let first = log_of(id);
+        let sent_again = |log: &[crate::runtime::LogEntry]| log.iter().filter(|e| e.req_id == Some(7)).count();
+        assert_eq!(sent_again(&first), 1, "once, not twice");
+        let on_backend = f.rt.lock().nodes[&id].dropped_entries;
+        assert_eq!(mirror.lock().nodes[&id].dropped_entries, on_backend, "the backend's own count, nothing more");
+        // More arrives while connected, a lot of it: the client reads it all in order.
+        let before = f.rt.lock().nodes[&id].log_next_seq();
+        fill_log(&f, id, 1200, 6000);
+        {
+            let mut s = f.rt.lock();
+            let n = s.nodes.get_mut(&id).unwrap();
+            let seq = n.log_next_seq();
+            let mut again = n.log.last().unwrap().clone();
+            (again.seq, again.kind, again.req_id) = (seq, LogKind::UserIn, Some(7));
+            n.log.push(again);
+        }
+        let end = f.rt.lock().nodes[&id].log_next_seq();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while mirror.lock().nodes[&id].log.last().map(|e| e.seq) != Some(end - 1) {
+            assert!(Instant::now() < deadline, "the client never got to the end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let log = log_of(id);
+        assert_eq!(sent_again(&log), 1, "only the newest copy shows");
+        let ordered: Vec<u64> = log.iter().map(|e| e.seq).collect();
+        assert!(ordered.windows(2).all(|w| w[0] < w[1]), "in order, no repeats");
+        // Nothing between what it had and the end is missing.
+        let tail: Vec<u64> = ordered.iter().copied().filter(|&s| s >= before).collect();
+        assert_eq!(tail, (before..end).collect::<Vec<u64>>());
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn something_big_outside_the_logs_is_counted_against_the_logs_share() {
+        let f = fixture();
+        fill_log(&f, f.node, 600, 8000);
+        {
+            let mut s = f.rt.lock();
+            let big = "y".repeat(12_000_000);
+            s.graph.node_mut(f.node).unwrap().system_prompt = big;
+        }
+        let v = mirror(&f, json!({}));
+        assert!(wire_len(&v) < 14 * 1024 * 1024, "{}", wire_len(&v));
+        assert!(!seqs(node_of(&v, f.node)).is_empty());
     }
 
     #[test]
