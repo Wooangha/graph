@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, FontWeight, MouseButton, MouseDownEvent, SharedString, Window, anchored,
-    deferred, div, point, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, Font, FontWeight, MouseButton, MouseDownEvent, SharedString, TextRun,
+    Window, anchored, deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb,
 };
 
 use crate::machines::{ConnState, MachineId};
@@ -15,12 +15,12 @@ use crate::store::{Store, StoreIndex};
 use crate::terminal::EXTERNAL_TERMINAL;
 
 use super::canvas::PendingDelete;
-use super::components::{dot, row_actions, tip};
+use super::components::{OneLine, dot, row_actions, tip};
 use super::machines_ui::{MachineConn, rtt_color, state_badge, state_hint};
 use super::sidebar::{menu_item, toolbar_menu_panel};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY_SM, FS_META, MONO, MUTED, NAV_W, PANEL, RAISED, RED,
-    TEXT, alpha, folder_name,
+    TEXT, UI_FONT, alpha, folder_name,
 };
 use super::{CancelRename, GraphEditor, ToolbarMenu};
 
@@ -365,10 +365,70 @@ fn latest_error_seqs(state: &RuntimeState) -> Vec<(u64, u64)> {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A state a graph's agents can be in, as a navigator badge. In the order the row shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PillKind {
+    Running,
+    Waiting,
+    Limited,
+    Retrying,
+    Error,
+}
+
+impl PillKind {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Running => "실행",
+            Self::Waiting => "대기",
+            Self::Limited => "한도",
+            Self::Retrying => "재시도",
+            Self::Error => "오류",
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Self::Running => ACCENT,
+            Self::Waiting => BLUE,
+            Self::Limited | Self::Retrying => AMBER,
+            Self::Error => RED,
+        }
+    }
+
+    /// Higher is more urgent: 오류 > 질문 > 한도 > 재시도 > 실행 > 대기 (no question badge yet).
+    fn urgency(self) -> u8 {
+        match self {
+            Self::Waiting => 0,
+            Self::Running => 1,
+            Self::Retrying => 2,
+            Self::Limited => 3,
+            Self::Error => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StatusPill {
-    label: String,
-    color: u32,
+    kind: PillKind,
+    count: usize,
+}
+
+impl StatusPill {
+    fn label(&self) -> String {
+        format!("{} {}", self.count, self.kind.word())
+    }
+
+    fn color(&self) -> u32 {
+        self.kind.color()
+    }
+
+    /// What the pill says in `mode`: the full label, or only the count once the row is tight.
+    fn text(&self, mode: BadgeMode) -> String {
+        match mode {
+            BadgeMode::Full => self.label(),
+            BadgeMode::Counts | BadgeMode::One => self.count.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,6 +436,151 @@ struct GraphBadges {
     dot_color: u32,
     /// Running/waiting/error counts; empty when the graph is idle (idle shows nothing).
     pills: Vec<StatusPill>,
+}
+
+/// How much of a graph row's badges fit next to its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BadgeMode {
+    /// `1 실행` `1 대기`
+    Full,
+    /// The same pills with only their counts.
+    Counts,
+    /// The most urgent pill's count and `+N` for the rest.
+    One,
+}
+
+/// Least width a graph's name keeps before the badges shrink (about 7–8 Korean characters).
+const NAME_MIN_PX: f32 = 96.;
+/// Between a row's parts (`gap_1p5`) and between its pills (`gap_1`).
+const PART_GAP_PX: f32 = 6.;
+const PILL_GAP_PX: f32 = 4.;
+/// A pill's side padding (`px_1p5`), both sides.
+const PILL_PAD_PX: f32 = 12.;
+/// Around the rows: the navigator's right border and its scroll padding (`p_2`) on both sides.
+const NAV_EDGE_PX: f32 = 1. + 16.;
+/// A machine's folders (`pl_2`, only when machines are listed) and a folder's graphs (`pl_1p5`).
+const MACHINE_INDENT_PX: f32 = 8.;
+const FOLDER_INDENT_PX: f32 = 6.;
+/// A graph row's left accent line (`border_l_2`) and padding (`pl_2`, `pr_1`).
+const ROW_CHROME_PX: f32 = 2. + 8. + 4.;
+/// The status dot and the unread dot, each with the gap after or before it.
+const DOT_PX: f32 = 6.5 + PART_GAP_PX;
+const UNREAD_DOT_PX: f32 = 6. + PART_GAP_PX;
+
+/// What a graph row's name and badges share out of a navigator `nav_w` wide. The rename and
+/// delete buttons are laid over the row, so they take none of it.
+fn row_avail_px(nav_w: f32, under_machine: bool, unread: bool) -> f32 {
+    let mut w = nav_w - NAV_EDGE_PX - FOLDER_INDENT_PX - ROW_CHROME_PX - DOT_PX;
+    if under_machine {
+        w -= MACHINE_INDENT_PX;
+    }
+    if unread {
+        w -= UNREAD_DOT_PX;
+    }
+    w
+}
+
+/// The badges a row shows in `mode`: all of them, or the most urgent one (an error, if any).
+fn shown_pills(mode: BadgeMode, pills: &[StatusPill]) -> Vec<StatusPill> {
+    match mode {
+        BadgeMode::Full | BadgeMode::Counts => pills.to_vec(),
+        BadgeMode::One => pills.iter().copied().max_by_key(|p| p.kind.urgency()).into_iter().collect(),
+    }
+}
+
+/// `+N` after the one pill left: how many kinds it stands in for.
+fn more_label(mode: BadgeMode, pills: &[StatusPill]) -> Option<String> {
+    (mode == BadgeMode::One && pills.len() > 1).then(|| format!("+{}", pills.len() - 1))
+}
+
+fn save_error_label(mode: BadgeMode) -> &'static str {
+    if mode == BadgeMode::Full { "⚠ 저장 실패" } else { "⚠" }
+}
+
+/// The badges spelled out once only their counts are left; none while they say it themselves.
+fn badge_tip(mode: BadgeMode, pills: &[StatusPill]) -> Option<String> {
+    if mode == BadgeMode::Full || pills.is_empty() {
+        return None;
+    }
+    Some(pills.iter().map(|p| format!("{} {}", p.kind.word(), p.count)).collect::<Vec<_>>().join(" · "))
+}
+
+/// The width the save warning and the badges take in `mode`, each part with its gap before it.
+/// `text_px` measures a badge's text.
+fn badges_px(mode: BadgeMode, pills: &[StatusPill], save_error: bool, text_px: &dyn Fn(&str) -> f32) -> f32 {
+    let mut w = 0.;
+    if save_error {
+        w += PART_GAP_PX + text_px(save_error_label(mode));
+    }
+    let shown = shown_pills(mode, pills);
+    if !shown.is_empty() {
+        let gaps = PILL_GAP_PX * (shown.len() - 1) as f32;
+        w += PART_GAP_PX + gaps + shown.iter().map(|p| text_px(&p.text(mode)) + PILL_PAD_PX).sum::<f32>();
+        w += more_label(mode, pills).map_or(0., |more| PILL_GAP_PX + text_px(&more));
+    }
+    w
+}
+
+/// The fullest badges that still leave the name `NAME_MIN_PX` (or all of a shorter name) out of
+/// `avail_px`. When even counts do not, one pill: the badges never go below that.
+fn fit_badges(
+    avail_px: f32,
+    name_px: f32,
+    pills: &[StatusPill],
+    save_error: bool,
+    text_px: &dyn Fn(&str) -> f32,
+) -> BadgeMode {
+    let keep = name_px.min(NAME_MIN_PX);
+    [BadgeMode::Full, BadgeMode::Counts]
+        .into_iter()
+        .find(|&mode| avail_px - badges_px(mode, pills, save_error, text_px) >= keep)
+        .unwrap_or(BadgeMode::One)
+}
+
+/// `text`'s width in the app's font, as the row draws it.
+fn measure_px(window: &Window, text: &str, size: f32, weight: FontWeight) -> f32 {
+    if text.is_empty() {
+        return 0.;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: Font { weight, ..gpui::font(UI_FONT) },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().layout_line(text, px(size), &[run], None).width)
+}
+
+/// `top` at alpha `a` (of 255) over `base`, as one opaque color.
+const fn over(top: u32, a: u32, base: u32) -> u32 {
+    let mut out = 0;
+    let mut shift = 0;
+    while shift < 24 {
+        let (t, b) = ((top >> shift) & 0xff, (base >> shift) & 0xff);
+        out |= ((t * a + b * (255 - a) + 127) / 255) << shift;
+        shift += 8;
+    }
+    out
+}
+
+/// A hovered graph row: opaque, so the buttons laid over it hide what is under them.
+const ROW_HOVER_BG: u32 = over(RAISED, 0x80, PANEL);
+
+/// Rename and delete, laid over the row's right end (above the badges) on hover only. Out of the
+/// row's flow, they take no width from the name, which then does not move as the pointer comes and
+/// goes. An 8px fade in front covers the end of a name when the badges are narrower.
+fn graph_row_actions(group: SharedString, bg: u32, buttons: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
+    let fade = linear_gradient(90., linear_color_stop(alpha(bg, 0), 0.), linear_color_stop(rgb(bg), 1.));
+    row_actions(group, false)
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .gap_0()
+        .child(div().flex_none().w(px(8.)).h_full().bg(fade))
+        .child(div().h_full().flex().items_center().gap_0p5().pr_1().rounded_r_md().bg(rgb(bg)).children(buttons))
 }
 
 fn badges_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadges {
@@ -392,22 +597,17 @@ fn badges_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadges {
     } else {
         BORDER_STRONG
     };
-    let mut pills = Vec::new();
-    if summary.running > 0 {
-        pills.push(StatusPill { label: format!("{} 실행", summary.running), color: ACCENT });
-    }
-    if summary.waiting > 0 {
-        pills.push(StatusPill { label: format!("{} 대기", summary.waiting), color: BLUE });
-    }
-    if summary.retrying > 0 {
-        pills.push(StatusPill { label: format!("{} 재시도", summary.retrying), color: AMBER });
-    }
-    if summary.limited > 0 {
-        pills.push(StatusPill { label: format!("{} 한도", summary.limited), color: AMBER });
-    }
-    if summary.error > 0 {
-        pills.push(StatusPill { label: format!("{} 오류", summary.error), color: RED });
-    }
+    let pills = [
+        (PillKind::Running, summary.running),
+        (PillKind::Waiting, summary.waiting),
+        (PillKind::Limited, summary.limited),
+        (PillKind::Retrying, summary.retrying),
+        (PillKind::Error, summary.error),
+    ]
+    .into_iter()
+    .filter(|&(_, count)| count > 0)
+    .map(|(kind, count)| StatusPill { kind, count })
+    .collect();
     GraphBadges { dot_color, pills }
 }
 
@@ -534,6 +734,7 @@ impl GraphEditor {
     }
 
     /// One machine's workspaces and graphs. `active_m`: this is the machine on screen.
+    /// `under_machine`: indented under a machine row (machines are listed).
     #[allow(clippy::too_many_arguments)]
     fn render_workspaces(
         &self,
@@ -543,6 +744,8 @@ impl GraphEditor {
         status: &HashMap<String, serde_json::Value>,
         unread: &UnreadTracker,
         active_m: bool,
+        under_machine: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let grouped = Store::grouped(index);
@@ -851,21 +1054,64 @@ impl GraphEditor {
                         }
 
                         let badges = badges_for(summary, is_active);
+                        let has_unread =
+                            unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
+                        let save_error = active_m && self.graph_save_error(&gid).is_some();
+                        let no_menu = self.nav_menu.is_none();
 
-                        let badge_el = div().flex_none().flex().items_center().gap_1().children(
-                            badges.pills.into_iter().map(|pill| {
-                                div()
-                                    .flex_none()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(alpha(pill.color, 0x22))
-                                    .text_size(px(FS_META))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(pill.color))
-                                    .child(pill.label)
-                            }),
-                        );
+                        // The name comes first: the badges shrink to leave it its width.
+                        let name_bold = is_active || has_unread;
+                        let name_weight = if name_bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                        let name_px = measure_px(window, &meta.name, FS_BODY_SM, name_weight);
+                        let meta_px = |s: &str| measure_px(window, s, FS_META, FontWeight::MEDIUM);
+                        let avail = row_avail_px(NAV_W, under_machine, has_unread);
+                        let mode = fit_badges(avail, name_px, &badges.pills, save_error, &meta_px);
+                        let name_cut = name_px > avail - badges_px(mode, &badges.pills, save_error, &meta_px);
+
+                        let pill_el = |text: String, color: u32| {
+                            div()
+                                .flex_none()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(alpha(color, 0x22))
+                                .text_size(px(FS_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(color))
+                                .child(text)
+                        };
+                        let badge_tip = badge_tip(mode, &badges.pills).filter(|_| no_menu);
+                        let badge_el = (!badges.pills.is_empty()).then(|| {
+                            div()
+                                .id(SharedString::from(format!("nav{mi}-gbadges-{gid}")))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(
+                                    shown_pills(mode, &badges.pills)
+                                        .into_iter()
+                                        .map(|p| pill_el(p.text(mode), p.color())),
+                                )
+                                .children(more_label(mode, &badges.pills).map(|more| {
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(FS_META))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(MUTED))
+                                        .child(more)
+                                }))
+                                .when_some(badge_tip, |d, t| d.tooltip(tip(t)))
+                        });
+                        let save_el = save_error.then(|| {
+                            div()
+                                .id(SharedString::from(format!("nav{mi}-gsave-{gid}")))
+                                .flex_none()
+                                .text_size(px(FS_META))
+                                .text_color(rgb(RED))
+                                .child(save_error_label(mode))
+                                .when(mode != BadgeMode::Full && no_menu, |d| d.tooltip(tip("저장하지 못했어요")))
+                        });
                         let row_group = SharedString::from(format!("nav{mi}-row-{gid}"));
 
                         let gid_switch = gid.clone();
@@ -874,13 +1120,54 @@ impl GraphEditor {
                         let m_delete = machine.clone();
                         let gid_rename = gid.clone();
                         let gid_delete = gid.clone();
-                        let has_unread =
-                            unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
+
+                        let rename_btn = div()
+                            .id(SharedString::from(format!("nav{mi}-ren-{gid}")))
+                            .flex_none()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(FS_META))
+                            .text_color(rgb(FAINT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BG)).text_color(rgb(TEXT)))
+                            .child("✎")
+                            .tooltip(tip("이름 바꾸기 (F2)"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                // Laid over the row, which would open the graph too.
+                                cx.stop_propagation();
+                                this.pending_delete = None;
+                                this.start_rename(m_rename.clone(), gid_rename.clone(), window, cx);
+                            }));
+                        let delete_btn = div()
+                            .id(SharedString::from(format!("nav{mi}-del-{gid}")))
+                            .flex_none()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(FS_META))
+                            .text_color(rgb(FAINT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(RED, 0x22)).text_color(rgb(RED)))
+                            .child("×")
+                            .tooltip(tip("그래프 삭제"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.pending_delete = Some(PendingDelete::Graph(m_delete.clone(), gid_delete.clone()));
+                                cx.notify();
+                            }));
 
                         let menu = NavMenu::Graph(machine.clone(), gid.clone());
                         let row = div()
                             .group(row_group.clone())
                             .on_mouse_down(MouseButton::Right, Self::open_nav_menu(menu, cx))
+                            .relative()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -891,7 +1178,7 @@ impl GraphEditor {
                             .border_l_2()
                             .when(is_active, |d| d.border_color(rgb(ACCENT)).bg(rgb(RAISED)))
                             .when(!is_active, |d| {
-                                d.border_color(gpui::transparent_black()).hover(|s| s.bg(alpha(RAISED, 0x80)))
+                                d.border_color(gpui::transparent_black()).hover(|s| s.bg(rgb(ROW_HOVER_BG)))
                             })
                             .child(
                                 div()
@@ -912,78 +1199,27 @@ impl GraphEditor {
                                     .child(dot(badges.dot_color, 6.5))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!("nav{mi}-gname-{gid}")))
                                             .flex_1()
                                             .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .one_line()
                                             .text_size(px(FS_BODY_SM))
-                                            .font_weight(if is_active || has_unread {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if is_active || has_unread { rgb(TEXT) } else { rgb(MUTED) })
+                                            .font_weight(name_weight)
+                                            .text_color(if name_bold { rgb(TEXT) } else { rgb(MUTED) })
+                                            .when(name_cut && no_menu, |d| d.tooltip(tip(meta.name.clone())))
                                             .child(meta.name.clone()),
                                     )
                                     .when(has_unread, |d| d.child(dot(ACCENT, 6.)))
-                                    .when(active_m && self.graph_save_error(&gid).is_some(), |d| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(px(FS_META))
-                                                .text_color(rgb(RED))
-                                                .child("⚠ 저장 실패"),
-                                        )
-                                    })
-                                    .child(badge_el),
+                                    .children(save_el)
+                                    .children(badge_el),
                             )
-                            // Rename and delete only on hover or for the open graph (F2 renames too).
-                            .child(
-                                row_actions(row_group, is_active)
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("nav{mi}-ren-{gid}")))
-                                            .flex_none()
-                                            .w(px(18.))
-                                            .h(px(18.))
-                                            .rounded_sm()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(FS_META))
-                                            .text_color(rgb(FAINT))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(BG)).text_color(rgb(TEXT)))
-                                            .child("✎")
-                                            .tooltip(tip("이름 바꾸기 (F2)"))
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                this.pending_delete = None;
-                                                this.start_rename(m_rename.clone(), gid_rename.clone(), window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("nav{mi}-del-{gid}")))
-                                            .flex_none()
-                                            .w(px(18.))
-                                            .h(px(18.))
-                                            .rounded_sm()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(FS_META))
-                                            .text_color(rgb(FAINT))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(alpha(RED, 0x22)).text_color(rgb(RED)))
-                                            .child("×")
-                                            .tooltip(tip("그래프 삭제"))
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                this.pending_delete =
-                                                    Some(PendingDelete::Graph(m_delete.clone(), gid_delete.clone()));
-                                                cx.notify();
-                                            })),
-                                    ),
-                            );
+                            // Rename and delete on hover only, over the badges (F2 and the right-click
+                            // menu rename too).
+                            .child(graph_row_actions(
+                                row_group,
+                                if is_active { RAISED } else { ROW_HOVER_BG },
+                                [rename_btn.into_any_element(), delete_btn.into_any_element()],
+                            ));
 
                         rows = rows.child(row);
                     }
@@ -1207,7 +1443,7 @@ impl GraphEditor {
         el.into_any_element()
     }
 
-    pub(super) fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut sections: Vec<AnyElement> = self.render_attention(cx).into_iter().collect();
         // With only this PC there is nothing to tell apart: skip the machine level entirely.
         let only_local = self.machines.iter().all(|m| m.is_local());
@@ -1225,7 +1461,7 @@ impl GraphEditor {
                     (&m.index, &m.status, &m.unread)
                 };
                 if on_screen || m.connected() {
-                    let ws = self.render_workspaces(mi, &m.id, index, status, unread, on_screen, cx);
+                    let ws = self.render_workspaces(mi, &m.id, index, status, unread, on_screen, !flat, window, cx);
                     if ws.is_empty() {
                         block = block.child(
                             div().pl_5().py_1().text_size(px(FS_META)).text_color(rgb(FAINT)).child("그래프 없음"),
@@ -1344,6 +1580,167 @@ mod tests {
         assert_eq!(machine_actions(&connected), [AddFolder, Reconnect, Disconnect, MachineSettings, RemoveMachine]);
     }
 
+    fn labels(b: &GraphBadges) -> Vec<(String, u32)> {
+        b.pills.iter().map(|p| (p.label(), p.color())).collect()
+    }
+
+    /// Fixed text widths for the row tests: 12px a Korean character, 7px a digit or symbol.
+    fn fixed_px(s: &str) -> f32 {
+        s.chars()
+            .map(|c| {
+                if matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}') {
+                    12.
+                } else {
+                    7.
+                }
+            })
+            .sum()
+    }
+
+    fn pills(counts: &[(PillKind, usize)]) -> Vec<StatusPill> {
+        counts.iter().map(|&(kind, count)| StatusPill { kind, count }).collect()
+    }
+
+    /// The width the name column gets in `mode`.
+    fn name_col(avail: f32, mode: BadgeMode, p: &[StatusPill], save_error: bool) -> f32 {
+        avail - badges_px(mode, p, save_error, &fixed_px)
+    }
+
+    #[test]
+    fn roomy_rows_spell_their_badges_out_and_idle_names_take_the_whole_row() {
+        use PillKind::*;
+        let three = pills(&[(Running, 1), (Waiting, 1), (Retrying, 1)]);
+        let name = fixed_px("개발팀");
+        assert_eq!(fit_badges(250., name, &three, false, &fixed_px), BadgeMode::Full);
+
+        // No badges: nothing but the name in the row.
+        let long = fixed_px(&"가".repeat(30));
+        assert_eq!(fit_badges(250., long, &[], false, &fixed_px), BadgeMode::Full);
+        assert_eq!(name_col(250., BadgeMode::Full, &[], false), 250.);
+    }
+
+    #[test]
+    fn the_reported_row_shows_its_whole_name_and_counts() {
+        use PillKind::*;
+        // 248px navigator, a graph in a folder (with and without machines listed), selected:
+        // "1 실행" "1 대기" "1 재시도" left the name one letter.
+        let three = pills(&[(Running, 1), (Waiting, 1), (Retrying, 1)]);
+        let name = fixed_px("개발팀");
+        for under_machine in [false, true] {
+            let avail = row_avail_px(NAV_W, under_machine, false);
+            let mode = fit_badges(avail, name, &three, false, &fixed_px);
+            assert_ne!(mode, BadgeMode::Full, "under a machine: {under_machine}");
+            assert!(name_col(avail, mode, &three, false) >= name, "the whole name shows ({mode:?})");
+        }
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_least_width_and_leaves_the_error_and_a_count() {
+        use PillKind::*;
+        let four = pills(&[(Running, 1), (Waiting, 1), (Retrying, 1), (Error, 1)]);
+        let name = fixed_px(&"가".repeat(20));
+        // A graph under a machine and a folder, with an unread dot.
+        let avail = row_avail_px(NAV_W, true, true);
+        let mode = fit_badges(avail, name, &four, false, &fixed_px);
+        assert_eq!(mode, BadgeMode::One);
+        assert!(name_col(avail, mode, &four, false) >= NAME_MIN_PX);
+        assert_eq!(shown_pills(mode, &four), pills(&[(Error, 1)]));
+        assert_eq!(more_label(mode, &four).as_deref(), Some("+3"));
+    }
+
+    #[test]
+    fn a_short_name_keeps_only_its_own_width() {
+        use PillKind::*;
+        let three = pills(&[(Running, 1), (Waiting, 1), (Retrying, 1)]);
+        let short = fixed_px("개발팀");
+        // Room for the full badges and the short name, though not for 96px of name.
+        let avail = badges_px(BadgeMode::Full, &three, false, &fixed_px) + short;
+        assert!(avail - badges_px(BadgeMode::Full, &three, false, &fixed_px) < NAME_MIN_PX);
+        assert_eq!(fit_badges(avail, short, &three, false, &fixed_px), BadgeMode::Full);
+        // A name just a little longer does not fit with them any more.
+        assert_eq!(fit_badges(avail, short + 1., &three, false, &fixed_px), BadgeMode::Counts);
+        // A name past 96px keeps 96px of it, the same in any width.
+        let long = fixed_px(&"가".repeat(20));
+        let avail = badges_px(BadgeMode::Full, &three, false, &fixed_px) + NAME_MIN_PX;
+        assert_eq!(fit_badges(avail, long, &three, false, &fixed_px), BadgeMode::Full);
+        assert_eq!(fit_badges(avail - 1., long, &three, false, &fixed_px), BadgeMode::Counts);
+    }
+
+    #[test]
+    fn an_error_pill_stays_in_every_mode_and_width() {
+        use PillKind::*;
+        let name = fixed_px(&"가".repeat(20));
+        let five = pills(&[(Running, 3), (Waiting, 2), (Limited, 1), (Retrying, 1), (Error, 2)]);
+        for avail in (0..=300).step_by(10).map(|w| w as f32) {
+            for save_error in [false, true] {
+                let mode = fit_badges(avail, name, &five, save_error, &fixed_px);
+                let shown = shown_pills(mode, &five);
+                assert!(shown.iter().any(|p| p.color() == RED), "{avail}px, {mode:?}: {shown:?}");
+            }
+        }
+        for mode in [BadgeMode::Full, BadgeMode::Counts, BadgeMode::One] {
+            assert!(shown_pills(mode, &five).contains(&StatusPill { kind: Error, count: 2 }), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn counts_tell_their_words_in_a_tooltip() {
+        use PillKind::*;
+        let three = pills(&[(Running, 1), (Waiting, 1), (Retrying, 1)]);
+        let tip = Some("실행 1 · 대기 1 · 재시도 1".to_string());
+        assert_eq!(badge_tip(BadgeMode::Counts, &three), tip);
+        assert_eq!(badge_tip(BadgeMode::One, &three), tip);
+        assert_eq!(badge_tip(BadgeMode::Full, &three), None);
+        assert_eq!(badge_tip(BadgeMode::One, &[]), None);
+        // The pills themselves.
+        let texts = |mode| shown_pills(mode, &three).iter().map(|p| p.text(mode)).collect::<Vec<_>>();
+        assert_eq!(texts(BadgeMode::Full), ["1 실행", "1 대기", "1 재시도"]);
+        assert_eq!(texts(BadgeMode::Counts), ["1", "1", "1"]);
+        assert_eq!((texts(BadgeMode::One), more_label(BadgeMode::One, &three)), (vec!["1".into()], Some("+2".into())));
+        // The save warning shrinks with them.
+        assert_eq!((save_error_label(BadgeMode::Full), save_error_label(BadgeMode::Counts)), ("⚠ 저장 실패", "⚠"));
+    }
+
+    #[test]
+    fn row_buttons_take_no_width_from_the_row() {
+        use gpui::{Position, Visibility};
+        // Laid over the row and hidden until hovered, for the open graph too.
+        let mut actions = graph_row_actions("row".into(), RAISED, Vec::new());
+        let style = actions.style();
+        assert_eq!(style.position, Some(Position::Absolute));
+        assert_eq!(style.visibility, Some(Visibility::Hidden));
+        // So the name's share is only the row less its indent, padding and dots: the same with
+        // the pointer on the row or not, and for the selected row.
+        let flat = row_avail_px(NAV_W, false, false);
+        assert_eq!(flat, NAV_W - 17. - 6. - 14. - 12.5);
+        assert_eq!(row_avail_px(NAV_W, true, false), flat - 8.);
+        assert_eq!(row_avail_px(NAV_W, false, true), flat - 12.);
+    }
+
+    #[test]
+    fn usage_limits_sit_before_retries_and_outrank_them() {
+        use PillKind::*;
+        let s = GraphStatusSummary { running: 1, waiting: 1, retrying: 1, limited: 2, node_count: 5, error: 0 };
+        let b = badges_for(s, false);
+        assert_eq!(
+            labels(&b),
+            vec![
+                ("1 실행".into(), ACCENT),
+                ("1 대기".into(), BLUE),
+                ("2 한도".into(), AMBER),
+                ("1 재시도".into(), AMBER)
+            ]
+        );
+        assert_eq!(shown_pills(BadgeMode::One, &b.pills), pills(&[(Limited, 2)]));
+        assert_eq!(badge_tip(BadgeMode::Counts, &b.pills).as_deref(), Some("실행 1 · 대기 1 · 한도 2 · 재시도 1"));
+        // An error still comes first.
+        let b = badges_for(GraphStatusSummary { error: 1, ..s }, false);
+        assert_eq!(shown_pills(BadgeMode::One, &b.pills), pills(&[(Error, 1)]));
+        // Without limits, a retry outranks running and waiting.
+        let b = badges_for(GraphStatusSummary { limited: 0, ..s }, false);
+        assert_eq!(shown_pills(BadgeMode::One, &b.pills), pills(&[(Retrying, 1)]));
+    }
+
     #[test]
     fn shortens_a_remote_path_with_the_remote_home() {
         assert_eq!(short_remote_path("/home/me/proj", Some("/home/me")), "~/proj");
@@ -1373,15 +1770,9 @@ mod tests {
         let both = GraphStatusSummary { retrying: 1, limited: 2, node_count: 4, ..Default::default() };
         let b = badges_for(both, false);
         assert_eq!(b.dot_color, AMBER);
-        assert_eq!(
-            b.pills,
-            vec![
-                StatusPill { label: "1 재시도".into(), color: AMBER },
-                StatusPill { label: "2 한도".into(), color: AMBER },
-            ]
-        );
+        assert_eq!(labels(&b), vec![("2 한도".into(), AMBER), ("1 재시도".into(), AMBER),]);
         let only = badges_for(GraphStatusSummary { limited: 1, node_count: 1, ..Default::default() }, false);
-        assert_eq!((only.dot_color, only.pills), (AMBER, vec![StatusPill { label: "1 한도".into(), color: AMBER }]));
+        assert_eq!((only.dot_color, labels(&only)), (AMBER, vec![("1 한도".into(), AMBER)]));
 
         // A background graph: the backend counts long limits in `retrying` too.
         let new = serde_json::json!({ "running": 0, "waiting": 0, "errors": 0, "retrying": 3, "limited": 2 });
@@ -1429,14 +1820,7 @@ mod tests {
             false,
         );
         assert_eq!(b.dot_color, ACCENT);
-        assert_eq!(
-            b.pills,
-            vec![
-                StatusPill { label: "2 실행".into(), color: ACCENT },
-                StatusPill { label: "1 대기".into(), color: BLUE },
-                StatusPill { label: "1 오류".into(), color: RED },
-            ]
-        );
+        assert_eq!(labels(&b), vec![("2 실행".into(), ACCENT), ("1 대기".into(), BLUE), ("1 오류".into(), RED),]);
 
         // Background graph with one running and one failed agent shows both states.
         let b = badges_for(
@@ -1444,30 +1828,21 @@ mod tests {
             false,
         );
         assert_eq!(b.dot_color, ACCENT);
-        assert_eq!(
-            b.pills,
-            vec![
-                StatusPill { label: "1 실행".into(), color: ACCENT },
-                StatusPill { label: "1 오류".into(), color: RED },
-            ]
-        );
+        assert_eq!(labels(&b), vec![("1 실행".into(), ACCENT), ("1 오류".into(), RED),]);
 
         let b = badges_for(
             GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3, retrying: 0, limited: 0 },
             false,
         );
         assert_eq!(b.dot_color, BLUE);
-        assert_eq!(
-            b.pills,
-            vec![StatusPill { label: "1 대기".into(), color: BLUE }, StatusPill { label: "2 오류".into(), color: RED },]
-        );
+        assert_eq!(labels(&b), vec![("1 대기".into(), BLUE), ("2 오류".into(), RED),]);
 
         let b = badges_for(
             GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3, retrying: 0, limited: 0 },
             false,
         );
         assert_eq!(b.dot_color, RED);
-        assert_eq!(b.pills, vec![StatusPill { label: "1 오류".into(), color: RED }]);
+        assert_eq!(labels(&b), vec![("1 오류".into(), RED)]);
 
         let b = badges_for(
             GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0, limited: 0 },

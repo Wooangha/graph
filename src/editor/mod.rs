@@ -2272,7 +2272,7 @@ impl Render for GraphEditor {
         let overlay = self.render_overlay(cx);
         let message_menu = self.render_message_menu(cx);
         let image_view = self.render_image_view(window, cx);
-        let nav = perf::time("nav", || self.nav_open.then(|| self.render_nav(cx)));
+        let nav = perf::time("nav", || self.nav_open.then(|| self.render_nav(window, cx)));
         let canvas = perf::time("canvas", || self.render_canvas(cx));
         let terminal = self.terminal_open.then(|| self.render_terminal_panel(cx));
         let sidebar = perf::time("sidebar", || self.render_sidebar(cx));
