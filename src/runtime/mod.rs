@@ -9,16 +9,22 @@
 //!   logged, never enqueued.
 
 mod acp;
+mod blocks;
 mod cli;
 mod graph_change;
+mod limit_notice;
 #[allow(unused_imports)]
 pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MAX_GRAPH_CHANGES, SaveResult};
+#[allow(unused_imports)]
+pub use limit_notice::{LONG_BLOCK_MS, waits_long};
 mod graph_merge;
 pub(crate) use graph_merge::{RESERVED_IDS, Received};
 pub mod cli_jobs;
 pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod health;
 mod mirror;
+mod outside;
+pub use outside::{held_agents, limited_agents, waits_only_outside};
 mod pending;
 pub use pending::waiting_inbox;
 mod proc;
@@ -32,11 +38,19 @@ mod tools;
 mod types;
 
 #[cfg(test)]
+mod block_tests;
+#[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
 mod cost_tests;
 #[cfg(test)]
 mod graph_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod notice_tests;
+#[cfg(test)]
+mod outside_tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
@@ -61,6 +75,8 @@ pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superseded};
 
 use types::LogMeta;
 
+#[allow(unused_imports)]
+pub use blocks::{BLOCKS_FILE, Block, BlockKey, Prober, RuntimeBlocks, WAKE_BUFFER_MS, model_family};
 pub use slots::{RuntimeLimits, RuntimeSlots};
 
 use std::collections::HashMap;
@@ -71,8 +87,17 @@ use std::time::{Duration, Instant};
 use crate::model::{Graph, Project};
 
 /// Graph MCP tool names exposed to agents.
-const OUR_TOOLS: [&str; 8] =
-    ["list_peers", "send_message", "notify", "reply_message", "post_group", "add_member", "spawn_node", "archive_node"];
+const OUR_TOOLS: [&str; 9] = [
+    "list_peers",
+    "send_message",
+    "notify",
+    "reply_message",
+    "cancel_request",
+    "post_group",
+    "add_member",
+    "spawn_node",
+    "archive_node",
+];
 
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -117,6 +142,7 @@ impl AgentRuntime {
                 backend_budget_warning: false,
                 saving: Default::default(),
                 create_graph: None,
+                blocks: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -142,6 +168,12 @@ impl AgentRuntime {
             let _ = (mcp_handle, sched_handle);
         }
         Ok(rt)
+    }
+
+    /// Makes this runtime use the backend's usage-limit blocks, as graph `graph`. Call it before
+    /// the graph is loaded.
+    pub fn share_blocks(&self, blocks: Arc<RuntimeBlocks>, graph: &str) {
+        self.lock().blocks = blocks::BlockLink { blocks, graph: graph.to_string() };
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -271,10 +303,14 @@ impl AgentRuntime {
     /// Loads a saved project and restores its unfinished work: open requests stay open, queued
     /// items are queued again, and a turn a shutdown cut off will run again (told that it resumed).
     /// With `start` false the restored work waits, paused, until [`Self::continue_paused`] or
-    /// [`Self::discard_paused`]: the user decides.
+    /// [`Self::discard_paused`]: the user decides. Not when it only waits for usage limits whose
+    /// reset is still to come ([`waits_only_outside`]): it goes on at that time by itself.
     pub fn resume_project(&self, project: &Project, start: bool) -> u64 {
         let rev = self.load_inner(project, true);
-        if !start && self.has_unfinished_work() {
+        if !start
+            && self.has_unfinished_work()
+            && !waits_only_outside(&self.lock(), chrono::Utc::now().timestamp_millis())
+        {
             self.lock().paused = true;
             self.bump();
         }
@@ -388,7 +424,9 @@ impl AgentRuntime {
                 if let Some(item) = queue.running.as_ref() {
                     mark(item);
                 }
+                // A block's hold started nothing.
                 if queue.quota_retry_at_ms.is_some()
+                    && !queue.held_by_block
                     && let Some(item) = queue.running.as_ref().or_else(|| queue.inbox.first())
                 {
                     mark(item);
@@ -437,7 +475,7 @@ impl AgentRuntime {
             st.peers_seen = project.peers_seen.get(&n.id).cloned();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
-                    st.resumed = q.resumed || q.quota_retry_at_ms.is_some();
+                    st.resumed = q.resumed || (q.quota_retry_at_ms.is_some() && !q.held_by_block);
                     if let Some(item) = q.running.clone() {
                         st.inbox.push_back(item);
                         st.resumed = true;
@@ -445,8 +483,19 @@ impl AgentRuntime {
                     st.inbox.extend(q.inbox.iter().cloned());
                     if let Some(retry_at_ms) = q.quota_retry_at_ms {
                         st.quota_retry_at_ms = Some(retry_at_ms);
+                        // A retry, not an error: counted as retrying like before the restart.
+                        st.retry =
+                            Some(RetryState { kind: health::FailureKind::Quota, attempt: 1, at_ms: retry_at_ms });
                         st.failure_kind = Some(health::FailureKind::Quota);
                         st.status = Status::Error;
+                        st.quota_known = q.quota_known;
+                        st.quota_since_ms = q.quota_since_ms;
+                        st.held_by_block = q.held_by_block;
+                        // A failed wait with a known reset that a block covers wakes when the
+                        // block goes (see `block_gate`), not only at its own time.
+                        st.on_block = !q.held_by_block
+                            && q.quota_known
+                            && s.blocks.blocks.covering(n.runtime, model_family(&project.graph, n)).is_some();
                     }
                 }
             } else if st.log.last().is_some_and(|l| l.kind != LogKind::System || !l.text.starts_with("──")) {
@@ -465,13 +514,17 @@ impl AgentRuntime {
         if resume {
             requeue_orphans(&mut s);
             let ids: Vec<u64> = s.nodes.keys().copied().collect();
+            for &id in &ids {
+                s.refresh_status(id);
+            }
+            // Work that only waits for a usage limit to reset was not cut off: nothing to tell.
+            let outside = waits_only_outside(&s, now_ms);
             for id in ids {
                 let has_work = s.nodes.get(&id).is_some_and(|n| !n.inbox.is_empty())
                     || s.requests.values().any(|r| r.open && r.to == id);
-                if has_work {
+                if has_work && !outside {
                     s.log(id, LogKind::System, "── 다시 시작했어요. 멈췄던 작업이 남아 있어요. ──");
                 }
-                s.refresh_status(id);
             }
         }
         drop(s);
@@ -543,10 +596,10 @@ impl AgentRuntime {
         if let Some(n) = s.nodes.get_mut(&node)
             && (n.quota_retry_at_ms.is_some() || n.retry.is_some_and(|retry| retry.kind == health::FailureKind::Quota))
         {
-            n.quota_retry_at_ms = None;
-            n.retry = None;
+            n.end_wait();
             n.net_retries = 0;
-            n.failure_kind = None;
+            // Waiting for a usage-limit block: the user's message tests at once whether it is over.
+            n.probe_now = true;
         }
         s.log_with(node, LogKind::UserIn, text, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
         drop(s);
@@ -653,10 +706,10 @@ impl AgentRuntime {
         let mut s = self.lock();
         let mut need_retry_req = None;
         if let Some(n) = s.nodes.get_mut(&node) {
-            n.quota_retry_at_ms = None;
-            n.retry = None;
+            n.end_wait();
             n.net_retries = 0;
-            n.failure_kind = None;
+            // A block stays: this node tests it now instead of waiting for its time.
+            n.probe_now = true;
             if n.status == Status::Error {
                 n.status = Status::Idle;
             }
@@ -692,6 +745,7 @@ impl AgentRuntime {
             n.resumed = false;
             n.quota_retry_at_ms = None;
             n.quota_retries = 0;
+            n.clear_block_wait();
             // A stop during a retry wait cancels the retry.
             let retrying = n.retry.take().is_some();
             n.net_retries = 0;
@@ -901,10 +955,14 @@ fn remove_deleted_node(s: &mut State, id: u64) {
             interrupt_request(r, now_ms);
         }
     }
-    if let Some(n) = s.nodes.remove(&id)
-        && let Some(p) = n.process
-    {
-        p.lock().unwrap().kill().ok();
+    if let Some(n) = s.nodes.remove(&id) {
+        // A deleted probe tests nothing: the next agent may.
+        if let Some(key) = n.probe {
+            s.blocks.blocks.end_probe(key, &s.blocks.me(id));
+        }
+        if let Some(p) = n.process {
+            p.lock().unwrap().kill().ok();
+        }
     }
 }
 
@@ -945,6 +1003,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
             n.resumed = false;
             n.quota_retry_at_ms = None;
             n.quota_retries = 0;
+            n.clear_block_wait();
             // A stop during a retry wait cancels the retry.
             let retrying = n.retry.take().is_some();
             n.net_retries = 0;

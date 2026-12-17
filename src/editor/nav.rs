@@ -207,6 +207,8 @@ pub(super) struct GraphStatusSummary {
     pub error: usize,
     /// Failed, but trying again on its own: not an error (yet).
     pub retrying: usize,
+    /// Waiting for a long usage limit ("오래 막힘"): not counted in `retrying`.
+    pub limited: usize,
     pub node_count: usize,
 }
 
@@ -383,7 +385,7 @@ fn badges_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadges {
         BLUE
     } else if summary.error > 0 {
         RED
-    } else if summary.retrying > 0 {
+    } else if summary.retrying > 0 || summary.limited > 0 {
         AMBER
     } else if is_active {
         MUTED
@@ -400,20 +402,25 @@ fn badges_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadges {
     if summary.retrying > 0 {
         pills.push(StatusPill { label: format!("{} 재시도", summary.retrying), color: AMBER });
     }
+    if summary.limited > 0 {
+        pills.push(StatusPill { label: format!("{} 한도", summary.limited), color: AMBER });
+    }
     if summary.error > 0 {
         pills.push(StatusPill { label: format!("{} 오류", summary.error), color: RED });
     }
     GraphBadges { dot_color, pills }
 }
 
-fn summarize_runtime(rt: &AgentRuntime, node_count: usize) -> GraphStatusSummary {
+fn summarize_runtime(rt: &AgentRuntime, node_count: usize, now_ms: i64) -> GraphStatusSummary {
     let s = rt.lock();
     let mut running = 0;
     let mut waiting = 0;
     let mut error = 0;
     let mut retrying = 0;
+    let mut limited = 0;
     for n in s.nodes.values() {
         match n.status {
+            _ if crate::runtime::waits_long(n, now_ms) => limited += 1,
             _ if n.retry.is_some() => retrying += 1,
             Status::Running => running += 1,
             Status::Waiting => waiting += 1,
@@ -421,17 +428,20 @@ fn summarize_runtime(rt: &AgentRuntime, node_count: usize) -> GraphStatusSummary
             Status::Idle | Status::Archived => {}
         }
     }
-    GraphStatusSummary { running, waiting, error, retrying, node_count }
+    GraphStatusSummary { running, waiting, error, retrying, limited, node_count }
 }
 
 /// A background graph's summary from its `/api/graphs` entry.
 fn summary_from_status(st: Option<&serde_json::Value>, node_count: usize) -> GraphStatusSummary {
     let n = |k: &str| st.and_then(|v| v[k].as_u64()).unwrap_or(0) as usize;
+    // `retrying` counts long limits too; an older backend tells no `limited`.
+    let limited = n("limited");
     GraphStatusSummary {
         running: n("running"),
         waiting: n("waiting"),
         error: n("errors"),
-        retrying: n("retrying"),
+        retrying: n("retrying").saturating_sub(limited),
+        limited,
         node_count,
     }
 }
@@ -517,7 +527,7 @@ fn short_remote_path(path: &str, home: Option<&str>) -> String {
 impl GraphEditor {
     pub(super) fn graph_live_status(&self, id: &str, fallback_nodes: usize) -> GraphStatusSummary {
         if id == self.active_graph_id {
-            summarize_runtime(&self.runtime, self.graph.nodes.len())
+            summarize_runtime(&self.runtime, self.graph.nodes.len(), chrono::Utc::now().timestamp_millis())
         } else {
             summary_from_status(self.graph_status.get(id), fallback_nodes)
         }
@@ -1359,8 +1369,65 @@ mod tests {
     }
 
     #[test]
+    fn long_usage_limits_get_their_own_pill_and_leave_the_retries() {
+        let both = GraphStatusSummary { retrying: 1, limited: 2, node_count: 4, ..Default::default() };
+        let b = badges_for(both, false);
+        assert_eq!(b.dot_color, AMBER);
+        assert_eq!(
+            b.pills,
+            vec![
+                StatusPill { label: "1 재시도".into(), color: AMBER },
+                StatusPill { label: "2 한도".into(), color: AMBER },
+            ]
+        );
+        let only = badges_for(GraphStatusSummary { limited: 1, node_count: 1, ..Default::default() }, false);
+        assert_eq!((only.dot_color, only.pills), (AMBER, vec![StatusPill { label: "1 한도".into(), color: AMBER }]));
+
+        // A background graph: the backend counts long limits in `retrying` too.
+        let new = serde_json::json!({ "running": 0, "waiting": 0, "errors": 0, "retrying": 3, "limited": 2 });
+        let s = summary_from_status(Some(&new), 4);
+        assert_eq!((s.retrying, s.limited), (1, 2));
+        // An older backend tells no `limited`: retries as before.
+        let old = serde_json::json!({ "running": 0, "waiting": 0, "errors": 0, "retrying": 3 });
+        let s = summary_from_status(Some(&old), 4);
+        assert_eq!((s.retrying, s.limited), (3, 0));
+    }
+
+    #[test]
+    fn the_graph_on_screen_counts_long_limits_from_its_agents() {
+        use crate::model::Runtime;
+        use crate::runtime::{RetryState, health::FailureKind};
+        let mut g = Graph::default();
+        let ids: Vec<u64> = (0..4).map(|_| g.add_agent(Runtime::CodexCli, 0., 0.)).collect();
+        let rt = AgentRuntime::inert();
+        rt.sync_graph(&g);
+        let now = 1_000_000_000_000;
+        {
+            let mut s = rt.lock();
+            let mut wait = |id: u64, at: i64, known: bool, since: i64| {
+                let n = s.nodes.get_mut(&id).unwrap();
+                n.status = Status::Error;
+                n.quota_retry_at_ms = Some(at);
+                n.quota_known = known;
+                n.quota_since_ms = Some(since);
+                n.retry = Some(RetryState { kind: FailureKind::Quota, attempt: 1, at_ms: at });
+            };
+            wait(ids[0], now + 2 * 86_400_000, true, now);
+            wait(ids[1], now + 10 * 60_000, true, now);
+            // Unknown reset: long once it has waited half an hour.
+            wait(ids[2], now + 60_000, false, now - 31 * 60_000);
+            wait(ids[3], now + 60_000, false, now - 5 * 60_000);
+        }
+        let s = summarize_runtime(&rt, 4, now);
+        assert_eq!((s.limited, s.retrying, s.error), (2, 2, 0));
+    }
+
+    #[test]
     fn badges_show_running_waiting_and_error_counts_together() {
-        let b = badges_for(GraphStatusSummary { running: 2, waiting: 1, error: 1, node_count: 4, retrying: 0 }, false);
+        let b = badges_for(
+            GraphStatusSummary { running: 2, waiting: 1, error: 1, node_count: 4, retrying: 0, limited: 0 },
+            false,
+        );
         assert_eq!(b.dot_color, ACCENT);
         assert_eq!(
             b.pills,
@@ -1372,7 +1439,10 @@ mod tests {
         );
 
         // Background graph with one running and one failed agent shows both states.
-        let b = badges_for(GraphStatusSummary { running: 1, waiting: 0, error: 1, node_count: 2, retrying: 0 }, false);
+        let b = badges_for(
+            GraphStatusSummary { running: 1, waiting: 0, error: 1, node_count: 2, retrying: 0, limited: 0 },
+            false,
+        );
         assert_eq!(b.dot_color, ACCENT);
         assert_eq!(
             b.pills,
@@ -1382,23 +1452,34 @@ mod tests {
             ]
         );
 
-        let b = badges_for(GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3, retrying: 0 }, false);
+        let b = badges_for(
+            GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3, retrying: 0, limited: 0 },
+            false,
+        );
         assert_eq!(b.dot_color, BLUE);
         assert_eq!(
             b.pills,
             vec![StatusPill { label: "1 대기".into(), color: BLUE }, StatusPill { label: "2 오류".into(), color: RED },]
         );
 
-        let b = badges_for(GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3, retrying: 0 }, false);
+        let b = badges_for(
+            GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3, retrying: 0, limited: 0 },
+            false,
+        );
         assert_eq!(b.dot_color, RED);
         assert_eq!(b.pills, vec![StatusPill { label: "1 오류".into(), color: RED }]);
 
-        let b = badges_for(GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0 }, false);
+        let b = badges_for(
+            GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0, limited: 0 },
+            false,
+        );
         assert_eq!(b.dot_color, BORDER_STRONG);
         assert!(b.pills.is_empty(), "an idle graph shows no count");
 
-        let b_active =
-            badges_for(GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0 }, true);
+        let b_active = badges_for(
+            GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0, limited: 0 },
+            true,
+        );
         assert_eq!(b_active.dot_color, MUTED);
     }
 

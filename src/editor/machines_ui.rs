@@ -75,6 +75,8 @@ pub(super) struct MachineConn {
     pub(super) rtt_ms: Option<u32>,
     pub(super) index: StoreIndex,
     pub(super) status: HashMap<String, serde_json::Value>,
+    /// Usage limits that hold back its CLIs, from the last `/api/graphs` poll (none from an older backend).
+    pub(super) blocks: Vec<super::attention::LimitBlock>,
     pub(super) unread: UnreadTracker,
     /// The graph last shown from this machine, to come back to it.
     pub(super) last_graph: Option<String>,
@@ -114,6 +116,7 @@ impl MachineConn {
             rtt_ms: None,
             index: StoreIndex::default(),
             status: HashMap::new(),
+            blocks: Vec::new(),
             unread: UnreadTracker::default(),
             last_graph: None,
             reconnect: Reconnect::default(),
@@ -760,6 +763,8 @@ impl GraphEditor {
                 // A store change sent after this poll started has the newer list.
                 let fresh_index = m.store_seq == seq;
                 let status = v["status"].as_object().cloned();
+                let blocks = super::attention::parse_blocks(&v);
+                m.blocks = blocks.clone();
                 if active {
                     this.apply_active_status(v, fresh_index);
                 } else {
@@ -772,7 +777,7 @@ impl GraphEditor {
                     }
                 }
                 if let Some(status) = status {
-                    this.watch_attention(&id, epoch, &status);
+                    this.watch_attention(&id, epoch, &status, &blocks);
                 }
                 cx.notify();
             })

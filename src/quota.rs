@@ -31,8 +31,8 @@ pub struct AccountQuota {
     pub observed_at: Option<i64>,
 }
 
-#[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+/// Serialized as `{"Available": {...}}` or `{"Missing": "why"}` (`GET /api/quota`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum QuotaInfo {
     Available(AccountQuota),
     /// The CLI can report it, but there is nothing to read yet.
@@ -378,16 +378,92 @@ pub fn quota_retry_at_secs(
     quota_retry_plan(runtime, error_text, now_secs, prior_retries, rejection).at_secs
 }
 
-#[derive(Clone, Copy)]
+/// Which limit window ran out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaWindow {
+    #[serde(rename = "5h")]
+    FiveHour,
+    #[serde(rename = "weekly")]
+    Weekly,
+    #[default]
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+/// Which agents of a CLI a limit holds back: the whole account, or only those of one model
+/// family (Claude's weekly Opus and Sonnet limits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaScope {
+    #[default]
+    Account,
+    Opus,
+    Sonnet,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct QuotaRetry {
     pub at_secs: i64,
     pub backoff: bool,
+    pub window: QuotaWindow,
+    pub scope: QuotaScope,
+    /// When the limit resets, before the wake-up buffer (`at_secs` with backoff).
+    pub reset_secs: i64,
 }
 
 pub(crate) const BACKOFF_SECS: [i64; 4] = [120, 300, 900, 1800];
 
+/// Added to a known reset: the agent wakes this long after it.
+pub(crate) const RESET_BUFFER_SECS: i64 = 15;
+
 pub(crate) fn quota_backoff(now_secs: i64, prior_retries: u32) -> QuotaRetry {
-    QuotaRetry { at_secs: now_secs + BACKOFF_SECS[(prior_retries as usize).min(BACKOFF_SECS.len() - 1)], backoff: true }
+    let at_secs = now_secs + BACKOFF_SECS[(prior_retries as usize).min(BACKOFF_SECS.len() - 1)];
+    QuotaRetry { at_secs, backoff: true, window: QuotaWindow::Unknown, scope: QuotaScope::Account, reset_secs: at_secs }
+}
+
+/// The window an account-quota label names ("5시간", "주간", "주간 · Opus").
+fn window_of_label(label: &str) -> QuotaWindow {
+    if label == window_label(300) {
+        QuotaWindow::FiveHour
+    } else if label.starts_with(&window_label(10080)) {
+        QuotaWindow::Weekly
+    } else {
+        QuotaWindow::Unknown
+    }
+}
+
+/// The model family a Claude window label limits, if only one.
+fn scope_of_label(label: &str) -> QuotaScope {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("opus") {
+        QuotaScope::Opus
+    } else if lower.contains("sonnet") {
+        QuotaScope::Sonnet
+    } else {
+        QuotaScope::Account
+    }
+}
+
+/// What a failure's own words (and a Claude refusal) say about the window and the scope.
+fn window_from_failure(
+    runtime: crate::model::Runtime,
+    text: &str,
+    rejection: Option<&ClaudeRejection>,
+) -> (QuotaWindow, QuotaScope) {
+    let kind = rejection.and_then(|r| r.rate_limit_type.as_deref());
+    let window = if five_hour_limit(runtime, text, rejection) {
+        QuotaWindow::FiveHour
+    } else if weekly_limit(text, rejection) {
+        QuotaWindow::Weekly
+    } else {
+        QuotaWindow::Unknown
+    };
+    let scope = match (runtime, kind) {
+        (crate::model::Runtime::ClaudeCli, Some(kind)) => scope_of_label(kind),
+        (crate::model::Runtime::ClaudeCli, None) if window == QuotaWindow::Weekly => scope_of_label(text),
+        _ => QuotaScope::Account,
+    };
+    (window, scope)
 }
 
 #[cfg(test)]
@@ -450,21 +526,28 @@ fn quota_retry_plan_with(
     rejection: Option<&ClaudeRejection>,
     account: impl FnOnce() -> Option<AccountQuota>,
 ) -> QuotaRetry {
-    const BUFFER_SECS: i64 = 15;
+    const BUFFER_SECS: i64 = RESET_BUFFER_SECS;
     const MAX_FIVE_HOUR_WAIT: i64 = 5 * 3600 + 15 * 60;
     let backoff = quota_backoff(now_secs, prior_retries);
-    let bounded = |at_secs, five_hour| {
+    let (said_window, said_scope) = window_from_failure(runtime, error_text, rejection);
+    let bounded = |reset_secs: i64, five_hour: bool, window: QuotaWindow, scope: QuotaScope| {
+        let at_secs = reset_secs + BUFFER_SECS;
         if five_hour && at_secs - now_secs > MAX_FIVE_HOUR_WAIT {
             backoff
         } else {
-            QuotaRetry { at_secs, backoff: false }
+            let window = if five_hour { QuotaWindow::FiveHour } else { window };
+            QuotaRetry { at_secs, backoff: false, window, scope, reset_secs }
         }
     };
+    // The account is read once at most, and only where it was read before.
+    let mut read_account = Some(account);
+    let mut cached: Option<Option<AccountQuota>> = None;
+    let mut account = move || cached.get_or_insert_with(|| read_account.take().and_then(|read| read())).clone();
     let five_hour = five_hour_limit(runtime, error_text, rejection);
     if runtime == crate::model::Runtime::ClaudeCli
         && let Some(reset) = rejection.and_then(|info| info.resets_at).filter(|&reset| reset > now_secs)
     {
-        return bounded(reset + BUFFER_SECS, five_hour);
+        return bounded(reset, five_hour, said_window, said_scope);
     }
     match parse_quota_reset(error_text, now_secs) {
         ResetTime::RecentlyPassed(_) => return backoff,
@@ -475,16 +558,30 @@ fn quota_retry_plan_with(
                 && parse_reset_date(&error_text.to_ascii_lowercase()).is_none()
                 && at + BUFFER_SECS - now_secs > MAX_FIVE_HOUR_WAIT
                 && account().is_some_and(|quota| codex_five_hour_only(&quota, error_text, now_secs));
-            return bounded(at + BUFFER_SECS, five_hour || from_codex_window);
+            // The text names no window: the account's exhausted window that resets then does.
+            let window = if said_window == QuotaWindow::Unknown && runtime == crate::model::Runtime::CodexCli {
+                account().map_or(QuotaWindow::Unknown, |quota| codex_window_resetting_at(&quota, at, now_secs))
+            } else {
+                said_window
+            };
+            return bounded(at, five_hour || from_codex_window, window, said_scope);
         }
         ResetTime::Unknown => {}
     }
     if let Some(q) = account() {
         if runtime == crate::model::Runtime::ClaudeCli {
-            if let Some(reset) =
-                claude_reset(&q, error_text, rejection.and_then(|info| info.rate_limit_type.as_deref()), now_secs)
-            {
-                return bounded(reset + BUFFER_SECS, five_hour);
+            if let Some((reset, label)) = claude_reset_window(
+                &q,
+                error_text,
+                rejection.and_then(|info| info.rate_limit_type.as_deref()),
+                now_secs,
+            ) {
+                let scope = if rejection.and_then(|r| r.rate_limit_type.as_ref()).is_some() {
+                    said_scope
+                } else {
+                    scope_of_label(&label)
+                };
+                return bounded(reset, five_hour, window_of_label(&label), scope);
             }
         } else {
             let exhausted = q
@@ -497,11 +594,27 @@ fn quota_retry_plan_with(
                 let from_window = runtime == crate::model::Runtime::CodexCli
                     && window.label == window_label(300)
                     && !error_text.to_ascii_lowercase().contains("weekly");
-                return bounded(window.resets_at.unwrap() + BUFFER_SECS, five_hour || from_window);
+                let named =
+                    if said_window == QuotaWindow::Unknown { window_of_label(&window.label) } else { said_window };
+                return bounded(window.resets_at.unwrap(), five_hour || from_window, named, QuotaScope::Account);
             }
         }
     }
     backoff
+}
+
+/// The window of `quota` that ran out and resets at `at` (to the minute), else the only one that ran out.
+fn codex_window_resetting_at(quota: &AccountQuota, at: i64, now_secs: i64) -> QuotaWindow {
+    let exhausted: Vec<_> = quota
+        .windows
+        .iter()
+        .filter(|w| w.used_percent >= 99.0 && w.resets_at.is_some_and(|reset| reset > now_secs))
+        .collect();
+    let same_time = exhausted.iter().find(|w| w.resets_at.is_some_and(|reset| (reset - at).abs() < 60));
+    match (same_time, exhausted.as_slice()) {
+        (Some(w), _) | (None, [w]) => window_of_label(&w.label),
+        _ => QuotaWindow::Unknown,
+    }
 }
 
 fn five_hour_limit(runtime: crate::model::Runtime, text: &str, rejection: Option<&ClaudeRejection>) -> bool {
@@ -541,7 +654,13 @@ fn codex_five_hour_only(quota: &AccountQuota, text: &str, now_secs: i64) -> bool
     !exhausted.is_empty() && exhausted.iter().all(|window| window.label == window_label(300))
 }
 
+#[cfg(test)]
 fn claude_reset(quota: &AccountQuota, text: &str, kind: Option<&str>, now: i64) -> Option<i64> {
+    claude_reset_window(quota, text, kind, now).map(|(at, _)| at)
+}
+
+/// When the Claude window the failure names resets, and that window's label.
+fn claude_reset_window(quota: &AccountQuota, text: &str, kind: Option<&str>, now: i64) -> Option<(i64, String)> {
     let lower = text.to_ascii_lowercase();
     let label = kind.map(claude_window_label).or_else(|| {
         if lower.contains("5-hour") || lower.contains("session limit") {
@@ -556,24 +675,14 @@ fn claude_reset(quota: &AccountQuota, text: &str, kind: Option<&str>, now: i64) 
             None
         }
     });
-    let matching = label.as_ref().and_then(|label| {
-        quota
-            .windows
-            .iter()
-            .filter(|window| &window.label == label)
-            .filter_map(|window| window.resets_at)
-            .filter(|&at| at > now)
-            .max()
-    });
-    matching.or_else(|| {
-        quota
-            .windows
-            .iter()
-            .filter(|window| window.used_percent >= 99.)
-            .filter_map(|window| window.resets_at)
-            .filter(|&at| at > now)
-            .max()
-    })
+    let latest = |windows: &mut dyn Iterator<Item = &LimitWindow>| {
+        windows
+            .filter_map(|window| window.resets_at.filter(|&at| at > now).map(|at| (at, window.label.clone())))
+            .max_by_key(|(at, _)| *at)
+    };
+    let matching =
+        label.as_ref().and_then(|label| latest(&mut quota.windows.iter().filter(|window| &window.label == label)));
+    matching.or_else(|| latest(&mut quota.windows.iter().filter(|window| window.used_percent >= 99.)))
 }
 
 /// "방금", "12분 전", "3시간 전", "2일 전".
@@ -642,14 +751,12 @@ pub fn parse_codex_live_rate_limits(result: &Value) -> Option<AccountQuota> {
 
 /// Live Codex limits through `codex app-server` (`account/rateLimits/read`). Like `agy usage`
 /// it is an account lookup that spends no model tokens; the session files only change while
-/// Codex runs, so they go stale between runs. Blocking; `None` if Codex is missing or silent.
-#[cfg(feature = "gui")]
-pub fn fetch_codex_live() -> Option<AccountQuota> {
+/// Codex runs, so they go stale between runs. Blocking; `None` if Codex is silent. `codex`: the CLI.
+pub fn fetch_codex_live(codex: PathBuf) -> Option<AccountQuota> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let codex = crate::runtime::health::executable(crate::model::Runtime::CodexCli)?;
     // Not while it is being installed or updated; the session files answer meanwhile.
     let _lock = crate::runtime::health::use_cli(crate::model::Runtime::CodexCli).ok()?;
     let mut cmd = Command::new(codex);
@@ -828,7 +935,6 @@ pub fn set_claude_quota_cache(quota: Option<AccountQuota>) {
     }
 }
 
-#[cfg(any(feature = "gui", test))]
 pub fn claude_quota() -> QuotaInfo {
     match claude_quota_latest() {
         Some(q) => QuotaInfo::Available(q),
@@ -839,7 +945,6 @@ pub fn claude_quota() -> QuotaInfo {
 // ---- Antigravity ----
 
 /// "Five Hour Limit Remaining" / window "5h" → "5시간"; "weekly" → "주간".
-#[cfg(any(feature = "gui", test))]
 fn agy_window_label(name: &str) -> String {
     let n = name.to_ascii_lowercase();
     if n.contains("5h") || n.contains("five hour") {
@@ -851,7 +956,6 @@ fn agy_window_label(name: &str) -> String {
     }
 }
 
-#[cfg(any(feature = "gui", test))]
 fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<&str>) -> LimitWindow {
     LimitWindow {
         label: format!("{} · {}", group.trim(), agy_window_label(window)),
@@ -865,7 +969,6 @@ fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<
 
 /// Parses `agy usage --json`: `command.data.groups[].buckets[]` with `remaining_fraction`.
 /// Falls back to the tab-separated table in `response` when the structured data is missing.
-#[cfg(any(feature = "gui", test))]
 pub fn parse_agy_usage_json(v: &Value) -> Option<AccountQuota> {
     let windows: Vec<LimitWindow> = v["command"]["data"]["groups"]
         .as_array()
@@ -886,7 +989,6 @@ pub fn parse_agy_usage_json(v: &Value) -> Option<AccountQuota> {
 }
 
 /// Parses plain `agy usage`: "group<TAB>limit name<TAB>86%<TAB>reset time" per line.
-#[cfg(any(feature = "gui", test))]
 pub fn parse_agy_usage_text(text: &str) -> Option<AccountQuota> {
     let windows: Vec<LimitWindow> = text
         .lines()
@@ -900,14 +1002,14 @@ pub fn parse_agy_usage_text(text: &str) -> Option<AccountQuota> {
     (!windows.is_empty()).then(|| AccountQuota { windows, plan: None, note: None, observed_at: Some(now_secs()) })
 }
 
-/// Runs `agy usage --json` (a quota lookup, not a model call). Blocking: call off the UI thread.
-#[cfg(any(feature = "gui", test))]
-pub fn read_agy() -> QuotaInfo {
+/// Runs `agy usage --json` (a quota lookup, not a model call) with the CLI at `agy` (`None`: not
+/// installed). Blocking: call off the UI thread.
+pub fn read_agy(agy: Option<PathBuf>) -> QuotaInfo {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let Some(agy) = crate::runtime::health::executable(crate::model::Runtime::Agy) else {
+    let Some(agy) = agy else {
         return QuotaInfo::Missing("Antigravity CLI(agy)를 찾지 못했어요.".into());
     };
     let Ok(_lock) = crate::runtime::health::use_cli(crate::model::Runtime::Agy) else {
@@ -962,10 +1064,10 @@ pub fn codex_home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".codex"))
 }
 
-/// Blocking read of the file-backed quotas; run it off the UI thread.
-#[cfg(feature = "gui")]
-pub fn read_codex() -> QuotaInfo {
-    if let Some(live) = fetch_codex_live() {
+/// Blocking read of the Codex quota: asked live through the CLI at `codex`, else from its session
+/// files (also when `codex` is `None`). Run it off the UI thread.
+pub fn read_codex(codex: Option<PathBuf>) -> QuotaInfo {
+    if let Some(live) = codex.and_then(fetch_codex_live) {
         return QuotaInfo::Available(live);
     }
     match codex_home() {
@@ -975,7 +1077,6 @@ pub fn read_codex() -> QuotaInfo {
 }
 
 /// The quotas that must be fetched (Codex files, `agy usage`); Claude's comes live from the runtime.
-#[cfg(feature = "gui")]
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub codex: QuotaInfo,
@@ -984,12 +1085,37 @@ pub struct Snapshot {
 }
 
 /// Blocking: reads Codex and queries agy in parallel. Run it off the UI thread.
-#[cfg(feature = "gui")]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn read_snapshot() -> Snapshot {
-    let agy = std::thread::spawn(read_agy);
-    let codex = read_codex();
+    read_snapshot_with(&crate::runtime::health::executable)
+}
+
+/// [`read_snapshot`] with the CLIs where `locate` finds them.
+pub fn read_snapshot_with(locate: &dyn Fn(crate::model::Runtime) -> Option<PathBuf>) -> Snapshot {
+    let agy_cli = locate(crate::model::Runtime::Agy);
+    let codex_cli = locate(crate::model::Runtime::CodexCli);
+    let agy = std::thread::spawn(move || read_agy(agy_cli));
+    let codex = read_codex(codex_cli);
     let agy = agy.join().unwrap_or_else(|_| QuotaInfo::Missing("agy usage 조회 중 오류가 났어요.".into()));
     Snapshot { codex, agy, checked_at: now_secs() }
+}
+
+/// The three CLIs' usage limits as one backend reads them (`GET /api/quota`): each account
+/// belongs to the machine the backend runs on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Quotas {
+    pub claude: QuotaInfo,
+    pub codex: QuotaInfo,
+    pub agy: QuotaInfo,
+    /// Unix seconds.
+    pub checked_at: i64,
+}
+
+/// Blocking: Claude's from its last turn, Codex and Antigravity asked now (CLIs where `locate`
+/// finds them).
+pub fn read_quotas(locate: &dyn Fn(crate::model::Runtime) -> Option<PathBuf>) -> Quotas {
+    let Snapshot { codex, agy, checked_at } = read_snapshot_with(locate);
+    Quotas { claude: claude_quota(), codex, agy, checked_at }
 }
 
 #[cfg(test)]
@@ -1002,7 +1128,8 @@ mod tests {
     #[test]
     #[ignore]
     fn codex_live_lookup_answers_without_a_session() {
-        let q = fetch_codex_live().expect("codex app-server answered account/rateLimits/read");
+        let codex = crate::runtime::health::executable(crate::model::Runtime::CodexCli).expect("codex installed");
+        let q = fetch_codex_live(codex).expect("codex app-server answered account/rateLimits/read");
         assert!(!q.windows.is_empty());
     }
 
@@ -1148,7 +1275,7 @@ mod tests {
     #[test]
     #[ignore]
     fn agy_live() {
-        let info = read_agy();
+        let info = read_agy(crate::runtime::health::executable(crate::model::Runtime::Agy));
         println!("{info:#?}");
         assert!(matches!(info, QuotaInfo::Available(_)));
     }
@@ -1601,5 +1728,60 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(quota_retry_with(Runtime::CodexCli, "usage limit", now, 0, None, || Some(quota)), now + 120);
+    }
+
+    #[test]
+    fn plans_say_which_window_ran_out_and_whom_it_holds_back() {
+        use crate::model::Runtime;
+        let now = 1_797_000_000;
+        let codex = AccountQuota {
+            windows: vec![
+                LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600) },
+                LimitWindow { label: window_label(10080), used_percent: 100., resets_at: Some(now + 3 * 86400) },
+            ],
+            ..Default::default()
+        };
+        // No "weekly" in the text: the account's exhausted window decides.
+        let plan = quota_retry_plan_with(Runtime::CodexCli, "You've hit your usage limit.", now, 0, None, || {
+            Some(codex.clone())
+        });
+        assert!(!plan.backoff);
+        assert_eq!((plan.window, plan.scope), (QuotaWindow::Weekly, QuotaScope::Account));
+        assert_eq!((plan.reset_secs, plan.at_secs), (now + 3 * 86400, now + 3 * 86400 + 15));
+        // The text gives the time; the account still names the window.
+        let at = chrono::DateTime::from_timestamp(now + 3 * 86400, 0).unwrap().to_rfc3339();
+        let plan =
+            quota_retry_plan_with(Runtime::CodexCli, &format!("usage limit · resets {at}"), now, 0, None, || {
+                Some(codex.clone())
+            });
+        assert_eq!((plan.window, plan.reset_secs), (QuotaWindow::Weekly, now + 3 * 86400));
+        let plan =
+            quota_retry_plan_with(Runtime::CodexCli, "5-hour limit · try again in 2 hours", now, 0, None, || None);
+        assert_eq!((plan.window, plan.backoff), (QuotaWindow::FiveHour, false));
+
+        for (kind, window, scope) in [
+            ("five_hour", QuotaWindow::FiveHour, QuotaScope::Account),
+            ("seven_day", QuotaWindow::Weekly, QuotaScope::Account),
+            ("seven_day_opus", QuotaWindow::Weekly, QuotaScope::Opus),
+            ("seven_day_sonnet", QuotaWindow::Weekly, QuotaScope::Sonnet),
+        ] {
+            let rejection = ClaudeRejection { rate_limit_type: Some(kind.into()), resets_at: Some(now + 3600) };
+            let plan = quota_retry_plan_with(Runtime::ClaudeCli, "limit", now, 0, Some(&rejection), || {
+                panic!("the refusal has the time")
+            });
+            assert_eq!((plan.window, plan.scope, plan.reset_secs), (window, scope, now + 3600), "{kind}");
+        }
+        for (text, window, scope) in [
+            ("Opus limit", QuotaWindow::Weekly, QuotaScope::Opus),
+            ("Sonnet limit", QuotaWindow::Weekly, QuotaScope::Sonnet),
+            ("weekly limit", QuotaWindow::Weekly, QuotaScope::Account),
+            ("5-hour limit", QuotaWindow::FiveHour, QuotaScope::Account),
+        ] {
+            let plan = quota_retry_plan_with(Runtime::ClaudeCli, text, now, 0, None, || Some(windows(now)));
+            assert_eq!((plan.window, plan.scope), (window, scope), "{text}");
+        }
+        let plan = quota_retry_plan_with(Runtime::CodexCli, "usage limit", now, 0, None, || None);
+        assert!(plan.backoff);
+        assert_eq!(plan.window, QuotaWindow::Unknown);
     }
 }

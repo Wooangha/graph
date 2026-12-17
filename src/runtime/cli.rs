@@ -456,6 +456,14 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
                 return format!("↩ req {id}: {}", short(input["content"].as_str().unwrap_or(""), 140));
             }
         }
+        "cancel_request" => {
+            if let Some(id) = input["request_id"].as_u64() {
+                return match input["reason"].as_str().filter(|r| !r.trim().is_empty()) {
+                    Some(reason) => format!("✕ req {id}: {}", short(reason, 140)),
+                    None => format!("✕ req {id}"),
+                };
+            }
+        }
         _ => {}
     }
     let args = match input {
@@ -508,7 +516,8 @@ fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
                     continue;
                 }
                 if !t.trim().is_empty() {
-                    out.push(Ev::Text(t.to_string()));
+                    // The CLI's own words (a usage limit, say) are not the model answering.
+                    out.push(if synthetic { Ev::CliText(t.to_string()) } else { Ev::Text(t.to_string()) });
                 }
             }
             Some("thinking") => {

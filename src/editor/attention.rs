@@ -1,7 +1,8 @@
-//! Things that happened out of sight and want the user: an agent that stopped with an error, or
-//! an answer to the user's own request. Found by comparing each backend's `/api/graphs` polls;
-//! shown as one toast per graph, as a list in the navigator, and (opt-in) as an OS notification
-//! while the window is in the background.
+//! Things that happened out of sight and want the user: an agent that stopped with an error, an
+//! answer to the user's own request, or a usage limit that holds agents back for long
+//! (quota-routing spec 2.4: one item per limit, not per agent). Found by comparing each backend's
+//! `/api/graphs` polls; shown as one toast per graph (per limit), as a list in the navigator, and
+//! (opt-in) as an OS notification while the window is in the background.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::machines::MachineId;
+use crate::model::Runtime;
+use crate::quota::{QuotaScope, QuotaWindow};
 use crate::runtime::health::FailureKind;
 
 use super::GraphEditor;
-use super::components::{card, dot, row_actions, section_label, tip, toggle_row};
-use super::theme::{ACCENT, AMBER, FAINT, FS_BODY_SM, FS_META, MUTED, RAISED, RED, TEXT, alpha};
+use super::components::{card, dot, ghost, row_actions, section_label, tip, toggle_row};
+use super::theme::{ACCENT, AMBER, BORDER, FAINT, FS_BODY_SM, FS_META, MUTED, RAISED, RED, TEXT, alpha};
 use super::toast::{NodeRef, Severity, ToastAction, ToastSpec};
 
 /// Rows in the navigator's list; the rest is counted.
@@ -27,13 +30,15 @@ const MAX_ROWS: usize = 5;
 pub(super) struct NotifySettings {
     pub error: bool,
     pub answer: bool,
+    /// A usage limit that holds agents back for long.
+    pub limit: bool,
     /// Also through the OS while the window is in the background.
     pub os: bool,
 }
 
 impl Default for NotifySettings {
     fn default() -> Self {
-        Self { error: true, answer: false, os: false }
+        Self { error: true, answer: false, limit: true, os: false }
     }
 }
 
@@ -55,6 +60,7 @@ impl NotifySettings {
         match kind {
             Kind::Error => self.error,
             Kind::Answer => self.answer,
+            Kind::Limit => self.limit,
         }
     }
 }
@@ -63,6 +69,8 @@ impl NotifySettings {
 pub(super) enum Kind {
     Error,
     Answer,
+    /// A long usage limit: one entry per limit of a machine, whichever agents it holds back.
+    Limit,
 }
 
 impl Kind {
@@ -70,6 +78,7 @@ impl Kind {
         match self {
             Self::Error => "오류",
             Self::Answer => "답장",
+            Self::Limit => "한도",
         }
     }
 
@@ -77,6 +86,7 @@ impl Kind {
         match self {
             Self::Error => RED,
             Self::Answer => ACCENT,
+            Self::Limit => AMBER,
         }
     }
 }
@@ -84,6 +94,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Entry {
     machine: MachineId,
+    /// For a limit: the graph of the agent that hit it first.
     graph: String,
     node: u64,
     name: String,
@@ -91,6 +102,208 @@ pub(super) struct Entry {
     failure: Option<FailureKind>,
     /// The raw error.
     details: String,
+    /// For a limit: the limit as the last poll told it.
+    block: Option<LimitBlock>,
+}
+
+impl Entry {
+    fn limit(machine: &MachineId, block: &LimitBlock) -> Self {
+        Self {
+            machine: machine.clone(),
+            graph: block.graph.clone(),
+            node: block.first_agent().map_or(0, |h| h.node),
+            name: block.first_node.clone(),
+            kind: Kind::Limit,
+            failure: None,
+            details: String::new(),
+            block: Some(block.clone()),
+        }
+    }
+
+    fn limit_key(&self) -> Option<BlockKey> {
+        self.block.as_ref().filter(|_| self.kind == Kind::Limit).map(LimitBlock::key)
+    }
+
+    /// The same thing to look at: the same agent and kind, or the same limit.
+    fn same(&self, other: &Entry) -> bool {
+        self.machine == other.machine
+            && self.kind == other.kind
+            && match self.kind {
+                Kind::Limit => self.limit_key() == other.limit_key(),
+                _ => (&self.graph, self.node) == (&other.graph, other.node),
+            }
+    }
+
+    /// The user chose to wait the limit out: shown dimmed, not counted.
+    fn waited(&self) -> bool {
+        self.block.as_ref().is_some_and(|b| b.waiting)
+    }
+}
+
+/// Which limit: one per CLI and scope on a machine.
+type BlockKey = (Runtime, QuotaScope);
+
+/// One agent a limit holds back, from `/api/graphs` `blocks[].held`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(super) struct HeldAgent {
+    pub graph: String,
+    pub graph_name: String,
+    pub node: u64,
+    pub name: String,
+}
+
+/// A usage limit that holds back a CLI (or one model family of it) in every graph of a machine,
+/// from `/api/graphs` `blocks`. An older backend has none.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(super) struct LimitBlock {
+    pub runtime: Runtime,
+    #[serde(default)]
+    pub scope: QuotaScope,
+    /// Unix ms when the limit resets, before the wake-up buffer.
+    pub reset_ms: i64,
+    #[serde(default)]
+    pub window: QuotaWindow,
+    /// The agent that hit it first, and its graph.
+    #[serde(default)]
+    pub first_node: String,
+    #[serde(default)]
+    pub graph: String,
+    /// The user chose `[기다리기]`.
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default)]
+    pub held: Vec<HeldAgent>,
+}
+
+impl LimitBlock {
+    fn key(&self) -> BlockKey {
+        (self.runtime, self.scope)
+    }
+
+    /// Long ("오래 막힘"): held agents start more than an hour from `now_ms`.
+    fn is_long(&self, now_ms: i64) -> bool {
+        self.reset_ms.saturating_add(crate::runtime::WAKE_BUFFER_MS) - now_ms > crate::runtime::LONG_BLOCK_MS
+    }
+
+    /// "Codex 주간 한도", "Claude 주간 Opus 한도".
+    pub fn name(&self) -> String {
+        limit_name(self.runtime, self.scope, self.window)
+    }
+
+    /// The agent that hit it first, as `[열기]` opens it; another held one when that is gone.
+    fn first_agent(&self) -> Option<&HeldAgent> {
+        self.held.iter().find(|h| h.graph == self.graph && h.name == self.first_node).or(self.held.first())
+    }
+
+    fn covers(&self, runtime: Runtime, family: Option<QuotaScope>) -> bool {
+        self.runtime == runtime && (self.scope == QuotaScope::Account || Some(self.scope) == family)
+    }
+
+    /// `POST` this to wait it out (`[기다리기]`).
+    fn wait_path(&self) -> String {
+        let name =
+            |v: serde_json::Result<Value>| v.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        format!(
+            "/api/blocks/{}/{}/wait",
+            name(serde_json::to_value(self.runtime)),
+            name(serde_json::to_value(self.scope))
+        )
+    }
+}
+
+/// The blocks of a `/api/graphs` answer; none from an older backend.
+pub(super) fn parse_blocks(graphs: &Value) -> Vec<LimitBlock> {
+    let list = graphs["blocks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter().filter_map(|b| serde_json::from_value(b.clone()).ok()).collect()
+}
+
+/// The limit that holds back agent `node` of `graph` (its CLI `runtime`, model `family`): the
+/// one that lists it, or else one that covers it.
+pub(super) fn block_for<'a>(
+    blocks: &'a [LimitBlock],
+    graph: &str,
+    node: u64,
+    runtime: Runtime,
+    family: Option<QuotaScope>,
+) -> Option<&'a LimitBlock> {
+    blocks
+        .iter()
+        .find(|b| b.held.iter().any(|h| h.graph == graph && h.node == node))
+        .or_else(|| blocks.iter().filter(|b| b.covers(runtime, family)).max_by_key(|b| b.reset_ms))
+}
+
+/// "Codex 주간 한도", "Codex 5시간 한도", "Claude 주간 Opus 한도", or "Codex 한도".
+pub(super) fn limit_name(runtime: Runtime, scope: QuotaScope, window: QuotaWindow) -> String {
+    let window = match window {
+        QuotaWindow::FiveHour => Some("5시간"),
+        QuotaWindow::Weekly => Some("주간"),
+        QuotaWindow::Unknown => None,
+    };
+    let family = match scope {
+        QuotaScope::Account => None,
+        QuotaScope::Opus => Some("Opus"),
+        QuotaScope::Sonnet => Some("Sonnet"),
+    };
+    [Some(runtime.label()), window, family, Some("한도")].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
+fn local_time(ms: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|at| at.with_timezone(&chrono::Local).format(format).to_string())
+        .unwrap_or_default()
+}
+
+/// "12월 20일 02:24", this PC's time.
+pub(super) fn month_day_time(ms: i64) -> String {
+    local_time(ms, "%-m월 %-d일 %H:%M")
+}
+
+/// The item's lines under its title: until when, and who waits.
+fn limit_lines(b: &LimitBlock, now_ms: i64) -> (String, String) {
+    let span = crate::quota::remaining_span(b.reset_ms / 1000, now_ms / 1000);
+    let mut when = format!("{}까지 ({span})", month_day_time(b.reset_ms));
+    if !b.held.is_empty() {
+        when.push_str(&format!(" · 에이전트 {}개가 멈춤", b.held.len()));
+    }
+    let who = b.held.iter().map(|h| format!("{} · {}", h.name, h.graph_name)).collect::<Vec<_>>().join(", ");
+    (when, who)
+}
+
+/// "Codex 한도로 3개가 12월 20일까지 멈춰요".
+fn limit_toast_text(b: &LimitBlock) -> String {
+    let day = local_time(b.reset_ms, "%-m월 %-d일");
+    match b.held.len() {
+        0 => format!("{} 한도로 {day}까지 멈춰요", b.runtime.label()),
+        n => format!("{} 한도로 {n}개가 {day}까지 멈춰요", b.runtime.label()),
+    }
+}
+
+/// The card's line for an agent that waits for a usage limit until `at_ms`. A long wait names the
+/// limit and when it ends; a short one counts down as before.
+pub(super) fn quota_card_text(
+    at_ms: i64,
+    long: bool,
+    known: bool,
+    runtime: Runtime,
+    block: Option<&LimitBlock>,
+    now_ms: i64,
+) -> String {
+    match block {
+        _ if !long => format!("⏳ {} 복구", crate::quota::format_retry_eta(at_ms / 1000, now_ms / 1000)),
+        Some(b) => format!("⏳ {} · {}", b.name(), month_day_time(b.reset_ms)),
+        None if known => format!("⏳ {} 한도 · {}", runtime.label(), month_day_time(at_ms)),
+        None => format!("⏳ {} 한도 · 풀리는 시각 모름", runtime.label()),
+    }
+}
+
+/// The activity band's dim line under `⏳ 한도 복구 대기`: which limit, and who else waits for it.
+pub(super) fn limit_band_note(b: &LimitBlock, graph: &str, node: u64) -> String {
+    let others = b.held.iter().filter(|h| !(h.graph == graph && h.node == node)).count();
+    match others {
+        0 => format!("{}예요.", b.name()),
+        n => format!("{}예요. 다른 에이전트 {n}개도 같이 기다려요.", b.name()),
+    }
 }
 
 /// An agent that is stopped with an error now, from `/api/graphs`.
@@ -123,6 +336,8 @@ struct MachineSeen {
     /// The connection these were seen on: a new one starts from a new baseline.
     epoch: u64,
     graphs: HashMap<String, Seen>,
+    /// The limits already announced or there at the first look.
+    blocks: HashSet<BlockKey>,
 }
 
 #[derive(Default)]
@@ -136,10 +351,34 @@ impl Attention {
     /// Compares one machine's poll with the last one and returns what is new. The first look at a
     /// connection or a graph is only remembered, so connecting announces nothing. Agents that will
     /// retry on their own are not in `error_nodes`, so a retry is never reported as an error.
-    fn observe(&mut self, machine: &MachineId, epoch: u64, status: &Map<String, Value>) -> Vec<Entry> {
-        let before = self.seen.remove(machine).filter(|m| m.epoch == epoch).map(|m| m.graphs).unwrap_or_default();
-        let mut now = MachineSeen { epoch, graphs: HashMap::new() };
+    /// A limit is news once it is long; a short one (a few minutes left) says nothing.
+    fn observe(
+        &mut self,
+        machine: &MachineId,
+        epoch: u64,
+        status: &Map<String, Value>,
+        blocks: &[LimitBlock],
+        now_ms: i64,
+    ) -> Vec<Entry> {
+        let seen = self.seen.remove(machine).filter(|m| m.epoch == epoch);
+        let first_look = seen.is_none();
+        let (before, blocks_before) = seen.map(|m| (m.graphs, m.blocks)).unwrap_or_default();
+        let mut now = MachineSeen { epoch, graphs: HashMap::new(), blocks: HashSet::new() };
         let mut new = Vec::new();
+        for b in blocks {
+            let known = blocks_before.contains(&b.key());
+            if !known && b.is_long(now_ms) {
+                if first_look {
+                    // There already: no toast, no word, but its item, so it can be waited out or opened.
+                    self.add(Entry::limit(machine, b));
+                } else {
+                    new.push(Entry::limit(machine, b));
+                }
+            }
+            if known || b.is_long(now_ms) {
+                now.blocks.insert(b.key());
+            }
+        }
         for (graph, v) in status {
             let errors: Vec<ErrorNode> = serde_json::from_value(v["error_nodes"].clone()).unwrap_or_default();
             let answered: Answered = serde_json::from_value(v["answered"].clone()).unwrap_or_default();
@@ -151,6 +390,7 @@ impl Attention {
                 kind,
                 failure,
                 details: details.to_string(),
+                block: None,
             };
             let seen = before.get(graph);
             if let Some(seen) = seen {
@@ -165,25 +405,53 @@ impl Attention {
             let errors = errors.into_iter().map(|e| (e.id, e.seq)).collect();
             now.graphs.insert(graph.clone(), Seen { errors, answered_ms });
         }
-        // What was fixed or deleted meanwhile needs no attention any more.
+        // What was fixed or deleted meanwhile needs no attention any more; a limit, once it is over.
         self.entries.retain(|e| {
             e.machine != *machine
-                || now.graphs.get(&e.graph).is_some_and(|g| e.kind != Kind::Error || g.errors.contains_key(&e.node))
+                || match e.limit_key() {
+                    Some(key) => blocks.iter().any(|b| b.key() == key),
+                    None => now
+                        .graphs
+                        .get(&e.graph)
+                        .is_some_and(|g| e.kind != Kind::Error || g.errors.contains_key(&e.node)),
+                }
         });
+        // A limit's item tells what the last poll did: its time, who waits, whether it is waited out.
+        for e in self.entries.iter_mut().filter(|e| e.machine == *machine) {
+            let Some(b) = e.limit_key().and_then(|key| blocks.iter().find(|b| b.key() == key)) else { continue };
+            let waiting = e.waited();
+            *e = Entry {
+                block: Some(LimitBlock { waiting: waiting || b.waiting, ..b.clone() }),
+                ..Entry::limit(machine, b)
+            };
+        }
         self.seen.insert(machine.clone(), now);
         new
     }
 
-    /// Adds an entry, replacing an older one of the same agent and kind.
+    /// Adds an entry, replacing an older one of the same agent and kind (or the same limit).
     fn add(&mut self, entry: Entry) {
-        self.entries.retain(|e| {
-            (&e.machine, &e.graph, e.node, e.kind) != (&entry.machine, &entry.graph, entry.node, entry.kind)
-        });
+        self.entries.retain(|e| !e.same(&entry));
         self.entries.push(entry);
     }
 
+    /// What the badge counts: a limit the user waits out stays, dimmed, but is not counted.
+    fn counted(&self) -> usize {
+        self.entries.iter().filter(|e| !e.waited()).count()
+    }
+
+    /// The limit `key` of `machine` is waited out now.
+    fn set_waiting(&mut self, machine: &MachineId, key: BlockKey) {
+        for e in self.entries.iter_mut().filter(|e| e.machine == *machine && e.limit_key() == Some(key)) {
+            if let Some(b) = e.block.as_mut() {
+                b.waiting = true;
+            }
+        }
+    }
+
+    /// An agent's entries in a graph (a limit has a toast of its own).
     fn of_graph(&self, machine: &MachineId, graph: &str) -> Vec<&Entry> {
-        self.entries.iter().filter(|e| e.machine == *machine && e.graph == graph).collect()
+        self.entries.iter().filter(|e| e.machine == *machine && e.graph == graph && e.kind != Kind::Limit).collect()
     }
 
     pub fn forget_machine(&mut self, machine: &MachineId) {
@@ -215,6 +483,21 @@ fn toast_key(machine: &MachineId, graph: &str) -> String {
     format!("attention:{machine:?}:{graph}")
 }
 
+fn limit_toast_key(machine: &MachineId, (runtime, scope): BlockKey) -> String {
+    format!("attention-limit:{machine:?}:{runtime:?}:{scope:?}")
+}
+
+/// A limit's one toast: `[보기]` opens the agent that hit it first.
+fn limit_toast(e: &Entry, backend_key: &str) -> Option<ToastSpec> {
+    let b = e.block.as_ref().filter(|_| e.kind == Kind::Limit)?;
+    let mut spec = ToastSpec::new(Severity::Warn, limit_toast_text(b)).with_key(limit_toast_key(&e.machine, b.key()));
+    if let Some(h) = b.first_agent() {
+        let target = NodeRef { backend_key: backend_key.to_string(), graph_id: h.graph.clone(), node_id: h.node };
+        spec = spec.with_action("보기", ToastAction::Open(target));
+    }
+    Some(spec)
+}
+
 /// The graph's one toast. `None` without entries.
 fn toast_for(graph: &str, backend_key: &str, entries: &[&Entry]) -> Option<ToastSpec> {
     // A failure is the more urgent thing to open.
@@ -242,14 +525,39 @@ fn notify_os(body: String) {
 }
 
 impl GraphEditor {
-    /// Takes in one machine's status poll.
-    pub(super) fn watch_attention(&mut self, machine: &MachineId, epoch: u64, status: &Map<String, Value>) {
+    /// Takes in one machine's status poll and its usage limits.
+    pub(super) fn watch_attention(
+        &mut self,
+        machine: &MachineId,
+        epoch: u64,
+        status: &Map<String, Value>,
+        blocks: &[LimitBlock],
+    ) {
         let active = *machine == self.active_machine;
         let before: HashSet<String> =
             self.attention.entries.iter().filter(|e| e.machine == *machine).map(|e| e.graph.clone()).collect();
+        let limits_before: Vec<BlockKey> =
+            self.attention.entries.iter().filter(|e| e.machine == *machine).filter_map(Entry::limit_key).collect();
+        let backend_key = self.machine(machine).and_then(|m| m.backend.as_ref()).map(super::backend_key_of);
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut changed: Vec<String> = Vec::new();
-        for e in self.attention.observe(machine, epoch, status) {
+        let new = self.attention.observe(machine, epoch, status, blocks, now_ms);
+        // The items a first look adds without a word follow the settings too.
+        if !self.notify_settings.wants(Kind::Limit) {
+            self.attention.entries.retain(|e| e.machine != *machine || e.kind != Kind::Limit);
+        }
+        for e in new {
             if !self.notify_settings.wants(e.kind) || self.is_watching(&e) {
+                continue;
+            }
+            if e.kind == Kind::Limit {
+                if let Some(spec) = backend_key.as_deref().and_then(|key| limit_toast(&e, key)) {
+                    if self.notify_settings.os && !self.window_active {
+                        notify_os(spec.message.clone());
+                    }
+                    self.notice_spec(spec);
+                }
+                self.attention.add(e);
                 continue;
             }
             // The graph on screen already says how to log in (see `watch_auth_failures`).
@@ -271,6 +579,12 @@ impl GraphEditor {
             self.notice_spec(spec);
         }
         self.clear_handled_toasts(machine, before);
+        // A limit that is over takes its toast along.
+        for key in limits_before {
+            if !self.attention.entries.iter().any(|e| e.machine == *machine && e.limit_key() == Some(key)) {
+                self.toasts.clear_key(&limit_toast_key(machine, key));
+            }
+        }
     }
 
     fn attention_graph_name(&self, machine: &MachineId, graph: &str) -> String {
@@ -282,10 +596,12 @@ impl GraphEditor {
         index.and_then(|i| i.graph(graph)).map_or_else(|| graph.to_string(), |g| g.name.clone())
     }
 
-    /// Whether the user has this agent's chat open in front of them.
+    /// Whether the user has this agent's chat open in front of them. A limit is about more than
+    /// one agent, so it never is.
     fn is_watching(&self, e: &Entry) -> bool {
         let leads = |sel: u64| self.graph.group(sel).and_then(|g| g.leader()) == Some(e.node);
-        self.window_active
+        e.kind != Kind::Limit
+            && self.window_active
             && e.machine == self.active_machine
             && e.graph == self.active_graph_id
             && self.selected.is_some_and(|sel| sel == e.node || leads(sel))
@@ -299,10 +615,58 @@ impl GraphEditor {
     }
 
     fn drop_entries(&mut self, gone: &[Entry]) {
-        self.attention.entries.retain(|e| !gone.contains(e));
+        self.attention.entries.retain(|e| !gone.iter().any(|g| g.same(e)));
         for e in gone {
-            self.clear_handled_toasts(&e.machine, HashSet::from([e.graph.clone()]));
+            match e.limit_key() {
+                Some(key) => self.toasts.clear_key(&limit_toast_key(&e.machine, key)),
+                None => self.clear_handled_toasts(&e.machine, HashSet::from([e.graph.clone()])),
+            }
         }
+    }
+
+    /// `[기다리기]`: the machine's backend keeps the limit waited out, for every screen; until it
+    /// is over it stays here dimmed, out of the count.
+    fn wait_out_limit(&mut self, e: &Entry, cx: &mut Context<Self>) {
+        let Some(block) = e.block.clone() else { return };
+        let Some(backend) = self.machine(&e.machine).and_then(|m| m.backend.clone()) else {
+            self.notice_warn("대상 백엔드가 연결되어 있지 않아요.");
+            return;
+        };
+        let (machine, path) = (e.machine.clone(), block.wait_path());
+        cx.spawn(async move |this, cx| {
+            let body = serde_json::json!({});
+            let got =
+                cx.background_executor().spawn(async move { backend.client.call("POST", &path, Some(&body)) }).await;
+            this.update(cx, |this, cx| {
+                match got {
+                    Ok(_) => {
+                        this.attention.set_waiting(&machine, block.key());
+                        this.toasts.clear_key(&limit_toast_key(&machine, block.key()));
+                    }
+                    // Over already.
+                    Err(err)
+                        if err.downcast_ref::<crate::remote::RemoteApiError>().is_some_and(|a| a.status == 404) =>
+                    {
+                        let gone = Entry::limit(&machine, &block);
+                        this.drop_entries(&[gone]);
+                    }
+                    Err(err) => this.notice_error(format!("기다리기를 저장하지 못했어요: {err:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_attention_node(&mut self, machine: &MachineId, graph: String, node: u64, cx: &mut Context<Self>) {
+        let backend = self.machine(machine).and_then(|m| m.backend.as_ref());
+        let Some(backend_key) = backend.map(super::backend_key_of) else {
+            self.notice_warn("대상 백엔드가 연결되어 있지 않아요.");
+            return;
+        };
+        let target = NodeRef { backend_key, graph_id: graph, node_id: node };
+        self.open_or_retry_node_ref(target, false, cx);
     }
 
     /// Takes away the toasts of `graphs` that have nothing left to look at.
@@ -327,7 +691,7 @@ impl GraphEditor {
 
     /// The settings tab's card: which events to announce.
     pub(super) fn render_notify_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let NotifySettings { error, answer, os } = self.notify_settings;
+        let NotifySettings { error, answer, limit, os } = self.notify_settings;
         div()
             .flex()
             .flex_col()
@@ -360,6 +724,17 @@ impl GraphEditor {
                     )
                     .child(
                         toggle_row(
+                            "notify-limit",
+                            "사용 한도로 오래 멈췄을 때",
+                            "한 시간 넘게 기다려야 할 때만, 한도마다 한 번 알려요.".to_string(),
+                            limit,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_notify(|s| s.limit = !limit, cx);
+                        })),
+                    )
+                    .child(
+                        toggle_row(
                             "notify-os",
                             "창이 뒤에 있으면 OS 알림도",
                             "위에서 켠 일만, 다른 앱을 쓰고 있을 때 알려요.".to_string(),
@@ -380,9 +755,14 @@ impl GraphEditor {
         if total == 0 {
             return None;
         }
+        let counted = self.attention.counted();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut rows: Vec<AnyElement> = Vec::new();
         for (i, e) in self.attention.entries.iter().rev().take(MAX_ROWS).enumerate() {
-            rows.push(self.render_attention_row(i, e, cx));
+            rows.push(match e.kind {
+                Kind::Limit => self.render_limit_row(i, e, now_ms, cx),
+                _ => self.render_attention_row(i, e, cx),
+            });
         }
         let header = div()
             .flex()
@@ -395,7 +775,7 @@ impl GraphEditor {
                     .text_size(px(FS_META))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(AMBER))
-                    .child(format!("주의 필요 {total}")),
+                    .child(if counted > 0 { format!("주의 필요 {counted}") } else { "주의 필요".to_string() }),
             )
             .child(
                 div()
@@ -457,14 +837,7 @@ impl GraphEditor {
                             .text_color(rgb(e.kind.color())),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let backend = this.machine(&open.machine).and_then(|m| m.backend.as_ref());
-                        let Some(backend_key) = backend.map(super::backend_key_of) else {
-                            this.notice_warn("대상 백엔드가 연결되어 있지 않아요.");
-                            cx.notify();
-                            return;
-                        };
-                        let target = NodeRef { backend_key, graph_id: open.graph.clone(), node_id: open.node };
-                        this.open_or_retry_node_ref(target, false, cx);
+                        this.open_attention_node(&open.machine, open.graph.clone(), open.node, cx);
                         cx.notify();
                     })),
             )
@@ -472,6 +845,107 @@ impl GraphEditor {
                 row_actions(group, false).child(
                     div()
                         .id(("nav-attention-x", i))
+                        .flex_none()
+                        .w(px(18.))
+                        .text_size(px(FS_META))
+                        .text_color(rgb(FAINT))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(TEXT)))
+                        .child("×")
+                        .tooltip(tip("목록에서 지우기"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.drop_entries(std::slice::from_ref(&dismiss));
+                            cx.notify();
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// A limit's item: what and where, until when and who waits, `[기다리기]` and `[열기]`.
+    fn render_limit_row(&self, i: usize, e: &Entry, now_ms: i64, cx: &mut Context<Self>) -> AnyElement {
+        let Some(b) = e.block.as_ref() else { return div().into_any_element() };
+        let group = SharedString::from(format!("nav-attention-{i}"));
+        let machine = self.machine(&e.machine).map_or_else(|| "?".to_string(), |m| m.label().to_string());
+        let (when, who) = limit_lines(b, now_ms);
+        let text = |s: String| div().overflow_hidden().whitespace_nowrap().child(s);
+        let button = |id: &'static str, label: &'static str| {
+            ghost((id, i))
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .text_size(px(FS_META))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(label)
+        };
+        let (wait, open, dismiss) = (e.clone(), b.first_agent().cloned(), e.clone());
+        let machine_id = e.machine.clone();
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pt_0p5()
+            .when(!b.waiting, |d| {
+                d.child(button("nav-limit-wait", "기다리기").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.wait_out_limit(&wait, cx);
+                        cx.notify();
+                    },
+                )))
+            })
+            .when_some(open, |d, h| {
+                d.child(button("nav-limit-open", "열기").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_attention_node(&machine_id, h.graph.clone(), h.node, cx);
+                    cx.notify();
+                })))
+            });
+        div()
+            .group(group.clone())
+            .flex()
+            .items_start()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .py_1()
+            .rounded_md()
+            .hover(|s| s.bg(alpha(RAISED, 0x80)))
+            .when(b.waiting, |d| d.opacity(0.5))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(dot(Kind::Limit.color(), 6.5))
+                            .child(
+                                text(format!("⏳ {} · {machine}", b.name()))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(FS_BODY_SM))
+                                    .text_color(rgb(TEXT)),
+                            )
+                            .child(
+                                text(Kind::Limit.word().to_string())
+                                    .flex_none()
+                                    .text_size(px(FS_META))
+                                    .text_color(rgb(Kind::Limit.color())),
+                            ),
+                    )
+                    .child(text(when).pl_3().text_size(px(FS_META)).text_color(rgb(MUTED)))
+                    .when(!who.is_empty(), |d| d.child(text(who).pl_3().text_size(px(FS_META)).text_color(rgb(FAINT))))
+                    .child(actions.pl_3()),
+            )
+            .child(
+                row_actions(group, false).child(
+                    div()
+                        .id(("nav-limit-x", i))
                         .flex_none()
                         .w(px(18.))
                         .text_size(px(FS_META))
@@ -505,6 +979,13 @@ mod tests {
         v.as_object().unwrap().clone()
     }
 
+    impl Attention {
+        /// A poll without usage limits.
+        fn look(&mut self, machine: &MachineId, epoch: u64, status: &Map<String, Value>) -> Vec<Entry> {
+            self.observe(machine, epoch, status, &[], 0)
+        }
+    }
+
     fn kinds(entries: &[Entry]) -> Vec<(u64, Kind)> {
         entries.iter().map(|e| (e.node, e.kind)).collect()
     }
@@ -512,50 +993,50 @@ mod tests {
     #[test]
     fn only_what_happens_after_the_first_look_is_news() {
         let (mut a, pc) = (Attention::default(), MachineId::Local);
-        assert!(a.observe(&pc, 1, &status(&[(1, 5)], 100, 0)).is_empty(), "already so when we connected");
-        assert!(a.observe(&pc, 1, &status(&[(1, 5)], 100, 0)).is_empty(), "nothing changed");
-        assert_eq!(kinds(&a.observe(&pc, 1, &status(&[(1, 5), (2, 3)], 100, 0))), [(2, Kind::Error)]);
-        let again = a.observe(&pc, 1, &status(&[(1, 8), (2, 3)], 200, 0));
+        assert!(a.look(&pc, 1, &status(&[(1, 5)], 100, 0)).is_empty(), "already so when we connected");
+        assert!(a.look(&pc, 1, &status(&[(1, 5)], 100, 0)).is_empty(), "nothing changed");
+        assert_eq!(kinds(&a.look(&pc, 1, &status(&[(1, 5), (2, 3)], 100, 0))), [(2, Kind::Error)]);
+        let again = a.look(&pc, 1, &status(&[(1, 8), (2, 3)], 200, 0));
         assert_eq!(kinds(&again), [(1, Kind::Error), (9, Kind::Answer)], "it failed once more");
         // A new connection (another backend process, a tunnel that came back) starts over.
-        assert!(a.observe(&pc, 2, &status(&[(1, 1), (3, 1)], 900, 0)).is_empty());
+        assert!(a.look(&pc, 2, &status(&[(1, 1), (3, 1)], 900, 0)).is_empty());
         // So does a graph that is seen for the first time, and another machine.
         let mut two = status(&[(1, 1), (3, 1)], 900, 0);
         two.insert("g2".into(), status(&[(7, 1)], 900, 0)["g"].clone());
-        assert!(a.observe(&pc, 2, &two).is_empty());
-        assert!(a.observe(&MachineId::Remote("x".into()), 2, &status(&[(1, 1)], 1, 0)).is_empty());
+        assert!(a.look(&pc, 2, &two).is_empty());
+        assert!(a.look(&MachineId::Remote("x".into()), 2, &status(&[(1, 1)], 1, 0)).is_empty());
     }
 
     #[test]
     fn a_retry_is_not_an_error_but_giving_up_is() {
         let (mut a, pc) = (Attention::default(), MachineId::Local);
-        a.observe(&pc, 1, &status(&[], 0, 0));
-        assert!(a.observe(&pc, 1, &status(&[], 0, 1)).is_empty());
-        assert_eq!(kinds(&a.observe(&pc, 1, &status(&[(1, 4)], 0, 0))), [(1, Kind::Error)]);
+        a.look(&pc, 1, &status(&[], 0, 0));
+        assert!(a.look(&pc, 1, &status(&[], 0, 1)).is_empty());
+        assert_eq!(kinds(&a.look(&pc, 1, &status(&[(1, 4)], 0, 0))), [(1, Kind::Error)]);
     }
 
     #[test]
     fn cleared_answers_or_an_older_backend_say_nothing() {
         let (mut a, pc) = (Attention::default(), MachineId::Local);
-        a.observe(&pc, 1, &status(&[], 500, 0));
-        assert!(a.observe(&pc, 1, &status(&[], 0, 0)).is_empty(), "finished requests were cleared");
-        assert!(a.observe(&pc, 1, &status(&[], 400, 0)).is_empty(), "an older answer surfaced");
+        a.look(&pc, 1, &status(&[], 500, 0));
+        assert!(a.look(&pc, 1, &status(&[], 0, 0)).is_empty(), "finished requests were cleared");
+        assert!(a.look(&pc, 1, &status(&[], 400, 0)).is_empty(), "an older answer surfaced");
         let old = json!({ "g": { "errors": 1 } });
-        assert!(a.observe(&pc, 1, old.as_object().unwrap()).is_empty());
+        assert!(a.look(&pc, 1, old.as_object().unwrap()).is_empty());
     }
 
     #[test]
     fn entries_go_away_once_the_agent_works_again_or_is_gone() {
         let (mut a, pc) = (Attention::default(), MachineId::Local);
-        a.observe(&pc, 1, &status(&[], 0, 0));
-        for e in a.observe(&pc, 1, &status(&[(1, 4)], 50, 0)) {
+        a.look(&pc, 1, &status(&[], 0, 0));
+        for e in a.look(&pc, 1, &status(&[(1, 4)], 50, 0)) {
             a.add(e.clone());
             a.add(e);
         }
         assert_eq!(kinds(&a.entries), [(1, Kind::Error), (9, Kind::Answer)], "one each");
-        a.observe(&pc, 1, &status(&[], 50, 0));
+        a.look(&pc, 1, &status(&[], 50, 0));
         assert_eq!(kinds(&a.entries), [(9, Kind::Answer)]);
-        a.observe(&pc, 1, &Map::new());
+        a.look(&pc, 1, &Map::new());
         assert!(a.entries.is_empty(), "the graph was deleted");
     }
 
@@ -569,6 +1050,7 @@ mod tests {
             kind,
             failure: Some(FailureKind::Network),
             details: "raw".into(),
+            block: None,
         };
         let (bad, good) = (e(1, Kind::Error), e(2, Kind::Answer));
         let target = NodeRef { backend_key: "local:1".into(), graph_id: "g".into(), node_id: 1 };
@@ -591,9 +1073,235 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aig-notify-{}", std::process::id()));
         let d = NotifySettings::load(&dir);
         assert!(d.wants(Kind::Error) && !d.wants(Kind::Answer) && !d.os);
-        let set = NotifySettings { error: false, answer: true, os: true };
+        assert!(d.wants(Kind::Limit), "a long usage limit is announced unless turned off");
+        let set = NotifySettings { error: false, answer: true, limit: false, os: true };
         set.save(&dir).unwrap();
         assert_eq!(NotifySettings::load(&dir), set);
+        // Saved before the limit switch existed: on.
+        std::fs::write(dir.join("notify.json"), r#"{"error":true,"answer":false,"os":true}"#).unwrap();
+        assert!(NotifySettings::load(&dir).limit);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- usage limits (quota-routing spec 2.4) ----
+
+    const MIN: i64 = 60_000;
+    const DAY: i64 = 24 * 60 * MIN;
+
+    fn local_ms(month: u32, day: u32, h: u32, m: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono::Local.with_ymd_and_hms(2026, month, day, h, m, 0).unwrap().timestamp_millis()
+    }
+
+    fn block(runtime: Runtime, scope: QuotaScope, reset_ms: i64, held: &[(&str, u64, &str)]) -> LimitBlock {
+        let held: Vec<HeldAgent> = held
+            .iter()
+            .map(|(graph, node, name)| HeldAgent {
+                graph: graph.to_string(),
+                graph_name: format!("{graph}팀"),
+                node: *node,
+                name: name.to_string(),
+            })
+            .collect();
+        LimitBlock {
+            runtime,
+            scope,
+            reset_ms,
+            window: QuotaWindow::Weekly,
+            first_node: held.first().map(|h| h.name.clone()).unwrap_or_default(),
+            graph: held.first().map(|h| h.graph.clone()).unwrap_or_default(),
+            waiting: false,
+            held,
+        }
+    }
+
+    fn limits(entries: &[Entry]) -> Vec<(Runtime, QuotaScope, usize)> {
+        entries
+            .iter()
+            .filter_map(|e| Some((e.limit_key()?.0, e.limit_key()?.1, e.block.as_ref()?.held.len())))
+            .collect()
+    }
+
+    #[test]
+    fn a_long_limit_is_one_item_for_every_agent_it_holds_back() {
+        let (mut a, pc) = (Attention::default(), MachineId::Local);
+        let now = local_ms(12, 17, 17, 0);
+        let g = status(&[], 0, 0);
+        let opus = block(Runtime::ClaudeCli, QuotaScope::Opus, now + DAY, &[("g", 5, "planner")]);
+        // There when we connected: an item without a word (see the test below), not announced.
+        assert!(a.observe(&pc, 1, &g, std::slice::from_ref(&opus), now).is_empty());
+        a.entries.clear();
+        let three = [("g", 1, "dev-core"), ("g", 2, "dev-ui"), ("h", 3, "moderator")];
+        let codex = block(Runtime::CodexCli, QuotaScope::Account, now + 2 * DAY, &three);
+        let new = a.observe(&pc, 1, &g, &[opus.clone(), codex.clone()], now);
+        assert_eq!(limits(&new), [(Runtime::CodexCli, QuotaScope::Account, 3)], "one item, not one per agent");
+        assert_eq!((new[0].graph.as_str(), new[0].node, new[0].name.as_str()), ("g", 1, "dev-core"));
+        for e in new {
+            a.add(e.clone());
+            a.add(e);
+        }
+        assert_eq!(a.entries.len(), 1);
+
+        // Later polls: nothing new, but the item tells who waits now.
+        let four = block(
+            Runtime::CodexCli,
+            QuotaScope::Account,
+            now + 2 * DAY,
+            &[three[0], three[1], three[2], ("h", 4, "qa")],
+        );
+        assert!(a.observe(&pc, 1, &g, &[opus.clone(), four.clone()], now).is_empty());
+        assert_eq!(limits(&a.entries), [(Runtime::CodexCli, QuotaScope::Account, 4)]);
+
+        // A short limit says nothing and gets no item.
+        let short = block(Runtime::ClaudeCli, QuotaScope::Account, now + 30 * MIN, &[("g", 7, "writer")]);
+        assert!(a.observe(&pc, 1, &g, &[opus.clone(), four.clone(), short.clone()], now).is_empty());
+        assert_eq!(a.entries.len(), 1);
+        // Once it is recorded again with a long time, it is news.
+        let long_again = LimitBlock { reset_ms: now + 5 * 60 * MIN, ..short };
+        assert_eq!(limits(&a.observe(&pc, 1, &g, &[opus.clone(), four.clone(), long_again], now)).len(), 1);
+
+        // Over: the item goes away.
+        a.observe(&pc, 1, &g, std::slice::from_ref(&opus), now);
+        assert!(a.entries.is_empty());
+        // A new connection starts over, and an older backend has no limits at all.
+        assert!(a.observe(&pc, 2, &g, &[opus, four], now).is_empty());
+        let old = serde_json::json!({ "index": {}, "status": {} });
+        assert!(parse_blocks(&old).is_empty());
+    }
+
+    /// A long limit that is there at the first look says nothing, but has its item, so that
+    /// `[기다리기]` and `[열기]` are there for it.
+    #[test]
+    fn a_long_limit_there_at_the_first_look_gets_an_item_without_a_word() {
+        let (mut a, pc) = (Attention::default(), MachineId::Local);
+        let now = local_ms(12, 17, 17, 0);
+        let g = status(&[], 0, 0);
+        let codex = block(Runtime::CodexCli, QuotaScope::Account, now + 2 * DAY, &[("g", 1, "dev-core")]);
+        let short = block(Runtime::ClaudeCli, QuotaScope::Account, now + 30 * MIN, &[("g", 7, "writer")]);
+        assert!(a.observe(&pc, 1, &g, &[codex.clone(), short.clone()], now).is_empty(), "not announced");
+        assert_eq!(limits(&a.entries), [(Runtime::CodexCli, QuotaScope::Account, 1)], "a short one has none");
+        assert_eq!((a.entries[0].graph.as_str(), a.entries[0].node), ("g", 1));
+        assert!(a.observe(&pc, 1, &g, &[codex.clone(), short], now).is_empty());
+        assert_eq!(a.entries.len(), 1, "once");
+        a.set_waiting(&pc, (Runtime::CodexCli, QuotaScope::Account));
+        assert_eq!(a.counted(), 0);
+        a.observe(&pc, 1, &g, &[], now);
+        assert!(a.entries.is_empty(), "over");
+    }
+
+    #[test]
+    fn waiting_dims_a_limit_and_takes_it_out_of_the_count() {
+        let (mut a, pc) = (Attention::default(), MachineId::Local);
+        let now = local_ms(12, 17, 17, 0);
+        let g = status(&[], 0, 0);
+        a.observe(&pc, 1, &g, &[], now);
+        let codex = block(Runtime::CodexCli, QuotaScope::Account, now + 2 * DAY, &[("g", 1, "dev-core")]);
+        for e in a.observe(&pc, 1, &status(&[(9, 1)], 0, 0), std::slice::from_ref(&codex), now) {
+            a.add(e);
+        }
+        assert_eq!((a.entries.len(), a.counted()), (2, 2), "an error and a limit");
+        a.set_waiting(&pc, (Runtime::CodexCli, QuotaScope::Account));
+        assert_eq!((a.entries.len(), a.counted()), (2, 1), "still there, dimmed, not counted");
+        // A poll sent before the answer still says it isn't waited: it stays waited.
+        a.observe(&pc, 1, &status(&[(9, 1)], 0, 0), std::slice::from_ref(&codex), now);
+        assert_eq!(a.counted(), 1);
+
+        // Waited out on another screen: the backend tells.
+        let mut b = Attention::default();
+        b.observe(&pc, 1, &g, &[], now);
+        let waited = LimitBlock { waiting: true, ..codex };
+        for e in b.observe(&pc, 1, &g, std::slice::from_ref(&waited), now) {
+            b.add(e);
+        }
+        assert_eq!((b.entries.len(), b.counted()), (1, 0));
+    }
+
+    #[test]
+    fn a_limit_gets_one_toast_that_shows_the_agent_that_hit_it_first() {
+        let reset = local_ms(12, 20, 2, 24);
+        let three = [("other", 4, "dev-ui"), ("g", 1, "dev-core"), ("h", 3, "moderator")];
+        let b = LimitBlock {
+            first_node: "dev-core".into(),
+            graph: "g".into(),
+            ..block(Runtime::CodexCli, QuotaScope::Account, reset, &three)
+        };
+        let e = Entry::limit(&MachineId::Local, &b);
+        assert_eq!((e.graph.as_str(), e.node), ("g", 1));
+        let spec = limit_toast(&e, "local:1").unwrap();
+        assert_eq!(spec.message, "Codex 한도로 3개가 12월 20일까지 멈춰요");
+        assert_eq!(spec.severity, Severity::Warn);
+        let target = NodeRef { backend_key: "local:1".into(), graph_id: "g".into(), node_id: 1 };
+        assert_eq!(spec.actions, [("보기".to_string(), ToastAction::Open(target))]);
+        assert_ne!(spec.key, Some(toast_key(&MachineId::Local, "g")), "not the graph's toast");
+        let alone = LimitBlock { held: Vec::new(), ..b };
+        assert_eq!(limit_toast_text(&alone), "Codex 한도로 12월 20일까지 멈춰요");
+        assert!(limit_toast(&Entry::limit(&MachineId::Local, &alone), "local:1").unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn a_limit_item_names_the_limit_until_when_and_who_waits() {
+        let now = local_ms(12, 17, 17, 0);
+        let reset = local_ms(12, 20, 2, 24);
+        let b = block(Runtime::CodexCli, QuotaScope::Account, reset, &[("g", 1, "dev-core"), ("g", 2, "dev-ui")]);
+        assert_eq!(b.name(), "Codex 주간 한도");
+        let (when, who) = limit_lines(&b, now);
+        assert_eq!(when, "12월 20일 02:24까지 (2일 9시간) · 에이전트 2개가 멈춤");
+        assert_eq!(who, "dev-core · g팀, dev-ui · g팀");
+        assert_eq!(limit_name(Runtime::CodexCli, QuotaScope::Account, QuotaWindow::FiveHour), "Codex 5시간 한도");
+        assert_eq!(limit_name(Runtime::ClaudeCli, QuotaScope::Opus, QuotaWindow::Weekly), "Claude 주간 Opus 한도");
+        assert_eq!(limit_name(Runtime::ClaudeCli, QuotaScope::Sonnet, QuotaWindow::Unknown), "Claude Sonnet 한도");
+        assert_eq!(limit_name(Runtime::CodexCli, QuotaScope::Account, QuotaWindow::Unknown), "Codex 한도");
+        assert_eq!(b.wait_path(), "/api/blocks/CodexCli/account/wait");
+        let opus = LimitBlock { scope: QuotaScope::Opus, runtime: Runtime::ClaudeCli, ..b };
+        assert_eq!(opus.wait_path(), "/api/blocks/ClaudeCli/opus/wait");
+    }
+
+    #[test]
+    fn blocks_are_read_from_a_new_backend_with_who_they_hold() {
+        let graphs = serde_json::json!({ "index": {}, "status": {}, "blocks": [
+            { "runtime": "CodexCli", "scope": "account", "reset_ms": 5, "window": "5h", "first_node": "dev-core",
+              "graph": "g", "observed_ms": 1, "waiting": true,
+              "held": [{ "graph": "g", "graph_name": "개발팀", "node": 3, "name": "dev-core" }] },
+            { "runtime": "ClaudeCli", "scope": "opus", "reset_ms": 9, "window": "weekly", "first_node": "p",
+              "graph": "g", "observed_ms": 1, "waiting": false },
+        ]});
+        let blocks = parse_blocks(&graphs);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            (blocks[0].window, blocks[0].waiting, blocks[0].held[0].graph_name.as_str()),
+            (QuotaWindow::FiveHour, true, "개발팀")
+        );
+        assert!(blocks[1].held.is_empty(), "a backend without `held`");
+        // The agent's own block first, else the one of its CLI and model family.
+        assert_eq!(block_for(&blocks, "g", 3, Runtime::CodexCli, None).map(|b| b.reset_ms), Some(5));
+        assert_eq!(block_for(&blocks, "x", 8, Runtime::ClaudeCli, Some(QuotaScope::Opus)).map(|b| b.reset_ms), Some(9));
+        assert!(block_for(&blocks, "x", 8, Runtime::ClaudeCli, Some(QuotaScope::Sonnet)).is_none());
+        assert!(block_for(&blocks, "x", 8, Runtime::Agy, None).is_none());
+    }
+
+    #[test]
+    fn the_card_and_the_activity_band_name_a_long_limit() {
+        let now = local_ms(12, 17, 17, 0);
+        let reset = local_ms(12, 20, 2, 24);
+        let b = block(
+            Runtime::CodexCli,
+            QuotaScope::Account,
+            reset,
+            &[("g", 1, "dev-core"), ("g", 2, "dev-ui"), ("h", 3, "qa")],
+        );
+        let at = reset + crate::runtime::WAKE_BUFFER_MS;
+        assert_eq!(
+            quota_card_text(at, true, true, Runtime::CodexCli, Some(&b), now),
+            "⏳ Codex 주간 한도 · 12월 20일 02:24"
+        );
+        assert_eq!(quota_card_text(at, true, true, Runtime::Agy, None, now), "⏳ Antigravity 한도 · 12월 20일 02:24");
+        assert_eq!(quota_card_text(at, true, false, Runtime::CodexCli, None, now), "⏳ Codex 한도 · 풀리는 시각 모름");
+        let soon = now + 20 * MIN;
+        let short = quota_card_text(soon, false, true, Runtime::CodexCli, Some(&b), now);
+        assert!(short.starts_with("⏳ ") && short.ends_with("(20분 후) 복구"), "{short}");
+
+        assert_eq!(limit_band_note(&b, "g", 1), "Codex 주간 한도예요. 다른 에이전트 2개도 같이 기다려요.");
+        let alone = block(Runtime::CodexCli, QuotaScope::Account, reset, &[("g", 1, "dev-core")]);
+        assert_eq!(limit_band_note(&alone, "g", 1), "Codex 주간 한도예요.");
     }
 }

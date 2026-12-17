@@ -247,17 +247,29 @@ pub struct Request {
     /// What the turns that worked on this request used, without the requests it led to (see
     /// `subtree_usage`). A usage reset doesn't clear it.
     pub usage: Usage,
+    /// Unix epoch milliseconds when the sender was told that a usage limit holds this request
+    /// back (a status notice, or a warning when it was sent). Once per limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_notice_ms: Option<i64>,
+    /// It waits for nothing any more (its requests were cancelled), yet no turn of its agent would
+    /// answer it: it is queued again for a short turn asking its agent to finish it, not to read
+    /// the request anew. Cleared when it sends another request for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub finish_due: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InboxItem {
     Request(ReqId),
-    /// An answer (or failure) for a request this node sent.
+    /// An answer (or failure) for a request this node sent. With `notice`, only news about it:
+    /// a usage limit holds it back. The request stays open and its parent keeps waiting.
     Reply {
         child: ReqId,
         from: u64,
         content: String,
         error: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notice: bool,
     },
     /// Replies to requests sent while handling one parent request, taken in a single turn. Only
     /// made when a turn starts (and kept for its retry): saved files and the wire carry the
@@ -271,6 +283,9 @@ pub struct ReplyItem {
     pub from: u64,
     pub content: String,
     pub error: bool,
+    /// A status notice (see [`InboxItem::Reply`]); a batch holds notices only, or none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice: bool,
 }
 
 impl InboxItem {
@@ -278,8 +293,8 @@ impl InboxItem {
     pub fn replies(&self) -> Vec<ReplyItem> {
         match self {
             Self::Request(_) => Vec::new(),
-            Self::Reply { child, from, content, error } => {
-                vec![ReplyItem { child: *child, from: *from, content: content.clone(), error: *error }]
+            Self::Reply { child, from, content, error, notice } => {
+                vec![ReplyItem { child: *child, from: *from, content: content.clone(), error: *error, notice: *notice }]
             }
             Self::Replies(all) => all.clone(),
         }
@@ -291,6 +306,15 @@ impl InboxItem {
             Self::Request(_) => None,
             Self::Reply { child, .. } => Some(*child),
             Self::Replies(all) => all.first().map(|r| r.child),
+        }
+    }
+
+    /// A status notice about a request held back by a usage limit, not a reply.
+    pub fn is_notice(&self) -> bool {
+        match self {
+            Self::Request(_) => false,
+            Self::Reply { notice, .. } => *notice,
+            Self::Replies(all) => all.first().is_some_and(|r| r.notice),
         }
     }
 
@@ -322,7 +346,7 @@ impl InboxItem {
 
 impl From<ReplyItem> for InboxItem {
     fn from(r: ReplyItem) -> Self {
-        Self::Reply { child: r.child, from: r.from, content: r.content, error: r.error }
+        Self::Reply { child: r.child, from: r.from, content: r.content, error: r.error, notice: r.notice }
     }
 }
 
@@ -356,6 +380,15 @@ pub struct SavedQueue {
     /// Unix epoch milliseconds when a quota-limited node should automatically revive.
     #[serde(default)]
     pub quota_retry_at_ms: Option<i64>,
+    /// The quota wait knows when the limit resets (not a backoff).
+    #[serde(default)]
+    pub quota_known: bool,
+    /// Unix epoch milliseconds when the quota wait began.
+    #[serde(default)]
+    pub quota_since_ms: Option<i64>,
+    /// The quota wait is a backend-wide block's: no turn of it has started.
+    #[serde(default)]
+    pub held_by_block: bool,
 }
 
 /// A node's peers by id, each as the line its system prompt has for it.
@@ -395,6 +428,21 @@ pub struct NodeState {
     pub quota_retry_at_ms: Option<i64>,
     /// Consecutive quota retry attempts (reset on success or manual stop).
     pub(super) quota_retries: u32,
+    /// The quota wait knows when the limit resets (not a backoff).
+    pub quota_known: bool,
+    /// Unix epoch milliseconds when the quota wait began (kept over consecutive retries).
+    pub quota_since_ms: Option<i64>,
+    /// Waits, without having started a turn, for a backend-wide block of its CLI
+    /// ([`super::RuntimeBlocks`]): it starts when the block is gone or it is the block's probe.
+    pub held_by_block: bool,
+    /// A failed quota wait that a block knows about: it wakes as soon as that block is gone.
+    pub(super) on_block: bool,
+    /// The running turn tests whether this block is over.
+    pub(super) probe: Option<super::BlockKey>,
+    /// The user asked to try now: the node probes its block at the next chance.
+    pub(super) probe_now: bool,
+    /// The block whose hold this node has logged already.
+    pub(super) block_logged: Option<u64>,
     /// A transient failure (network or quota) the node will retry on its own; `None` otherwise.
     pub retry: Option<RetryState>,
     /// Consecutive network retries of the current item (reset on success or manual stop).
@@ -459,6 +507,13 @@ impl NodeState {
             failure_kind: None,
             quota_retry_at_ms: None,
             quota_retries: 0,
+            quota_known: false,
+            quota_since_ms: None,
+            held_by_block: false,
+            on_block: false,
+            probe: None,
+            probe_now: false,
+            block_logged: None,
             retry: None,
             net_retries: 0,
             turns: 0,
@@ -487,6 +542,25 @@ impl NodeState {
         }
     }
 
+    /// Ends a quota (or other retry) wait, failed or held by a block, without a log line.
+    pub(super) fn end_wait(&mut self) {
+        self.quota_retry_at_ms = None;
+        self.retry = None;
+        self.failure_kind = None;
+        self.held_by_block = false;
+        self.on_block = false;
+    }
+
+    /// Forgets what ties this node to a usage-limit block (a stop drops its work). A running
+    /// probe keeps `probe` until its turn ends.
+    pub(super) fn clear_block_wait(&mut self) {
+        self.quota_known = false;
+        self.quota_since_ms = None;
+        self.held_by_block = false;
+        self.on_block = false;
+        self.probe_now = false;
+    }
+
     pub fn queued(&self) -> usize {
         self.flat_inbox().len() + self.mirror_queued
     }
@@ -496,8 +570,14 @@ impl NodeState {
         self.sent_notices.iter().chain(&self.notices).cloned().collect()
     }
 
-    /// The inbox as older versions know it: no batches.
+    /// The inbox as clients see it: no batches, and no status notices (older apps would show one
+    /// as a reply).
     pub fn flat_inbox(&self) -> Vec<InboxItem> {
+        self.inbox.iter().filter(|item| !item.is_notice()).flat_map(InboxItem::flat).collect()
+    }
+
+    /// The inbox as it is saved: no batches, status notices included.
+    pub(super) fn flat_inbox_with_notices(&self) -> Vec<InboxItem> {
         self.inbox.iter().flat_map(InboxItem::flat).collect()
     }
 

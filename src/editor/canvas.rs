@@ -689,6 +689,7 @@ impl GraphEditor {
     /// over the requests (cards used to lock and scan per node).
     fn canvas_live(&self) -> CanvasLive {
         let now_ms = chrono::Local::now().timestamp_millis();
+        let blocks = self.machine(&self.active_machine).map_or(&[][..], |m| m.blocks.as_slice());
         let s = self.runtime.lock();
         let mut live = CanvasLive { paused: s.paused, group_turns: s.group_turns.clone(), ..Default::default() };
         // Per target: summed pending child replies and the newest open request's creation time.
@@ -722,8 +723,12 @@ impl GraphEditor {
                 }
                 Status::Error => match st.quota_retry_at_ms {
                     Some(at_ms) => {
-                        let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
-                        (Some((format!("⏳ {eta} 복구"), None, AMBER)), false)
+                        let family = crate::runtime::model_family(&self.graph, n);
+                        let block = super::attention::block_for(blocks, &self.active_graph_id, id, n.runtime, family);
+                        let long = crate::runtime::waits_long(st, now_ms);
+                        let text =
+                            super::attention::quota_card_text(at_ms, long, st.quota_known, n.runtime, block, now_ms);
+                        (Some((text, None, AMBER)), false)
                     }
                     None => (Some((error_telemetry_text(&st.log), None, RED)), false),
                 },

@@ -759,7 +759,7 @@ pub fn queue_rows(
                     .map(|r| r.id),
             }]
         }
-        InboxItem::Reply { child, from, content, error } => vec![reply(*child, *from, content, *error, running)],
+        InboxItem::Reply { child, from, content, error, .. } => vec![reply(*child, *from, content, *error, running)],
         InboxItem::Replies(all) => all.iter().map(|r| reply(r.child, r.from, &r.content, r.error, running)).collect(),
     };
     let mut rows: Vec<QueueRow> =
@@ -977,6 +977,8 @@ struct FeedParams<'a> {
     failure_hint: Option<&'static str>,
     /// Scheduled automatic revival after a quota limit: `(node_id, retry_at_ms)`.
     quota_retry: Option<(u64, i64)>,
+    /// The dim line under it: which limit, and who else waits for it.
+    quota_note: Option<String>,
     member_chips: Option<AnyElement>,
     /// "● 실행 중 · 대기 N" above the composer (running node or a queue).
     status_strip: Option<AnyElement>,
@@ -1313,6 +1315,17 @@ impl GraphEditor {
         self.chat.update(cx, |c, cx| c.set_text(draft.text, cx));
     }
 
+    /// For the band of agent `id` that waits for a usage limit: the limit of its machine that
+    /// holds it back, and who else waits for it. `None` without such a limit (an older backend,
+    /// a limit of its own).
+    fn limit_note(&self, id: u64) -> Option<String> {
+        let node = self.graph.node(id)?;
+        let blocks = &self.machine(&self.active_machine)?.blocks;
+        let family = crate::runtime::model_family(&self.graph, node);
+        let block = super::attention::block_for(blocks, &self.active_graph_id, id, node.runtime, family)?;
+        Some(super::attention::limit_band_note(block, &self.active_graph_id, id))
+    }
+
     pub(super) fn render_activity(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
         self.log_views.begin_frame(format!("activity:{}:{id}", self.active_graph_id));
         let key = (self.active_graph_id.clone(), id);
@@ -1429,6 +1442,7 @@ impl GraphEditor {
             log_file,
             failure_hint: if quota_retry_at_ms.is_some() { None } else { failure.map(|f| f.hint()) },
             quota_retry: quota_retry_at_ms.map(|at| (id, at)),
+            quota_note: quota_retry_at_ms.and_then(|_| self.limit_note(id)),
             member_chips: None,
             status_strip,
             queue_len,
@@ -1801,6 +1815,7 @@ impl GraphEditor {
             log_file: None,
             failure_hint: None,
             quota_retry: None,
+            quota_note: None,
             member_chips: Some(chips),
             status_strip: None,
             queue_len: 0,
@@ -1971,7 +1986,16 @@ impl GraphEditor {
                     .bg(alpha(AMBER, 0x18))
                     .text_size(px(FS_BODY_SM))
                     .text_color(rgb(AMBER))
-                    .child(div().flex_1().child(format!("⏳ 한도 복구 대기 · {eta} 자동 재개")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(format!("⏳ 한도 복구 대기 · {eta} 자동 재개"))
+                            .when_some(p.quota_note.take(), |d, note| {
+                                d.child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(note))
+                            }),
+                    )
                     .child(
                         div()
                             .id("quota-retry-now")
@@ -3696,7 +3720,7 @@ mod tests {
         let inbox = std::collections::VecDeque::from(vec![
             InboxItem::Request(2),
             InboxItem::Request(3),
-            InboxItem::Reply { child: 7, from: 9, content: "끝났어요".into(), error: false },
+            InboxItem::Reply { child: 7, from: 9, content: "끝났어요".into(), error: false, notice: false },
         ]);
         let rows = queue_rows(Some(&InboxItem::Request(1)), &inbox, &reqs, false, &|n| format!("n{n}"));
         // A request that waits for child replies, or the first item after a restart, cannot be cancelled.

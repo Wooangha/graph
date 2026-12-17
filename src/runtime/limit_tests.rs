@@ -348,7 +348,8 @@ fn claude_quota_wait_survives_restart_and_stop_and_retry_now_keep_their_meaning(
         let saved = rt.snapshot(&graph);
         let again = AgentRuntime::inert();
         again.resume_project(&serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap(), false);
-        assert!(again.is_paused());
+        // It only waits for a limit with a known reset: no pause (quota-routing spec 7).
+        assert!(!again.is_paused());
         assert!(again.lock().requests[&request].open);
         assert!(again.lock().nodes[&node].quota_retry_at_ms.is_some());
         if stop {

@@ -4,15 +4,19 @@ use serde_json::{Value, json};
 
 use crate::model::{Graph, Group, GroupKind, NewAgent, NewGraph, NewGroup, Runtime as Rt};
 
-use super::types::LogMeta;
-use super::{AgentRuntime, ChangeSource, LogKind, NodeState, Party, ReqId, State, Status, stop_node_locked};
+use super::limit_notice;
+use super::types::{LogMeta, MAX_NOTICES};
+use super::{
+    AgentRuntime, ChangeSource, InboxItem, LogKind, NodeState, Notice, Party, ReqId, RequestStatus, State, Status,
+    stop_node_locked,
+};
 
 impl AgentRuntime {
     /// The graph tools `node` may use right now (others are hidden from its tool list).
     pub fn tools_for(&self, node: u64) -> Vec<&'static str> {
         let s = self.lock();
         let g = &s.graph;
-        let mut out = vec!["list_peers", "send_message", "notify", "reply_message"];
+        let mut out = vec!["list_peers", "send_message", "notify", "reply_message", "cancel_request"];
         let Some(n) = g.node(node) else { return out };
         if n.allow_spawn && !n.archived && (n.group.is_none() || g.is_leader(node)) {
             out.extend(["spawn_node", "archive_node", "spawn_group", "archive_group", "peek_log"]);
@@ -42,6 +46,7 @@ impl AgentRuntime {
 
     pub fn tool_list_peers(&self, node: u64, include_archived: bool) -> Value {
         let s = self.lock();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let peers: Vec<Value> = s
             .graph
             .peers(node)
@@ -64,7 +69,7 @@ impl AgentRuntime {
                     .map(|r| r.id)
                     .collect();
                 open_requests_from_me.sort_unstable();
-                json!({
+                let mut peer = json!({
                     "id": p.id,
                     "name": p.name,
                     "description": p.description,
@@ -84,10 +89,15 @@ impl AgentRuntime {
                     "idle_for_s": state.map_or(0, |n| n.last_activity.elapsed().as_secs()),
                     "last_tool": last_tool,
                     "open_requests_from_me": open_requests_from_me,
-                })
+                });
+                // Only for a peer that a usage limit keeps from working.
+                if let Some(limit) = limit_notice::peer_limit(&s, p.id, now_ms) {
+                    peer["limit"] = limit_notice::limit_json(limit, now_ms);
+                }
+                peer
             })
             .collect();
-        let mut result = json!({ "peers": peers });
+        let mut result = json!({ "peers": peers, "runtimes": limit_notice::runtimes_json(&s, now_ms) });
         if s.graph.node(node).is_some_and(|node| node.allow_spawn) {
             result["creation_limits"] = json!(s.creation_limits());
         }
@@ -100,14 +110,19 @@ impl AgentRuntime {
         let parent = s.nodes.get(&node).and_then(|n| n.active);
         let id = s.new_request(Party::Node(node), to, content.to_string(), parent);
         let to_name = s.name(to);
+        let warning = limit_warning(&mut s, to, id);
         let line = format!("→ {to_name} (req {id}): {content}");
         s.log_with(node, LogKind::SendOut, line, LogMeta::message(id, to_name));
         drop(s);
         self.bump();
-        Ok(json!({
+        let mut result = json!({
             "request_id": id,
             "note": "Sent. The reply will arrive later as a new turn; end your turn now if you have nothing else to do."
-        }))
+        });
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
+        Ok(result)
     }
 
     pub fn tool_reply(&self, node: u64, request_id: ReqId, content: &str) -> Result<Value, String> {
@@ -134,6 +149,38 @@ impl AgentRuntime {
         drop(s);
         self.bump();
         Ok(json!({ "ok": true }))
+    }
+
+    /// `cancel_request`: `node` takes back a request it sent, with every open request under it
+    /// (quota-routing spec 3). Nobody gets a reply turn: the sender took it back itself.
+    pub fn tool_cancel_request(&self, node: u64, request_id: ReqId, reason: Option<&str>) -> Result<Value, String> {
+        let mut s = self.lock();
+        let Some(req) = s.requests.get(&request_id) else {
+            if request_id == 0 || request_id > s.next_req {
+                return Err(format!("unknown request {request_id}"));
+            }
+            return Err(format!("request {request_id} is already answered or closed"));
+        };
+        if req.from != Party::Node(node) {
+            return Err(format!("request {request_id} was not sent by you"));
+        }
+        if !req.open {
+            return Err(format!("request {request_id} is already answered or closed"));
+        }
+        let to = req.to;
+        let bundle = open_bundle(&s, request_id);
+        if let Some(worker) = working_on(&s, &bundle) {
+            return Err(format!(
+                "{} is working on it now. Wait for its reply, or ask the user to stop it",
+                s.name(worker)
+            ));
+        }
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty()).map(|r| summarize(r, MAX_CANCEL_REASON));
+        cancel_bundle(&mut s, node, &bundle, reason.as_deref());
+        let to_name = s.name(to);
+        drop(s);
+        self.bump();
+        Ok(json!({ "ok": true, "note": format!("Cancelled. {to_name} won't do it.") }))
     }
 
     pub fn tool_spawn_node(&self, parent: u64, args: &Value) -> Result<Value, String> {
@@ -400,19 +447,26 @@ impl AgentRuntime {
         let (targets, peer) = group_post_targets(&s, caller, mentions)?;
         let parent = s.nodes.get(&caller).and_then(|n| n.active);
         let mut ids = Vec::new();
+        let mut warnings = Vec::new();
         for &t in &targets {
             let id = s.new_request(Party::Node(caller), t, content.to_string(), parent);
             ids.push(json!({ "to": s.name(t), "request_id": id }));
+            warnings.extend(limit_warning(&mut s, t, id));
         }
         // One line for every copy, so there is no single request id to record.
         let line = format!("→ {peer}: {content}");
         s.log_with(caller, LogKind::SendOut, line, LogMeta { peer: Some(peer), ..LogMeta::default() });
         drop(s);
         self.bump();
-        Ok(json!({
+        let mut result = json!({
             "sent": ids,
             "note": "Posted. Each member's reply arrives later as a new turn; end your turn now."
-        }))
+        });
+        // One line for each member that a usage limit keeps from starting.
+        if !warnings.is_empty() {
+            result["warning"] = json!(warnings.join("\n"));
+        }
+        Ok(result)
     }
 
     pub fn tool_archive_node(&self, caller: u64, target: &str) -> Result<Value, String> {
@@ -428,6 +482,170 @@ impl AgentRuntime {
         self.bump();
         Ok(json!({ "ok": true, "archived": target_name }))
     }
+}
+
+/// The warning for request `request` just sent to `to`, when a usage limit keeps `to` from starting
+/// it (spec 2.2). The sender knows then: the request gets no status notice for this limit.
+fn limit_warning(s: &mut State, to: u64, request: ReqId) -> Option<String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let limit = limit_notice::peer_limit(s, to, now_ms)?;
+    if let Some(r) = s.requests.get_mut(&request) {
+        r.limit_notice_ms = Some(now_ms);
+    }
+    Some(limit_notice::send_warning(&s.name(to), limit, request, now_ms))
+}
+
+/// The most of a `cancel_request` reason the receiver's log keeps, in characters.
+const MAX_CANCEL_REASON: usize = 500;
+
+/// `request` and every open request under it, `request` first.
+fn open_bundle(s: &State, request: ReqId) -> Vec<ReqId> {
+    let mut bundle = vec![request];
+    let mut i = 0;
+    while let Some(&parent) = bundle.get(i) {
+        let mut children: Vec<ReqId> =
+            s.requests.values().filter(|r| r.open && r.parent == Some(parent)).map(|r| r.id).collect();
+        children.sort_unstable();
+        children.retain(|c| !bundle.contains(c));
+        bundle.extend(children);
+        i += 1;
+    }
+    bundle
+}
+
+/// The request an inbox item is work on: a request itself, or the one whose handling asked for
+/// the replies (status notices included).
+fn item_request(s: &State, item: &InboxItem) -> Option<ReqId> {
+    match item {
+        InboxItem::Request(r) => Some(*r),
+        replies => replies.reply_child().and_then(|c| s.requests.get(&c)).and_then(|c| c.parent),
+    }
+}
+
+/// An agent running a turn on one of `bundle`'s requests.
+fn working_on(s: &State, bundle: &[ReqId]) -> Option<u64> {
+    let mut running: Vec<u64> = s
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.status == Status::Running)
+        .filter(|(_, n)| {
+            n.active.is_some_and(|r| bundle.contains(&r))
+                || n.current.as_ref().and_then(|item| item_request(s, item)).is_some_and(|r| bundle.contains(&r))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    running.sort_unstable();
+    running.first().copied()
+}
+
+/// Closes `bundle` (the cancelled request first, then the open requests under it) for `by`, and
+/// takes its work out of every inbox (spec 3, steps 1–5).
+fn cancel_bundle(s: &mut State, by: u64, bundle: &[ReqId], reason: Option<&str>) {
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let by_name = s.name(by);
+    // Replies are matched to the request they belong to while every request still says so.
+    let gone = |s: &State, item: &InboxItem| item_request(s, item).is_some_and(|r| bundle.contains(&r));
+    let ids: Vec<u64> = s.nodes.keys().copied().collect();
+    for &id in &ids {
+        let inbox = std::mem::take(&mut s.nodes.get_mut(&id).unwrap().inbox);
+        let front_gone = inbox.front().is_some_and(|item| gone(s, item));
+        let kept = inbox.into_iter().filter(|item| !gone(s, item)).collect();
+        let n = s.nodes.get_mut(&id).unwrap();
+        n.inbox = kept;
+        // The next item is not what an interrupted turn was doing.
+        if front_gone {
+            n.resumed = false;
+        }
+    }
+
+    let mut receivers = Vec::new();
+    let mut parent = None;
+    for (i, &rid) in bundle.iter().enumerate() {
+        let Some(req) = s.requests.get_mut(&rid) else { continue };
+        let line = match reason {
+            Some(reason) => format!("요청 #{rid}을 {by_name}가 거뒀어요: {reason}"),
+            None => format!("요청 #{rid}을 {by_name}가 거뒀어요"),
+        };
+        let to = req.to;
+        if i == 0 {
+            parent = req.parent;
+            req.open = false;
+            req.pending = 0;
+            req.status = RequestStatus::Cancelled;
+            req.reply = Some(line.clone());
+            req.finished_ms = Some(now_ms);
+            if let Some(parent) = parent.and_then(|p| s.requests.get_mut(&p)).filter(|p| p.open) {
+                parent.pending = parent.pending.saturating_sub(1);
+            }
+        } else {
+            super::interrupt_request(req, now_ms);
+        }
+        if let Some(n) = s.nodes.get_mut(&to) {
+            n.push_log_with(LogKind::System, line, LogMeta::message(rid, by_name.clone()));
+            // Its session may still hold the work; the next turn hears that it is over, once.
+            n.notices.push(Notice {
+                from: by_name.clone(),
+                content: format!("Request {rid} was cancelled by {by_name}; don't continue it."),
+                expires_ms: None,
+            });
+            let over = n.notices.len().saturating_sub(MAX_NOTICES);
+            n.notices.drain(..over);
+        }
+        if !receivers.contains(&to) {
+            receivers.push(to);
+        }
+    }
+
+    // A retry or usage-limit wait for work that is gone waits for nothing. One with other work
+    // left keeps waiting: the limit still holds that work back. Other errors stay as they are.
+    for &id in &receivers {
+        let me = s.blocks.me(id);
+        let Some(n) = s.nodes.get_mut(&id) else { continue };
+        let retrying = n.retry.is_some() || n.quota_retry_at_ms.is_some() || n.held_by_block;
+        if !retrying || !n.inbox.is_empty() || n.status == Status::Running {
+            continue;
+        }
+        n.end_wait();
+        n.clear_block_wait();
+        n.quota_retries = 0;
+        n.net_retries = 0;
+        n.status = Status::Idle;
+        // A probe of a block that has nothing left to test lets the next agent test it.
+        if let Some(key) = n.probe.take() {
+            s.blocks.blocks.end_probe(key, &me);
+        }
+    }
+    if let Some(parent) = parent {
+        give_parent_a_turn(s, parent);
+    }
+    for id in receivers.into_iter().chain([by]) {
+        s.refresh_status(id);
+    }
+}
+
+/// An open request that waits for nothing more (a cancel took its last pending request) but that
+/// no turn would answer: none runs on it, none is queued for it (a status notice about its work is
+/// old news then, and is dropped), and no reply will come to start one. Its agent gets a short
+/// turn that asks it to finish the request (see [`super::Request::finish_due`]); that turn's end
+/// answers it as usual. Checked after a cancel, at the end of a turn on it, and when a status
+/// notice about its work is dropped. Returns whether it queued the turn.
+pub(super) fn give_parent_a_turn(s: &mut State, parent: ReqId) -> bool {
+    let Some(to) = s.requests.get(&parent).filter(|p| p.open && p.pending == 0).map(|p| p.to) else {
+        return false;
+    };
+    let Some(n) = s.nodes.get(&to) else { return false };
+    // Running on it: the end of that turn answers it (or checks again).
+    if n.status == Status::Running && n.active == Some(parent) {
+        return false;
+    }
+    if working_on(s, &[parent]).is_some()
+        || n.inbox.iter().any(|item| !item.is_notice() && item_request(s, item) == Some(parent))
+    {
+        return false;
+    }
+    s.requests.get_mut(&parent).unwrap().finish_due = true;
+    s.nodes.get_mut(&to).unwrap().inbox.push_back(InboxItem::Request(parent));
+    true
 }
 
 fn require_spawn_privileges(graph: &Graph, caller: u64) -> Result<(), String> {

@@ -203,6 +203,11 @@ fn rescan() {
 }
 
 impl CliJobs {
+    /// The file that runs `runtime` on this machine, as this backend finds it (tests: their fakes).
+    pub fn locate(&self, runtime: Runtime) -> Option<PathBuf> {
+        (self.sources.locate)(runtime)
+    }
+
     pub fn new(root: &Path, slots: Arc<RuntimeSlots>, sources: Sources) -> Arc<Self> {
         let jobs = Arc::new(Self { root: root.to_path_buf(), slots, sources, inner: Mutex::default() });
         // Written while a job runs and removed when it ends: what is still there was cut off.

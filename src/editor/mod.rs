@@ -385,9 +385,10 @@ pub struct GraphEditor {
     /// A destructive sidebar action waiting for its second click.
     pub(super) confirm: Option<sidebar::Confirm>,
     pub(super) path: Option<PathBuf>,
-    /// Last fetched Codex / Antigravity account limits.
-    pub(super) account_quota: Option<crate::quota::Snapshot>,
-    pub(super) quota_loading: bool,
+    /// Last fetched account limits, of the machine they were read for.
+    pub(super) account_quota: Option<QuotaView>,
+    /// The machines whose account limits are being read now.
+    pub(super) quota_loading: HashSet<MachineId>,
     /// Bottom-drawer shell per machine (an SSH session for remote ones), made on first use.
     pub(super) terminals: HashMap<MachineId, Entity<TerminalView>>,
     pub(super) terminal_open: bool,
@@ -641,7 +642,7 @@ impl GraphEditor {
             pending_budget_action: None,
             path: None,
             account_quota: None,
-            quota_loading: false,
+            quota_loading: HashSet::new(),
             terminals: HashMap::new(),
             terminal_open: false,
             terminal_height: TERMINAL_DEFAULT_H,
@@ -1165,38 +1166,64 @@ impl GraphEditor {
         }
     }
 
-    /// Re-reads Codex limits from its session files and asks `agy usage`, on a background
-    /// thread. Neither calls a model, so checking costs no quota.
+    /// Re-reads the account limits of the machine on screen, on a background thread. A remote
+    /// machine's backend reads its own accounts (`GET /api/quota`); for this PC, or a remote
+    /// backend too old for that, Codex limits come from its session files here and `agy usage`
+    /// is asked here. Neither calls a model, so checking costs no quota.
     pub(super) fn refresh_quota(&mut self, cx: &mut Context<Self>) {
-        if self.quota_loading {
+        let machine = self.active_machine.clone();
+        if !self.quota_loading.insert(machine.clone()) {
             return;
         }
-        self.quota_loading = true;
         cx.notify();
         let backend = self.backend().cloned();
+        let remote = machine != MachineId::Local;
         cx.spawn(async move |this, cx| {
-            let (snap, claude) = cx
+            let (view, claude) = cx
                 .background_executor()
                 .spawn(async move {
+                    // It asks the CLIs now: slower than other calls.
+                    let asked = remote.then(|| match backend.as_ref() {
+                        Some(b) => {
+                            b.client.clone().with_timeout(Duration::from_secs(40)).call("GET", "/api/quota", None)
+                        }
+                        None => Err(anyhow::anyhow!("연결되어 있지 않아요")),
+                    });
+                    // This PC's own Claude reading, or an older remote backend's.
                     let claude = backend
+                        .filter(|_| !remote || quota_endpoint_missing(&asked))
                         .and_then(|b| b.client.call("GET", "/api/quota/claude", None).ok())
                         .and_then(|v| serde_json::from_value::<Option<crate::quota::AccountQuota>>(v).ok())
                         .flatten();
-                    let snap = crate::quota::read_snapshot();
-                    (snap, claude)
+                    let view = quota_view(machine, remote, asked, crate::quota::read_snapshot);
+                    (view, claude)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if claude.is_some() {
                     crate::quota::set_claude_quota_cache(claude);
                 }
-                this.account_quota = Some(snap);
-                this.quota_loading = false;
+                this.quota_loading.remove(&view.machine);
+                // Another machine's answer doesn't replace what the machine on screen shows.
+                let shown_here = this.shown_quota().is_some();
+                if view.machine == this.active_machine || !shown_here {
+                    this.account_quota = Some(view);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// The account limits of the machine on screen are being read now.
+    pub(super) fn quota_loading_here(&self) -> bool {
+        self.quota_loading.contains(&self.active_machine)
+    }
+
+    /// The account limits read for the machine on screen, if any.
+    pub(super) fn shown_quota(&self) -> Option<&QuotaView> {
+        self.account_quota.as_ref().filter(|q| q.machine == self.active_machine)
     }
 
     /// Shows a message: severity falls back to keyword classification (`looks_like_error`).
@@ -2091,6 +2118,68 @@ impl GraphEditor {
 }
 
 /// Names one backend connection: this PC's daemon, or a remote one by label and port.
+/// The account limits the usage tab shows, as read for one machine.
+#[derive(Clone, Debug)]
+pub(super) struct QuotaView {
+    pub machine: MachineId,
+    pub codex: crate::quota::QuotaInfo,
+    pub agy: crate::quota::QuotaInfo,
+    /// From the machine's own backend; `None`: what the last `/api/quota/claude` left here.
+    pub claude: Option<crate::quota::QuotaInfo>,
+    /// Unix seconds.
+    pub checked_at: i64,
+    /// A remote machine whose backend can't tell (no `/api/quota`): Codex and Antigravity are
+    /// this PC's.
+    pub this_pc: bool,
+}
+
+/// Whether a remote backend's answer to `/api/quota` says it is too old to have it (404).
+fn quota_endpoint_missing(asked: &Option<anyhow::Result<serde_json::Value>>) -> bool {
+    matches!(asked, Some(Err(e)) if e.downcast_ref::<crate::remote::RemoteApiError>().is_some_and(|a| a.status == 404))
+}
+
+/// What the account card shows for `machine`: a remote backend's own answer to `/api/quota` (its
+/// accounts); for this PC, or a remote backend too old to have `/api/quota`, what `read_here`
+/// reads on this PC, marked as such for a remote machine. A remote backend that has it but failed
+/// (a timeout, an error) shows that failure: this PC's values are not its.
+fn quota_view(
+    machine: MachineId,
+    remote: bool,
+    asked: Option<anyhow::Result<serde_json::Value>>,
+    read_here: impl FnOnce() -> crate::quota::Snapshot,
+) -> QuotaView {
+    if remote && !quota_endpoint_missing(&asked) {
+        let theirs = match asked {
+            Some(Ok(v)) => serde_json::from_value::<crate::quota::Quotas>(v).map_err(|e| format!("{e}")),
+            Some(Err(e)) => Err(format!("{e:#}")),
+            None => Err("연결되어 있지 않아요".into()),
+        };
+        return match theirs {
+            Ok(q) => QuotaView {
+                machine,
+                codex: q.codex,
+                agy: q.agy,
+                claude: Some(q.claude),
+                checked_at: q.checked_at,
+                this_pc: false,
+            },
+            Err(e) => {
+                let failed = crate::quota::QuotaInfo::Missing(format!("원격 PC에서 읽지 못했어요: {e}"));
+                QuotaView {
+                    machine,
+                    codex: failed.clone(),
+                    agy: failed.clone(),
+                    claude: Some(failed),
+                    checked_at: chrono::Utc::now().timestamp(),
+                    this_pc: false,
+                }
+            }
+        };
+    }
+    let here = read_here();
+    QuotaView { machine, codex: here.codex, agy: here.agy, claude: None, checked_at: here.checked_at, this_pc: remote }
+}
+
 fn backend_key_of(b: &Backend) -> String {
     format!("{}:{}", b.remote_label.as_deref().unwrap_or("local"), b.client.port())
 }
@@ -2253,6 +2342,45 @@ impl Render for GraphEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_machines_account_card_reads_its_own_backend_or_says_it_shows_this_pc() {
+        use crate::quota::{QuotaInfo, Snapshot};
+        let here = || Snapshot {
+            codex: QuotaInfo::Missing("here".into()),
+            agy: QuotaInfo::Missing("here".into()),
+            checked_at: 1,
+        };
+        let theirs = serde_json::json!({
+            "claude": { "Missing": "no turn yet" },
+            "codex": { "Available": { "windows": [{ "label": "주간", "used_percent": 100.0, "resets_at": 9 }],
+                                      "plan": "pro", "note": null, "observed_at": 5 } },
+            "agy": { "Missing": "not installed" },
+            "checked_at": 7,
+        });
+        let remote = MachineId::Remote("box".into());
+        // A new backend on the remote machine: its accounts, not this PC's.
+        let v = quota_view(remote.clone(), true, Some(Ok(theirs.clone())), || panic!("this PC is not read"));
+        assert!(!v.this_pc && v.machine == remote && v.checked_at == 7);
+        assert!(matches!(&v.codex, QuotaInfo::Available(q) if q.plan.as_deref() == Some("pro")));
+        assert_eq!(v.claude, Some(QuotaInfo::Missing("no turn yet".into())));
+        // An older one (no `/api/quota`): as before, and the card says whose values they are.
+        let old = || Some(Err(crate::remote::RemoteApiError::refused(404, "not found").into()));
+        let v = quota_view(remote.clone(), true, old(), here);
+        assert!(v.this_pc && v.claude.is_none() && v.codex == QuotaInfo::Missing("here".into()));
+        // A new one that didn't answer in time: its error, never this PC's values as if they were its.
+        let v = quota_view(remote.clone(), true, Some(Err(anyhow::anyhow!("timed out"))), || panic!("not read"));
+        assert!(!v.this_pc && v.machine == remote);
+        let failed = QuotaInfo::Missing("원격 PC에서 읽지 못했어요: timed out".into());
+        assert_eq!((&v.codex, &v.agy, v.claude.as_ref()), (&failed, &failed, Some(&failed)));
+        let v = quota_view(remote, true, Some(Err(crate::remote::RemoteApiError::refused(500, "boom").into())), || {
+            panic!("not read")
+        });
+        assert!(!v.this_pc && matches!(&v.codex, QuotaInfo::Missing(why) if why.contains("boom")));
+        // This PC reads its own, as before.
+        let v = quota_view(MachineId::Local, false, Some(Ok(theirs)), here);
+        assert!(!v.this_pc && v.checked_at == 1);
+    }
 
     #[test]
     fn parse_limit_checks_digits_and_range() {

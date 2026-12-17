@@ -242,18 +242,13 @@ pub fn build_id() -> String {
     format!("{}-{stamp}", meta.len())
 }
 
-/// Stops an outdated backend when no agent is working and nothing is queued or open.
-/// Returns true once it is gone.
+/// Stops an outdated backend when no agent is working and nothing is queued or open (or, as the
+/// backend tells, its graphs only wait for usage limits to reset). Returns true once it is gone.
 fn replace_idle_backend(info: &DaemonInfo) -> bool {
     let c = RemoteClient::new(info.port, info.token.clone()).with_timeout(Duration::from_secs(5));
     let Ok(v) = c.call("GET", "/api/graphs", None) else { return false };
-    let busy = v["status"].as_object().is_some_and(|m| {
-        m.values().any(|s| {
-            ["running", "waiting", "open_requests", "queued"].iter().any(|k| s[*k].as_u64().unwrap_or(0) > 0)
-                || s["paused"].as_bool() == Some(true)
-        })
-    });
-    if busy || c.call("POST", "/api/shutdown", Some(&serde_json::json!({}))).is_err() {
+    let Some(stop) = replacing_shutdown(&v) else { return false };
+    if c.call("POST", "/api/shutdown", Some(&stop)).is_err() {
         return false;
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -264,6 +259,26 @@ fn replace_idle_backend(info: &DaemonInfo) -> bool {
         std::thread::sleep(Duration::from_millis(150));
     }
     false
+}
+
+/// The `POST /api/shutdown` body that replaces a backend whose `/api/graphs` answer is `graphs`,
+/// or `None` while it is busy. A backend that tells `replaceable` is trusted with it, and checks
+/// it again as it stops; an older one is idle only when nothing runs, waits, is open or queued.
+fn replacing_shutdown(graphs: &Value) -> Option<Value> {
+    let status = graphs["status"].as_object();
+    let tells =
+        graphs.get("blocks").is_some() || status.is_some_and(|m| m.values().any(|s| s.get("replaceable").is_some()));
+    if tells {
+        let replaceable = status.is_none_or(|m| m.values().all(|s| s["replaceable"] == true));
+        return replaceable.then(|| json!({ "if_replaceable": true }));
+    }
+    let busy = status.is_some_and(|m| {
+        m.values().any(|s| {
+            ["running", "waiting", "open_requests", "queued"].iter().any(|k| s[*k].as_u64().unwrap_or(0) > 0)
+                || s["paused"].as_bool() == Some(true)
+        })
+    });
+    (!busy).then(|| json!({}))
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -460,6 +475,30 @@ impl StoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_that_tells_replaceable_is_stopped_on_that_alone_and_an_older_one_by_the_old_rule() {
+        let waits_for_a_limit = json!({ "running": 0, "waiting": 1, "open_requests": 2, "queued": 1, "paused": false });
+        let with = |replaceable: bool| {
+            let mut s = waits_for_a_limit.clone();
+            s["replaceable"] = json!(replaceable);
+            s
+        };
+        // A new backend: only `replaceable` counts, and it checks again as it stops.
+        let new = json!({ "index": {}, "blocks": [], "status": { "a": with(true), "b": with(true) } });
+        assert_eq!(replacing_shutdown(&new), Some(json!({ "if_replaceable": true })));
+        let busy = json!({ "index": {}, "blocks": [], "status": { "a": with(true), "b": with(false) } });
+        assert_eq!(replacing_shutdown(&busy), None);
+        let idle_new = json!({ "index": {}, "blocks": [], "status": {} });
+        assert_eq!(replacing_shutdown(&idle_new), Some(json!({ "if_replaceable": true })));
+        // An older backend: the old rule, and a plain stop.
+        let old = json!({ "index": {}, "status": { "a": waits_for_a_limit } });
+        assert_eq!(replacing_shutdown(&old), None);
+        let idle = json!({ "running": 0, "waiting": 0, "open_requests": 0, "queued": 0, "paused": false });
+        assert_eq!(replacing_shutdown(&json!({ "index": {}, "status": { "a": idle } })), Some(json!({})));
+        let paused = json!({ "running": 0, "waiting": 0, "open_requests": 0, "queued": 0, "paused": true });
+        assert_eq!(replacing_shutdown(&json!({ "index": {}, "status": { "a": paused } })), None);
+    }
 
     #[test]
     fn model_catalog_client_preserves_an_old_backends_404() {

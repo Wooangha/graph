@@ -351,6 +351,7 @@ impl AgentRuntime {
                 backend_budget_warning: false,
                 saving: Default::default(),
                 create_graph: None,
+                blocks: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -401,6 +402,7 @@ impl AgentRuntime {
                 backend_budget_warning: false,
                 saving: Default::default(),
                 create_graph: None,
+                blocks: Default::default(),
                 paused: false,
                 port: 0,
             })),
@@ -860,6 +862,9 @@ struct MirrorNode {
     resumed: bool,
     failure_kind: Option<super::health::FailureKind>,
     quota_retry_at_ms: Option<i64>,
+    quota_known: bool,
+    quota_since_ms: Option<i64>,
+    held_by_block: bool,
     retry: Option<super::types::RetryState>,
     draft: Option<LogEntry>,
     first_seq: Option<u64>,
@@ -905,6 +910,9 @@ impl MirrorNode {
             resumed: n["resumed"].as_bool().unwrap_or(false),
             failure_kind: decode(&n["failure_kind"]),
             quota_retry_at_ms: n["quota_retry_at_ms"].as_i64(),
+            quota_known: n["quota_known"].as_bool().unwrap_or(false),
+            quota_since_ms: n["quota_since_ms"].as_i64(),
+            held_by_block: n["held_by_block"].as_bool().unwrap_or(false),
             retry: decode(&n["retry"]),
             draft: decode(&n["draft"]),
             first_seq: n["first_seq"].as_u64(),
@@ -930,6 +938,9 @@ impl MirrorNode {
             || st.resumed != self.resumed
             || st.failure_kind != self.failure_kind
             || st.quota_retry_at_ms != self.quota_retry_at_ms
+            || st.quota_known != self.quota_known
+            || st.quota_since_ms != self.quota_since_ms
+            || st.held_by_block != self.held_by_block
             || st.retry != self.retry
             || st.draft.as_ref().map(|d| &d.text) != self.draft.as_ref().map(|d| &d.text)
             || self.reset
@@ -949,6 +960,9 @@ impl MirrorNode {
         st.resumed = self.resumed;
         st.failure_kind = self.failure_kind;
         st.quota_retry_at_ms = self.quota_retry_at_ms;
+        st.quota_known = self.quota_known;
+        st.quota_since_ms = self.quota_since_ms;
+        st.held_by_block = self.held_by_block;
         st.retry = self.retry;
         st.draft = self.draft;
         if let Some(first) = self.first_seq {

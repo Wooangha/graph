@@ -495,7 +495,7 @@ impl GraphEditor {
             match self.selected.filter(|id| self.graph.node(*id).is_some()) {
                 Some(id) => self.render_node_panel(id, cx),
                 None => {
-                    if self.account_quota.is_none() && !self.quota_loading {
+                    if self.shown_quota().is_none() && !self.quota_loading_here() {
                         self.refresh_quota(cx);
                     }
                     self.render_root_panel(cx)
@@ -1073,11 +1073,15 @@ impl GraphEditor {
     fn render_account_quota(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let now = quota::now_secs();
         let loading = || QuotaInfo::Missing("불러오는 중…".into());
-        let (codex, agy) = match &self.account_quota {
-            Some(snap) => (snap.codex.clone(), snap.agy.clone()),
+        let shown = self.shown_quota();
+        let (codex, agy) = match shown {
+            Some(q) => (q.codex.clone(), q.agy.clone()),
             None => (loading(), loading()),
         };
-        let checked = self.account_quota.as_ref().map(|snap| quota::age_text(snap.checked_at, now));
+        let claude = shown.and_then(|q| q.claude.clone()).unwrap_or_else(quota::claude_quota);
+        // A remote machine whose backend can't read its own: these are this PC's.
+        let this_pc = shown.is_some_and(|q| q.this_pc);
+        let checked = shown.map(|q| quota::age_text(q.checked_at, now));
 
         // One window ("5시간", "주간") as a row: label and reset time, the bar, what is left.
         let tile = |label: String, used: f64, reset: Option<String>| {
@@ -1133,54 +1137,56 @@ impl GraphEditor {
                 )
         };
 
-        let section =
-            |rt: Runtime, info: QuotaInfo| {
-                let head =
-                    div().flex().items_center().gap_1p5().child(dot(rt.color(), 7.)).child(
-                        div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(rt.label()),
-                    );
-                match info {
-                    QuotaInfo::Available(q) => {
-                        let plan = q.plan.clone();
-                        let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
-                        let tiles: Vec<_> = q
-                            .windows
-                            .into_iter()
-                            .map(|w| {
-                                let reset = w.resets_at.map(|r| quota::reset_text(r, now));
-                                tile(w.label, w.used_percent, reset)
-                            })
-                            .collect();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                head.when_some(plan, |d, p| {
-                                    d.child(
-                                        div()
-                                            .px_1p5()
-                                            .rounded_sm()
-                                            .bg(rgb(RAISED))
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(p),
-                                    )
-                                })
-                                .child(div().flex_1())
-                                .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
-                            )
-                            .child(div().flex().flex_col().children(tiles))
-                            .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
-                    }
-                    QuotaInfo::Missing(why) => div()
+        let section = |rt: Runtime, info: QuotaInfo, this_pc: bool| {
+            let head = div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(dot(rt.color(), 7.))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(rt.label()))
+                .when(this_pc, |d| d.child(div().text_xs().text_color(rgb(AMBER)).child("이 PC의 값이에요")));
+            match info {
+                QuotaInfo::Available(q) => {
+                    let plan = q.plan.clone();
+                    let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
+                    let tiles: Vec<_> = q
+                        .windows
+                        .into_iter()
+                        .map(|w| {
+                            let reset = w.resets_at.map(|r| quota::reset_text(r, now));
+                            tile(w.label, w.used_percent, reset)
+                        })
+                        .collect();
+                    div()
                         .flex()
                         .flex_col()
-                        .gap_1p5()
-                        .child(head)
-                        .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(FAINT)).child(why)),
+                        .gap_2()
+                        .child(
+                            head.when_some(plan, |d, p| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(RAISED))
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(p),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
+                        )
+                        .child(div().flex().flex_col().children(tiles))
+                        .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
                 }
-            };
+                QuotaInfo::Missing(why) => div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(head)
+                    .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(FAINT)).child(why)),
+            }
+        };
         let divider = || div().h(px(1.)).bg(rgb(BORDER));
         div()
             .flex()
@@ -1201,18 +1207,18 @@ impl GraphEditor {
                             .text_xs()
                             .border_1()
                             .border_color(rgb(BORDER))
-                            .child(if self.quota_loading { "확인 중…" } else { "↻ 새로고침" })
+                            .child(if self.quota_loading_here() { "확인 중…" } else { "↻ 새로고침" })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_quota(cx))),
                     ),
             )
             .child(
                 card()
                     .gap_3()
-                    .child(section(Runtime::CodexCli, codex))
+                    .child(section(Runtime::CodexCli, codex, this_pc))
                     .child(divider())
-                    .child(section(Runtime::Agy, agy))
+                    .child(section(Runtime::Agy, agy, this_pc))
                     .child(divider())
-                    .child(section(Runtime::ClaudeCli, quota::claude_quota()))
+                    .child(section(Runtime::ClaudeCli, claude, false))
                     .child(
                         div()
                             .text_xs()

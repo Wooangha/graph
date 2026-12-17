@@ -71,7 +71,20 @@ pub(super) fn route<'a>(
         }
         (Post, ["api", "attachments"]) => return upload_attachment(body),
         (Get, ["api", "graphs"]) => {
-            return Ok(json!({ "index": hub.index(), "status": hub.graphs_status() }));
+            return Ok(json!({ "index": hub.index(), "status": hub.graphs_status(), "blocks": hub.blocks_status() }));
+        }
+        // `[기다리기]`: the user waits this usage limit out, on every screen.
+        (Post, ["api", "blocks", runtime, scope, "wait"]) => {
+            let key = block_key(runtime, scope)?;
+            if !hub.blocks().mark_waiting(key) {
+                return Err(api_err(404, "no such block"));
+            }
+            return Ok(json!({ "ok": true, "blocks": hub.blocks_status() }));
+        }
+        // The CLIs' usage limits as this machine sees them (its accounts, not the app's PC).
+        (Get, ["api", "quota"]) => {
+            let quotas = crate::quota::read_quotas(&|rt| hub.cli_jobs.locate(rt));
+            return serde_json::to_value(quotas).map_err(|e| api_err(500, e.to_string()));
         }
         (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),
         (Get, ["api", "settings"]) => return Ok(serde_json::to_value(hub.settings()).unwrap_or_default()),
@@ -86,8 +99,13 @@ pub(super) fn route<'a>(
             hub.set_settings(s).map_err(internal)?;
             return Ok(serde_json::to_value(hub.settings()).unwrap_or_default());
         }
+        // `if_replaceable`: only when every graph is still `replaceable`, else 409 `busy`.
         (Post, ["api", "shutdown"]) => {
-            hub.request_quit().map_err(|e| api_err(409, e))?;
+            if body["if_replaceable"] == true {
+                hub.quit_if_replaceable().map_err(|e| api_err(409, e))?;
+            } else {
+                hub.request_quit().map_err(|e| api_err(409, e))?;
+            }
             return Ok(json!({ "ok": true }));
         }
         (Get, ["api", "terminal"]) => {
@@ -184,6 +202,17 @@ pub(super) fn route<'a>(
         (tiny_http::Method::Delete, ["api", "edge"]) => edit_edge(rt, body, false),
         _ => Err(api_err(404, "not found")),
     }
+}
+
+/// A block in a path: its CLI as the API names it (`CodexCli`) or as a program (`codex`), and
+/// its scope (`account`, `opus`, `sonnet`).
+fn block_key(runtime: &str, scope: &str) -> Result<crate::runtime::BlockKey, (u16, String)> {
+    let runtime = crate::model::Runtime::ALL
+        .into_iter()
+        .find(|rt| crate::runtime::health::program(*rt) == runtime || json!(rt) == runtime)
+        .ok_or_else(|| api_err(404, format!("unknown CLI {runtime:?}")))?;
+    let scope = serde_json::from_value(json!(scope)).map_err(|_| api_err(404, format!("unknown scope {scope:?}")))?;
+    Ok(crate::runtime::BlockKey { runtime, scope })
 }
 
 pub(super) fn directory_error(error: std::io::Error, path: &Path) -> (u16, String) {
@@ -377,6 +406,9 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "resumed": st.resumed,
                 "failure_kind": st.failure_kind,
                 "quota_retry_at_ms": st.quota_retry_at_ms,
+                "quota_known": st.quota_known,
+                "quota_since_ms": st.quota_since_ms,
+                "held_by_block": st.held_by_block,
                 "retry": st.retry,
                 "first_seq": first,
                 "next_seq": next,
@@ -523,6 +555,10 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
                     v["dropped_entries"] = json!(st.dropped_entries);
                     v["failure_kind"] = json!(st.failure_kind);
                     v["retry"] = json!(st.retry);
+                    v["quota_retry_at_ms"] = json!(st.quota_retry_at_ms);
+                    v["quota_known"] = json!(st.quota_known);
+                    v["quota_since_ms"] = json!(st.quota_since_ms);
+                    v["held_by_block"] = json!(st.held_by_block);
                     v["turns"] = json!(st.turns);
                     v["usage"] = json!({
                         "input_tokens": st.usage.input_tokens,

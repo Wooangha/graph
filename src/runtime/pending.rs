@@ -3,11 +3,12 @@ use std::collections::{HashMap, HashSet};
 use super::types::LogMeta;
 use super::{InboxItem, LogKind, NodeState, Party, ReqId, Request, State};
 
-/// Unstarted requests and replies, in inbox order, with reply batches flattened.
+/// Unstarted requests and replies, in inbox order, with reply batches flattened. Status notices
+/// are no message anyone waits with: they are left out.
 pub fn waiting_inbox(node: &NodeState, requests: &HashMap<ReqId, Request>) -> Vec<InboxItem> {
-    let flat = node.flat_inbox();
+    let flat = node.flat_inbox_with_notices();
     let key = |item: &InboxItem| {
-        item.reply_child().map(|child| {
+        item.reply_child().filter(|_| !item.is_notice()).map(|child| {
             requests.get(&child).and_then(|req| req.parent).map_or((false, child), |parent| (true, parent))
         })
     };
@@ -17,6 +18,7 @@ pub fn waiting_inbox(node: &NodeState, requests: &HashMap<ReqId, Request>) -> Ve
         .enumerate()
         .filter_map(|(pos, item)| {
             let waiting = match &item {
+                _ if item.is_notice() => false,
                 InboxItem::Request(id) => requests.get(id).is_some_and(|req| {
                     req.open
                         && req.started_ms.is_none()

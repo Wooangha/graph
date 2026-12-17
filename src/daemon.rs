@@ -162,11 +162,15 @@ pub struct Hub {
     settings: Mutex<Settings>,
     /// Applies `Settings::max_running` to every graph's runtime.
     slots: Arc<crate::runtime::RuntimeSlots>,
+    /// Usage limits that hold back a CLI in every graph (`runtime-blocks.json`).
+    blocks: Arc<crate::runtime::RuntimeBlocks>,
     /// Installs and updates of this machine's CLIs.
     pub cli_jobs: Arc<CliJobs>,
     pub terminal: TerminalRunner,
     pub started_ms: i64,
     quit: AtomicBool,
+    /// One `if_replaceable` stop at a time: another must not let turns start again meanwhile.
+    quitting: Mutex<()>,
     /// Last save error per graph, shown to clients.
     save_errors: Mutex<HashMap<String, String>>,
 }
@@ -193,6 +197,11 @@ impl Hub {
         let slots = Arc::<crate::runtime::RuntimeSlots>::default();
         slots.set_limits(settings.max_running);
         let cli_jobs = CliJobs::new(store.root(), slots.clone(), sources);
+        // Before any graph loads: its scheduler would otherwise start turns of a CLI that is blocked.
+        let blocks = Arc::new(crate::runtime::RuntimeBlocks::open(
+            store.root().join(crate::runtime::BLOCKS_FILE),
+            chrono::Utc::now().timestamp_millis(),
+        ));
         let hub = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             store,
@@ -200,10 +209,12 @@ impl Hub {
             graphs: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings),
             slots,
+            blocks,
             cli_jobs,
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
             quit: AtomicBool::new(false),
+            quitting: Mutex::new(()),
             save_errors: Mutex::new(HashMap::new()),
         });
         let ids: Vec<String> = hub.index().graphs.iter().map(|g| g.id.clone()).collect();
@@ -244,6 +255,11 @@ impl Hub {
         report
     }
 
+    /// The usage limits that hold back a CLI in every graph now.
+    pub fn blocks(&self) -> &Arc<crate::runtime::RuntimeBlocks> {
+        &self.blocks
+    }
+
     pub fn index(&self) -> StoreIndex {
         self.index.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -278,6 +294,7 @@ impl Hub {
         }
         let project = self.store.load_graph(id)?;
         let rt = AgentRuntime::start_with(self.slots.clone())?;
+        rt.share_blocks(self.blocks.clone(), id);
         rt.resume_project(&project, self.settings().auto_resume);
         let log_dir = self.store.logs_dir(id);
         let hub = self.me.clone();
@@ -468,10 +485,37 @@ impl Hub {
         Ok(())
     }
 
+    /// For `POST /api/shutdown {"if_replaceable": true}`: asks the main loop to stop only while
+    /// every graph is `replaceable`. New turns stop first, so none can start between the check and
+    /// the stop; when something is busy they may start again and the answer is `busy`.
+    pub fn quit_if_replaceable(&self) -> std::result::Result<(), String> {
+        let _one = self.quitting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.quit_requested() {
+            return Ok(());
+        }
+        self.slots.stop_new_turns(true);
+        let status = self.graphs_status();
+        let replaceable = status.as_object().is_none_or(|m| m.values().all(|g| g["replaceable"] == true));
+        let quit = if replaceable { self.request_quit() } else { Err("busy".to_string()) };
+        if quit.is_err() {
+            self.slots.stop_new_turns(false);
+        }
+        quit
+    }
+
+    /// As if the last save of graph `id` had failed with `error`.
+    #[cfg(test)]
+    pub fn set_save_error(&self, id: &str, error: &str) {
+        self.save_errors.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), error.to_string());
+    }
+
     /// One line per graph for navigators: loaded or not, activity counts, save errors.
+    /// `limited`: agents that wait for a long usage limit. `replaceable`: an outdated backend may
+    /// be stopped for a new one, as the graph is idle or only waits for usage limits to reset.
     pub fn graphs_status(&self) -> Value {
         let graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
         let errors = self.save_errors.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut out = serde_json::Map::new();
         for (id, g) in graphs.iter() {
             let s = g.rt.lock();
@@ -497,24 +541,65 @@ impl Hub {
                 .filter(|r| r.from == Party::User && r.status == RequestStatus::Answered)
                 .max_by_key(|r| r.finished_ms)
                 .map(|r| json!({ "node": r.to, "name": name(r.to), "ms": r.finished_ms.unwrap_or(0) }));
+            let (running, waiting) = (count(Status::Running), count(Status::Waiting));
+            let open_requests = s.requests.values().filter(|r| r.open).count();
+            let queued = s.nodes.values().map(|n| n.queued()).sum::<usize>();
+            let idle = running + waiting + open_requests + queued == 0;
+            let replaceable =
+                !s.paused && !errors.contains_key(id) && (idle || crate::runtime::waits_only_outside(&s, now_ms));
             out.insert(
                 id.clone(),
                 json!({
                     "loaded": true,
-                    "running": count(Status::Running),
-                    "waiting": count(Status::Waiting),
+                    "running": running,
+                    "waiting": waiting,
                     "errors": count(Status::Error),
                     "retrying": retrying,
+                    "limited": crate::runtime::limited_agents(&s, now_ms),
                     "error_nodes": error_nodes,
                     "answered": answered,
-                    "open_requests": s.requests.values().filter(|r| r.open).count(),
-                    "queued": s.nodes.values().map(|n| n.queued()).sum::<usize>(),
+                    "open_requests": open_requests,
+                    "queued": queued,
                     "paused": s.paused,
                     "save_error": errors.get(id),
+                    "replaceable": replaceable,
                 }),
             );
         }
         Value::Object(out)
+    }
+
+    /// The usage-limit blocks for clients (`/api/graphs`), each with the agents of the loaded
+    /// graphs it holds back now: `held: [{graph, graph_name, node, name}]`.
+    pub fn blocks_status(&self) -> Value {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let blocks = self.blocks.current(now_ms);
+        let index = self.index();
+        let mut held: HashMap<crate::runtime::BlockKey, Vec<Value>> = HashMap::new();
+        {
+            let graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<&String> = graphs.keys().collect();
+            ids.sort();
+            for id in ids {
+                let s = graphs[id].rt.lock();
+                let graph_name = index.graph(id).map_or(id.as_str(), |g| g.name.as_str());
+                for (key, node) in crate::runtime::held_agents(&s, now_ms) {
+                    let name = s.graph.node(node).map_or("", |n| n.name.as_str());
+                    held.entry(key)
+                        .or_default()
+                        .push(json!({ "graph": id, "graph_name": graph_name, "node": node, "name": name }));
+                }
+            }
+        }
+        let list = blocks
+            .into_iter()
+            .map(|b| {
+                let mut v = serde_json::to_value(&b).unwrap_or_default();
+                v["held"] = Value::Array(held.remove(&b.key()).unwrap_or_default());
+                v
+            })
+            .collect();
+        Value::Array(list)
     }
 
     /// Store operations for clients. Each returns `{index, ...}` with the updated index.
@@ -738,6 +823,35 @@ mod tests {
         assert!(messages[0].sent_time.is_some());
         drop(loaded);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `if_replaceable` stops new turns before it looks; when the stop is then refused (a CLI is
+    /// being updated), turns may start again.
+    #[test]
+    fn a_stop_refused_while_a_cli_updates_lets_turns_start_again() {
+        use crate::runtime::cli_jobs::{JobKind, fake::FakeCli};
+        let cli = FakeCli::new(Some("1.0"));
+        cli.put("gate", "");
+        let hub = Hub::open_with(Store::in_dir(cli.dir.join("store")), cli.sources(String::new())).unwrap();
+        let job = || hub.cli_jobs.get(crate::model::Runtime::CodexCli);
+        hub.cli_jobs.start(crate::model::Runtime::CodexCli, JobKind::Update).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while job().is_none_or(|j| j.state != JobState::Running) {
+            assert!(Instant::now() < deadline, "the update never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let refused = hub.quit_if_replaceable().unwrap_err();
+        assert!(refused.contains("업데이트가 진행 중"), "{refused}");
+        assert!(!hub.quit_requested());
+        assert!(!hub.slots.stopping(), "turns may start again");
+        cli.remove("gate");
+        while job().is_some_and(|j| j.active()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        hub.quit_if_replaceable().unwrap();
+        assert!(hub.quit_requested() && hub.slots.stopping());
+        hub.shutdown();
     }
 
     #[test]

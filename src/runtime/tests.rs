@@ -47,6 +47,7 @@ fn state() -> State {
         backend_budget_warning: false,
         saving: Default::default(),
         create_graph: None,
+        blocks: Default::default(),
     };
     for id in [a, b, c] {
         s.nodes.insert(id, NodeState::new(format!("t{id}")));
@@ -74,6 +75,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             backend_budget_warning: false,
             saving: Default::default(),
             create_graph: None,
+            blocks: Default::default(),
         })),
         version: Arc::new(AtomicU64::new(0)),
         changed: Arc::default(),
@@ -183,7 +185,7 @@ fn cancel_only_removes_unstarted_user_requests_preserving_reply_order() {
     let rt = offline(state().graph);
     let first = rt.user_message(1, "first".into()).unwrap().request_id;
     let second = rt.user_message(1, "second".into()).unwrap().request_id;
-    let reply = InboxItem::Reply { child: 777, from: 2, content: "reply".into(), error: false };
+    let reply = InboxItem::Reply { child: 777, from: 2, content: "reply".into(), error: false, notice: false };
     {
         let mut s = rt.lock();
         s.requests.get_mut(&first).unwrap().pending = 1;
@@ -1421,6 +1423,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         backend_budget_warning: false,
         saving: Default::default(),
         create_graph: None,
+        blocks: Default::default(),
     };
     s.nodes.insert(member, NodeState::new("t".into()));
     let cfg = s.graph.node(member).unwrap().clone();
@@ -1816,7 +1819,7 @@ fn stop_running_node_closes_active_and_queued_requests_without_duplicate_replies
             .inbox
             .iter()
             .map(|item| {
-                let InboxItem::Reply { child, from, content, error } = item else {
+                let InboxItem::Reply { child, from, content, error, .. } = item else {
                     panic!("the sender should receive only stop error replies");
                 };
                 assert_eq!(*from, b);
@@ -2671,6 +2674,7 @@ fn a_batch_of_replies_survives_a_restart_as_separate_replies() {
             from: b,
             content: format!("answer {i}"),
             error: false,
+            notice: false,
         };
         let n = s.nodes.get_mut(&a).unwrap();
         n.status = Status::Running;
@@ -3074,7 +3078,7 @@ fn a_reply_to_a_message_sent_after_answering_wakes_the_sender() {
     }
     rt.tool_reply(2, ask, "here you go").unwrap();
     let mut s = rt.lock();
-    let reply = InboxItem::Reply { child: ask, from: 2, content: "here you go".into(), error: false };
+    let reply = InboxItem::Reply { child: ask, from: 2, content: "here you go".into(), error: false, notice: false };
     assert_eq!(s.nodes[&1].inbox.iter().cloned().collect::<Vec<_>>(), vec![reply.clone()]);
     assert_eq!(s.requests[&task].late_replies, 0);
     assert!(!s.nodes[&1].log.iter().any(|l| l.text.contains("늦은 답장")));
@@ -3142,7 +3146,8 @@ fn a_late_reply_to_an_answered_request_wakes_the_sender() {
     let (rt, task, ask) = asked_then_answered();
     rt.tool_reply(2, ask, "checked: all good").unwrap();
     let mut s = rt.lock();
-    let reply = InboxItem::Reply { child: ask, from: 2, content: "checked: all good".into(), error: false };
+    let reply =
+        InboxItem::Reply { child: ask, from: 2, content: "checked: all good".into(), error: false, notice: false };
     assert_eq!(s.nodes[&1].inbox.iter().cloned().collect::<Vec<_>>(), vec![reply.clone()]);
     assert_eq!(s.requests[&task].late_replies, 1);
     // The turn says which request it was for and that it is closed.

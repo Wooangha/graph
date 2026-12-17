@@ -13,7 +13,10 @@ use super::cli::spawn_cli;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
 use super::types::{LogMeta, Notice, ReplyItem, TOOL_FAILED};
-use super::{AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, State, Status, Usage, retained};
+use super::{
+    AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, RequestStatus, State, Status, Usage,
+    retained,
+};
 
 const SCHEDULER_POLL_MS: u64 = 100;
 const STDERR_TAIL_LIMIT: usize = 30;
@@ -87,6 +90,9 @@ pub(super) enum Ev {
     LogWith(LogKind, String, LogMeta),
     /// Assistant text; the last one is the turn's answer.
     Text(String),
+    /// Assistant text the CLI wrote itself, not the model (Claude's `<synthetic>` model, e.g. its
+    /// "You've hit your limit"): shown and kept like [`Ev::Text`], but no sign the model answered.
+    CliText(String),
     Draft(String),
     Final(String),
     Failed(String),
@@ -269,7 +275,7 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
             // Codex reports a call when it starts and again when it is done.
             Ev::LogWith(LogKind::Tool, _, meta) if meta.call_id.is_some() && is_logged(node, turn, &meta) => {}
             Ev::LogWith(kind, text, meta) => node.push_log_with(kind, text, in_turn(meta)),
-            Ev::Text(text) => {
+            Ev::Text(text) | Ev::CliText(text) => {
                 node.draft = None;
                 node.push_log_with(LogKind::Assistant, text.clone(), in_turn(LogMeta::default()));
                 out.final_text = text;
@@ -349,6 +355,14 @@ impl AgentRuntime {
         jobs
     }
 
+    /// A tick at monotonic `now` and wall-clock `now_secs` that only collects the turns it starts.
+    #[cfg(test)]
+    pub(super) fn collect_tick_with(&self, now: Instant, now_secs: i64) -> Vec<TurnJob> {
+        let mut jobs = Vec::new();
+        self.tick_with_clock(now, now_secs * 1000, |_, job| jobs.push(job));
+        jobs
+    }
+
     fn tick_at_with(&self, now: Instant, start_turn: impl FnMut(Self, TurnJob)) -> bool {
         self.tick_with_clock(now, chrono::Utc::now().timestamp_millis(), start_turn)
     }
@@ -366,14 +380,9 @@ impl AgentRuntime {
                 changed |= n.notices.len() != before;
             }
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
-            let (running, has_mail, retry_at_ms, retry_kind) = {
+            let (running, has_mail) = {
                 let n = &s.nodes[&id];
-                (
-                    n.status == Status::Running,
-                    !n.inbox.is_empty(),
-                    n.quota_retry_at_ms.or(n.retry.map(|r| r.at_ms)),
-                    n.retry.map_or(FailureKind::Quota, |r| r.kind),
-                )
+                (n.status == Status::Running, !n.inbox.is_empty())
             };
 
             if running {
@@ -381,6 +390,13 @@ impl AgentRuntime {
                     || enforce_timeout_at(&mut s, id, node_cfg.timeout_min, now)
                 {
                     changed = true;
+                }
+                // A probe that has run this long without a quota failure got past the limit.
+                let n = &s.nodes[&id];
+                if n.probe.is_some()
+                    && n.turn_started.is_some_and(|t| now.saturating_duration_since(t) >= super::blocks::PROBE_OK_AFTER)
+                {
+                    changed |= settle_probe(&mut s, id);
                 }
                 let n = &s.nodes[&id];
                 // Finish under the lock already held by this tick; never lock it recursively.
@@ -393,22 +409,34 @@ impl AgentRuntime {
                 }
                 continue;
             }
+            // A usage-limit block comes before the node's own retry time: a held node never wakes
+            // on its own time, and only one agent per block tests whether it is over.
+            let mut probe_slot = None;
+            if !has_mail {
+                changed |= drop_idle_hold(&mut s, id);
+            } else if !s.paused {
+                let (gate, gate_changed) = block_gate(&mut s, &self.slots, id, &node_cfg, now_ms);
+                changed |= gate_changed;
+                match gate {
+                    Gate::Hold => continue,
+                    Gate::Probe(slot) => probe_slot = Some(slot),
+                    Gate::Free => {}
+                }
+            }
+            let (retry_at_ms, retry_kind) = {
+                let n = &s.nodes[&id];
+                (n.quota_retry_at_ms.or(n.retry.map(|r| r.at_ms)), n.retry.map_or(FailureKind::Quota, |r| r.kind))
+            };
             if let Some(retry_at_ms) = retry_at_ms {
                 if s.paused || now_ms < retry_at_ms {
                     continue;
                 }
                 if let Some(n) = s.nodes.get_mut(&id) {
-                    n.quota_retry_at_ms = None;
-                    n.retry = None;
-                    n.failure_kind = None;
+                    n.end_wait();
                     n.status = Status::Idle;
                     n.push_log(
                         LogKind::System,
-                        if retry_kind == FailureKind::Quota {
-                            "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다."
-                        } else {
-                            "♻ 네트워크 오류 후 같은 작업을 자동으로 다시 시도해요."
-                        },
+                        if retry_kind == FailureKind::Quota { QUOTA_WAKE_LOG } else { NETWORK_RETRY_LOG },
                     );
                 }
                 changed = true;
@@ -418,9 +446,13 @@ impl AgentRuntime {
             }
 
             // At the limit the mail just stays in the inbox until a turn of that CLI ends.
-            let Some(slot) = self.slots.try_acquire(node_cfg.runtime) else { continue };
+            let probing = probe_slot.is_some();
+            let Some(slot) = probe_slot.or_else(|| self.slots.try_acquire(node_cfg.runtime)) else { continue };
+            let inbox_len = s.nodes[&id].inbox.len();
             let Some((item, was_first)) = take_next_item(&mut s, id, node_cfg.wait_all_replies) else {
-                continue; // only replies held back until the others arrive
+                // Only replies held back until the others arrive, or status notices that were old news.
+                changed |= s.nodes[&id].inbox.len() != inbox_len;
+                continue;
             };
             // The marker belongs to the removed item even if this tick rejects it before starting.
             let resumed = was_first && std::mem::take(&mut s.nodes.get_mut(&id).unwrap().resumed);
@@ -449,13 +481,16 @@ impl AgentRuntime {
                     s.record_user_request(*r, None, true);
                 }
                 s.log(id, LogKind::Error, reason.clone());
-                fail_inbox_item(&mut s, item, &reason);
+                fail_inbox_item(&mut s, id, item, &reason);
                 s.refresh_status(id);
                 continue;
             }
 
             let (active, mut prompt) = prepare_turn_prompt(&mut s, id, &item);
             if let Some(n) = s.nodes.get_mut(&id) {
+                if probing {
+                    n.push_log(LogKind::System, QUOTA_WAKE_LOG);
+                }
                 if resumed {
                     prompt = format!("{RESUME_NOTE}\n\n{prompt}");
                     n.push_log(LogKind::System, "↻ 재시작 전에 하던 작업을 이어서 진행해요");
@@ -467,6 +502,22 @@ impl AgentRuntime {
             let job = begin_turn(&mut s, id, node_cfg, active, prompt, now);
             start_turn(self.clone(), job);
         }
+        // A probe that started no turn after all (nothing it could take, a budget): the next may.
+        let idle_probes: Vec<u64> = s
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.probe.is_some() && n.status != Status::Running)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in idle_probes {
+            let me = s.blocks.me(id);
+            if let Some(key) = s.nodes.get_mut(&id).and_then(|n| n.probe.take()) {
+                s.blocks.blocks.end_probe(key, &me);
+            }
+        }
+        // Senders of requests that a long usage limit holds back hear of it; their turn starts on
+        // the next tick.
+        changed |= super::limit_notice::queue_limit_notices(&mut s, now_ms);
         // Deadlines last: a synthetic reply queued here starts its turn on the next tick.
         changed |= expire_wait_deadlines(&mut s, now);
         changed
@@ -554,6 +605,16 @@ impl AgentRuntime {
             return false;
         }
         let request = s.nodes.get(&id).and_then(|n| n.active);
+        // A probe whose model has begun to answer got past the limit (it fails at the start).
+        if s.nodes[&id].probe.is_some()
+            && events.iter().any(|e| match e {
+                Ev::Text(_) | Ev::Draft(_) | Ev::LogWith(LogKind::Tool, ..) => true,
+                Ev::Final(text) => !text.trim().is_empty(),
+                _ => false,
+            })
+        {
+            settle_probe(&mut s, id);
+        }
         let events = normalize_claude_usage(s.nodes.get_mut(&id).unwrap(), events);
         for event in &events {
             if let Ev::Usage { input, output, cost } = event {
@@ -648,6 +709,20 @@ fn logged_quota_clock_retries(
 }
 
 fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
+    let probe = s.nodes.get(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)).and_then(|n| n.probe);
+    let finished = end_turn_inner(s, id, seq, out, now_secs);
+    // A probe that neither got past the limit nor hit it again (another error, a stop) tests
+    // nothing any more: the next held agent may.
+    if finished && let Some(key) = probe {
+        if let Some(n) = s.nodes.get_mut(&id) {
+            n.probe = None;
+        }
+        s.blocks.blocks.end_probe(key, &s.blocks.me(id));
+    }
+    finished
+}
+
+fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
     let Some(n) = s.nodes.get_mut(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) else {
         return false;
     };
@@ -701,12 +776,13 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
             }
             let err_display = format!("{}\n{err}", kind.hint());
             let mut quota_backoff = true;
+            let mut quota_plan = None;
             // Only transient failures come back on their own: a quota waits for its reset, a
             // network error retries a few times with exponential backoff. Every retry is a new
             // turn, so the turn caps still apply.
             let retry_at_ms = match (kind, &current_item) {
                 (FailureKind::Quota, Some(_)) => {
-                    let runtime = s.graph.node(id).map(|cfg| cfg.runtime).unwrap_or(Rt::ClaudeCli);
+                    let runtime = turn_cli(s, id).map_or(Rt::ClaudeCli, |(runtime, _)| runtime);
                     let logged_retries = logged_quota_clock_retries(
                         &s.nodes[&id],
                         &err,
@@ -727,6 +803,7 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
                         )
                     };
                     quota_backoff = plan.backoff;
+                    quota_plan = Some(plan);
                     Some(plan.at_secs * 1000)
                 }
                 (FailureKind::Network, Some(_)) => {
@@ -737,6 +814,8 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
             };
             if let (Some(at_ms), Some(item)) = (retry_at_ms, current_item.clone()) {
                 let mut attempt = 0;
+                // A known reset holds back the account's other agents too, in every graph.
+                let on_block = quota_plan.is_some_and(|plan| record_block(s, id, plan, now_secs));
                 if let Some(n) = s.nodes.get_mut(&id) {
                     attempt = if kind == FailureKind::Quota {
                         let attempt = n.quota_retries.saturating_add(1);
@@ -749,6 +828,12 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
                     n.failure_kind = Some(kind);
                     n.quota_retry_at_ms = (kind == FailureKind::Quota).then_some(at_ms);
                     n.retry = Some(super::RetryState { kind, attempt, at_ms });
+                    n.held_by_block = false;
+                    n.on_block = on_block;
+                    if kind == FailureKind::Quota {
+                        n.quota_known = !quota_backoff;
+                        n.quota_since_ms.get_or_insert(now_secs * 1000);
+                    }
                     n.resumed = true;
                     n.inbox.push_front(item);
                     n.status = Status::Error;
@@ -770,6 +855,7 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
                     n.quota_retry_at_ms = None;
                     n.retry = None;
                     n.net_retries = 0;
+                    n.clear_block_wait();
                 }
                 s.log(id, LogKind::Error, err_display.clone());
                 if let Some(r) = active {
@@ -787,6 +873,11 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
                 n.net_retries = 0;
                 n.retry = None;
                 n.failure_kind = None;
+                n.clear_block_wait();
+            }
+            // The account (or model family) works: whatever limit held it back is over.
+            if let Some((runtime, family)) = turn_cli(s, id) {
+                s.blocks.blocks.clear_covering(runtime, family);
             }
             if let Some(r) = active {
                 let unread_reply = has_unread_reply_for(s, id, r);
@@ -799,8 +890,45 @@ fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -
             }
         }
     }
+    // A request the turn left open with nothing to wait for (its parts were cancelled meanwhile,
+    // and the turn won't be retried on it) still gets a turn that finishes it.
+    if let Some(r) = active {
+        super::tools::give_parent_a_turn(s, r);
+    }
     s.refresh_status(id);
     true
+}
+
+/// Records the block a quota failure of `id` with a known reset puts on its CLI (Antigravity's
+/// limits are its own). Returns whether a block now holds `id` back, so it wakes when the block goes.
+fn record_block(s: &mut State, id: u64, plan: crate::quota::QuotaRetry, now_secs: i64) -> bool {
+    let Some(cfg) = s.graph.node(id) else { return false };
+    // The limit is the one of the CLI the turn ran, even if the agent was switched meanwhile.
+    let turn_runtime = turn_cli(s, id).map_or(cfg.runtime, |(runtime, _)| runtime);
+    if !plan.backoff && turn_runtime != Rt::Agy {
+        let key = super::BlockKey { runtime: turn_runtime, scope: plan.scope };
+        let (name, graph) = (cfg.name.clone(), s.blocks.graph.clone());
+        let me = s.blocks.me(id);
+        let probing = s.nodes.get(&id).is_some_and(|n| n.probe == Some(key));
+        let prober = probing.then_some(&me);
+        s.blocks.blocks.record_by(key, plan.reset_secs * 1000, plan.window, &name, &graph, now_secs * 1000, prober);
+    } else if let Some(key) = s.nodes.get(&id).and_then(|n| n.probe) {
+        // The probe hit the limit again without saying until when: the block lasts until this
+        // agent's retry, or every held agent would test it at once, one after the other.
+        s.blocks.blocks.extend(key, plan.at_secs * 1000 - super::WAKE_BUFFER_MS);
+    }
+    let family = super::model_family(&s.graph, cfg);
+    s.blocks.blocks.covering(cfg.runtime, family).is_some()
+}
+
+/// The CLI `id`'s last turn ran (its config's when it ran none) and the model family it had then,
+/// as far as the config still tells: what a turn's limit, or its success, is about.
+fn turn_cli(s: &State, id: u64) -> Option<(Rt, Option<crate::quota::QuotaScope>)> {
+    let mut cfg = s.graph.node(id)?.clone();
+    if let Some(runtime) = s.nodes.get(&id).and_then(|n| n.turn_runtime) {
+        cfg.runtime = runtime;
+    }
+    Some((cfg.runtime, super::model_family(&s.graph, &cfg)))
 }
 
 /// Stand-in CLIs for tests, by node name, so a test can run real turns through the scheduler.
@@ -854,12 +982,168 @@ pub(super) fn enforce_wall_clock_at(s: &mut State, id: u64, limit_min: u32, now:
     false
 }
 
-fn has_ready_inbox_item(s: &State, id: u64) -> bool {
+/// Logged when a quota wait ends and the node goes back to work.
+const QUOTA_WAKE_LOG: &str = "♻ 사용량 한도가 복구되어 에이전트를 자동으로 다시 깨워 작업을 이어갑니다.";
+const NETWORK_RETRY_LOG: &str = "♻ 네트워크 오류 후 같은 작업을 자동으로 다시 시도해요.";
+
+/// What a usage-limit block lets a node with mail do this tick.
+enum Gate {
+    /// No block holds it back.
+    Free,
+    /// It waits: no turn, its inbox untouched.
+    Hold,
+    /// It tests the block with a turn, in this place under the per-CLI limit.
+    Probe(super::slots::Slot),
+}
+
+/// "⏳ Codex 한도가 12월 20일 02:24까지 막혀 있어요. dev-core가 먼저 걸렸어요. 그때 이어서 해요."
+fn block_hold_line(block: &super::Block) -> String {
+    let until = chrono::DateTime::from_timestamp_millis(block.reset_ms)
+        .map(|at| at.with_timezone(&chrono::Local).format("%-m월 %-d일 %H:%M").to_string())
+        .unwrap_or_default();
+    format!(
+        "⏳ {} 한도가 {until}까지 막혀 있어요. {}가 먼저 걸렸어요. 그때 이어서 해요.",
+        block.runtime.label(),
+        block.first_node
+    )
+}
+
+/// Decides whether the block of `id`'s CLI (and model family) lets it start a turn. Only for a node
+/// that has mail and runs no turn, in a graph that is not paused. Returns whether it changed.
+fn block_gate(s: &mut State, slots: &Arc<super::RuntimeSlots>, id: u64, cfg: &AgentNode, now_ms: i64) -> (Gate, bool) {
+    let family = super::model_family(&s.graph, cfg);
+    let mut block = s.blocks.blocks.covering(cfg.runtime, family);
+    let me = s.blocks.me(id);
+    // A probe of this graph that is no longer running (its turn ended unnoticed) tests nothing.
+    if let Some(b) = block.as_mut()
+        && let Some(p) = b.probing.clone()
+        && p.graph == me.graph
+        && p != me
+        && !s.nodes.get(&p.node).is_some_and(|n| n.probe == Some(b.key()))
+    {
+        s.blocks.blocks.end_probe(b.key(), &p);
+        b.probing = None;
+    }
+    // Only replies held back until the others arrive: nothing to test the block with, so the
+    // probe stays free for an agent that can start a turn. Old news goes now, as it would when
+    // taken.
+    let dropped = block.is_some() && super::limit_notice::drop_stale_notices(s, id);
+    let ready = has_ready_inbox_item(s, id, true);
+    let Some(n) = s.nodes.get_mut(&id) else { return (Gate::Free, dropped) };
+    if block.is_some() && !ready {
+        return (Gate::Hold, dropped);
+    }
+    let Some(block) = block else {
+        n.probe_now = false;
+        if !n.held_by_block && !n.on_block {
+            return (Gate::Free, false);
+        }
+        // The block is gone (a turn of that account succeeded somewhere): back to work now,
+        // before the node's own time.
+        n.end_wait();
+        // The limit is over: a later one is a new one.
+        n.quota_since_ms = None;
+        if n.status == Status::Error {
+            n.status = Status::Idle;
+        }
+        n.push_log(LogKind::System, QUOTA_WAKE_LOG);
+        return (Gate::Free, true);
+    };
+    let wake = block.wake_ms();
+    // A failed wait that doesn't know its reset (a backoff) follows the block, which does: it
+    // doesn't test the limit again at every short backoff.
+    let mut changed = dropped;
+    if !n.held_by_block && !n.quota_known && n.quota_retry_at_ms.is_some_and(|at| at != wake) {
+        n.quota_retry_at_ms = Some(wake);
+        if let Some(retry) = n.retry.as_mut() {
+            retry.at_ms = wake;
+        }
+        n.quota_known = true;
+        changed = true;
+    }
+    // A failed wait (not a hold) still ends at its own time, but as the block's probe: one agent
+    // at a time tests a limit.
+    let own_at = n.quota_retry_at_ms.or(n.retry.map(|r| r.at_ms));
+    let own_due = !n.held_by_block && own_at.is_some_and(|at| now_ms >= at);
+    let due = now_ms >= block.wake_ms() || n.probe_now || own_due;
+    if due
+        && block.probing.as_ref().is_none_or(|p| *p == me)
+        && let Some(slot) = slots.try_acquire(cfg.runtime)
+        && s.blocks.blocks.try_probe(block.key(), &me)
+    {
+        // The ♻ line is written when the turn really starts.
+        n.end_wait();
+        n.probe = Some(block.key());
+        n.probe_now = false;
+        if n.status == Status::Error {
+            n.status = Status::Idle;
+        }
+        return (Gate::Probe(slot), true);
+    }
+    // Already waiting for this block: nothing is written again, not even when it is time to test.
+    // A held node only follows a new time the block got (a probe hit the limit again).
+    if n.held_by_block {
+        if now_ms >= wake || n.quota_retry_at_ms == Some(wake) {
+            return (Gate::Hold, changed);
+        }
+        n.quota_retry_at_ms = Some(wake);
+        if let Some(retry) = n.retry.as_mut() {
+            retry.at_ms = wake;
+        }
+        return (Gate::Hold, true);
+    }
+    // A failed wait keeps its own state (and time) while the block lasts.
+    if own_at.is_some() {
+        return (Gate::Hold, changed);
+    }
+    // The same fields as a failed quota wait, so screens and saves read them alike.
+    let attempt = n.retry.map_or(1, |r| r.attempt);
+    n.quota_retry_at_ms = Some(wake);
+    n.retry = Some(super::RetryState { kind: FailureKind::Quota, attempt, at_ms: wake });
+    n.failure_kind = Some(FailureKind::Quota);
+    n.status = Status::Error;
+    n.held_by_block = true;
+    n.on_block = false;
+    n.quota_known = true;
+    n.quota_since_ms.get_or_insert(now_ms);
+    if n.block_logged != Some(block.id) {
+        n.block_logged = Some(block.id);
+        n.push_log(LogKind::System, block_hold_line(&block));
+    }
+    (Gate::Hold, true)
+}
+
+/// A node held by a block that has nothing left to do (its requests were cancelled) waits for nothing.
+fn drop_idle_hold(s: &mut State, id: u64) -> bool {
+    let Some(n) = s.nodes.get_mut(&id).filter(|n| n.held_by_block) else { return false };
+    n.end_wait();
+    // Its limit is no longer its business: a later one is a new one.
+    n.quota_since_ms = None;
+    if n.status == Status::Error {
+        n.status = Status::Idle;
+    }
+    s.refresh_status(id);
+    true
+}
+
+/// `id`'s probe turn got past the limit (it answered, or ran long enough): its block is over.
+fn settle_probe(s: &mut State, id: u64) -> bool {
+    let me = s.blocks.me(id);
+    let Some(key) = s.nodes.get_mut(&id).and_then(|n| n.probe.take()) else { return false };
+    s.blocks.blocks.clear_probed(key, &me)
+}
+
+/// Whether `id` has an item it could take now. A status notice that is not old news is never held
+/// back; `notices: false` leaves them out.
+pub(super) fn has_ready_inbox_item(s: &State, id: u64, notices: bool) -> bool {
     let Some(node) = s.nodes.get(&id) else {
         return false;
     };
     let wait_all = s.graph.node(id).is_some_and(|node| node.wait_all_replies);
     node.inbox.iter().any(|item| {
+        if item.is_notice() {
+            return notices && item.replies().iter().any(|r| !super::limit_notice::notice_is_stale(s, r.child));
+        }
         !wait_all
             || item.has_error()
             || reply_parent(s, item).is_none_or(|parent| {
@@ -904,8 +1188,9 @@ fn descendants_wait_only_for_quota(s: &State, parent: ReqId, children: &HashMap<
                 found_quota_leaf |= !has_children;
                 continue;
             }
-            // Held wait-all replies do not make an intermediate request runnable.
-            if request.started_ms.is_none() || has_ready_inbox_item(s, request.to) || !has_children {
+            // Held wait-all replies do not make an intermediate request runnable, and neither does
+            // a status notice: the clock above would run again while it waits to be read.
+            if request.started_ms.is_none() || has_ready_inbox_item(s, request.to, false) || !has_children {
                 return false;
             }
         }
@@ -1007,7 +1292,7 @@ fn expire_children(s: &mut State, parent: ReqId, limit_min: u32, now: Instant) {
         format!("⏱ 자식 응답 기한({limit_min}분)이 지나 기다리던 요청을 닫았어요: {}", names.join(", ")),
     );
     if let Some(n) = s.nodes.get_mut(&waiting_node) {
-        n.inbox.push_back(InboxItem::Reply { child: first, from, content, error: true });
+        n.inbox.push_back(InboxItem::Reply { child: first, from, content, error: true, notice: false });
     }
     let touched: Vec<u64> = subtree.iter().filter_map(|r| s.requests.get(r).map(|r| r.to)).collect();
     for node in touched.into_iter().chain([waiting_node]) {
@@ -1048,10 +1333,14 @@ fn reply_parent(s: &State, item: &InboxItem) -> Option<ReqId> {
 /// Takes the next item `id` should handle, and whether it was first in line. Replies belonging to
 /// the same parent request come out together as one batch, wherever they are in the inbox;
 /// requests are never merged. With `wait_all`, replies stay in the inbox while their parent still
-/// waits for others (later items go ahead), unless one of them is an error.
-fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, bool)> {
+/// waits for others (later items go ahead), unless one of them is an error. Status notices are
+/// never held and never go with replies: they come out together, by themselves, and those that
+/// are old news by now are dropped.
+pub(super) fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, bool)> {
+    super::limit_notice::drop_stale_notices(s, id);
     let inbox = &s.nodes.get(&id)?.inbox;
-    let parents: Vec<Option<ReqId>> = inbox.iter().map(|i| reply_parent(s, i)).collect();
+    let parents: Vec<Option<ReqId>> =
+        inbox.iter().map(|i| if i.is_notice() { None } else { reply_parent(s, i) }).collect();
     let held = |parent: ReqId| {
         wait_all
             && s.requests.get(&parent).is_some_and(|p| p.open && p.pending > 0)
@@ -1059,7 +1348,15 @@ fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, 
     };
     let pos = parents.iter().position(|p| !p.is_some_and(held))?;
     let parent = parents[pos];
+    let notice = inbox[pos].is_notice();
     let inbox = &mut s.nodes.get_mut(&id)?.inbox;
+    if notice {
+        let (notices, rest): (VecDeque<_>, VecDeque<_>) =
+            std::mem::take(inbox).into_iter().partition(InboxItem::is_notice);
+        *inbox = rest;
+        let batch = notices.iter().flat_map(InboxItem::replies).collect();
+        return InboxItem::from_replies(batch).map(|item| (item, pos == 0));
+    }
     if parent.is_none() {
         return inbox.remove(pos).map(|item| (item, pos == 0));
     }
@@ -1076,7 +1373,12 @@ fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, 
     InboxItem::from_replies(batch).map(|item| (item, pos == 0))
 }
 
-fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
+fn fail_inbox_item(s: &mut State, id: u64, item: InboxItem, reason: &str) {
+    if item.is_notice() {
+        // Only news: the request it is about, and the one that waits for it, stay open.
+        super::limit_notice::drop_notice(s, id, &item, reason);
+        return;
+    }
     match item {
         InboxItem::Request(r) => {
             s.deliver_reply(r, format!("[system_error] {reason}"), true);
@@ -1170,6 +1472,9 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             let Some(req) = s.requests.get(r).cloned() else {
                 return (None, format!("[request {r}] (no longer exists)"));
             };
+            if req.finish_due {
+                return (Some(*r), finish_prompt(s, id, *r, turn_id));
+            }
             let sender = s.party_name(req.from);
             if req.started_ms.is_none() && req.from == Party::User {
                 s.record_user_request(*r, turn_id, false);
@@ -1184,6 +1489,7 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             );
             (Some(*r), prompt)
         }
+        notices if notices.is_notice() => super::limit_notice::notice_prompt(s, id, notices, nonce, turn_id),
         replies => {
             let parent = reply_parent(s, replies);
             let parent_req = parent.and_then(|p| s.requests.get(&p));
@@ -1200,7 +1506,7 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             if replies.len() > 1 {
                 prompt.push_str(&format!("{} replies arrived; here they are together.\n\n", replies.len()));
             }
-            for ReplyItem { child, from, content, error } in &replies {
+            for ReplyItem { child, from, content, error, .. } in &replies {
                 let who = s.name(*from);
                 s.log_with(
                     id,
@@ -1229,6 +1535,27 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             (parent, prompt)
         }
     }
+}
+
+/// The message of a turn that finishes request `r`, which waits for nothing any more (see
+/// [`super::Request::finish_due`]): the request itself was already read in an earlier turn.
+fn finish_prompt(s: &mut State, id: u64, r: ReqId, turn_id: Option<u64>) -> String {
+    let mut cancelled: Vec<ReqId> = s
+        .requests
+        .values()
+        .filter(|c| c.parent == Some(r) && c.status == RequestStatus::Cancelled)
+        .map(|c| c.id)
+        .collect();
+    cancelled.sort_unstable();
+    let why = match cancelled.as_slice() {
+        [] => String::new(),
+        ids => format!(" (you cancelled {})", ids.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ")),
+    };
+    let meta = LogMeta { turn_id, req_id: Some(r), ..LogMeta::default() };
+    s.log_with(id, LogKind::System, format!("req {r}: 더 기다릴 답장이 없어서 마무리하는 턴이에요"), meta);
+    format!(
+        "Request {r} waits for nothing now{why}. Finish it: answer with reply_message(request_id={r}) or end your turn with the answer as your final message."
+    )
 }
 
 fn begin_turn(
@@ -1271,6 +1598,8 @@ fn begin_turn(
     n.kill_reason = None;
     n.turn_runtime = Some(node_cfg.runtime);
     n.turn_session_epoch = n.session_epoch;
+    n.probe_now = false;
+    n.held_by_block = false;
     n.last_activity = now;
 
     #[cfg(test)]
@@ -1293,8 +1622,11 @@ fn begin_turn(
 
 /// Checks if a child reply for `req_id` arrived while the parent turn was still running,
 /// meaning the turn's text is interim and must not auto-close `req_id`.
+/// A status notice is no reply: it doesn't keep the turn from closing the request.
 fn has_unread_reply_for(s: &State, node_id: u64, req_id: ReqId) -> bool {
-    s.nodes.get(&node_id).is_some_and(|n| n.inbox.iter().any(|item| reply_parent(s, item) == Some(req_id)))
+    s.nodes
+        .get(&node_id)
+        .is_some_and(|n| n.inbox.iter().any(|item| !item.is_notice() && reply_parent(s, item) == Some(req_id)))
 }
 
 #[cfg(test)]
@@ -1331,6 +1663,7 @@ mod tests {
             backend_budget_warning: false,
             saving: Default::default(),
             create_graph: None,
+            blocks: Default::default(),
         };
         s.nodes.insert(id, NodeState::new("t".into()));
         let rt = AgentRuntime {
@@ -1612,6 +1945,8 @@ mod tests {
                     late_replies: 0,
                     waited_ms: 0,
                     usage: Default::default(),
+                    limit_notice_ms: None,
+                    finish_due: false,
                 },
             );
             s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));
@@ -2157,6 +2492,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A child request that a usage-limit block holds without a turn pauses the parent's clock
+    /// like one whose turn hit the limit.
+    #[test]
+    fn parent_wait_deadlines_pause_for_descendants_held_by_a_block() {
+        let now_secs = chrono::Utc::now().timestamp();
+        for deeper in [false, true] {
+            for graph_limit in [None, Some(1)] {
+                let (rt, boss, task, asks) = boss_waiting_for(1);
+                let child = rt.lock().requests[&asks[0]].to;
+                let held = if deeper {
+                    let grand = add_node(&rt, "held grandchild");
+                    let mut s = rt.lock();
+                    s.new_request(Party::Node(child), grand, "deeper".into(), Some(asks[0]));
+                    quota_wait_for_test_on(&mut s, child);
+                    grand
+                } else {
+                    rt.lock().nodes.get_mut(&child).unwrap().inbox.push_back(InboxItem::Request(asks[0]));
+                    child
+                };
+                {
+                    let mut s = rt.lock();
+                    s.graph.node_mut(boss).unwrap().wait_all_replies = true;
+                    s.graph.limits.max_wait_min = graph_limit;
+                    s.graph.node_mut(held).unwrap().runtime = Runtime::CodexCli;
+                    let key = super::super::BlockKey { runtime: Runtime::CodexCli, scope: Default::default() };
+                    let reset = (now_secs + 7 * 86400) * 1000;
+                    s.blocks.blocks.record(key, reset, Default::default(), "dev-core", "other", now_secs * 1000);
+                }
+                let t0 = Instant::now();
+                assert!(rt.collect_tick_with(t0, now_secs).is_empty());
+                // The only turn is the boss's status notice about the held request.
+                let later = rt.collect_tick_with(t0 + Duration::from_secs(121 * 60), now_secs + 121 * 60);
+                assert!(later.iter().all(|job| job.prompt.contains("[status of your request")));
+                assert!(rt.lock().nodes[&held].held_by_block);
+                assert!(rt.lock().requests[&asks[0]].open);
+                assert_eq!(rt.lock().requests[&task].waited_ms, 0);
+            }
+        }
+    }
+
+    fn quota_wait_for_test_on(s: &mut State, id: u64) {
+        let n = s.nodes.get_mut(&id).unwrap();
+        let at = chrono::Utc::now().timestamp_millis() + 7 * 86400 * 1000;
+        n.status = Status::Error;
+        n.failure_kind = Some(super::FailureKind::Quota);
+        n.quota_retry_at_ms = Some(at);
+        n.retry = Some(super::super::RetryState { kind: super::FailureKind::Quota, attempt: 1, at_ms: at });
     }
 
     #[test]
@@ -2726,7 +3110,7 @@ mod tests {
         assert_eq!(batch.replies().len(), 3);
         assert!(inbox(&s, boss).is_empty());
         // A turn that can't start fails the parent once.
-        super::fail_inbox_item(&mut s, batch, "no budget");
+        super::fail_inbox_item(&mut s, boss, batch, "no budget");
         assert_eq!(s.requests[&task].status, RequestStatus::Error);
     }
 

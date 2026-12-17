@@ -238,8 +238,11 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
                     SavedQueue {
                         resumed: st.resumed,
                         running: first,
-                        inbox: running.chain(st.flat_inbox()).collect(),
+                        inbox: running.chain(st.flat_inbox_with_notices()).collect(),
                         quota_retry_at_ms: st.quota_retry_at_ms,
+                        quota_known: st.quota_retry_at_ms.is_some() && st.quota_known,
+                        quota_since_ms: st.quota_retry_at_ms.and(st.quota_since_ms),
+                        held_by_block: st.quota_retry_at_ms.is_some() && st.held_by_block,
                     },
                 );
             }

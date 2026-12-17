@@ -345,7 +345,8 @@ fn r6_legacy_start_backfill_covers_only_the_four_documented_cases() {
             "running_reply" | "quota_reply" => {
                 saved.requests.push(Request { id: 900, parent: Some(a), open: false, ..Default::default() });
                 queue.inbox.remove(0);
-                let reply = InboxItem::Reply { child: 900, from: 1, content: "answer".into(), error: false };
+                let reply =
+                    InboxItem::Reply { child: 900, from: 1, content: "answer".into(), error: false, notice: false };
                 if kind == "running_reply" {
                     queue.running = Some(reply);
                 } else {
@@ -411,7 +412,7 @@ fn r6_waiting_uses_request_starts_and_excludes_resumed_reply_prefixes() {
     let children: Vec<_> = (0..3).map(|_| s.new_request(Party::Node(node), 1, "child".into(), Some(parent))).collect();
     let replies: Vec<_> = children
         .iter()
-        .map(|id| InboxItem::Reply { child: *id, from: 1, content: "reply".into(), error: false })
+        .map(|id| InboxItem::Reply { child: *id, from: 1, content: "reply".into(), error: false, notice: false })
         .collect();
     let other = s.new_request(Party::Node(node), 1, "other".into(), None);
     let retry = s.new_request(Party::User, node, "retried other work".into(), None);
@@ -431,7 +432,13 @@ fn r6_waiting_uses_request_starts_and_excludes_resumed_reply_prefixes() {
         inbox.push_back(InboxItem::Request(parent));
         inbox.push_back(InboxItem::Request(retry));
         inbox.push_back(InboxItem::Request(expired));
-        inbox.push_back(InboxItem::Reply { child: other, from: 1, content: "new reply".into(), error: false });
+        inbox.push_back(InboxItem::Reply {
+            child: other,
+            from: 1,
+            content: "new reply".into(),
+            error: false,
+            notice: false,
+        });
         let state = s.nodes.get_mut(&node).unwrap();
         state.inbox = inbox;
         state.resumed = true;

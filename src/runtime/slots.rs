@@ -32,6 +32,8 @@ struct Usage {
     running: [u32; Runtime::ALL.len()],
     /// No new turn may start while its CLI is being installed or updated.
     held: [bool; Runtime::ALL.len()],
+    /// No new turn of any CLI may start: the backend is about to stop.
+    stopping: bool,
 }
 
 /// Shared by the runtimes of every loaded graph.
@@ -66,6 +68,18 @@ impl RuntimeSlots {
         Hold { slots: self.clone(), runtime }
     }
 
+    /// Keeps new turns of every CLI from starting (`true`), or lets them start again. Running
+    /// ones go on.
+    pub fn stop_new_turns(&self, stop: bool) {
+        self.usage().stopping = stop;
+    }
+
+    /// Whether new turns are kept from starting for a stop (see [`Self::stop_new_turns`]).
+    #[cfg(test)]
+    pub(crate) fn stopping(&self) -> bool {
+        self.usage().stopping
+    }
+
     /// How many turns of `runtime` are running now.
     pub(super) fn running(&self, runtime: Runtime) -> u32 {
         self.usage().running[runtime as usize]
@@ -74,7 +88,7 @@ impl RuntimeSlots {
     /// A place for one more turn of `runtime`, or `None` when it is at its limit or held.
     pub(super) fn try_acquire(self: &Arc<Self>, runtime: Runtime) -> Option<Slot> {
         let mut usage = self.usage();
-        if usage.held[runtime as usize] {
+        if usage.held[runtime as usize] || usage.stopping {
             return None;
         }
         let limit = usage.limits.of(runtime);
@@ -131,5 +145,17 @@ mod tests {
         drop((turn, hold));
         assert_eq!(slots.running(Runtime::ClaudeCli), 0);
         assert!(slots.try_acquire(Runtime::ClaudeCli).is_some());
+    }
+
+    #[test]
+    fn a_stopping_backend_starts_no_turn_of_any_cli_until_it_goes_on() {
+        let slots = Arc::new(RuntimeSlots::default());
+        let turn = slots.try_acquire(Runtime::ClaudeCli);
+        slots.stop_new_turns(true);
+        assert!(Runtime::ALL.into_iter().all(|rt| slots.try_acquire(rt).is_none()));
+        assert_eq!(slots.running(Runtime::ClaudeCli), 1, "a running turn goes on");
+        slots.stop_new_turns(false);
+        assert!(slots.try_acquire(Runtime::CodexCli).is_some());
+        drop(turn);
     }
 }

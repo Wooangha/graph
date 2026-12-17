@@ -24,6 +24,7 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
   - `send_message(target, content)` — async send; returns a `request_id` immediately
   - `notify(target, content, ttl_min?)` — an FYI: no request, no turn, no reply; prepended to the receiver's next turn
   - `reply_message(request_id, content)` — answers a request this node received
+  - `cancel_request(request_id, reason?)` — takes back an open request this node sent, with every open request under it: they close (`cancelled`, the ones under it `interrupted`) and leave every inbox, and the parent's pending count drops. No reply turn follows. Refused for a request the caller didn't send or that is closed, and while an agent is running any of them. The receiver logs the reason and is told at the top of its next turn not to continue it.
   - `post_group(content, mentions?, fyi?, ttl_min?)` — group members only; `fyi: true` leaves notices instead of requests
   - `add_member(name, description, system_prompt?, runtime?, model?, allow_shell?)` — vector-group members only, up to `max_members`
   - `spawn_node(name, description, system_prompt?, runtime?, model?, allow_shell?, allow_spawn?)` — agents with `allow_spawn` (in a group: the leader only)
@@ -53,7 +54,11 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
   - If the sender closed that parent itself by answering it, the reply still wakes the sender with a new turn. The prompt names the parent and says it is closed; that turn is not sent anywhere as an automatic answer.
   - If the parent was closed by a timeout, a stop, an error or a cancel, if the user stopped the sender, or if the sender is archived, the reply is only logged.
   - If the turn can't start (a turn or budget limit), the reply's text is logged with the reason.
-- **Claude CLI notices**: the `result` Claude Code emits for a background-task notification ("No response requested.", zero tokens) does not end the turn and is never the answer.
+- **Usage limits** (blocks, shared by every graph of the backend):
+  - A Codex or Claude quota failure with a known reset time blocks that account (Claude's weekly Opus or Sonnet limit: only agents of that model family). Antigravity failures and backoffs with no known time block nothing; only that agent waits.
+  - A blocked agent with work starts no turn and waits like a quota retry (`retry`, not `error`). Its inbox is untouched, so unstarted requests can still be edited or cancelled. At the reset time one agent probes first; its success, or 2 min (or first output) without a quota failure, clears the block, and so does a success of the same scope in any graph. `지금 재시도` or a user message makes that agent probe now.
+  - `list_peers` adds `limit` (`until`, `in`, `window`, `runtime`, `known`) to a held peer and a top-level `runtimes`. `send_message` and `post_group` to a blocked peer still send, and return a `warning`.
+  - **Status notice**: when a long block (reset over 60 min away, or unknown time for 30 min) holds a request that another agent sent, that sender gets one turn per block, `[status of your request N, from system …]`, to wait or `cancel_request`. The request stays open, the parent's pending count is unchanged, and the notice is neither a reply (no auto-reply, not in inbox counts) nor kept if the request (or the one it was sent for) closed or started meanwhile. None for the user's requests or ones sent with a `warning`. A request left waiting for nothing after a `cancel_request` (pending 0) gets a short turn asking its agent to finish it (`Request N waits for nothing now …`), not the request again.
 - **Interrupt/stop**: kills the CLI process. If a `session_id` exists, the next turn resumes it; otherwise a new session starts.
 - Context is stateful by default (the CLI's own sessions and summarization).
 - Working folder: set per node (`workdir`). git worktree isolation is a v0.3 option.
@@ -77,6 +82,8 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 - Status badges: `idle / running / waiting / needs-approval / error / archived`
 - Clicking a node shows its live log (requests received, thinking, tool calls, replies) and a chat box.
 - Saved: graph, node settings, `session_id`, logs, plus each node's running and queued inbox items (`queues`) and turn counters. After a backend restart that work is restored **paused**: the user continues it (running turns resume with a note, open requests nobody holds are re-queued) or discards it (open requests become `interrupted`). The `auto_resume` setting continues it without asking.
+- Usage-limit blocks are saved in `runtime-blocks.json` in the store folder and read before any graph loads; expired ones are dropped. A graph whose only open work waits for known-time limits, all still in the future, is never paused on restart and counts as `replaceable` (`POST /api/shutdown {"if_replaceable": true}` stops the backend only when every graph is, else 409 `busy`). If a reset passed while the backend was off, or other work remains, `auto_resume` decides as above.
+- `/api/graphs` reports `blocks` (with the agents each one `held`, and `waiting` once the user chose to wait it out via `POST /api/blocks/{runtime}/{scope}/wait`) and per graph `limited` (agents in a long block). `GET /api/quota` gives the three CLIs' account limits as that backend reads them, also without a GUI.
 - Each graph is mirrored to `<workspace>/.ai-graph/<id>.json` (`ai-graph/graph-v1`, no session ids). Opening a workspace imports graphs found there.
 - A user message is logged when it is sent and logged again, under the same request id, when its turn starts or when it leaves the queue without one; readers keep only the newest entry. The log therefore has each message where its work begins.
 

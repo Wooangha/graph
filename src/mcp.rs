@@ -177,6 +177,17 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                             _ => Err("reply_message needs `request_id` and `content`".to_string()),
                         }
                     }
+                    "cancel_request" => {
+                        let rid = args["request_id"]
+                            .as_u64()
+                            .or_else(|| args["request_id"].as_str().and_then(|s| s.trim().parse().ok()));
+                        match (rid, args.get("reason")) {
+                            (None, _) => Err("cancel_request needs `request_id`".to_string()),
+                            (Some(r), None | Some(Value::Null)) => rt.tool_cancel_request(node, r, None),
+                            (Some(r), Some(Value::String(reason))) => rt.tool_cancel_request(node, r, Some(reason)),
+                            (Some(_), Some(_)) => Err("cancel_request `reason` must be a string".to_string()),
+                        }
+                    }
                     "post_group" => match content {
                         Some(c) => {
                             let mentions: Vec<String> = match &args["mentions"] {
@@ -296,7 +307,7 @@ fn tool_defs() -> Value {
     json!([
         {
             "name": "list_peers",
-            "description": "List reachable peers with role, status, active request, inbox length, turn usage, idle time, last tool, and your open request ids. Archived peers are hidden by default.",
+            "description": "List reachable peers with role, status, active request, inbox length, turn usage, idle time, last tool, and your open request ids. Archived peers are hidden by default. A peer with \"limit\" can't work until then; prefer another peer for new work, or ask the user.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -342,6 +353,19 @@ fn tool_defs() -> Value {
                     "content": { "type": "string", "description": "Your answer." }
                 },
                 "required": ["request_id", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "cancel_request",
+            "description": "Take back a request you sent that nobody is working on right now, together with the requests it led to. The peer drops it and no reply comes; send the work to another peer if it still needs doing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "integer", "description": "The id send_message or post_group gave you." },
+                    "reason": { "type": "string", "maxLength": 500, "description": "Why, for the peer's log." }
+                },
+                "required": ["request_id"],
                 "additionalProperties": false
             }
         },
@@ -557,6 +581,33 @@ mod tests {
     }
 
     #[test]
+    fn cancel_request_is_listed_and_checks_its_arguments() {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let b = g.add_agent(Runtime::CodexCli, 0., 0.);
+        g.add_edge(a, b).unwrap();
+        let rt = RunningMcp(AgentRuntime::start().unwrap());
+        rt.0.lock().paused = true; // nothing starts a turn
+        rt.0.sync_graph(&g);
+        let listed = handle(&rt.0, a, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == "cancel_request").expect("listed");
+        assert_eq!(tool["inputSchema"]["required"], json!(["request_id"]));
+        assert_eq!(tool["inputSchema"]["properties"]["reason"]["maxLength"], 500);
+
+        let id = success(&rt.0, a, "send_message", json!({ "target": b.to_string(), "content": "x" }))["request_id"]
+            .as_u64()
+            .unwrap();
+        for args in [json!({}), json!({ "request_id": id, "reason": 5 })] {
+            assert_eq!(call(&rt.0, a, "cancel_request", args.clone())["isError"], true, "{args}");
+        }
+        assert!(rt.0.lock().requests[&id].open);
+        let out = success(&rt.0, a, "cancel_request", json!({ "request_id": id.to_string(), "reason": "not needed" }));
+        assert_eq!(out["ok"], true);
+        assert!(!rt.0.lock().requests[&id].open);
+    }
+
+    #[test]
     fn group_members_allow_inherited_defaults_without_weakening_agent_schema() {
         let schema = group_schema();
         assert_eq!(schema["required"], json!(["kind", "description"]));
@@ -571,6 +622,10 @@ mod tests {
         let defs = tools.as_array().unwrap();
         let schema = |name| &defs.iter().find(|tool| tool["name"] == name).expect("tool registered")["inputSchema"];
         let peers = schema("list_peers");
+        let about = |name| defs.iter().find(|tool| tool["name"] == name).unwrap()["description"].as_str().unwrap();
+        assert!(about("list_peers").ends_with(
+            "A peer with \"limit\" can't work until then; prefer another peer for new work, or ask the user."
+        ));
         assert_eq!(peers["properties"]["include_archived"]["type"], "boolean");
         assert_eq!(peers["properties"]["include_archived"]["default"], false);
         assert!(peers.get("required").is_none());

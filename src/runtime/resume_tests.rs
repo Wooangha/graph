@@ -8,11 +8,11 @@ use super::scheduler::{TurnJob, finish_turn_locked_at};
 use super::{AgentRuntime, LogKind, Party, Status, new_token};
 use crate::model::{Graph, Runtime};
 
-fn local(month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
+pub(super) fn local(month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
     chrono::Local.with_ymd_and_hms(2026, month, day, hour, min, sec).earliest().unwrap().timestamp()
 }
 
-fn fixture(runtime: Runtime) -> (AgentRuntime, u64) {
+pub(super) fn fixture(runtime: Runtime) -> (AgentRuntime, u64) {
     let mut graph = Graph::default();
     let node = graph.add_agent(runtime, 0., 0.);
     let rt = AgentRuntime::inert();
@@ -20,7 +20,7 @@ fn fixture(runtime: Runtime) -> (AgentRuntime, u64) {
     (rt, node)
 }
 
-fn stream(rt: &AgentRuntime, job: &TurnJob, events: &[Value], now: i64) {
+pub(super) fn stream(rt: &AgentRuntime, job: &TurnJob, events: &[Value], now: i64) {
     let path = std::env::temp_dir().join(format!("wovi-resume-{}.jsonl", new_token()));
     std::fs::write(&path, events.iter().map(|event| format!("{event}\n")).collect::<String>()).unwrap();
     #[cfg(unix)]
@@ -47,7 +47,7 @@ fn stream(rt: &AgentRuntime, job: &TurnJob, events: &[Value], now: i64) {
     std::fs::remove_file(path).unwrap();
 }
 
-fn failure(runtime: Runtime, text: &str) -> Value {
+pub(super) fn failure(runtime: Runtime, text: &str) -> Value {
     match runtime {
         Runtime::ClaudeCli => {
             json!({"type":"result","is_error":true,"result":text,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}})
@@ -56,7 +56,7 @@ fn failure(runtime: Runtime, text: &str) -> Value {
     }
 }
 
-fn success(runtime: Runtime) -> Vec<Value> {
+pub(super) fn success(runtime: Runtime) -> Vec<Value> {
     match runtime {
         Runtime::ClaudeCli => vec![json!({"type":"result","is_error":false,"result":"finished"})],
         _ => vec![
@@ -66,7 +66,7 @@ fn success(runtime: Runtime) -> Vec<Value> {
     }
 }
 
-fn start(rt: &AgentRuntime, now: i64) -> TurnJob {
+pub(super) fn start(rt: &AgentRuntime, now: i64) -> TurnJob {
     let mut jobs = rt.collect_tick_at(now);
     assert_eq!(jobs.len(), 1);
     jobs.remove(0)
@@ -274,7 +274,7 @@ fn overage_rejection_clears_an_earlier_rejection_before_an_unrelated_failure() {
     assert!(!rt.lock().requests[&request].open);
 }
 
-fn restarted(rt: &AgentRuntime) -> AgentRuntime {
+pub(super) fn restarted(rt: &AgentRuntime) -> AgentRuntime {
     let graph = rt.lock().graph.clone();
     let saved = serde_json::to_vec(&rt.snapshot(&graph)).unwrap();
     let again = AgentRuntime::inert();
