@@ -368,6 +368,31 @@ fn another_agent_hitting_the_same_limit_gives_no_second_status_turn() {
     assert!(t.rt.lock().requests[&parts[0]].open);
 }
 
+/// "지금 재시도" before the block's time: the probe hits the same limit again. That is still the
+/// same block, so the senders are not told a second time.
+#[test]
+fn a_probe_failing_again_before_the_time_gives_no_second_status_turn() {
+    let t = team();
+    let (_, parts) = t.lead_sends(1);
+    assert!(t.rt.lock().requests[&parts[0]].open);
+    let reset = t.ms(0) + LONG_MS;
+    t.block_codex(reset, 0);
+    t.tick(1);
+    let job = only(t.tick(2), t.lead);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now + 2);
+    let me = t.rt.lock().blocks.me(t.core);
+    assert!(t.blocks.try_probe(CODEX, &me));
+    t.blocks.record_by(CODEX, reset + 60_000, QuotaWindow::Weekly, "dev-core", "graph-a", t.ms(100), Some(&me));
+    t.blocks.end_probe(CODEX, &me);
+    let block = &t.blocks.list()[0];
+    assert_eq!(block.observed_ms, t.ms(0), "when it began stays");
+    assert_eq!(block.reset_ms, reset + 60_000, "the probe's answer is the new time");
+    for secs in [101, 102, 3600] {
+        assert!(t.tick(secs).is_empty(), "once per request per block");
+    }
+    assert!(t.notices(t.lead).is_empty());
+}
+
 #[test]
 fn a_status_turn_is_not_given_again_after_a_restart() {
     let t = team();

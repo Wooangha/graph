@@ -220,10 +220,15 @@ impl RuntimeBlocks {
         let mut inner = self.lock();
         let id = if let Some(b) = inner.blocks.iter_mut().find(|b| b.key() == key) {
             let by_probe = prober.is_some_and(|p| b.probing.as_ref() == Some(p));
-            if by_probe || observed_ms >= b.wake_ms() {
+            // Only a failure after the block's time is a new block (its senders are told again);
+            // a probe before it ("지금 재시도") only brings the time it was given.
+            let new_block = observed_ms >= b.wake_ms();
+            if new_block || by_probe {
                 b.reset_ms = reset_ms;
                 b.window = window;
-                b.observed_ms = observed_ms;
+                if new_block {
+                    b.observed_ms = observed_ms;
+                }
             } else if reset_ms > b.reset_ms {
                 b.reset_ms = reset_ms;
                 b.window = window;

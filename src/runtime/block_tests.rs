@@ -559,7 +559,8 @@ fn another_failure_never_brings_a_block_forward_but_its_probe_failing_again_sets
     assert_eq!(blocks.list()[0].reset_ms, weekly + 60_000, "not the probe");
     blocks.record_by(codex, now + 3_600_000, QuotaWindow::FiveHour, "dev-ui", "graph-b", now + 4000, Some(&me));
     let b = &blocks.list()[0];
-    assert_eq!((b.reset_ms, b.window, b.observed_ms), (now + 3_600_000, QuotaWindow::FiveHour, now + 4000));
+    // Its time is the new one; before the block's time it is still the same block.
+    assert_eq!((b.reset_ms, b.window, b.observed_ms), (now + 3_600_000, QuotaWindow::FiveHour, now));
     assert_eq!(b.first_node, "dev-core");
 }
 
