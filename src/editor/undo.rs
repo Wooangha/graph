@@ -4,15 +4,14 @@
 //! the meantime stay. A restored agent starts fresh: its session and the backend's log are not
 //! brought back.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use gpui::{Context, Window};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::machines::MachineId;
-use crate::model::{AgentNode, Edge, Graph, Group};
+#[cfg(test)]
+use crate::model::Edge;
+use crate::model::Graph;
 
 use super::canvas::PendingDelete;
 use super::clip::NudgeRun;
@@ -22,251 +21,8 @@ use super::{GraphEditor, Redo, Undo};
 /// How many edits of one graph can be undone.
 pub const MAX_UNDO: usize = 50;
 
-fn json<T: Serialize>(v: &T) -> Value {
-    serde_json::to_value(v).unwrap_or(Value::Null)
-}
-
-/// `cur` with every top-level field that differs between `from` and `to` set to its `to` value;
-/// fields nobody touched keep their current value.
-fn patch<T: Serialize + DeserializeOwned>(cur: &mut T, from: &T, to: &T) {
-    let (Value::Object(from), Value::Object(to), Value::Object(mut out)) = (json(from), json(to), json(cur)) else {
-        return;
-    };
-    for (k, v) in to {
-        if from.get(&k) != Some(&v) {
-            out.insert(k, v);
-        }
-    }
-    if let Ok(next) = serde_json::from_value(Value::Object(out)) {
-        *cur = next;
-    }
-}
-
-/// `None` when `name` is free in `g`; otherwise the first free `name-2`, `name-3`, ….
-pub(super) fn free_name(g: &Graph, name: &str) -> Option<String> {
-    if g.validate_name(name, None).is_ok() {
-        return None;
-    }
-    let base = name.trim();
-    let base = if base.is_empty() { "agent" } else { base };
-    (2..).map(|i| format!("{base}-{i}")).find(|c| g.validate_name(c, None).is_ok())
-}
-
-/// What applying a diff did.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ApplyReport {
-    /// Agents and groups that came back.
-    pub restored: usize,
-    /// (old name, new name) for those whose name had been taken in the meantime.
-    pub renamed: Vec<(String, String)>,
-    /// Edges that could not be added (an end is gone, or they would form a cycle now).
-    pub skipped_edges: usize,
-    /// Changed agents or groups that have disappeared since, so were left alone.
-    pub missing: usize,
-}
-
-impl ApplyReport {
-    /// The toast text after an undo (`redo == false`) or a redo.
-    pub fn message(&self, label: &str, redo: bool) -> String {
-        let mut t = format!("{label} {}", if redo { "다시 실행했어요." } else { "되돌렸어요." });
-        if self.restored > 0 {
-            t.push_str(&format!(" 되살린 {}개는 세션과 로그를 새로 시작해요.", self.restored));
-        }
-        for (old, new) in &self.renamed {
-            t.push_str(&format!(" 이름이 겹쳐서 '{old}'을(를) '{new}'(으)로 바꿔 복원했어요."));
-        }
-        if self.skipped_edges > 0 {
-            t.push_str(&format!(" 연결 {}개는 복원하지 못했어요(순환이거나 끝점이 없어요).", self.skipped_edges));
-        }
-        if self.missing > 0 {
-            t.push_str(&format!(" 그 사이 사라진 항목 {}개는 건너뛰었어요.", self.missing));
-        }
-        t
-    }
-}
-
-/// The nodes, groups and edges one edit changed: (id, before, after), `None` meaning absent.
-#[derive(Clone, Debug, Default)]
-pub struct GraphDiff {
-    nodes: Vec<(u64, Option<AgentNode>, Option<AgentNode>)>,
-    groups: Vec<(u64, Option<Group>, Option<Group>)>,
-    /// (edge, there before, there after).
-    edges: Vec<(Edge, bool, bool)>,
-}
-
-impl GraphDiff {
-    /// What changed from `before` to `after`; `None` when nothing did.
-    pub fn between(before: &Graph, after: &Graph) -> Option<Self> {
-        let ids = |g: &Graph| g.nodes.iter().map(|n| n.id).collect::<BTreeSet<u64>>();
-        let nodes: Vec<_> = ids(before)
-            .union(&ids(after))
-            .filter_map(|&id| {
-                let (b, a) = (before.node(id), after.node(id));
-                (json(&b) != json(&a)).then(|| (id, b.cloned(), a.cloned()))
-            })
-            .collect();
-        let gids = |g: &Graph| g.groups.iter().map(|x| x.id).collect::<BTreeSet<u64>>();
-        let groups: Vec<_> = gids(before)
-            .union(&gids(after))
-            .filter_map(|&id| {
-                let (b, a) = (before.group(id), after.group(id));
-                (json(&b) != json(&a)).then(|| (id, b.cloned(), a.cloned()))
-            })
-            .collect();
-        let edges: Vec<_> = before
-            .edges
-            .iter()
-            .filter(|e| !after.edges.contains(e))
-            .map(|e| (*e, true, false))
-            .chain(after.edges.iter().filter(|e| !before.edges.contains(e)).map(|e| (*e, false, true)))
-            .collect();
-        (!nodes.is_empty() || !groups.is_empty() || !edges.is_empty()).then_some(Self { nodes, groups, edges })
-    }
-
-    /// The diff that goes back.
-    pub fn inverse(&self) -> Self {
-        Self {
-            nodes: self.nodes.iter().map(|(id, b, a)| (*id, a.clone(), b.clone())).collect(),
-            groups: self.groups.iter().map(|(id, b, a)| (*id, a.clone(), b.clone())).collect(),
-            edges: self.edges.iter().map(|(e, b, a)| (*e, *a, *b)).collect(),
-        }
-    }
-
-    /// Takes in a later edit that only changed agents (moves). `None` when the two cancel out.
-    fn then(mut self, next: Self) -> Option<Self> {
-        for (id, b2, a2) in next.nodes {
-            match self.nodes.iter_mut().find(|n| n.0 == id) {
-                Some((_, _, Some(a1))) => {
-                    if let (Some(b2), Some(a2)) = (&b2, &a2) {
-                        patch(a1, b2, a2);
-                    }
-                }
-                _ => self.nodes.push((id, b2, a2)),
-            }
-        }
-        self.nodes.retain(|(_, b, a)| json(b) != json(a));
-        (!self.nodes.is_empty() || !self.groups.is_empty() || !self.edges.is_empty()).then_some(self)
-    }
-
-    /// Agents in `g` that applying this diff would delete (directly or with their group).
-    pub fn deletes(&self, g: &Graph) -> Vec<u64> {
-        let mut out: Vec<u64> = self
-            .nodes
-            .iter()
-            .filter(|(id, b, a)| b.is_some() && a.is_none() && g.node(*id).is_some())
-            .map(|n| n.0)
-            .collect();
-        for (gid, b, a) in &self.groups {
-            if b.is_some()
-                && a.is_none()
-                && let Some(grp) = g.group(*gid)
-            {
-                out.extend(grp.members.iter().copied().filter(|m| g.node(*m).is_some()));
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-
-    /// Moves `g` from this diff's before to its after, only where the diff touched it. Anything
-    /// that conflicts with edits made since (an id that exists again, an edge whose end is gone or
-    /// that would now close a cycle, a changed item that is gone) is skipped and reported.
-    pub fn apply(&self, g: &mut Graph) -> ApplyReport {
-        let mut report = ApplyReport::default();
-        for (e, b, a) in &self.edges {
-            if *b && !*a {
-                g.edges.retain(|x| x != e);
-            }
-        }
-        for (id, b, a) in &self.nodes {
-            match (b, a) {
-                (None, Some(n)) if g.node(*id).is_none() && g.group(*id).is_none() => {
-                    let mut n = n.clone();
-                    if let Some(new) = free_name(g, &n.name) {
-                        report.renamed.push((n.name.clone(), new.clone()));
-                        n.name = new;
-                    }
-                    g.nodes.push(n);
-                    report.restored += 1;
-                }
-                (Some(b), Some(a)) => match g.node_mut(*id) {
-                    Some(cur) => patch(cur, b, a),
-                    None => report.missing += 1,
-                },
-                _ => {}
-            }
-        }
-        for (id, b, a) in &self.groups {
-            match (b, a) {
-                (None, Some(grp)) if g.group(*id).is_none() && g.node(*id).is_none() => {
-                    let mut grp = grp.clone();
-                    if let Some(new) = free_name(g, &grp.name) {
-                        report.renamed.push((grp.name.clone(), new.clone()));
-                        grp.name = new;
-                    }
-                    g.groups.push(grp);
-                    report.restored += 1;
-                }
-                (Some(b), Some(a)) => match g.group_mut(*id) {
-                    Some(cur) => patch(cur, b, a),
-                    None => report.missing += 1,
-                },
-                _ => {}
-            }
-        }
-        for (id, b, a) in &self.groups {
-            if b.is_some() && a.is_none() && g.group(*id).is_some() {
-                g.remove_node(*id);
-            }
-        }
-        for (id, b, a) in &self.nodes {
-            if b.is_some() && a.is_none() && g.node(*id).is_some() {
-                g.remove_node(*id);
-            }
-        }
-        for (e, b, a) in &self.edges {
-            if !*b && *a && !g.edges.contains(e) {
-                // Same rules as drawing the edge by hand (endpoints only, no cycles).
-                if g.add_edge(e.from, e.to).is_err() {
-                    report.skipped_edges += 1;
-                }
-            }
-        }
-        tidy(g);
-        report
-    }
-}
-
-/// Keeps group membership and spawn links consistent after a partial apply: members that are
-/// gone leave their group, agents that point at a group join its member list, and spawn links to
-/// agents that are gone are dropped.
-fn tidy(g: &mut Graph) {
-    let node_ids: BTreeSet<u64> = g.nodes.iter().map(|n| n.id).collect();
-    let group_ids: BTreeSet<u64> = g.groups.iter().map(|x| x.id).collect();
-    for grp in &mut g.groups {
-        grp.members.retain(|m| node_ids.contains(m));
-    }
-    let mut joins: Vec<(u64, u64)> = Vec::new();
-    for n in &mut g.nodes {
-        if n.group.is_some_and(|gid| !group_ids.contains(&gid)) {
-            n.group = None;
-        }
-        if let Some(gid) = n.group {
-            joins.push((gid, n.id));
-        }
-        if n.spawned_by.is_some_and(|p| !node_ids.contains(&p)) {
-            n.spawned_by = None;
-        }
-    }
-    for (gid, id) in joins {
-        if let Some(grp) = g.group_mut(gid)
-            && !grp.members.contains(&id)
-        {
-            grp.members.push(id);
-        }
-    }
-}
+pub(super) use crate::graph_diff::free_name;
+pub use crate::graph_diff::{ApplyReport, GraphDiff};
 
 /// One recorded edit.
 #[derive(Clone, Debug)]
@@ -452,6 +208,14 @@ impl GraphEditor {
 
     /// The backend refused a graph push: that graph's history no longer matches it.
     pub(super) fn watch_graph_rejections(&mut self) {
+        // What the backend said about saves (a refusal, a name given, an edge left out), and the
+        // ids it reserved for what this editor creates.
+        if let Some(binding) = self.runtime.binding() {
+            for note in binding.take_notes() {
+                self.notice_with(Severity::Warn, &note);
+            }
+        }
+        self.runtime.fill_id_pool(&mut self.graph);
         let seen = self.runtime.binding().map_or(0, |b| b.graph_rejections());
         if seen == self.graph_rejections_seen {
             return;
@@ -663,6 +427,35 @@ mod tests {
         undo(&mut h, &mut g);
         assert_ne!(nudge(&mut h, &mut g, 10., run), run);
         assert!(h.can_undo(&key()) && !h.can_redo(&key()));
+    }
+
+    #[test]
+    fn nudges_in_two_directions_join_one_entry_that_undoes_to_the_original_place() {
+        let (mut g, loose, ..) = graph_with_group_and_loose_nodes();
+        g.node_mut(loose).unwrap().y = 200.;
+        let start = (g.node(loose).unwrap().x, 200.);
+        let mut h = Histories::default();
+        let nudge = |h: &mut Histories, g: &mut Graph, dx: f32, dy: f32, entry| {
+            let before = g.clone();
+            let n = g.node_mut(loose).unwrap();
+            n.x += dx;
+            n.y += dy;
+            h.commit_into(&key(), entry, true, &before, g, "이동")
+        };
+        let first = nudge(&mut h, &mut g, 10., 0., None);
+        assert_eq!(nudge(&mut h, &mut g, 0., 10., first), first);
+        undo(&mut h, &mut g);
+        assert_eq!((g.node(loose).unwrap().x, g.node(loose).unwrap().y), start);
+        h.step(&key(), true, &mut g, |_| false, None);
+        assert_eq!((g.node(loose).unwrap().x, g.node(loose).unwrap().y), (start.0 + 10., 210.));
+        // Right, down, left, up: nothing to undo.
+        let mut h = Histories::default();
+        let first = nudge(&mut h, &mut g, 10., 0., None);
+        for (dx, dy) in [(0., 10.), (-10., 0.)] {
+            assert_eq!(nudge(&mut h, &mut g, dx, dy, first), first);
+        }
+        assert_eq!(nudge(&mut h, &mut g, 0., -10., first), None);
+        assert!(!h.can_undo(&key()));
     }
 
     // (5)

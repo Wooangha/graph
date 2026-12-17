@@ -1344,7 +1344,7 @@ impl GraphEditor {
     /// lost on reconnect. Returns whether the edit went out.
     pub(super) fn sync(&mut self) -> bool {
         if !self.can_edit() {
-            self.graph = self.runtime.lock().graph.clone();
+            self.graph = self.runtime.editor_graph().0;
             let now = std::time::Instant::now();
             if self.edit_block_noticed.is_none_or(|t| now.duration_since(t) > Duration::from_secs(4)) {
                 self.edit_block_noticed = Some(now);
@@ -1353,6 +1353,7 @@ impl GraphEditor {
             return false;
         }
         self.runtime.sync_editor(&mut self.graph, &mut self.graph_rev);
+        self.runtime.fill_id_pool(&mut self.graph);
         true
     }
 
@@ -1366,6 +1367,7 @@ impl GraphEditor {
             let before = self.graph.nodes.len();
             // The backend's graph is the truth (it already merged our last edit).
             self.graph = g;
+            self.runtime.fill_id_pool(&mut self.graph);
             if self.graph.nodes.len() > before {
                 self.notice("에이전트가 새 에이전트를 만들었어요");
             }

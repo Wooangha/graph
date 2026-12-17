@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::model::{Graph, Group, GroupKind, NewAgent, NewGraph, NewGroup, Runtime as Rt};
 
 use super::types::LogMeta;
-use super::{AgentRuntime, LogKind, NodeState, Party, ReqId, State, Status, new_token, stop_node_locked};
+use super::{AgentRuntime, ChangeSource, LogKind, NodeState, Party, ReqId, State, Status, stop_node_locked};
 
 impl AgentRuntime {
     /// The graph tools `node` may use right now (others are hidden from its tool list).
@@ -139,13 +139,13 @@ impl AgentRuntime {
     pub fn tool_spawn_node(&self, parent: u64, args: &Value) -> Result<Value, String> {
         let spec = new_agent_spec(args)?;
         let mut s = self.lock();
-        let child_id = s.graph.spawn_child(parent, spec)?;
+        let child_id = s.change_graph(ChangeSource::agent(parent), |graph| graph.spawn_child(parent, spec))?;
         let child = s.graph.node(child_id).unwrap().clone();
         let parent_name = s.name(parent);
-        let mut st = NodeState::new(new_token());
-        st.push_log(LogKind::System, format!("{parent_name} 이(가) 만들었어요 (깊이 {})", child.spawn_depth));
-        s.nodes.insert(child_id, st);
-        s.graph_rev += 1;
+        s.nodes
+            .get_mut(&child_id)
+            .unwrap()
+            .push_log(LogKind::System, format!("{parent_name} 이(가) 만들었어요 (깊이 {})", child.spawn_depth));
         s.log(
             parent,
             LogKind::System,
@@ -169,15 +169,16 @@ impl AgentRuntime {
     pub fn tool_spawn_group(&self, parent: u64, args: &Value) -> Result<Value, String> {
         let spec = new_group_spec(args)?;
         let mut s = self.lock();
-        let (gid, member_ids) = s.graph.spawn_group(parent, spec)?;
+        let (gid, member_ids) = s.change_graph(ChangeSource::agent(parent), |graph| graph.spawn_group(parent, spec))?;
         let group = s.graph.group(gid).unwrap().clone();
         let parent_name = s.name(parent);
         let mut members = Vec::with_capacity(member_ids.len());
         for id in member_ids {
             let child = s.graph.node(id).unwrap().clone();
-            let mut state = NodeState::new(new_token());
-            state.push_log(LogKind::System, format!("Created by {parent_name} in group {}", group.name));
-            s.nodes.insert(id, state);
+            s.nodes
+                .get_mut(&id)
+                .unwrap()
+                .push_log(LogKind::System, format!("Created by {parent_name} in group {}", group.name));
             members.push(json!({
                 "id": child.id,
                 "name": child.name,
@@ -188,7 +189,6 @@ impl AgentRuntime {
                 "spawn_depth": child.spawn_depth,
             }));
         }
-        s.graph_rev += 1;
         s.log(parent, LogKind::System, format!("Created {} group {} (id {gid})", group.kind.label(), group.name));
         drop(s);
         self.bump();
@@ -208,10 +208,11 @@ impl AgentRuntime {
     pub fn tool_create_graph(&self, caller: u64, args: &Value) -> Result<Value, String> {
         let (name, spec) = new_graph_spec(args)?;
         let (graph, create) = {
-            let s = self.lock();
+            let mut s = self.lock();
             require_spawn_privileges(&s.graph, caller)?;
             let create = s.create_graph.clone().ok_or("graphs can only be created in a backend")?;
-            (s.graph.new_graph(caller, spec)?, create)
+            let graph = s.change_graph(ChangeSource::agent(caller), |graph| graph.new_graph(caller, spec))?;
+            (graph, create)
         };
         let agents: Vec<Value> = graph
             .nodes
@@ -265,10 +266,16 @@ impl AgentRuntime {
 
         // Validate ownership before changing any member, then keep the batch under one lock.
         for &id in &group.members {
-            s.graph.node_mut(id).unwrap().archived = true;
-        }
-        for &id in &group.members {
             stop_node_locked(&mut s, id);
+        }
+        s.change_graph(ChangeSource::agent(caller), |graph| {
+            for &id in &group.members {
+                graph.node_mut(id).unwrap().archived = true;
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        for &id in &group.members {
             if let Some(state) = s.nodes.get_mut(&id) {
                 if state.status != Status::Running {
                     state.status = Status::Archived;
@@ -292,7 +299,6 @@ impl AgentRuntime {
                 state.notices.clear();
             }
         }
-        s.graph_rev += 1;
         s.log(caller, LogKind::System, format!("Archived group {} (id {})", group.name, group.id));
         drop(s);
         self.bump();
@@ -334,14 +340,14 @@ impl AgentRuntime {
     pub fn tool_add_member(&self, caller: u64, args: &Value) -> Result<Value, String> {
         let spec = new_agent_spec(args)?;
         let mut s = self.lock();
-        let id = s.graph.grow_group(caller, spec)?;
+        let id = s.change_graph(ChangeSource::agent(caller), |graph| graph.grow_group(caller, spec))?;
         let child = s.graph.node(id).unwrap().clone();
         let group = s.graph.group_of(id).map(|g| g.name.clone()).unwrap_or_default();
         let caller_name = s.name(caller);
-        let mut st = NodeState::new(new_token());
-        st.push_log(LogKind::System, format!("{caller_name} 이(가) 그룹 {group}에 추가했어요"));
-        s.nodes.insert(id, st);
-        s.graph_rev += 1;
+        s.nodes
+            .get_mut(&id)
+            .unwrap()
+            .push_log(LogKind::System, format!("{caller_name} 이(가) 그룹 {group}에 추가했어요"));
         s.log(caller, LogKind::System, format!("그룹 멤버 추가: {} (id {})", child.name, child.id));
         drop(s);
         self.bump();
@@ -410,19 +416,15 @@ impl AgentRuntime {
     }
 
     pub fn tool_archive_node(&self, caller: u64, target: &str) -> Result<Value, String> {
-        let (target_id, target_name) = {
-            let s = self.lock();
-            let node = s.graph.resolve(target).ok_or_else(|| format!("unknown agent: {target}"))?;
-            if node.spawned_by != Some(caller) {
-                return Err(format!("you can only archive agents you spawned ({} was not spawned by you)", node.name));
-            }
-            (node.id, node.name.clone())
-        };
-        self.set_archived(target_id, true);
-        {
-            let mut s = self.lock();
-            s.log(caller, LogKind::System, format!("하위 에이전트 보관(archived): {target_name}"));
+        let mut s = self.lock();
+        let node = s.graph.resolve(target).ok_or_else(|| format!("unknown agent: {target}"))?;
+        if node.spawned_by != Some(caller) {
+            return Err(format!("you can only archive agents you spawned ({} was not spawned by you)", node.name));
         }
+        let (target_id, target_name) = (node.id, node.name.clone());
+        super::set_archived_locked(&mut s, target_id, true, ChangeSource::agent(caller));
+        s.log(caller, LogKind::System, format!("하위 에이전트 보관(archived): {target_name}"));
+        drop(s);
         self.bump();
         Ok(json!({ "ok": true, "archived": target_name }))
     }

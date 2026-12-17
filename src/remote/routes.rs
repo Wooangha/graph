@@ -127,6 +127,7 @@ pub(super) fn route<'a>(
         (Post, ["api", "mirror"]) if rt.is_shutdown() => Err(api_err(503, "the backend is stopping")),
         (Post, ["api", "mirror"]) => Ok(mirror_json(rt, body)),
         (Put, ["api", "graph"]) => put_graph(rt, body),
+        (Post, ["api", "reserve_ids"]) => reserve_ids(hub, &loaded),
         (Get, ["api", "node", id, "log"]) => {
             let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
             node_log(rt, parse_id(id)?, since)
@@ -391,6 +392,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
     let mut out = json!({
         "version": version,
         "graph_rev": s.graph_rev,
+        "graph_changes": true,
         "graph": s.graph,
         "paused": s.paused,
         "total_turns": s.total_turns,
@@ -441,14 +443,41 @@ fn fill_mirror_logs(out: &mut Value, missing: &[(bool, Vec<&crate::runtime::LogE
     }
 }
 
-/// A client's edited graph: folds in what agents changed since `seen_rev` (like the desktop
-/// editor always did), applies it, and bumps the revision so other clients pick it up.
+/// A client's save. Newer clients send `changes`: the diffs they made, each with its own
+/// `save_id`; each is applied or refused on its own and answered in `results`. Older ones send
+/// the whole `graph` and the `seen_rev` it was based on, and the backend works out what they
+/// changed (`runtime/graph_merge.rs`). Either way what agents did meanwhile stays, and the merged
+/// graph and its revision come back.
 pub(super) fn put_graph(rt: &AgentRuntime, body: &Value) -> ApiResult {
-    let mut graph: crate::model::Graph =
-        serde_json::from_value(body["graph"].clone()).map_err(|e| api_err(400, format!("invalid graph: {e}")))?;
+    if let Some(changes) = body.get("changes") {
+        let invalid = |e: String| api_err(400, format!("invalid changes: {e}"));
+        let list = changes.as_array().ok_or_else(|| invalid("expected a list".into()))?;
+        let mut parsed = Vec::with_capacity(list.len());
+        for (i, change) in list.iter().enumerate() {
+            let save_id = change["save_id"].as_str().ok_or_else(|| invalid(format!("[{i}] has no save_id")))?;
+            let diff = serde_json::from_value(change["diff"].clone()).map_err(|e| invalid(format!("[{i}] {e}")))?;
+            parsed.push((save_id.to_string(), diff));
+        }
+        let out = rt.apply_editor_changes(&parsed).map_err(|e| api_err(400, e.to_string()))?;
+        return Ok(json!({ "graph": out.graph, "graph_rev": out.rev, "rev": out.rev, "results": out.results }));
+    }
+    if !body["graph"].is_object() {
+        return Err(api_err(400, "invalid graph: expected an object"));
+    }
     let seen = body["seen_rev"].as_u64().unwrap_or(0);
-    let rev = rt.apply_editor_graph(&mut graph, seen).map_err(|e| api_err(400, e.to_string()))?;
+    let (graph, rev) = rt
+        .apply_editor_received(crate::runtime::Received::Json(&body["graph"]), seen)
+        .map_err(|e| api_err(400, e.to_string()))?;
     Ok(json!({ "graph": graph, "graph_rev": rev }))
+}
+
+/// Gives a client a range of ids for the agents and groups it makes: `{"start": N, "count": 100}`
+/// is N, N + 1, …. The graph's id watermark is past the range, and on disk, before this answers,
+/// so even a backend that is killed right after never gives the range out again.
+pub(super) fn reserve_ids(hub: &Hub, loaded: &crate::daemon::Loaded) -> ApiResult {
+    let start = loaded.rt.reserve_ids().map_err(|e| api_err(409, e.to_string()))?;
+    hub.save_now(loaded).map_err(|e| api_err(500, format!("saving the graph failed: {e:#}")))?;
+    Ok(json!({ "start": start, "count": crate::runtime::RESERVED_IDS }))
 }
 
 pub(super) fn parse_id(s: &str) -> Result<u64, (u16, String)> {
@@ -615,6 +644,10 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
 }
 
 pub(super) fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
+    add_agent_with(rt, body, || {})
+}
+
+pub(crate) fn add_agent_with(rt: &AgentRuntime, body: &Value, after_unlock: impl FnOnce()) -> ApiResult {
     let runtime_name = body["runtime"].as_str().unwrap_or("claude");
     let runtime =
         Runtime::parse(runtime_name).ok_or_else(|| api_err(400, format!("unknown runtime {runtime_name:?}")))?;
@@ -624,35 +657,34 @@ pub(super) fn add_agent(rt: &AgentRuntime, body: &Value) -> ApiResult {
     let effort = text("effort");
 
     let mut s = rt.lock();
-    if let Some(raw) = body["name"].as_str() {
-        s.graph.validate_name(raw, None).map_err(|e| api_err(409, e))?;
-    }
-    let x = s.graph.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
-    let y = s.graph.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
-    let (x, y) = if s.graph.nodes.is_empty() { (40.0, 40.0) } else { (x, y + NODE_H + 40.0) };
-    let id = s.graph.add_agent(runtime, x, y);
-    let node = s.graph.node_mut(id).expect("just added");
-    if let Some(v) = name {
-        node.name = v;
-    }
-    if let Some(v) = description {
-        node.description = v;
-    }
-    if let Some(v) = system_prompt {
-        node.system_prompt = v;
-    }
-    if let Some(v) = model {
-        node.model = v;
-    }
-    if let Some(v) = effort {
-        node.effort = v;
-    }
-    let out = json!({ "id": id, "name": node.name, "runtime": runtime.label() });
-    s.graph_rev += 1;
-    let graph = s.graph.clone();
+    let out = s.change_graph(crate::runtime::ChangeSource::app(), |graph| {
+        if let Some(raw) = body["name"].as_str() {
+            graph.validate_name(raw, None).map_err(|e| api_err(409, e))?;
+        }
+        let x = graph.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+        let y = graph.nodes.iter().map(|n| n.y).fold(f32::MIN, f32::max);
+        let (x, y) = if graph.nodes.is_empty() { (40.0, 40.0) } else { (x, y + NODE_H + 40.0) };
+        let id = graph.add_agent(runtime, x, y);
+        let node = graph.node_mut(id).expect("just added");
+        if let Some(v) = name {
+            node.name = v;
+        }
+        if let Some(v) = description {
+            node.description = v;
+        }
+        if let Some(v) = system_prompt {
+            node.system_prompt = v;
+        }
+        if let Some(v) = model {
+            node.model = v;
+        }
+        if let Some(v) = effort {
+            node.effort = v;
+        }
+        Ok(json!({ "id": id, "name": node.name, "runtime": runtime.label() }))
+    })?;
     drop(s);
-    // Creates the node's runtime state (inbox, token) the same way an editor sync would.
-    rt.sync_graph(&graph);
+    after_unlock();
     nudge(rt);
     Ok(out)
 }
@@ -662,16 +694,18 @@ pub(super) fn edit_edge(rt: &AgentRuntime, body: &Value, add: bool) -> ApiResult
         return Err(api_err(400, "`from` and `to` ids are required"));
     };
     let mut s = rt.lock();
-    if add {
-        s.graph.add_edge(from, to).map_err(|e| api_err(400, e))?;
-    } else {
-        let before = s.graph.edges.len();
-        s.graph.edges.retain(|e| !(e.from == from && e.to == to));
-        if s.graph.edges.len() == before {
-            return Err(api_err(404, format!("no edge {from} → {to}")));
+    s.change_graph(crate::runtime::ChangeSource::app(), |graph| {
+        if add {
+            graph.add_edge(from, to).map_err(|e| api_err(400, e))?;
+        } else {
+            let before = graph.edges.len();
+            graph.edges.retain(|e| !(e.from == from && e.to == to));
+            if graph.edges.len() == before {
+                return Err(api_err(404, format!("no edge {from} → {to}")));
+            }
         }
-    }
-    s.graph_rev += 1;
+        Ok(())
+    })?;
     drop(s);
     nudge(rt);
     Ok(json!({ "ok": true }))
@@ -963,5 +997,36 @@ mod unlimited_tests {
         let terminal = TerminalRunner::new(std::env::temp_dir());
         let state = state_json(&rt, &terminal, "unlimited");
         assert_eq!(state["max_total_turns"].as_u64(), Some(u64::from(crate::model::UNLIMITED)));
+    }
+}
+
+#[cfg(test)]
+mod graph_change_tests {
+    use super::*;
+
+    #[test]
+    fn app_routes_record_add_edge_archive_and_restore_once_per_actual_change() {
+        let rt = AgentRuntime::inert();
+        let a = add_agent(&rt, &json!({"name":"a"})).unwrap()["id"].as_u64().unwrap();
+        let b = add_agent(&rt, &json!({"name":"b"})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(rt.lock().graph_history.entries().len(), 2);
+        edit_edge(&rt, &json!({"from":a,"to":b}), true).unwrap();
+        assert_eq!(rt.lock().graph_history.entries().len(), 3);
+        edit_edge(&rt, &json!({"from":a,"to":b}), false).unwrap();
+        assert_eq!(rt.lock().graph_history.entries().len(), 4);
+        rt.set_archived(b, true);
+        assert_eq!(rt.lock().graph_history.entries().len(), 5);
+        let rev = rt.lock().graph_rev;
+        rt.set_archived(b, true);
+        assert_eq!(rt.lock().graph_rev, rev);
+        rt.set_archived(b, false);
+        let s = rt.lock();
+        assert_eq!(s.graph_history.entries().len(), 6);
+        assert!(
+            s.graph_history
+                .entries()
+                .iter()
+                .all(|entry| entry.source.by == crate::runtime::ChangeAuthor::App && !entry.source.editor_save)
+        );
     }
 }

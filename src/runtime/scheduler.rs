@@ -1301,6 +1301,7 @@ mod tests {
             total_usage: super::super::Usage::default(),
             group_turns: HashMap::new(),
             graph_rev: 0,
+            graph_history: Default::default(),
             max_total_turns: 100,
             paused: false,
             port: 0,

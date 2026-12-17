@@ -249,6 +249,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     requests.sort_by_key(|r| r.id);
     Project {
         graph,
+        rev: s.graph_rev,
         logs,
         next_seq,
         requests,

@@ -552,8 +552,12 @@ pub struct Graph {
     /// Reasoning effort used by agents of each runtime whose own effort is left empty.
     pub default_efforts: HashMap<Runtime, String>,
     pub limits: Limits,
-    /// Monotonic id watermark so deleted ids are never reused or resurrected by `absorb`.
+    /// Monotonic id watermark so deleted ids are never reused or resurrected by a merge of an old editor's save.
     pub next_id_hint: u64,
+    /// Ids an editor holds from the backend (`reserve_ids`) for what it creates, so what it makes
+    /// can't take a number an agent makes meanwhile. Not saved; [`Graph::next_id`] gives these first.
+    #[serde(skip)]
+    pub id_pool: Vec<u64>,
 }
 
 /// Fields an agent gives when it creates another agent.
@@ -653,6 +657,7 @@ impl Graph {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn validate_names(&self) -> Result<(), String> {
         let mut names = HashSet::new();
         for name in self.nodes.iter().map(|n| n.name.trim()).chain(self.groups.iter().map(|g| g.name.trim())) {
@@ -727,10 +732,26 @@ impl Graph {
     }
 
     /// Ids are shared by agents and groups and increase monotonically.
-    pub fn next_id(&self) -> u64 {
+    pub fn next_free_id(&self) -> u64 {
         let a = self.nodes.iter().map(|n| n.id + 1).max().unwrap_or(1);
         let b = self.groups.iter().map(|g| g.id + 1).max().unwrap_or(1);
         a.max(b).max(self.next_id_hint.max(1))
+    }
+
+    /// The id for the next agent or group: one of the reserved ids if the editor holds any,
+    /// otherwise the first free one. Whoever takes it calls [`Graph::use_id`].
+    pub fn next_id(&self) -> u64 {
+        self.id_pool
+            .iter()
+            .copied()
+            .find(|id| self.node(*id).is_none() && self.group(*id).is_none())
+            .unwrap_or_else(|| self.next_free_id())
+    }
+
+    /// Notes that `id` is taken: the watermark moves past it and it leaves the reserved ids.
+    pub fn use_id(&mut self, id: u64) {
+        self.next_id_hint = self.next_id_hint.max(id + 1);
+        self.id_pool.retain(|p| *p != id);
     }
 
     fn unique_name(&self, base: &str) -> String {
@@ -753,7 +774,7 @@ impl Graph {
 
     pub fn add_agent(&mut self, runtime: Runtime, x: f32, y: f32) -> u64 {
         let id = self.next_id();
-        self.next_id_hint = id + 1;
+        self.use_id(id);
         let name = self.numbered_name(&runtime.label().to_lowercase());
         self.nodes.push(AgentNode { id, name, runtime, x, y, ..Default::default() });
         id
@@ -762,7 +783,7 @@ impl Graph {
     /// Makes a group of `size` fresh agents laid out in a column at (x, y). The first is the leader.
     pub fn add_group(&mut self, kind: GroupKind, size: usize, runtime: Runtime, x: f32, y: f32) -> u64 {
         let gid = self.next_id();
-        self.next_id_hint = gid + 1;
+        self.use_id(gid);
         let name = self.numbered_name(kind.label());
         self.groups.push(Group { id: gid, kind, name, ..Default::default() });
         for i in 0..size.max(1) {
@@ -794,7 +815,7 @@ impl Graph {
     /// Removes an agent, or a whole group with its members.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn remove_node(&mut self, id: u64) {
-        self.next_id_hint = self.next_id();
+        self.next_id_hint = self.next_free_id();
         if let Some(g) = self.group(id).cloned() {
             for m in &g.members {
                 self.nodes.retain(|n| n.id != *m);
@@ -1196,38 +1217,6 @@ impl Graph {
         Ok(id)
     }
 
-    /// Takes in what the runtime changed on its own (agents it created, archive flags) without
-    /// undoing the user's edits. Nodes with ids this graph never handed out are runtime-made.
-    pub fn absorb(&mut self, rt: &Graph) {
-        let fresh = self.next_id();
-        for n in &rt.nodes {
-            match self.node_mut(n.id) {
-                Some(mine) => mine.archived = n.archived,
-                None if n.id >= fresh => self.nodes.push(n.clone()),
-                None => {}
-            }
-        }
-        for g in &rt.groups {
-            if let Some(mine) = self.group_mut(g.id) {
-                for m in &g.members {
-                    if *m >= fresh && !mine.members.contains(m) {
-                        mine.members.push(*m);
-                    }
-                }
-            } else if g.id >= fresh {
-                self.groups.push(g.clone());
-            }
-        }
-        for e in &rt.edges {
-            let ends_exist = (self.node(e.from).is_some() || self.group(e.from).is_some())
-                && (self.node(e.to).is_some() || self.group(e.to).is_some());
-            if (e.from >= fresh || e.to >= fresh) && ends_exist && !self.edges.contains(e) {
-                self.edges.push(*e);
-            }
-        }
-        self.next_id_hint = self.next_id().max(rt.next_id());
-    }
-
     /// Arranges all endpoints (ungrouped agents and groups) left-to-right by DAG depth.
     pub fn auto_layout(&mut self) {
         const COL_GAP: f32 = 120.0;
@@ -1345,6 +1334,8 @@ pub const MEMBER_STEP: f32 = MEMBER_H + GROUP_GAP;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub graph: Graph,
+    #[serde(default)]
+    pub rev: u64,
     /// Empty in a backend's state files: there each node's log has a file of its own.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub logs: HashMap<u64, Vec<crate::runtime::LogEntry>>,
@@ -1945,70 +1936,6 @@ mod tests {
         assert!(!g.can_send(m[0], m[0]), "member cannot send to itself");
         assert!(!g.can_send(m[1], m[1]), "member cannot send to itself");
         assert!(g.can_send(m[0], m[1]) && g.can_send(m[1], m[0]));
-    }
-
-    #[test]
-    fn absorb_does_not_resurrect_deleted_nodes() {
-        let mut rt = Graph::default();
-        let a = rt.add_agent(Runtime::ClaudeCli, 0., 0.);
-        let b = rt.add_agent(Runtime::ClaudeCli, 0., 0.);
-        rt.node_mut(a).unwrap().allow_spawn = true;
-        let mut editor = rt.clone();
-
-        // User deletes the highest-id node `b`, while runtime spawns a new child `c`.
-        editor.remove_node(b);
-        assert!(editor.next_id() > b, "ids stay monotonic after deletion");
-        let c = rt.spawn_child(a, NewAgent { name: Some("child".into()), ..Default::default() }).unwrap();
-        assert!(c > b);
-
-        editor.absorb(&rt);
-        assert!(editor.node(b).is_none(), "deleted node must not be resurrected");
-        assert!(editor.node(c).is_some(), "runtime-spawned node must be absorbed");
-        assert!(editor.can_send(a, c));
-    }
-
-    #[test]
-    fn absorb_includes_runtime_created_groups_members_and_edges() {
-        let mut editor = Graph::default();
-        let parent = editor.add_agent(Runtime::ClaudeCli, 0., 0.);
-        editor.node_mut(parent).unwrap().allow_spawn = true;
-        let mut rt = editor.clone();
-        editor.node_mut(parent).unwrap().description = "user edit".into();
-        let (gid, members) = rt
-            .spawn_group(
-                parent,
-                NewGroup {
-                    kind: GroupKind::Vector,
-                    name: Some("runtime-group".into()),
-                    description: "created while running".into(),
-                    max_members: Some(4),
-                    max_turns: Some(15),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        rt.node_mut(members[1]).unwrap().archived = true;
-
-        editor.absorb(&rt);
-        let group = editor.group(gid).expect("runtime-created group is absorbed");
-        assert_eq!(group.kind, GroupKind::Vector);
-        assert_eq!(group.name, "runtime-group");
-        assert_eq!(group.description, "created while running");
-        assert_eq!(group.members, members);
-        assert_eq!((group.max_members, group.max_turns), (4, 15));
-        for member in &members {
-            let node = editor.node(*member).expect("runtime-created member is absorbed");
-            assert_eq!(node.group, Some(gid));
-            assert_eq!(node.spawned_by, Some(parent));
-        }
-        assert!(editor.node(members[1]).unwrap().archived);
-        assert_eq!(editor.node(parent).unwrap().description, "user edit");
-        assert!(editor.edges.contains(&Edge { from: parent, to: gid }));
-        assert!(editor.can_send(parent, members[0]));
-        assert_eq!(editor.next_id(), rt.next_id());
-        editor.absorb(&rt);
-        assert_eq!(editor.groups.len(), 1, "repeated absorption does not duplicate groups");
-        assert_eq!(editor.edges.len(), 1);
     }
 
     #[test]

@@ -221,7 +221,7 @@ impl Clip {
         };
         let fresh = |g: &mut Graph| {
             let id = g.next_id();
-            g.next_id_hint = id + 1;
+            g.use_id(id);
             id
         };
         let mut new_ids: HashMap<u64, u64> = HashMap::new();

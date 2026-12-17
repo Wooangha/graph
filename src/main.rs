@@ -6,6 +6,7 @@ mod daemon;
 mod daemon_log;
 #[cfg(feature = "gui")]
 mod editor;
+mod graph_diff;
 mod graph_logs;
 mod machines;
 mod mcp;
@@ -555,7 +556,7 @@ pub fn selftest(args: &[String]) {
             )
         }
     };
-    rt.sync_graph(&g);
+    rt.load_project(&model::Project { graph: g, ..Default::default() });
     rt.user_message(boss, prompt.into()).expect("accept selftest message");
     let mut printed = std::collections::HashMap::<u64, usize>::new();
     let start = std::time::Instant::now();
@@ -621,7 +622,7 @@ pub fn filetest(args: &[String]) {
             (id, r)
         })
         .collect();
-    rt.sync_graph(&g);
+    rt.load_project(&model::Project { graph: g, ..Default::default() });
     for (id, r) in &ids {
         let file = format!("{}.txt", r.label().to_lowercase());
         rt.user_message(*id, format!("Create a file named {file} in the current workspace folder containing exactly the text: ok. Then reply done.")).expect("accept filetest message");

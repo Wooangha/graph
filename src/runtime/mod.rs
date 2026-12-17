@@ -10,6 +10,11 @@
 
 mod acp;
 mod cli;
+mod graph_change;
+#[allow(unused_imports)]
+pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MAX_GRAPH_CHANGES, SaveResult};
+mod graph_merge;
+pub(crate) use graph_merge::{RESERVED_IDS, Received};
 pub mod cli_jobs;
 pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod health;
@@ -29,11 +34,15 @@ mod types;
 #[cfg(test)]
 mod cost_tests;
 #[cfg(test)]
+mod graph_tests;
+#[cfg(test)]
 mod limit_tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod save_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -94,6 +103,7 @@ impl AgentRuntime {
             state: Arc::new(Mutex::new(State {
                 graph: Graph::default(),
                 graph_rev: 0,
+                graph_history: Default::default(),
                 nodes: HashMap::new(),
                 requests: HashMap::new(),
                 next_req: 0,
@@ -195,6 +205,7 @@ impl AgentRuntime {
     }
 
     /// Mirrors the editor's graph into the runtime. Session ids stay runtime-owned.
+    #[cfg(test)]
     pub fn sync_graph(&self, graph: &Graph) {
         if let Some(b) = &self.remote {
             let mut g = graph.clone();
@@ -206,53 +217,31 @@ impl AgentRuntime {
         sync_graph_locked(&mut s, graph);
     }
 
-    /// Pushes the editor's graph after first folding in anything the runtime changed on its own
-    /// since `seen_rev`, so a user edit never wipes an agent-created node.
-    /// Runs under a single lock so no runtime mutation can race between absorb and sync.
+    /// Pushes the editor's graph, folding it into what the backend has now: only what the editor
+    /// changed since `seen_rev` is applied, so a user edit never wipes what agents did meanwhile.
+    /// Runs under a single lock so no runtime mutation can race in between.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn sync_editor(&self, graph: &mut Graph, seen_rev: &mut u64) {
         if let Some(b) = &self.remote {
             self.push_graph(b, graph, seen_rev);
             return;
         }
-        let mut s = self.lock();
-        if s.graph_rev != *seen_rev {
-            graph.absorb(&s.graph);
-            *seen_rev = s.graph_rev;
+        // A graph the backend refuses (a name taken) is dropped, as the backend's answer would be.
+        if let Ok((merged, rev)) = self.apply_editor_received(Received::Typed(graph), *seen_rev) {
+            *graph = merged;
+            *seen_rev = rev;
+        } else {
+            let s = self.lock();
+            (*graph, *seen_rev) = (s.graph.clone(), s.graph_rev);
         }
-        sync_graph_locked(&mut s, graph);
     }
 
-    /// Checks new names atomically; legacy duplicate/empty names may survive ordinary edits.
+    /// Applies an editor's whole graph (the old way of saving); names are checked for what
+    /// changed, legacy duplicate or empty names may survive ordinary edits.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_editor_graph(&self, graph: &mut Graph, seen_rev: u64) -> anyhow::Result<u64> {
-        anyhow::ensure!(self.remote.is_none(), "editor graph updates must be handled by the backend");
-        let mut s = self.lock();
-        if s.graph_rev != seen_rev {
-            graph.absorb(&s.graph);
-        }
-        if graph.validate_names().is_err() {
-            let names = graph
-                .nodes
-                .iter()
-                .map(|n| (n.id, n.name.as_str()))
-                .chain(graph.groups.iter().map(|g| (g.id, g.name.as_str())));
-            for (id, name) in names {
-                let previous =
-                    s.graph.node(id).map(|n| n.name.as_str()).or_else(|| s.graph.group(id).map(|g| g.name.as_str()));
-                if previous.map(str::trim) != Some(name.trim()) {
-                    graph.validate_name(name, Some(id)).map_err(anyhow::Error::msg)?;
-                }
-            }
-        }
-        anyhow::ensure!(
-            graph.limits.max_cost_usd.is_finite() && graph.limits.max_cost_usd >= 0.0,
-            "비용 예산은 0 이상의 숫자여야 해요"
-        );
-        sync_graph_locked(&mut s, graph);
-        s.graph_rev += 1;
-        let rev = s.graph_rev;
-        drop(s);
-        self.bump();
+        let (merged, rev) = self.apply_editor_received(Received::Typed(graph), seen_rev)?;
+        *graph = merged;
         Ok(rev)
     }
 
@@ -261,8 +250,11 @@ impl AgentRuntime {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn take_graph_update(&self, seen_rev: &mut u64) -> Option<Graph> {
         let s = self.lock();
-        if s.graph_rev != *seen_rev {
+        if s.graph_rev != *seen_rev || self.remote.as_ref().is_some_and(|b| b.editor_is_behind()) {
             *seen_rev = s.graph_rev;
+            if let Some(b) = &self.remote {
+                b.note_editor_view(&s.graph);
+            }
             Some(s.graph.clone())
         } else {
             None
@@ -353,6 +345,10 @@ impl AgentRuntime {
     }
 
     fn load_inner(&self, project: &Project, resume: bool) -> u64 {
+        self.load_inner_at(project, resume, chrono::Utc::now().timestamp().max(0) as u64)
+    }
+
+    fn load_inner_at(&self, project: &Project, resume: bool, now_secs: u64) -> u64 {
         let mut s = self.lock();
         for n in s.nodes.values() {
             if let Some(p) = &n.process {
@@ -364,7 +360,8 @@ impl AgentRuntime {
         s.graph = project.graph.clone();
         // A saved agent named "user" could pass itself off as the user: it gets a new name.
         let renamed = s.graph.rename_reserved();
-        s.graph_rev += 1;
+        s.graph_rev = project.rev.saturating_add(1).max(now_secs).max(s.graph_rev.saturating_add(1));
+        s.graph_history = GraphHistory::new(s.graph_rev);
         let rev = s.graph_rev;
         s.max_total_turns = project.graph.limits.max_total_turns.max(1);
         s.total_turns = if resume { project.total_turns } else { 0 };
@@ -829,31 +826,34 @@ impl AgentRuntime {
             return;
         }
         let mut s = self.lock();
-        if let Some(cfg) = s.graph.node_mut(node) {
-            cfg.archived = archived;
-            s.graph_rev += 1;
-        }
-        if archived {
-            stop_node_locked(&mut s, node);
-        }
-        if let Some(st) = s.nodes.get_mut(&node) {
-            if archived {
-                st.notices.clear();
-            }
-            if st.status != Status::Running {
-                st.status = if archived { Status::Archived } else { Status::Idle };
-            }
-            st.push_log(
-                LogKind::System,
-                if archived {
-                    "에이전트를 보관(archived)했어요."
-                } else {
-                    "에이전트를 복원했어요."
-                },
-            );
-        }
+        set_archived_locked(&mut s, node, archived, ChangeSource::app());
         drop(s);
         self.bump();
+    }
+}
+
+fn set_archived_locked(s: &mut State, node: u64, archived: bool, source: ChangeSource) {
+    if archived {
+        stop_node_locked(s, node);
+    }
+    s.change_graph(source, |graph| {
+        if let Some(cfg) = graph.node_mut(node) {
+            cfg.archived = archived;
+        }
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .unwrap();
+    if let Some(st) = s.nodes.get_mut(&node) {
+        if archived {
+            st.notices.clear();
+        }
+        if st.status != Status::Running {
+            st.status = if archived { Status::Archived } else { Status::Idle };
+        }
+        st.push_log(
+            LogKind::System,
+            if archived { "에이전트를 보관(archived)했어요." } else { "에이전트를 복원했어요." },
+        );
     }
 }
 

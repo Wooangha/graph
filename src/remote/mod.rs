@@ -22,6 +22,8 @@ use crate::daemon::Hub;
 use crate::model::{NODE_H, Runtime};
 use crate::runtime::{AgentRuntime, InboxItem, Party};
 use crate::terminal::{TermLineKind, TerminalRunner};
+#[cfg(test)]
+pub(crate) use routes::add_agent_with as test_add_agent;
 
 /// Default bind address: loopback only, so the API is reached through an SSH tunnel.
 pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
@@ -930,6 +932,93 @@ mod tests {
         let v = mirror(&f, json!({}));
         assert!(wire_len(&v) < 14 * 1024 * 1024, "{}", wire_len(&v));
         assert!(!seqs(node_of(&v, f.node)).is_empty());
+    }
+
+    #[test]
+    fn reserved_ids_are_on_disk_before_the_answer_and_never_given_twice() {
+        let f = fixture();
+        let gid = f.hub.active().unwrap().id.clone();
+        let c = client(&f);
+        let first = c.call("POST", &format!("/api/g/{gid}/reserve_ids"), Some(&json!({}))).unwrap();
+        let (start, count) = (first["start"].as_u64().unwrap(), first["count"].as_u64().unwrap());
+        assert_eq!(count, 100);
+        // As a backend killed right now would find it.
+        let saved = f.hub.store.load_state(&gid).unwrap();
+        assert!(saved.graph.next_id() >= start + count, "{} {start}", saved.graph.next_id());
+        let second = c.call("POST", &format!("/api/g/{gid}/reserve_ids"), Some(&json!({}))).unwrap();
+        assert!(second["start"].as_u64().unwrap() >= start + count);
+    }
+
+    #[test]
+    fn saves_over_http_keep_what_an_agent_changed_in_both_shapes_and_answer_each_diff() {
+        use crate::graph_diff::GraphDiff;
+        let f = fixture();
+        let gid = f.hub.active().unwrap().id.clone();
+        let c = client(&f);
+        let put = |body: Value| c.call("PUT", &format!("/api/g/{gid}/graph"), Some(&body)).unwrap();
+        let (known, seen) = {
+            let s = f.rt.lock();
+            (s.graph.clone(), s.graph_rev)
+        };
+        // An agent's change the editors know nothing of.
+        f.rt.lock()
+            .change_graph(crate::runtime::ChangeSource::agent(f.node), |g| {
+                g.node_mut(f.node).unwrap().system_prompt = "from the agent".into();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        // New shape.
+        let mut moved = known.clone();
+        moved.node_mut(f.node).unwrap().x = 31.0;
+        let diff = GraphDiff::between(&known, &moved).unwrap();
+        let out = put(json!({"changes": [{"save_id": "a-1", "diff": diff}]}));
+        assert_eq!(out["results"][0]["ok"], true);
+        assert_eq!(out["graph"]["nodes"][0]["x"], 31.0);
+        assert_eq!(out["graph"]["nodes"][0]["system_prompt"], "from the agent");
+        assert!(out["rev"].as_u64().unwrap() > seen);
+        // The same save again is answered, not applied.
+        let again = put(json!({"changes": [{"save_id": "a-1", "diff": diff}]}));
+        assert_eq!(again["results"][0], out["results"][0]);
+        // A refused diff doesn't stop the others.
+        let mut bad = known.clone();
+        bad.node_mut(f.node).unwrap().name = "  ".into();
+        let bad = GraphDiff::between(&known, &bad).unwrap();
+        let mut moved_again = known.clone();
+        moved_again.node_mut(f.node).unwrap().y = 77.0;
+        let ok = GraphDiff::between(&known, &moved_again).unwrap();
+        let out = put(json!({"changes": [{"save_id": "b-1", "diff": bad}, {"save_id": "b-2", "diff": ok}]}));
+        assert_eq!(out["results"][0]["ok"], false);
+        assert_eq!(out["results"][1]["ok"], true);
+        assert_eq!(out["graph"]["nodes"][0]["y"], 77.0);
+        // Old shape: the whole graph and the revision it was based on.
+        let mut old = known.clone();
+        old.node_mut(f.node).unwrap().x = 5.0;
+        let out = put(json!({"graph": old, "seen_rev": seen}));
+        assert_eq!(out["graph"]["nodes"][0]["x"], 5.0);
+        assert_eq!(out["graph"]["nodes"][0]["system_prompt"], "from the agent");
+        assert!(out["graph_rev"].as_u64().unwrap() > seen);
+        // A save that isn't one is refused.
+        assert!(c.call("PUT", &format!("/api/g/{gid}/graph"), Some(&json!({"changes": "x"}))).is_err());
+    }
+
+    #[test]
+    fn a_save_of_nearly_five_megabytes_is_applied_and_one_over_the_limit_is_refused() {
+        use crate::graph_diff::GraphDiff;
+        let f = fixture();
+        let gid = f.hub.active().unwrap().id.clone();
+        let c = client(&f);
+        let known = f.rt.lock().graph.clone();
+        let save = |size: usize, id: &str| {
+            let mut after = known.clone();
+            after.node_mut(f.node).unwrap().system_prompt = "p".repeat(size);
+            let diff = GraphDiff::between(&known, &after).unwrap();
+            c.call("PUT", &format!("/api/g/{gid}/graph"), Some(&json!({"changes": [{"save_id": id, "diff": diff}]})))
+        };
+        let out = save(4_500_000, "big").unwrap();
+        assert_eq!(out["results"][0]["ok"], true);
+        assert_eq!(out["graph"]["nodes"][0]["system_prompt"].as_str().unwrap().len(), 4_500_000);
+        assert!(save(5_500_000, "too-big").is_err());
+        assert_eq!(f.rt.lock().graph.node(f.node).unwrap().system_prompt.len(), 4_500_000);
     }
 
     #[test]

@@ -17,6 +17,7 @@ const GONE: ReqId = 0;
 pub struct State {
     pub graph: Graph,
     pub graph_rev: u64,
+    pub graph_history: super::GraphHistory,
     pub nodes: HashMap<u64, NodeState>,
     pub requests: HashMap<ReqId, Request>,
     pub(super) next_req: ReqId,

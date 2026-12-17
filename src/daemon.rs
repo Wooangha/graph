@@ -367,6 +367,14 @@ impl Hub {
         }
     }
 
+    /// Writes `g` to disk now, for an answer that must not be given before the disk has it.
+    pub fn save_now(&self, g: &Loaded) -> Result<()> {
+        let version = g.rt.version();
+        self.save_graph(g, false)?;
+        g.saved.store(version, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Writes what changed in `g` since its last save: new log entries and pruned requests to
     /// their files, the state file if something a restart needs changed, and the workspace copy
     /// for a new graph revision. `last`: the backend is stopping, so everything goes to the disk.
@@ -548,8 +556,11 @@ impl Hub {
                     // A loaded graph keeps its graph in memory: move it there, then save.
                     if let Some(g) = &loaded {
                         let mut s = g.rt.lock();
-                        s.graph.workspace = ws.clone();
-                        s.graph_rev += 1;
+                        s.change_graph(crate::runtime::ChangeSource::app(), |graph| {
+                            graph.workspace = ws.clone();
+                            Ok::<_, std::convert::Infallible>(())
+                        })
+                        .unwrap();
                         drop(s);
                         g.rt.bump();
                     }
@@ -941,6 +952,11 @@ mod tests {
         let ws = t.dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         hub.store_op("move_graph_workspace", &json!({ "id": t.id, "workspace": ws.display().to_string() })).unwrap();
+        {
+            let s = g.rt.lock();
+            assert_eq!(s.graph_history.entries().len(), 1);
+            assert_eq!(s.graph_history.entries()[0].source.by, crate::runtime::ChangeAuthor::App);
+        }
         hub.store_op("set_active", &json!({ "id": t.id })).unwrap();
         g.rt.lock().graph.node_mut(t.node).unwrap().allow_spawn = true;
         let args = json!({
@@ -948,7 +964,11 @@ mod tests {
             "agents": [{ "name": "a", "description": "" }, { "name": "b", "description": "" }],
             "edges": [["a", "b"]]
         });
+        let previous_rev = g.rt.lock().graph_rev;
+        let previous_history = g.rt.lock().graph_history.entries().len();
         let made = g.rt.tool_create_graph(t.node, &args).unwrap();
+        assert_eq!(g.rt.lock().graph_rev, previous_rev);
+        assert_eq!(g.rt.lock().graph_history.entries().len(), previous_history);
         let id = made["id"].as_str().unwrap();
         let index = hub.index();
         let (own, new) = (index.graph(&t.id).unwrap(), index.graph(id).unwrap());

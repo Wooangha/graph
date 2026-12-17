@@ -973,7 +973,22 @@ mod tests {
         assert!(lock_cli(&dir, rt).is_err());
         assert!(lock_cli(&dir, Runtime::Agy).is_ok(), "another CLI is free");
         drop(lookups);
-        let install = lock_cli(&dir, rt).unwrap();
+        let install = lock_cli(&dir, rt).unwrap_or_else(|error| {
+            #[cfg(target_os = "linux")]
+            let details = {
+                use std::os::unix::fs::MetadataExt;
+                let path = dir.join(format!("{}.lock", program(rt)));
+                let inode = std::fs::metadata(&path).unwrap().ino();
+                let suffix = format!(":{inode}");
+                let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+                let owners: Vec<_> =
+                    locks.lines().filter(|line| line.split_whitespace().any(|part| part.ends_with(&suffix))).collect();
+                format!("path={path:?}, inode={inode}, owners={owners:?}")
+            };
+            #[cfg(not(target_os = "linux"))]
+            let details = format!("path={dir:?}");
+            panic!("install lock remained busy after both lookups dropped: {error:?}; {details}");
+        });
         assert!(use_cli_in(&dir, rt).is_err());
         drop(install);
         assert!(use_cli_in(&dir, rt).is_ok());

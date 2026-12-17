@@ -39,6 +39,7 @@ fn state() -> State {
         total_usage: super::Usage::default(),
         group_turns: HashMap::new(),
         graph_rev: 0,
+        graph_history: Default::default(),
         max_total_turns: 100,
         paused: false,
         port: 0,
@@ -59,6 +60,7 @@ fn offline(graph: Graph) -> AgentRuntime {
         state: Arc::new(Mutex::new(State {
             graph: Graph::default(),
             graph_rev: 0,
+            graph_history: Default::default(),
             nodes: HashMap::new(),
             requests: HashMap::new(),
             next_req: 0,
@@ -642,18 +644,17 @@ fn group_tools_route_and_gate() {
     let only = rt.tool_post_group(m[0], "you", &[target]).unwrap();
     assert_eq!(only["sent"].as_array().unwrap().len(), 1);
 
-    // add_member grows the vector group and bumps the graph revision for the editor.
-    let mut seen = rt.lock().graph_rev;
+    // add_member grows the vector group and bumps the graph revision; an editor that saves a move
+    // from before that keeps the new member.
+    let seen = rt.lock().graph_rev;
+    let mut editor = rt.lock().graph.clone();
     let added = rt.tool_add_member(m[1], &json!({"name": "extra", "description": "helps"})).unwrap();
     let new_id = added["id"].as_u64().unwrap();
-    // One lock at a time: both temporaries of a single `let` would live to its end (deadlock).
-    let nodes = rt.lock().graph.nodes.iter().filter(|n| n.id != new_id).cloned().collect();
-    let groups = rt.lock().graph.groups.clone();
-    let mut editor = Graph { nodes, groups, ..Graph::default() };
-    editor.groups[0].members.retain(|x| *x != new_id);
-    let update = rt.take_graph_update(&mut seen).expect("runtime graph changed");
-    editor.absorb(&update);
+    assert!(rt.lock().graph_rev > seen);
+    editor.node_mut(m[2]).unwrap().x += 5.;
+    rt.apply_editor_graph(&mut editor, seen).unwrap();
     assert!(editor.node(new_id).is_some() && editor.group(gid).unwrap().members.contains(&new_id));
+    assert!(rt.lock().graph.group(gid).unwrap().members.contains(&new_id));
 }
 
 #[test]
@@ -1406,6 +1407,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
     let mut s = State {
         graph: g,
         graph_rev: 0,
+        graph_history: Default::default(),
         nodes: HashMap::new(),
         requests: HashMap::new(),
         next_req: 0,

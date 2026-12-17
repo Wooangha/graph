@@ -296,6 +296,8 @@ impl GraphEditor {
     /// Says why editing is blocked right now, if it is. For handlers of edit actions.
     pub(super) fn guard_edit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.can_edit() {
+            // What this edit creates takes its ids from the range reserved with the backend.
+            self.runtime.fill_id_pool(&mut self.graph);
             return true;
         }
         self.notice("지금은 편집할 수 없어요. 연결이 돌아오거나 그래프가 열리면 다시 시도하세요.");
@@ -1124,9 +1126,8 @@ impl GraphEditor {
         self.fit_pending = !self.viewports.contains_key(&key);
         self.viewport = self.viewports.get(&key).copied().unwrap_or_default();
         {
+            (self.graph, self.graph_rev) = self.runtime.editor_graph();
             let s = self.runtime.lock();
-            self.graph = s.graph.clone();
-            self.graph_rev = s.graph_rev;
             self.unread.on_switch_graph(&self.active_graph_id, &s);
         }
         self.active_seen_version = self.runtime.version();

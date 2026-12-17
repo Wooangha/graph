@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backoff::{roll, with_jitter};
+use crate::graph_diff::GraphDiff;
 use crate::model::Graph;
 use crate::remote::{RemoteApiError, RemoteClient};
 
@@ -57,6 +58,54 @@ pub(super) fn action_error(error: &anyhow::Error) -> String {
     format!("백엔드 응답을 읽을 수 없어요: {}", error.root_cause())
 }
 
+/// Most diffs one save request carries: the backend takes bodies up to 5 MB.
+const SAVE_BATCH_BYTES: usize = 2 << 20;
+
+/// Ask the backend for more ids when fewer than this many are left.
+const POOL_LOW: usize = 20;
+
+/// A diff the editor made that the backend has not answered yet.
+struct Pending {
+    save_id: String,
+    diff: GraphDiff,
+    /// Went out at least once (the answer may have been lost on the way) or a newer graph came
+    /// in meanwhile: no longer joined with later typing, so what the backend may have applied
+    /// stays what this save is.
+    closed: bool,
+}
+
+/// What the editor has done that the backend has not confirmed, and the backend graph it applies
+/// to. The graph on screen is always `base` with `pending` applied in order, so a graph that
+/// arrives while a save is on its way does not take the edit away.
+#[derive(Default)]
+struct Edits {
+    base: Graph,
+    base_rev: u64,
+    /// The graph the editor last took (or saved), which what it saves next is compared with. The
+    /// graph on screen may have moved on meanwhile (an agent made something): the editor's edit is
+    /// then applied to that, and does not undo it.
+    view: Option<Graph>,
+    pending: VecDeque<Pending>,
+    /// What the user should be told about how the backend took their saves.
+    notes: Vec<String>,
+    /// Ids reserved with the backend for what the editor creates.
+    pool: Vec<u64>,
+    /// A save was refused, so the editor's own graph still shows it: the editor takes the graph
+    /// on screen again even though the backend's revision did not move.
+    refused: bool,
+    saves: u64,
+}
+
+impl Edits {
+    fn visible(&self) -> Graph {
+        let mut g = self.base.clone();
+        for p in &self.pending {
+            p.diff.apply(&mut g);
+        }
+        g
+    }
+}
+
 /// Where a mirror forwards its actions.
 pub struct Binding {
     pub client: RemoteClient,
@@ -74,15 +123,22 @@ pub struct Binding {
     outbox_ready: Condvar,
     /// A job taken from the outbox is being sent.
     sending: AtomicBool,
-    /// Graph pushes the backend refused (not lost on the way): the editor drops its undo history.
+    /// Saves the backend refused (not lost on the way): the editor drops its undo history.
     graph_rejections: AtomicU64,
+    edits: Mutex<Edits>,
+    /// Tells this connection's save ids from every other's (another editor, an earlier run).
+    session: String,
+    /// Tests keep the sender from sending anything, to see what happens meanwhile.
+    #[cfg(test)]
+    hold: AtomicBool,
+    /// The backend takes `changes` and reserves ids (it says so in its mirror answer).
+    new_backend: AtomicBool,
 }
 
-/// Queued work for the backend, sent in order. Graph pushes coalesce: only the newest is sent.
+/// Queued work for the backend, sent in order. One queued graph push sends every diff waiting.
 #[derive(Default)]
 struct Outbox {
     jobs: VecDeque<Job>,
-    graph: Option<(Graph, u64)>,
     /// The binding that took over after a reconnect: a send that fails here afterwards goes there.
     successor: Option<std::sync::Weak<Binding>>,
 }
@@ -90,6 +146,8 @@ struct Outbox {
 enum Job {
     Post(String, Value),
     PushGraph,
+    /// Asks the backend for a range of ids.
+    Reserve,
 }
 
 impl Binding {
@@ -99,17 +157,15 @@ impl Binding {
 
     /// Queues an action for the sender thread; failures are remembered for the UI.
     pub(super) fn post(&self, rest: &str, body: Value) {
-        self.enqueue(Job::Post(rest.to_string(), body), None);
+        self.enqueue(Job::Post(rest.to_string(), body));
     }
 
-    fn enqueue(&self, job: Job, graph: Option<(Graph, u64)>) {
+    fn enqueue(&self, job: Job) {
         let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
-        let push = matches!(job, Job::PushGraph);
-        if let Some(g) = graph {
-            out.graph = Some(g);
-        }
-        // One queued push is enough: it sends whatever graph is newest when its turn comes.
-        if !(push && out.jobs.iter().any(|j| matches!(j, Job::PushGraph))) {
+        // One queued push is enough: it sends every diff waiting when its turn comes.
+        let queued =
+            |out: &Outbox, job: &Job| out.jobs.iter().any(|j| std::mem::discriminant(j) == std::mem::discriminant(job));
+        if !(matches!(job, Job::PushGraph | Job::Reserve) && queued(&out, &job)) {
             out.jobs.push_back(job);
         }
         self.outbox_ready.notify_one();
@@ -121,14 +177,17 @@ impl Binding {
     /// While the backend is unreachable nothing is handed out (checked here, under the lock, so
     /// a job queued just as the connection drops can't slip out to a dead backend); it is sent
     /// when the connection returns, or stays for the next connection's mirror to take over.
-    fn next_job(&self) -> Option<(Job, Option<(Graph, u64)>)> {
+    fn next_job(&self) -> Option<Job> {
         let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let connected = self.connected.load(Ordering::Relaxed);
+            #[cfg(test)]
+            let held = self.hold.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let held = false;
+            let connected = self.connected.load(Ordering::Relaxed) && !held;
             if connected && let Some(job) = out.jobs.pop_front() {
-                let graph = matches!(job, Job::PushGraph).then(|| out.graph.take()).flatten();
                 self.sending.store(true, Ordering::Relaxed);
-                return Some((job, graph));
+                return Some(job);
             }
             if self.stop.load(Ordering::Relaxed) && (!connected || out.jobs.is_empty()) {
                 return None;
@@ -137,52 +196,91 @@ impl Binding {
         }
     }
 
-    /// Puts a job that could not be delivered back at the head of the queue. A graph is restored
-    /// only if no newer one was queued meanwhile.
-    fn requeue_front(&self, job: Job, graph: Option<(Graph, u64)>) {
+    /// Puts a job that could not be delivered back at the head of the queue.
+    fn requeue_front(&self, job: Job) {
         let mut out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         // Handed over while this one was on its way: it belongs to the new connection now.
         if let Some(next) = out.successor.as_ref().and_then(std::sync::Weak::upgrade) {
             drop(out);
-            next.requeue_front(job, graph);
+            next.requeue_front(job);
             next.outbox_ready.notify_one();
             return;
         }
-        if let Some(g) = graph
-            && out.graph.is_none()
-        {
-            out.graph = Some(g);
-        }
-        if !(matches!(job, Job::PushGraph) && out.jobs.iter().any(|j| matches!(j, Job::PushGraph))) {
+        let same = |j: &Job| std::mem::discriminant(j) == std::mem::discriminant(&job);
+        if !(matches!(job, Job::PushGraph | Job::Reserve) && out.jobs.iter().any(same)) {
             out.jobs.push_front(job);
         }
-    }
-
-    /// Whether a newer graph is already waiting to be sent.
-    fn graph_waiting(&self) -> bool {
-        self.outbox.lock().unwrap_or_else(|e| e.into_inner()).graph.is_some()
     }
 
     /// Actions or edits not yet sent.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn unsent(&self) -> bool {
         let out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
-        !out.jobs.is_empty() || out.graph.is_some()
+        !out.jobs.is_empty() || !self.edits.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+    }
+
+    /// The editor took `graph` (the one on screen) as its own.
+    pub(super) fn note_editor_view(&self, graph: &Graph) {
+        let mut e = self.edits.lock().unwrap_or_else(|e| e.into_inner());
+        e.view = Some(graph.clone());
+        e.refused = false;
+    }
+
+    /// A save was refused since the editor last took the graph: its own copy still shows it.
+    pub(super) fn editor_is_behind(&self) -> bool {
+        self.edits.lock().unwrap_or_else(|e| e.into_inner()).refused
+    }
+
+    /// What the user should be told about how the backend took their saves (a refusal, a name
+    /// given, an edge left out), once.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.edits.lock().unwrap_or_else(|e| e.into_inner()).notes)
+    }
+
+    /// Asks the backend for a range of ids. `true` when the answer never came and it should be
+    /// asked again.
+    fn reserve_ids(&self) -> bool {
+        match self.client.call("POST", &self.path("/reserve_ids"), Some(&json!({}))) {
+            Ok(v) => {
+                if let (Some(start), Some(count)) = (v["start"].as_u64(), v["count"].as_u64()) {
+                    let mut e = self.edits.lock().unwrap_or_else(|e| e.into_inner());
+                    let fresh: Vec<u64> =
+                        (start..start.saturating_add(count.min(1000))).filter(|id| !e.pool.contains(id)).collect();
+                    e.pool.extend(fresh);
+                }
+                false
+            }
+            Err(e) => is_transport_error(&e),
+        }
     }
 
     /// Moves everything not yet sent to `to` (the same graph on a new connection), including
-    /// a send still in flight here if it fails later.
+    /// a send still in flight here if it fails later. The diffs not yet answered go along with
+    /// their ids: one that did arrive is answered again, not applied twice.
     fn hand_over(&self, to: &Arc<Binding>) {
-        let (taken_jobs, taken_graph) = {
+        let taken_jobs = {
             let mut mine = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
             mine.successor = Some(Arc::downgrade(to));
-            (std::mem::take(&mut mine.jobs), mine.graph.take())
+            std::mem::take(&mut mine.jobs)
         };
-        let mut out = to.outbox.lock().unwrap_or_else(|e| e.into_inner());
-        if taken_graph.is_some() {
-            out.graph = taken_graph;
+        let (taken, notes) = {
+            let mut mine = self.edits.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut mine.pending), std::mem::take(&mut mine.notes))
+        };
+        let moved = !taken.is_empty();
+        {
+            let mut e = to.edits.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = taken;
+            pending.extend(std::mem::take(&mut e.pending));
+            e.pending = pending;
+            e.notes.extend(notes);
         }
+        let mut out = to.outbox.lock().unwrap_or_else(|e| e.into_inner());
         let mut jobs = taken_jobs;
+        if moved && !jobs.iter().chain(out.jobs.iter()).any(|j| matches!(j, Job::PushGraph)) {
+            jobs.push_back(Job::PushGraph);
+        }
         jobs.extend(std::mem::take(&mut out.jobs));
         out.jobs = jobs;
         to.outbox_ready.notify_one();
@@ -239,6 +337,7 @@ impl AgentRuntime {
             state: Arc::new(Mutex::new(State {
                 graph: Graph::default(),
                 graph_rev: 0,
+                graph_history: Default::default(),
                 nodes: HashMap::new(),
                 requests: HashMap::new(),
                 next_req: 0,
@@ -280,11 +379,17 @@ impl AgentRuntime {
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
             graph_rejections: AtomicU64::new(0),
+            edits: Mutex::new(Edits::default()),
+            session: super::new_token().chars().take(12).collect(),
+            #[cfg(test)]
+            hold: AtomicBool::new(false),
+            new_backend: AtomicBool::new(false),
         });
         let rt = Self {
             state: Arc::new(Mutex::new(State {
                 graph: Graph::default(),
                 graph_rev: 0,
+                graph_history: Default::default(),
                 nodes: HashMap::new(),
                 requests: HashMap::new(),
                 next_req: 0,
@@ -311,26 +416,27 @@ impl AgentRuntime {
         let first = binding.client.call("POST", &binding.path("/mirror"), Some(&json!({ "wait_ms": 0 })))?;
         let mut backend_version = rt.apply_mirror(&first);
         binding.connected.store(true, Ordering::Relaxed);
+        if first["graph_changes"].as_bool() == Some(true) {
+            binding.new_backend.store(true, Ordering::Relaxed);
+            binding.enqueue(Job::Reserve);
+        }
         let sender = rt.clone();
         std::thread::spawn(move || {
             let b = sender.remote.clone().expect("mirror binding");
             // Waits while the backend is unreachable (see `next_job`).
-            while let Some((job, graph)) = b.next_job() {
+            while let Some(job) = b.next_job() {
                 // A send that never reached the backend (the tunnel just died) is kept and
                 // retried, or handed to the next connection; a refusal by the backend is final.
                 let lost = match job {
                     Job::Post(rest, body) => match b.post_result(&rest, body.clone()) {
-                        Err(e) if is_transport_error(&e) => Some((Job::Post(rest, body), None)),
+                        Err(e) if is_transport_error(&e) => Some(Job::Post(rest, body)),
                         _ => None,
                     },
-                    Job::PushGraph => graph.and_then(|(graph, seen_rev)| {
-                        sender
-                            .send_graph(&b, graph.clone(), seen_rev)
-                            .then_some((Job::PushGraph, Some((graph, seen_rev))))
-                    }),
+                    Job::PushGraph => sender.send_graph(&b).then_some(Job::PushGraph),
+                    Job::Reserve => b.reserve_ids().then_some(Job::Reserve),
                 };
-                if let Some((job, graph)) = lost {
-                    b.requeue_front(job, graph);
+                if let Some(job) = lost {
+                    b.requeue_front(job);
                     std::thread::sleep(with_jitter(RESEND_WAIT, roll()));
                 }
                 b.sending.store(false, Ordering::Relaxed);
@@ -381,6 +487,9 @@ impl AgentRuntime {
             && from.graph_id == to.graph_id
         {
             from.hand_over(to);
+            let mut s = self.lock();
+            let e = to.edits.lock().unwrap_or_else(|e| e.into_inner());
+            s.graph = e.visible();
         }
     }
 
@@ -437,43 +546,163 @@ impl AgentRuntime {
         self.wake_waiters();
     }
 
-    /// Queues the editor's graph for the backend; the merged result comes back through the
-    /// runtime's version like any other backend change. The editor keeps its edit meanwhile.
-    pub(super) fn push_graph(&self, b: &Binding, graph: &mut Graph, seen_rev: &mut u64) {
-        self.lock().graph = graph.clone();
-        b.enqueue(Job::PushGraph, Some((graph.clone(), *seen_rev)));
+    /// Queues what the editor changed for the backend; the merged result comes back through the
+    /// runtime's version like any other backend change. The editor keeps its edit meanwhile: the
+    /// graph shown is the backend's with every diff not yet answered applied.
+    pub(super) fn push_graph(&self, b: &Binding, graph: &mut Graph, _seen_rev: &mut u64) {
+        let mut s = self.lock();
+        let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
+        let before = e.view.take().unwrap_or_else(|| s.graph.clone());
+        e.view = Some(graph.clone());
+        let Some(diff) = GraphDiff::between(&before, graph) else { return };
+        let low = {
+            for id in diff.added_ids() {
+                e.pool.retain(|p| *p != id);
+            }
+            // Typing joins the diff before it that was not sent yet, so a slow connection does
+            // not collect a diff for every key.
+            let key = diff.single_text_field();
+            let joins = key.is_some()
+                && e.pending.back().is_some_and(|last| !last.closed && last.diff.single_text_field() == key);
+            if joins {
+                let last = e.pending.pop_back().expect("checked");
+                if let Some(joined) = last.diff.then(diff) {
+                    e.pending.push_back(Pending { save_id: last.save_id, diff: joined, closed: false });
+                }
+            } else {
+                e.saves += 1;
+                let save_id = format!("{}-{}", b.session, e.saves);
+                e.pending.push_back(Pending { save_id, diff, closed: false });
+            }
+            s.graph = e.visible();
+            b.new_backend.load(Ordering::Relaxed) && e.pool.len() < POOL_LOW
+        };
+        drop(e);
+        drop(s);
+        b.enqueue(Job::PushGraph);
+        if low {
+            b.enqueue(Job::Reserve);
+        }
     }
 
-    /// Sends one graph (on the sender thread) and adopts the merged result, unless a newer edit
-    /// is already queued (that one's answer will be the truth). Returns `true` when the graph
-    /// never reached the backend and should be sent again.
-    fn send_graph(&self, b: &Binding, graph: Graph, seen_rev: u64) -> bool {
-        let body = json!({ "graph": graph, "seen_rev": seen_rev });
+    /// The graph on screen and its revision, for an editor that takes it as its own. What it saves
+    /// next is compared with this.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn editor_graph(&self) -> (Graph, u64) {
+        let s = self.lock();
+        if let Some(b) = &self.remote {
+            b.note_editor_view(&s.graph);
+        }
+        (s.graph.clone(), s.graph_rev)
+    }
+
+    /// Gives the editor's graph the ids reserved with the backend, so what it creates can't take
+    /// a number an agent makes meanwhile.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn fill_id_pool(&self, graph: &mut Graph) {
+        let Some(b) = &self.remote else { return };
+        if graph.id_pool.is_empty() {
+            let e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
+            graph.id_pool =
+                e.pool.iter().copied().filter(|id| graph.node(*id).is_none() && graph.group(*id).is_none()).collect();
+        }
+    }
+
+    /// Sends the diffs waiting (on the sender thread) and adopts the merged result. Returns `true`
+    /// when they never reached the backend and should be sent again.
+    fn send_graph(&self, b: &Binding) -> bool {
+        let new = b.new_backend.load(Ordering::Relaxed);
+        let (batch, body) = {
+            let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
+            let mut batch: Vec<(String, GraphDiff)> = Vec::new();
+            let mut bytes = 0;
+            for p in e.pending.iter_mut() {
+                let size = serde_json::to_vec(&p.diff).map_or(0, |v| v.len());
+                if !batch.is_empty() && bytes + size > SAVE_BATCH_BYTES {
+                    break;
+                }
+                bytes += size;
+                p.closed = true;
+                batch.push((p.save_id.clone(), p.diff.clone()));
+            }
+            if batch.is_empty() {
+                return false;
+            }
+            let body = if new {
+                let list: Vec<Value> = batch.iter().map(|(id, diff)| json!({ "save_id": id, "diff": diff })).collect();
+                json!({ "changes": list })
+            } else {
+                // A backend of 0.3.0 or older: the graph it sent last with these diffs applied,
+                // and that graph's revision.
+                let mut g = e.base.clone();
+                for (_, diff) in &batch {
+                    diff.apply(&mut g);
+                }
+                json!({ "graph": g, "seen_rev": e.base_rev })
+            };
+            (batch, body)
+        };
+        let answered = |s: &mut State, e: &mut Edits| {
+            let ids: Vec<&str> = batch.iter().map(|(id, _)| id.as_str()).collect();
+            e.pending.retain(|p| !ids.contains(&p.save_id.as_str()));
+            s.graph = e.visible();
+        };
         match b.client.call("PUT", &b.path("/graph"), Some(&body)) {
             Ok(v) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let (Ok(merged), Some(rev)) =
-                    (serde_json::from_value::<Graph>(v["graph"].clone()), v["graph_rev"].as_u64())
-                else {
-                    return false;
-                };
-                if b.graph_waiting() {
-                    return false;
-                }
+                let merged = Graph::deserialize(&v["graph"]).ok();
+                let rev = v["rev"].as_u64().or_else(|| v["graph_rev"].as_u64());
                 let mut s = self.lock();
-                if rev >= s.graph_rev {
-                    s.graph = merged;
-                    s.graph_rev = rev;
+                let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
+                if new {
+                    for (id, _) in &batch {
+                        let r = v["results"].as_array().and_then(|rs| rs.iter().find(|r| r["save_id"] == id.as_str()));
+                        let Some(r) = r else { continue };
+                        if r["ok"].as_bool() == Some(false) {
+                            b.graph_rejections.fetch_add(1, Ordering::Relaxed);
+                            e.refused = true;
+                            let why = r["error"].as_str().unwrap_or("알 수 없는 이유");
+                            e.notes.push(format!("저장하지 못해서 되돌렸어요: {why}"));
+                            continue;
+                        }
+                        for pair in r["renamed"].as_array().into_iter().flatten() {
+                            if let (Some(old), Some(new)) = (pair[0].as_str(), pair[1].as_str()) {
+                                e.notes.push(format!("이름이 겹쳐서 '{old}'을(를) '{new}'(으)로 바꿨어요"));
+                            }
+                        }
+                        if let Some(n) = r["skipped"].as_u64().filter(|n| *n > 0) {
+                            e.notes.push(format!("그 사이 구성이 바뀌어서 연결 {n}개를 넣지 못했어요"));
+                        }
+                        if let Some(n) = r["left_out"].as_u64().filter(|n| *n > 0) {
+                            e.notes.push(format!("그 사이 같은 번호가 쓰여서 새로 만든 항목 {n}개를 넣지 못했어요"));
+                        }
+                    }
                 }
+                if let (Some(merged), Some(rev)) = (merged, rev)
+                    && rev >= e.base_rev
+                {
+                    e.base = merged;
+                    e.base_rev = rev;
+                    s.graph_rev = s.graph_rev.max(rev);
+                }
+                answered(&mut s, &mut e);
+                drop(e);
                 drop(s);
                 self.bump();
                 false
             }
-            Err(e) => {
-                *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {e:#}"));
-                let transport = is_transport_error(&e);
+            Err(err) => {
+                *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {err:#}"));
+                let transport = is_transport_error(&err);
                 if !transport {
+                    // Refused as a whole (an older backend, or one that took none of it): what was
+                    // sent is dropped, and what the editor shows goes back to what the backend has.
                     b.graph_rejections.fetch_add(1, Ordering::Relaxed);
+                    let mut s = self.lock();
+                    let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
+                    e.notes.push(format!("저장하지 못해서 되돌렸어요: {}", action_error(&err)));
+                    e.refused = true;
+                    answered(&mut s, &mut e);
                 }
                 self.bump();
                 transport
@@ -520,7 +749,21 @@ impl AgentRuntime {
             && rev >= s.graph_rev
         {
             news |= rev != s.graph_rev;
-            s.graph = g;
+            s.graph = match &self.remote {
+                Some(b) => {
+                    // What the editor did that the backend has not answered yet stays on screen.
+                    let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
+                    if rev > e.base_rev {
+                        for p in &mut e.pending {
+                            p.closed = true;
+                        }
+                    }
+                    e.base = g;
+                    e.base_rev = rev;
+                    e.visible()
+                }
+                None => g,
+            };
             s.graph_rev = rev;
         }
         s.paused = v["paused"].as_bool().unwrap_or(false);
@@ -759,6 +1002,11 @@ mod tests {
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
             graph_rejections: AtomicU64::new(0),
+            edits: Mutex::new(Edits::default()),
+            session: super::super::new_token().chars().take(12).collect(),
+            #[cfg(test)]
+            hold: AtomicBool::new(false),
+            new_backend: AtomicBool::new(false),
         }
     }
 
@@ -858,17 +1106,13 @@ mod tests {
     #[test]
     fn graph_pushes_coalesce_and_actions_keep_their_order() {
         let b = binding("g");
-        b.enqueue(Job::PushGraph, Some((graph("a"), 1)));
+        b.enqueue(Job::PushGraph);
         b.post("/node/1/stop", json!({}));
-        b.enqueue(Job::PushGraph, Some((graph("b"), 1)));
-        b.enqueue(Job::PushGraph, Some((graph("c"), 2)));
-        // One push (with the newest graph), then the stop.
-        let (job, g) = b.next_job().unwrap();
-        assert!(matches!(job, Job::PushGraph));
-        assert_eq!(g.unwrap().0.workspace, "c");
-        let (job, g) = b.next_job().unwrap();
-        assert!(matches!(job, Job::Post(ref p, _) if p == "/node/1/stop"));
-        assert!(g.is_none());
+        b.enqueue(Job::PushGraph);
+        b.enqueue(Job::PushGraph);
+        // One push (it sends every diff waiting), then the stop.
+        assert!(matches!(b.next_job().unwrap(), Job::PushGraph));
+        assert!(matches!(b.next_job().unwrap(), Job::Post(ref p, _) if p == "/node/1/stop"));
         assert!(!b.unsent());
     }
 
@@ -876,17 +1120,19 @@ mod tests {
     fn unsent_work_moves_to_the_next_connection_ahead_of_newer_work() {
         let (old, new) = (binding("g"), Arc::new(binding("g")));
         old.post("/node/1/stop", json!({}));
-        old.enqueue(Job::PushGraph, Some((graph("edit"), 3)));
+        old.edits.lock().unwrap().pending.push_back(Pending {
+            save_id: "old-1".into(),
+            diff: GraphDiff::between(&graph("a"), &graph("edit")).unwrap(),
+            closed: true,
+        });
         new.post("/node/2/reset", json!({}));
         old.hand_over(&new);
         assert!(!old.unsent());
-        let (first, _) = new.next_job().unwrap();
-        assert!(matches!(first, Job::Post(ref p, _) if p == "/node/1/stop"));
-        let (second, g) = new.next_job().unwrap();
-        assert!(matches!(second, Job::PushGraph));
-        assert_eq!(g.unwrap().0.workspace, "edit");
-        let (third, _) = new.next_job().unwrap();
-        assert!(matches!(third, Job::Post(ref p, _) if p == "/node/2/reset"));
+        assert!(matches!(new.next_job().unwrap(), Job::Post(ref p, _) if p == "/node/1/stop"));
+        assert!(matches!(new.next_job().unwrap(), Job::PushGraph), "the diffs not answered are sent again");
+        assert!(matches!(new.next_job().unwrap(), Job::Post(ref p, _) if p == "/node/2/reset"));
+        let kept: Vec<String> = new.edits.lock().unwrap().pending.iter().map(|p| p.save_id.clone()).collect();
+        assert_eq!(kept, ["old-1"], "with the same id, so one that did arrive is not applied twice");
     }
 
     #[test]
@@ -894,12 +1140,11 @@ mod tests {
         let (old, new) = (binding("g"), Arc::new(binding("g")));
         old.post("/node/1/stop", json!({}));
         // The sender took the stop, then the tunnel died; the handover happens meanwhile.
-        let (in_flight, _) = old.next_job().unwrap();
+        let in_flight = old.next_job().unwrap();
         old.hand_over(&new);
-        old.requeue_front(in_flight, None);
+        old.requeue_front(in_flight);
         assert!(!old.unsent(), "nothing may be left behind on the dead connection");
-        let (job, _) = new.next_job().unwrap();
-        assert!(matches!(job, Job::Post(ref p, _) if p == "/node/1/stop"));
+        assert!(matches!(new.next_job().unwrap(), Job::Post(ref p, _) if p == "/node/1/stop"));
     }
 
     /// The reconnect path end to end over real HTTP: edits made while the backend is gone are
@@ -961,19 +1206,17 @@ mod tests {
     }
 
     #[test]
-    fn an_undelivered_job_goes_back_first_without_beating_a_newer_graph() {
+    fn an_undelivered_job_goes_back_first() {
         let b = binding("g");
         b.post("/node/2/reset", json!({}));
-        b.enqueue(Job::PushGraph, Some((graph("newer"), 4)));
-        // The stop and an older graph push failed on a dead tunnel.
-        b.requeue_front(Job::Post("/node/1/stop".into(), json!({})), None);
-        b.requeue_front(Job::PushGraph, Some((graph("older"), 3)));
-        let (first, _) = b.next_job().unwrap();
-        assert!(matches!(first, Job::Post(ref p, _) if p == "/node/1/stop"));
-        let (_, _) = b.next_job().unwrap();
-        let (push, g) = b.next_job().unwrap();
-        assert!(matches!(push, Job::PushGraph));
-        assert_eq!(g.unwrap().0.workspace, "newer", "a retried push must not replace a newer edit");
+        b.enqueue(Job::PushGraph);
+        // The stop and a push failed on a dead tunnel.
+        b.requeue_front(Job::Post("/node/1/stop".into(), json!({})));
+        b.requeue_front(Job::PushGraph);
+        assert!(matches!(b.next_job().unwrap(), Job::Post(ref p, _) if p == "/node/1/stop"));
+        assert!(matches!(b.next_job().unwrap(), Job::Post(ref p, _) if p == "/node/2/reset"));
+        assert!(matches!(b.next_job().unwrap(), Job::PushGraph));
+        assert!(!b.unsent(), "a push that is already queued is not queued twice");
     }
 
     #[test]
@@ -1002,5 +1245,362 @@ mod tests {
         assert!(rt.is_shutdown());
         assert!(rt.binding().is_none());
         assert!(rt.lock().graph.nodes.is_empty());
+    }
+
+    /// A backend with two agents (`alpha`, which may spawn, and `beta`) and an editor mirroring it
+    /// over real HTTP.
+    struct Live {
+        dir: std::path::PathBuf,
+        hub: Arc<crate::daemon::Hub>,
+        server: crate::remote::RemoteServer,
+        backend: AgentRuntime,
+        client: AgentRuntime,
+        ids: [u64; 2],
+        /// The editor's own copy of the graph and the revision it has seen.
+        editor: Mutex<(Graph, u64)>,
+    }
+
+    impl Live {
+        fn new(tag: &str) -> Self {
+            use crate::model::Runtime;
+            let dir = std::env::temp_dir().join(format!("aig-live-{tag}-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            let store = crate::store::Store::in_dir(dir.clone());
+            let mut index = crate::store::StoreIndex::default();
+            let mut g = Graph::default();
+            let a = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
+            let b = g.add_agent(Runtime::ClaudeCli, 0.0, 100.0);
+            for (id, name) in [(a, "alpha"), (b, "beta")] {
+                let n = g.node_mut(id).unwrap();
+                n.name = name.into();
+                n.max_turns = 0; // never launches a CLI
+            }
+            g.node_mut(a).unwrap().allow_spawn = true;
+            let meta = store
+                .create_graph(&mut index, "", "t", &crate::model::Project { graph: g, ..Default::default() })
+                .unwrap();
+            let hub = crate::daemon::Hub::open(store).unwrap();
+            let backend = hub.graph(&meta.id).unwrap().rt.clone();
+            let server = crate::remote::RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
+            let client =
+                AgentRuntime::attach(RemoteClient::new(server.port(), server.token().to_string()), &meta.id).unwrap();
+            let editor = Mutex::new(client.editor_graph());
+            Self { dir, hub, server, backend, client, ids: [a, b], editor }
+        }
+
+        fn binding(&self) -> &Arc<Binding> {
+            self.client.binding().unwrap()
+        }
+
+        fn hold(&self, on: bool) {
+            self.binding().hold.store(on, Ordering::Relaxed);
+            self.binding().outbox_ready.notify_all();
+        }
+
+        /// What the editor does: change its graph and save it.
+        fn edit(&self, change: impl FnOnce(&mut Graph)) {
+            let mut editor = self.editor.lock().unwrap();
+            let (graph, rev) = &mut *editor;
+            // Takes in what the backend sent first, as the editor does before it acts.
+            if let Some(g) = self.client.take_graph_update(rev) {
+                *graph = g;
+            }
+            change(graph);
+            self.client.sync_editor(graph, rev);
+        }
+
+        fn shown(&self) -> Graph {
+            self.client.lock().graph.clone()
+        }
+
+        fn stored(&self) -> Graph {
+            self.backend.lock().graph.clone()
+        }
+
+        fn pending(&self) -> usize {
+            self.binding().edits.lock().unwrap().pending.len()
+        }
+
+        fn wait(&self, what: &str, done: impl Fn(&Live) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(self) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(done(self), "{what}");
+        }
+
+        fn sent(&self) {
+            self.hold(false);
+            self.client.wait_sent();
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.client.shutdown();
+            self.server.stop();
+            self.hub.shutdown();
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_new_client_learns_from_the_backend_that_it_can_send_changes() {
+        let live = Live::new("cap");
+        assert!(live.binding().new_backend.load(Ordering::Relaxed));
+        live.wait("ids are reserved", |l| l.binding().edits.lock().unwrap().pool.len() >= 100);
+    }
+
+    #[test]
+    fn a_save_waiting_to_be_sent_survives_what_agents_make_meanwhile() {
+        for new in [true, false] {
+            let live = Live::new(if new { "wait-new" } else { "wait-old" });
+            live.binding().new_backend.store(new, Ordering::Relaxed);
+            let [a, b] = live.ids;
+            live.hold(true);
+            live.edit(|g| g.node_mut(a).unwrap().system_prompt = "A's new instructions".into());
+            assert_eq!(live.pending(), 1);
+            // An agent makes D, and the client gets it.
+            let d = live.backend.tool_spawn_node(a, &json!({"name":"dee","description":"work"})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+            live.wait("the client sees D", |l| l.shown().node(d).is_some());
+            assert_eq!(
+                live.shown().node(a).unwrap().system_prompt,
+                "A's new instructions",
+                "new={new}: not taken away"
+            );
+            // The editor then edits D's role and connects D.
+            live.edit(|g| {
+                g.node_mut(d).unwrap().description = "D's role".into();
+                g.add_edge(b, d).unwrap();
+            });
+            live.sent();
+            let g = live.stored();
+            assert_eq!(g.node(a).unwrap().system_prompt, "A's new instructions", "new={new}");
+            assert_eq!(g.node(d).unwrap().description, "D's role", "new={new}");
+            assert!(g.edges.iter().any(|e| e.from == b && e.to == d), "new={new}");
+            assert!(g.edges.iter().any(|e| e.from == a && e.to == d), "new={new}: the agent's own edge");
+            assert_eq!(live.pending(), 0);
+            live.wait("the client shows the same graph", |l| {
+                serde_json::to_value(&l.shown().nodes).unwrap() == serde_json::to_value(&l.stored().nodes).unwrap()
+            });
+        }
+    }
+
+    #[test]
+    fn a_switch_turned_on_and_off_ends_off_and_an_agent_added_and_deleted_is_gone() {
+        let live = Live::new("toggle");
+        let [a, _] = live.ids;
+        live.hold(true);
+        live.edit(|g| g.node_mut(a).unwrap().allow_shell = !g.node(a).unwrap().allow_shell);
+        let original = !live.shown().node(a).unwrap().allow_shell;
+        live.edit(|g| g.node_mut(a).unwrap().allow_shell = original);
+        assert_eq!(live.pending(), 2, "not joined: turning something on and off is two saves");
+        let mut extra = None;
+        live.edit(|g| extra = Some(g.add_agent(crate::model::Runtime::CodexCli, 5.0, 5.0)));
+        live.edit(|g| g.remove_node(extra.unwrap()));
+        assert_eq!(live.pending(), 4);
+        live.sent();
+        assert_eq!(live.stored().node(a).unwrap().allow_shell, original);
+        assert!(live.stored().node(extra.unwrap()).is_none());
+        assert_eq!(live.stored().nodes.len(), 2);
+    }
+
+    #[test]
+    fn text_an_agent_changed_and_the_user_puts_back_stays_put_back() {
+        let live = Live::new("revert");
+        let [a, _] = live.ids;
+        live.backend
+            .lock()
+            .change_graph(crate::runtime::ChangeSource::agent(a), |g| {
+                g.node_mut(a).unwrap().system_prompt = "agent's text".into();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        live.wait("the client sees it", |l| l.shown().node(a).unwrap().system_prompt == "agent's text");
+        live.hold(true);
+        live.edit(|g| g.node_mut(a).unwrap().system_prompt = "the old text".into());
+        live.sent();
+        assert_eq!(live.stored().node(a).unwrap().system_prompt, "the old text");
+    }
+
+    #[test]
+    fn a_hundred_keystrokes_are_one_save_and_leave_what_an_agent_changed_in_another_field() {
+        let live = Live::new("typing");
+        let [a, _] = live.ids;
+        live.hold(true);
+        let text: String = "x".repeat(100);
+        for n in 1..=100 {
+            live.edit(|g| g.node_mut(a).unwrap().description = text[..n].to_string());
+        }
+        assert_eq!(live.pending(), 1, "typing joins the save that was not sent");
+        live.backend
+            .lock()
+            .change_graph(crate::runtime::ChangeSource::agent(a), |g| {
+                g.node_mut(a).unwrap().system_prompt = "agent's text".into();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        live.wait("the client sees the agent's change", |l| l.shown().node(a).unwrap().system_prompt == "agent's text");
+        assert_eq!(live.shown().node(a).unwrap().description, text, "and its own typing");
+        // A graph came in: typing after it is a new save.
+        live.edit(|g| g.node_mut(a).unwrap().description.push('!'));
+        assert_eq!(live.pending(), 2);
+        live.sent();
+        assert_eq!(live.stored().node(a).unwrap().description, format!("{text}!"));
+        assert_eq!(live.stored().node(a).unwrap().system_prompt, "agent's text");
+    }
+
+    #[test]
+    fn a_save_that_arrived_but_whose_answer_was_lost_is_not_applied_twice() {
+        let live = Live::new("lost-answer");
+        live.hold(true);
+        live.edit(|g| {
+            g.add_agent(crate::model::Runtime::CodexCli, 5.0, 5.0);
+        });
+        let (save_id, diff) = {
+            let e = live.binding().edits.lock().unwrap();
+            (e.pending[0].save_id.clone(), e.pending[0].diff.clone())
+        };
+        // It reaches the backend (the answer is "lost"), then the client sends it again.
+        live.backend.apply_editor_changes(&[(save_id, diff)]).unwrap();
+        assert_eq!(live.stored().nodes.len(), 3);
+        live.sent();
+        assert_eq!(live.stored().nodes.len(), 3, "answered again, not applied again");
+        assert_eq!(live.pending(), 0);
+    }
+
+    #[test]
+    fn a_refused_save_among_three_is_dropped_and_the_next_edit_is_still_saved() {
+        for new in [true, false] {
+            let live = Live::new(if new { "refuse-new" } else { "refuse-old" });
+            live.binding().new_backend.store(new, Ordering::Relaxed);
+            let [a, b] = live.ids;
+            live.hold(true);
+            live.edit(|g| g.node_mut(a).unwrap().x = 10.0);
+            live.edit(|g| g.node_mut(b).unwrap().name = "alpha".into());
+            live.edit(|g| g.node_mut(b).unwrap().y = 30.0);
+            live.sent();
+            let stored = live.stored();
+            assert_eq!(stored.node(b).unwrap().name, "beta", "new={new}: the name taken was refused");
+            assert!(live.binding().graph_rejections() > 0);
+            let notes = live.binding().take_notes();
+            assert!(notes.iter().any(|n| n.starts_with("저장하지 못해서 되돌렸어요")), "{notes:?}");
+            if new {
+                assert_eq!(
+                    (stored.node(a).unwrap().x, stored.node(b).unwrap().y),
+                    (10.0, 30.0),
+                    "the others went through"
+                );
+            }
+            live.wait("the editor shows the backend's graph", |l| {
+                serde_json::to_value(l.shown().nodes).unwrap() == serde_json::to_value(l.stored().nodes).unwrap()
+            });
+            assert_eq!(live.shown().node(b).unwrap().name, "beta");
+            // And what comes next is saved.
+            live.edit(|g| g.node_mut(a).unwrap().y = 77.0);
+            live.client.wait_sent();
+            assert_eq!(live.stored().node(a).unwrap().y, 77.0, "new={new}");
+        }
+    }
+
+    #[test]
+    fn what_the_editor_makes_takes_ids_from_its_reserved_range_not_the_agents() {
+        let live = Live::new("ids");
+        let [a, _] = live.ids;
+        live.wait("ids are reserved", |l| l.binding().edits.lock().unwrap().pool.len() >= 100);
+        let (mut g, _) = live.client.editor_graph();
+        live.client.fill_id_pool(&mut g);
+        assert!(g.id_pool.len() >= 100);
+        // An agent makes agents meanwhile; the editor makes one from its range.
+        let spawned: Vec<u64> = (0..3)
+            .map(|i| {
+                live.backend.tool_spawn_node(a, &json!({"name":format!("agent-{i}"),"description":"work"})).unwrap()
+                        ["id"]
+                        .as_u64()
+                        .unwrap()
+            })
+            .collect();
+        let mine = g.add_agent(crate::model::Runtime::CodexCli, 5.0, 5.0);
+        assert!(!spawned.contains(&mine));
+        let mut rev = 0;
+        live.client.sync_editor(&mut g, &mut rev);
+        live.client.wait_sent();
+        let stored = live.stored();
+        assert!(stored.node(mine).is_some());
+        assert!(spawned.iter().all(|id| stored.node(*id).is_some()));
+        assert_eq!(stored.nodes.len(), 2 + 3 + 1);
+        assert!(!live.binding().edits.lock().unwrap().pool.contains(&mine), "the used id leaves the pool");
+    }
+
+    #[test]
+    fn a_lone_refused_save_is_taken_back_on_the_editors_own_graph_too() {
+        for new in [true, false] {
+            let live = Live::new(if new { "lone-new" } else { "lone-old" });
+            live.binding().new_backend.store(new, Ordering::Relaxed);
+            let [_, b] = live.ids;
+            live.hold(true);
+            live.edit(|g| g.node_mut(b).unwrap().name = "alpha".into());
+            assert_eq!(live.editor.lock().unwrap().0.node(b).unwrap().name, "alpha");
+            live.sent();
+            assert_eq!(live.stored().node(b).unwrap().name, "beta");
+            // The editor takes the graph again although the backend's revision did not move.
+            let mut editor = live.editor.lock().unwrap();
+            let (graph, rev) = &mut *editor;
+            let again = live.client.take_graph_update(rev).expect("new={new}: the editor must take the graph again");
+            *graph = again;
+            assert_eq!(graph.node(b).unwrap().name, "beta", "new={new}");
+            assert_eq!(
+                serde_json::to_value(&graph.nodes).unwrap(),
+                serde_json::to_value(&live.stored().nodes).unwrap()
+            );
+            assert!(live.client.take_graph_update(rev).is_none(), "only once");
+            drop(editor);
+            // Its next edit is saved, and the refused name is not sent along.
+            live.edit(|g| g.node_mut(b).unwrap().x = 42.0);
+            live.client.wait_sent();
+            assert_eq!(live.stored().node(b).unwrap().x, 42.0);
+            assert_eq!(live.stored().node(b).unwrap().name, "beta");
+        }
+    }
+
+    #[test]
+    fn an_agent_added_and_deleted_before_sending_is_not_reported_as_left_out() {
+        let live = Live::new("add-del");
+        live.wait("ids are reserved", |l| l.binding().edits.lock().unwrap().pool.len() >= 100);
+        live.hold(true);
+        let mut extra = None;
+        live.edit(|g| extra = Some(g.add_agent(crate::model::Runtime::CodexCli, 5.0, 5.0)));
+        live.edit(|g| g.remove_node(extra.unwrap()));
+        assert_eq!(live.pending(), 2);
+        live.sent();
+        assert!(live.stored().node(extra.unwrap()).is_none());
+        assert!(live.binding().take_notes().is_empty(), "nothing was lost");
+    }
+
+    #[test]
+    fn an_agent_the_backend_left_out_is_reported() {
+        let live = Live::new("left-out");
+        let [a, _] = live.ids;
+        live.wait("ids are reserved", |l| l.binding().edits.lock().unwrap().pool.len() >= 100);
+        live.hold(true);
+        // Made without a reserved id, under the number an agent takes meanwhile.
+        let next = live.stored().next_free_id();
+        let mut mine = None;
+        live.edit(|g| {
+            g.id_pool.clear();
+            g.next_id_hint = next;
+            mine = Some(g.add_agent(crate::model::Runtime::CodexCli, 5.0, 5.0));
+        });
+        let spawned =
+            live.backend.tool_spawn_node(a, &json!({"name":"agent-made","description":"work"})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+        assert_eq!(Some(spawned), mine);
+        live.sent();
+        let notes = live.binding().take_notes();
+        assert!(notes.iter().any(|n| n.contains("넣지 못했어요")), "{notes:?}");
+        assert_eq!(live.stored().node(spawned).unwrap().name, "agent-made");
     }
 }
