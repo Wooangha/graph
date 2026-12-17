@@ -187,8 +187,21 @@ impl State {
             }
             return;
         }
+        let mut answered = false;
         if let Some(p) = parent.and_then(|p| self.requests.get_mut(&p)) {
             p.late_replies += 1;
+            answered = p.status == RequestStatus::Answered;
+        }
+        // The sender answered that request itself and may still have work left that needs this
+        // answer: it gets a turn of its own, saying the request is closed. A parent closed by a
+        // stop, a timeout or an error, a detached one, or an archived sender keeps the log only.
+        let archived = self.graph.node(sender).is_none_or(|n| n.archived);
+        if answered
+            && !archived
+            && let Some(n) = self.nodes.get_mut(&sender)
+        {
+            n.inbox.push_back(InboxItem::Reply { child, from, content, error });
+            return;
         }
         let who = self.name(from);
         self.log_with(
@@ -199,11 +212,13 @@ impl State {
         );
     }
 
-    /// The user stopped `node`: answers to what it asked on its own (without a parent request)
-    /// must not wake it again. They are logged as late, like those for a request that was stopped.
+    /// The user stopped `node`: answers to what it asked on its own (without a parent request, or
+    /// under one it already answered) must not wake it again. They are logged as late, like those
+    /// for a request that was stopped.
     pub(super) fn detach_own_requests(&mut self, node: u64) {
+        let closed: Vec<ReqId> = self.requests.values().filter(|r| !r.open).map(|r| r.id).collect();
         for r in self.requests.values_mut() {
-            if r.open && r.from == Party::Node(node) && r.parent.is_none() {
+            if r.open && r.from == Party::Node(node) && r.parent.is_none_or(|p| closed.contains(&p)) {
                 r.parent = Some(GONE);
             }
         }

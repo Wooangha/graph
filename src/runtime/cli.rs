@@ -46,10 +46,39 @@ impl AgentRuntime {
         let mut out = TurnOutcome::default();
         let mut last_touch = Instant::now();
         let mut ended = false;
-        if let Some(stdout) = stdout {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        // A Claude session with background work answers what that work left queued (a task
+        // notification) before our prompt, with a result of its own that asked nothing of the
+        // model. Such a result is not the end of our turn.
+        let mut only_notices = false;
+        let lines = stdout.map(|stdout| {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
+        if let Some(lines) = lines {
+            loop {
+                // After the turn's end the CLI may still go on (another queued turn): what it
+                // says next is taken in, and the last answer counts. Don't wait for EOF beyond a
+                // short quiet spell: a background job the agent started (a dev server, a hung
+                // shell) can hold stdout open forever and the next request would never run.
+                let line = if ended { lines.recv_timeout(TURN_END_QUIET).ok() } else { lines.recv().ok() };
+                let Some(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                ended = is_turn_end(runtime, &v);
+                let notice = runtime == Rt::ClaudeCli && is_claude_notice_result(&v);
+                if is_turn_end(runtime, &v) {
+                    if notice {
+                        only_notices |= !ended;
+                    } else {
+                        ended = true;
+                        only_notices = false;
+                    }
+                }
                 let events = match runtime {
                     Rt::ClaudeCli => parse_claude(&v),
                     Rt::CodexCli | Rt::Agy => parse_codex(&v),
@@ -57,12 +86,12 @@ impl AgentRuntime {
                 if !self.apply_turn_events(id, seq, events, &mut out, &mut last_touch) {
                     break;
                 }
-                // The turn is over. Don't wait for EOF: a background job the agent started (a dev
-                // server, a hung shell) can hold stdout open forever and the next request would never run.
-                if ended {
-                    break;
-                }
             }
+        }
+        if only_notices && !ended && out.error.is_none() {
+            // The CLI stopped after answering only what background work left queued: our prompt
+            // got no answer. Not an empty reply that closes the request.
+            out.error = Some("CLI가 요청에 답하기 전에 끝났어요 (백그라운드 작업 알림만 처리함)".into());
         }
 
         let status = if ended {
@@ -99,6 +128,29 @@ impl AgentRuntime {
         out
     }
 }
+
+/// After the turn's end, how long the CLI may stay quiet before what it still prints is no longer
+/// waited for (it normally exits at once).
+const TURN_END_QUIET: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
+
+/// A Claude `result` that asked nothing of the model: the CLI's own "No response requested." to a
+/// notification from background work, not to a prompt.
+pub(super) fn is_claude_notice_result(v: &Value) -> bool {
+    if v["type"] != "result" || v["is_error"] == true {
+        return false;
+    }
+    let u = &v["usage"];
+    let tokens: u64 = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+        .iter()
+        .map(|k| u[*k].as_u64().unwrap_or(0))
+        .sum();
+    // Not the cost: `total_cost_usd` adds up over the run, so a notice after an answer carries it.
+    tokens == 0 && v["result"].as_str().is_some_and(|r| r.trim() == CLAUDE_NO_RESPONSE)
+}
+
+/// The text Claude Code puts in place of an answer when nothing was asked (a background task's
+/// notification): never a turn's answer.
+const CLAUDE_NO_RESPONSE: &str = "No response requested.";
 
 /// How long a CLI may linger after its final event before it (and its leftovers) are ended.
 const TURN_END_EXIT_GRACE: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(10) };
@@ -447,10 +499,14 @@ pub(super) fn parse_claude(v: &Value) -> Vec<Ev> {
 }
 
 fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
+    let synthetic = v["message"]["model"] == "<synthetic>";
     for b in v["message"]["content"].as_array().into_iter().flatten() {
         match b["type"].as_str() {
             Some("text") => {
                 let t = b["text"].as_str().unwrap_or_default();
+                if synthetic && t.trim() == CLAUDE_NO_RESPONSE {
+                    continue;
+                }
                 if !t.trim().is_empty() {
                     out.push(Ev::Text(t.to_string()));
                 }
@@ -494,7 +550,9 @@ fn parse_claude_result(v: &Value, out: &mut Vec<Ev>) {
     let tok = |k: &str| u[k].as_u64().unwrap_or(0);
     let input = tok("input_tokens") + tok("cache_read_input_tokens") + tok("cache_creation_input_tokens");
     let output = tok("output_tokens");
-    if input > 0 || output > 0 || cost.is_some() {
+    // A notice result used nothing, and its cost (0) is not the session's running total: taking it
+    // as one would count the session's earlier cost again at the next result.
+    if (input > 0 || output > 0 || cost.is_some()) && !is_claude_notice_result(v) {
         out.push(Ev::ClaudeUsage {
             session: v["session_id"].as_str().map(String::from),
             input,
@@ -511,7 +569,9 @@ fn parse_claude_result(v: &Value, out: &mut Vec<Ev>) {
         }
         let msg = v["result"].as_str().unwrap_or("error").to_string();
         out.push(Ev::Failed(msg));
-    } else if let Some(r) = v["result"].as_str() {
+    } else if let Some(r) = v["result"].as_str()
+        && !is_claude_notice_result(v)
+    {
         out.push(Ev::Final(r.to_string()));
     }
 }

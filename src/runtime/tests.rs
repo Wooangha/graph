@@ -3115,3 +3115,108 @@ fn a_stopped_sender_is_not_woken_by_the_reply() {
     assert!(s.nodes[&1].inbox.is_empty());
     assert!(s.nodes[&1].log.last().unwrap().text.contains("늦은 답장"));
 }
+
+/// Node 1 asks node 2 something while handling its task, then answers the task before node 2
+/// answers: node 2's reply comes after the request it was for is closed.
+fn asked_then_answered() -> (AgentRuntime, u64, u64) {
+    let rt = offline(state().graph);
+    let task = rt.user_message(1, "task".into()).unwrap().request_id;
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.current = n.inbox.pop_front();
+        n.active = Some(task);
+        n.status = Status::Running;
+    }
+    let sent = rt.tool_send(1, "2", "check this").unwrap();
+    rt.tool_reply(1, task, "done, the check is still running").unwrap();
+    let seq = rt.turn_seq_of(1);
+    rt.finish_turn(1, seq, TurnOutcome { final_text: "bye".into(), error: None, ..Default::default() });
+    let ask = sent["request_id"].as_u64().unwrap();
+    assert_eq!(rt.lock().requests[&ask].parent, Some(task));
+    (rt, task, ask)
+}
+
+#[test]
+fn a_late_reply_to_an_answered_request_wakes_the_sender() {
+    let (rt, task, ask) = asked_then_answered();
+    rt.tool_reply(2, ask, "checked: all good").unwrap();
+    let mut s = rt.lock();
+    let reply = InboxItem::Reply { child: ask, from: 2, content: "checked: all good".into(), error: false };
+    assert_eq!(s.nodes[&1].inbox.iter().cloned().collect::<Vec<_>>(), vec![reply.clone()]);
+    assert_eq!(s.requests[&task].late_replies, 1);
+    // The turn says which request it was for and that it is closed.
+    let (active, prompt) = super::scheduler::prepare_turn_prompt(&mut s, 1, &reply);
+    assert_eq!(active, Some(task));
+    assert!(prompt.contains("checked: all good"), "{prompt}");
+    assert!(prompt.contains(&format!("while handling request {task}, which you already answered")), "{prompt}");
+    assert!(prompt.contains(&format!("Request {task} is already closed")), "{prompt}");
+    assert!(!prompt.contains("Replies still pending"), "{prompt}");
+}
+
+#[test]
+fn the_late_reply_turn_does_not_answer_the_closed_request_again() {
+    let (rt, task, ask) = asked_then_answered();
+    rt.tool_reply(2, ask, "checked: all good").unwrap();
+    {
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&1).unwrap();
+        n.current = n.inbox.pop_front();
+        n.active = Some(task);
+        n.status = Status::Running;
+        n.turn_seq += 1;
+    }
+    let seq = rt.turn_seq_of(1);
+    rt.finish_turn(1, seq, TurnOutcome { final_text: "noted".into(), error: None, ..Default::default() });
+    let s = rt.lock();
+    assert_eq!(s.requests[&task].reply.as_deref(), Some("done, the check is still running"));
+    assert_eq!(s.requests[&task].status, RequestStatus::Answered);
+    assert!(s.nodes[&1].inbox.is_empty(), "nothing queued again");
+    assert_eq!(s.nodes[&1].status, Status::Idle);
+}
+
+#[test]
+fn a_late_reply_survives_a_restart_and_is_logged_over_the_turn_limit() {
+    let (rt, task, ask) = asked_then_answered();
+    rt.tool_reply(2, ask, "checked: all good").unwrap();
+    let graph = rt.lock().graph.clone();
+    let restored = offline(Graph::default());
+    restored.resume_project(&rt.snapshot(&graph), true);
+    {
+        let s = restored.lock();
+        assert_eq!(s.nodes[&1].inbox.len(), 1, "queued once, with nothing added");
+        assert!(!s.requests[&task].open);
+    }
+    restored.lock().graph.node_mut(1).unwrap().max_turns = 0;
+    restored.lock().graph.node_mut(2).unwrap().max_turns = 0;
+    restored.tick();
+    let s = restored.lock();
+    assert!(s.nodes[&1].inbox.is_empty());
+    assert_eq!(s.requests[&task].reply.as_deref(), Some("done, the check is still running"));
+    let late = s.nodes[&1].log.iter().find(|l| l.text.contains("늦은 답장")).expect("the reply text is kept");
+    assert!(late.text.contains("턴 상한") && late.text.contains("checked: all good"), "{}", late.text);
+}
+
+#[test]
+fn an_archived_sender_only_logs_a_late_reply() {
+    let (rt, task, ask) = asked_then_answered();
+    rt.lock().graph.node_mut(1).unwrap().archived = true;
+    rt.tool_reply(2, ask, "checked: all good").unwrap();
+    let s = rt.lock();
+    assert!(s.nodes[&1].inbox.is_empty());
+    assert_eq!(s.requests[&task].late_replies, 1);
+    assert!(s.nodes[&1].log.iter().any(|l| l.text.contains("늦은 답장") && l.text.contains("checked: all good")));
+}
+
+#[test]
+fn a_stopped_sender_is_not_woken_by_a_late_reply_to_a_request_it_answered() {
+    let (rt, task, ask) = asked_then_answered();
+    rt.stop_node(1);
+    rt.tool_reply(2, ask, "checked: all good").unwrap();
+    let s = rt.lock();
+    assert!(s.nodes[&1].inbox.is_empty());
+    assert_eq!(s.nodes[&1].status, Status::Idle);
+    assert_eq!(s.requests[&task].reply.as_deref(), Some("done, the check is still running"));
+    let last = s.nodes[&1].log.last().unwrap();
+    assert!(last.text.contains("늦은 답장") && last.text.contains("checked: all good"), "{}", last.text);
+}

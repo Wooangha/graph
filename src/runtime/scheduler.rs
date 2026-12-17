@@ -1082,10 +1082,21 @@ fn fail_inbox_item(s: &mut State, item: InboxItem, reason: &str) {
             s.deliver_reply(r, format!("[system_error] {reason}"), true);
         }
         replies => {
-            if let Some(parent) = reply_parent(s, &replies)
+            let parent = reply_parent(s, &replies);
+            if let Some(parent) = parent
                 && s.requests.get(&parent).is_some_and(|p| p.open)
             {
                 s.deliver_reply(parent, format!("[system_error] {reason}"), true);
+                return;
+            }
+            // Nobody waits for these replies, but their text must not vanish.
+            for ReplyItem { child, from, content, .. } in replies.replies() {
+                let Some(Party::Node(node)) = s.requests.get(&child).map(|c| c.from) else {
+                    continue;
+                };
+                let who = s.name(from);
+                let line = format!("늦은 답장 (req {child}, {who}) — {reason}. 기록만 남겨요:\n{content}");
+                s.log_with(node, LogKind::System, line, LogMeta::message(child, who));
             }
         }
     }
@@ -1175,8 +1186,15 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
         }
         replies => {
             let parent = reply_parent(s, replies);
-            let pending = parent.and_then(|p| s.requests.get(&p)).map(|p| p.pending).unwrap_or(0);
-            let parent_txt = parent.map(|p| format!(" (you sent it while handling request {p})")).unwrap_or_default();
+            let parent_req = parent.and_then(|p| s.requests.get(&p));
+            let pending = parent_req.map(|p| p.pending).unwrap_or(0);
+            // A late reply: the sender already answered the request it asked this for.
+            let closed = parent_req.is_some_and(|p| !p.open);
+            let parent_txt = match parent {
+                Some(p) if closed => format!(" (you sent it while handling request {p}, which you already answered)"),
+                Some(p) => format!(" (you sent it while handling request {p})"),
+                None => String::new(),
+            };
             let replies = replies.replies();
             let mut prompt = String::new();
             if replies.len() > 1 {
@@ -1195,7 +1213,11 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     "[{tag} your request {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\n"
                 ));
             }
-            if parent.is_some() {
+            if let Some(p) = parent.filter(|_| closed) {
+                prompt.push_str(&format!(
+                    "Request {p} is already closed, so this reply came late and nobody is waiting for a final answer from this turn; reply_message({p}) no longer works. Continue the work if there is any left; use send_message or notify to tell someone."
+                ));
+            } else if parent.is_some() {
                 prompt.push_str(&format!(
                     "Replies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
                 ));

@@ -49,6 +49,11 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
   - Measured as **time without activity while running** (default 30 min, per node). The timer stops while waiting.
   - On timeout, the process is stopped and a `system_error` goes back to the requester.
   - A reply that arrives after a timeout is delivered as `late_reply`. It doesn't affect the original request's pending count, and it does not wake the node (log only).
+- **Late replies**: a reply whose parent request is already closed.
+  - If the sender closed that parent itself by answering it, the reply still wakes the sender with a new turn. The prompt names the parent and says it is closed; that turn is not sent anywhere as an automatic answer.
+  - If the parent was closed by a timeout, a stop, an error or a cancel, if the user stopped the sender, or if the sender is archived, the reply is only logged.
+  - If the turn can't start (a turn or budget limit), the reply's text is logged with the reason.
+- **Claude CLI notices**: the `result` Claude Code emits for a background-task notification ("No response requested.", zero tokens) does not end the turn and is never the answer.
 - **Interrupt/stop**: kills the CLI process. If a `session_id` exists, the next turn resumes it; otherwise a new session starts.
 - Context is stateful by default (the CLI's own sessions and summarization).
 - Working folder: set per node (`workdir`). git worktree isolation is a v0.3 option.

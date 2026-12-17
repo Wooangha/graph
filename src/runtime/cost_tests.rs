@@ -242,16 +242,18 @@ fn claude_new_sessions_and_session_resets_start_from_zero() {
 }
 
 #[test]
-fn claude_only_the_first_result_is_accounted_and_usage_reset_keeps_the_baseline() {
+fn claude_every_result_of_a_run_is_accounted_once_and_usage_reset_keeps_the_baseline() {
+    // A run can answer more than once (a background task's notification taken up by the model,
+    // then the prompt): each result's cost counts once, from the session's running total.
     let (rt, node) = fixture();
     rt.user_message(node, "first result".into()).unwrap();
     let job = rt.collect_tick().remove(0);
     let out = super::limit_tests::stream(&rt, &job, &[result("session", 0.5, true), result("session", 50., true)]);
     rt.finish_turn(node, job.turn_seq, out);
-    close(rt.lock().total_usage.cost_usd, 0.5);
-    assert_eq!(rt.lock().total_usage.input_tokens, 15);
+    close(rt.lock().total_usage.cost_usd, 50.);
+    assert_eq!(rt.lock().total_usage.input_tokens, 30);
     rt.reset_usage();
-    let request = turn(&rt, node, "session", 0.7, true);
+    let request = turn(&rt, node, "session", 50.2, true);
     close(rt.lock().requests[&request].usage.cost_usd, 0.2);
     close(rt.lock().total_usage.cost_usd, 0.2);
 }

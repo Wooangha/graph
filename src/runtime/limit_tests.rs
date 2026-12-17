@@ -366,3 +366,90 @@ fn claude_quota_wait_survives_restart_and_stop_and_retry_now_keep_their_meaning(
         }
     }
 }
+
+/// What Claude Code prints for a task notification from background work that was queued in the
+/// session: an assistant message of its own and a result that asked nothing of the model.
+fn notice(session: &str) -> [Value; 2] {
+    [
+        json!({"type":"assistant","session_id":session,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"No response requested."}]}}),
+        json!({"type":"result","subtype":"success","session_id":session,"is_error":false,"result":"No response requested.","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}),
+    ]
+}
+
+fn answer(session: &str, text: &str, cumulative: f64) -> [Value; 2] {
+    [
+        json!({"type":"assistant","session_id":session,"message":{"model":"claude-x","role":"assistant","content":[{"type":"text","text":text}]}}),
+        json!({"type":"result","subtype":"success","session_id":session,"is_error":false,"result":text,"total_cost_usd":cumulative,"usage":{"input_tokens":100,"output_tokens":20}}),
+    ]
+}
+
+fn run_turn(rt: &AgentRuntime, node: u64, task: &str, events: &[Value]) -> (u64, Option<String>) {
+    let request = rt.user_message(node, task.into()).unwrap().request_id;
+    let job = start(rt);
+    let outcome = stream(rt, &job, events);
+    let error = outcome.error.clone();
+    rt.finish_turn(node, job.turn_seq, outcome);
+    (request, error)
+}
+
+#[test]
+fn a_notice_before_the_prompt_does_not_end_the_turn_and_the_real_answer_is_the_reply() {
+    let (rt, node) = fixture();
+    let init = json!({"type":"system","subtype":"init","session_id":"s"});
+    let [n1, n2] = notice("s");
+    let [a1, a2] = answer("s", "the real answer", 0.5);
+    let (request, error) = run_turn(&rt, node, "task", &[init, n1, n2, a1, a2]);
+    assert!(error.is_none(), "{error:?}");
+    let s = rt.lock();
+    assert_eq!(s.requests[&request].reply.as_deref(), Some("the real answer"));
+    assert!((s.requests[&request].usage.cost_usd - 0.5).abs() < 1e-9);
+    assert_eq!(s.requests[&request].usage.input_tokens, 100);
+    assert!(!s.nodes[&node].log.iter().any(|e| e.text == "No response requested."), "the notice is not an answer");
+}
+
+#[test]
+fn a_notice_after_the_answer_does_not_replace_it() {
+    let (rt, node) = fixture();
+    let [a1, a2] = answer("s", "the real answer", 0.5);
+    let [n1, n2] = notice("s");
+    let (request, _) = run_turn(&rt, node, "task", &[a1, a2, n1, n2]);
+    assert_eq!(rt.lock().requests[&request].reply.as_deref(), Some("the real answer"));
+}
+
+/// `total_cost_usd` adds up over a run: a notice after the answer carries the answer's cost.
+#[test]
+fn a_notice_after_the_answer_with_the_runs_cost_does_not_replace_it_or_add_cost() {
+    let (rt, node) = fixture();
+    let [a1, a2] = answer("s", "the real answer", 0.5);
+    let [n1, mut n2] = notice("s");
+    n2["total_cost_usd"] = json!(0.5);
+    let (request, error) = run_turn(&rt, node, "task", &[a1, a2, n1, n2]);
+    assert_eq!(error, None);
+    let s = rt.lock();
+    assert_eq!(s.requests[&request].reply.as_deref(), Some("the real answer"));
+    assert!((s.requests[&request].usage.cost_usd - 0.5).abs() < 1e-9, "{}", s.requests[&request].usage.cost_usd);
+}
+
+#[test]
+fn a_run_that_only_answers_a_notice_is_not_an_empty_reply() {
+    let (rt, node) = fixture();
+    let [n1, n2] = notice("s");
+    let (request, error) = run_turn(&rt, node, "task", &[n1, n2]);
+    assert!(error.is_some(), "the prompt got no answer");
+    let s = rt.lock();
+    let reply = s.requests[&request].reply.clone().unwrap_or_default();
+    assert!(!reply.contains("No response requested") && reply != "(빈 응답)", "{reply:?}");
+}
+
+#[test]
+fn a_notice_does_not_count_the_sessions_earlier_cost_again() {
+    let (rt, node) = fixture();
+    let [a1, a2] = answer("s", "first", 1.0);
+    run_turn(&rt, node, "first", &[a1, a2]);
+    let [n1, n2] = notice("s");
+    let [b1, b2] = answer("s", "second", 1.3);
+    let (request, _) = run_turn(&rt, node, "second", &[n1, n2, b1, b2]);
+    let s = rt.lock();
+    assert!((s.requests[&request].usage.cost_usd - 0.3).abs() < 1e-9, "{}", s.requests[&request].usage.cost_usd);
+    assert!((s.nodes[&node].usage.cost_usd - 1.3).abs() < 1e-9, "{}", s.nodes[&node].usage.cost_usd);
+}
