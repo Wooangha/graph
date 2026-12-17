@@ -1,8 +1,8 @@
 //! Top toolbar, resizable right sidebar, overview, node/group settings, and multi-select panel.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent, SharedString,
-    Window, anchored, deferred, div, point, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent, ScrollHandle,
+    SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative, rgb,
 };
 
 use crate::model::{GroupKind, LimitKind, Runtime};
@@ -31,6 +31,18 @@ use super::{
 thread_local! {
     /// The node settings tab's "고급" section is expanded. UI-only, shared by every node, not saved.
     static SETTINGS_ADVANCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Scroll position of the settings tab and the node or group (`true` = group) it belongs to.
+    static SETTINGS_SCROLL: std::cell::RefCell<Option<((bool, u64), ScrollHandle)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The settings tab's scroll handle for a node or group; another owner starts at the top. Its
+/// fields keep their caret line in view through it while they are edited.
+fn settings_scroll(owner: (bool, u64)) -> ScrollHandle {
+    SETTINGS_SCROLL.with_borrow_mut(|slot| match slot {
+        Some((id, handle)) if *id == owner => handle.clone(),
+        _ => slot.insert((owner, ScrollHandle::new())).1.clone(),
+    })
 }
 
 #[derive(Default)]
@@ -1630,6 +1642,10 @@ impl GraphEditor {
                 .child(format!("↳ {} 이(가) 만든 에이전트 (깊이 {})", p.name, node.spawn_depth))
         });
 
+        let scroll = settings_scroll((false, id));
+        for f in &self.fields {
+            f.input.update(cx, |input, _| input.reveal_caret_in(&scroll));
+        }
         let last_prompt = self.fields.iter().rposition(|f| f.in_prompt);
         let (identity, limits): (Vec<_>, Vec<_>) = self
             .fields
@@ -1757,6 +1773,7 @@ impl GraphEditor {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .p_4()
             .flex()
             .flex_col()
@@ -1979,6 +1996,10 @@ impl GraphEditor {
                 "크기가 변하는 그룹이에요. 리더 규칙은 Array와 같고, 멤버가 add_member로 새 멤버를 최대 인원까지 추가할 수 있어요."
             }
         };
+        let scroll = settings_scroll((true, gid));
+        for f in &self.fields {
+            f.input.update(cx, |input, _| input.reveal_caret_in(&scroll));
+        }
         let fields = self.fields.iter().map(|f| {
             div()
                 .min_w_0()
@@ -2022,6 +2043,7 @@ impl GraphEditor {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .p_4()
             .flex()
             .flex_col()

@@ -14,8 +14,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
     DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    PaintQuad, Pixels, Point, ScrollHandle, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -424,6 +425,10 @@ pub struct TextInput {
     is_selecting: bool,
     /// Horizontal scroll of a single-line field, kept so the cursor stays visible.
     scroll_x: Pixels,
+    /// Height-limited scroll container this field sits in (see [`TextInput::reveal_caret_in`]).
+    scroll_parent: Option<ScrollHandle>,
+    /// Set by edits and caret moves; the next prepaint scrolls `scroll_parent` to the caret line.
+    reveal_caret: bool,
     history: EditHistory,
 }
 
@@ -454,8 +459,17 @@ impl TextInput {
             layout: None,
             is_selecting: false,
             scroll_x: px(0.),
+            scroll_parent: None,
+            reveal_caret: false,
             history: EditHistory::default(),
         }
+    }
+
+    /// Keeps the caret line visible inside the scroll container that tracks `handle`: after each
+    /// edit or caret move (not after plain scrolling) the container scrolls just far enough.
+    /// Call it while rendering that container.
+    pub fn reveal_caret_in(&mut self, handle: &ScrollHandle) {
+        self.scroll_parent = Some(handle.clone());
     }
 
     /// Selectable and copyable, but not editable: for showing text the user may want to copy.
@@ -576,6 +590,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.history.clear();
+        self.reveal_caret = true;
         cx.notify();
     }
 
@@ -697,6 +712,7 @@ impl TextInput {
             before_reversed,
             Instant::now(),
         ) {
+            self.reveal_caret = true;
             cx.emit(Changed);
             cx.notify();
         }
@@ -713,6 +729,7 @@ impl TextInput {
             &mut self.marked_range,
             &mut self.history,
         ) {
+            self.reveal_caret = true;
             cx.emit(Changed);
             cx.notify();
         }
@@ -729,6 +746,7 @@ impl TextInput {
             &mut self.marked_range,
             &mut self.history,
         ) {
+            self.reveal_caret = true;
             cx.emit(Changed);
             cx.notify();
         }
@@ -946,6 +964,7 @@ impl TextInput {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         self.history.break_group();
+        self.reveal_caret = true;
         cx.notify()
     }
 
@@ -964,6 +983,7 @@ impl TextInput {
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
         self.history.break_group();
+        self.reveal_caret = true;
         cx.notify()
     }
 
@@ -1293,6 +1313,7 @@ impl EntityInputHandler for TextInput {
             let cursor = self.cursor_offset();
             self.history.record_at(before, eff_range, cursor, EditKind::Atomic, Instant::now());
         }
+        self.reveal_caret = true;
         cx.emit(Changed);
         cx.notify();
     }
@@ -1613,6 +1634,27 @@ impl Element for TextElement {
             }
         }
 
+        if input.reveal_caret {
+            let parent =
+                input.scroll_parent.clone().filter(|_| !input.read_only && input.focus_handle.is_focused(window));
+            let caret = if is_empty { Some(point(px(0.), px(0.))) } else { input.position_for_index(cursor_ix) };
+            self.input.update(cx, |input, _| input.reveal_caret = false);
+            if let (Some(handle), Some(p)) = (parent, caret) {
+                // The container laid itself out (bounds, offset, max offset) just before its
+                // children, so these are this frame's numbers.
+                let view = handle.bounds();
+                let offset = handle.offset();
+                let top = origin.y + p.y - view.top();
+                if let Some(y) =
+                    caret_reveal_offset(offset.y, top, top + line_height, view.size.height, handle.max_offset().height)
+                {
+                    handle.set_offset(point(offset.x, y));
+                    // This frame is already placed; draw the next one at the new offset.
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            }
+        }
+
         Prepaint { paragraphs, cursor, selections }
     }
 
@@ -1791,6 +1833,32 @@ fn single_line_scroll(scroll: Pixels, caret: Pixels, text_w: Pixels, view: Pixel
     s.min(max).max(px(0.))
 }
 
+/// New vertical scroll offset that brings the caret line fully into a scrolled viewport, or `None`
+/// when it is already visible. Offsets follow GPUI: 0 at the top, negative further down, never
+/// below `-max_scroll`. `caret_top`/`caret_bottom` are measured from the viewport's top edge as
+/// currently scrolled. Moves only as far as needed: the caret line ends up just inside the top or
+/// bottom edge (the top edge when the line is taller than the viewport).
+fn caret_reveal_offset(
+    offset: Pixels,
+    caret_top: Pixels,
+    caret_bottom: Pixels,
+    view_h: Pixels,
+    max_scroll: Pixels,
+) -> Option<Pixels> {
+    if view_h <= px(0.) {
+        return None;
+    }
+    let shift = if caret_top < px(0.) || caret_bottom - caret_top > view_h {
+        -caret_top
+    } else if caret_bottom > view_h {
+        view_h - caret_bottom
+    } else {
+        return None;
+    };
+    let target = (offset + shift).min(px(0.)).max(-max_scroll.max(px(0.)));
+    (target != offset).then_some(target)
+}
+
 fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
     let mut utf8_offset = 0;
     let mut utf16_count = 0;
@@ -1808,8 +1876,9 @@ fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
 mod tests {
     use super::{
         COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot, MAX_UNDO_HISTORY,
-        TextStyleSpan, apply_history_edit, char_class, clipboard_paste_content, next_word_boundary,
-        offset_from_utf16_str, prev_word_boundary, redo_history, single_line_scroll, styled_text_runs, undo_history,
+        TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content,
+        next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history, single_line_scroll,
+        styled_text_runs, undo_history,
     };
     use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
     use std::ops::Range;
@@ -2159,6 +2228,42 @@ mod tests {
         // Never past the end of the text, never negative.
         assert_eq!(single_line_scroll(px(450.), px(500.), text, view), px(402.));
         assert_eq!(single_line_scroll(px(80.), px(10.), px(40.), view), px(0.));
+    }
+
+    #[test]
+    fn caret_reveal_scrolls_just_enough_to_show_the_caret_line() {
+        // A 140px viewport over 340px of text (so up to 200px of scroll), 20px lines.
+        let (view, max) = (px(140.), px(200.));
+        let reveal = |offset: f32, top: f32| caret_reveal_offset(px(offset), px(top), px(top + 20.), view, max);
+        // Caret line below the view (Enter, a wrapped line, a paste, ↓): its bottom meets the bottom edge.
+        assert_eq!(reveal(0., 140.), Some(px(-20.)));
+        assert_eq!(reveal(-20., 300.), Some(px(-200.)));
+        // Caret line above the view (typing after scrolling away, ↑, Home): its top meets the top edge.
+        assert_eq!(reveal(-100., -40.), Some(px(-60.)));
+        assert_eq!(reveal(-100., -100.), Some(px(0.)));
+        // Partly hidden lines count as hidden.
+        assert_eq!(reveal(-50., 130.), Some(px(-60.)));
+        assert_eq!(reveal(-50., -5.), Some(px(-45.)));
+        // Already visible, edges included: leave the scroll alone.
+        assert_eq!(reveal(-50., 60.), None);
+        assert_eq!(reveal(-50., 0.), None);
+        assert_eq!(reveal(-50., 120.), None);
+        // Never past the end of the content.
+        assert_eq!(reveal(-190., 160.), Some(px(-200.)));
+    }
+
+    #[test]
+    fn caret_reveal_leaves_short_content_and_follows_viewport_size() {
+        // Content shorter than the view: nothing to scroll.
+        assert_eq!(caret_reveal_offset(px(0.), px(40.), px(60.), px(140.), px(0.)), None);
+        assert_eq!(caret_reveal_offset(px(0.), px(140.), px(160.), px(140.), px(0.)), None);
+        // The same caret line fits a 140px view but not an 80px one.
+        assert_eq!(caret_reveal_offset(px(0.), px(100.), px(120.), px(140.), px(200.)), None);
+        assert_eq!(caret_reveal_offset(px(0.), px(100.), px(120.), px(80.), px(200.)), Some(px(-40.)));
+        // A line taller than the view shows its top.
+        assert_eq!(caret_reveal_offset(px(0.), px(5.), px(25.), px(10.), px(200.)), Some(px(-5.)));
+        // A container that has not been laid out yet is left alone.
+        assert_eq!(caret_reveal_offset(px(0.), px(100.), px(120.), px(0.), px(200.)), None);
     }
 
     #[test]

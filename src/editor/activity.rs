@@ -614,6 +614,8 @@ pub struct ActivityUi {
     pub tl_focus: Option<u64>,
     pub tl_jump: Cell<bool>,
     pub tl_scroll: ScrollHandle,
+    /// The composer's scroll box, kept on the caret line while typing.
+    chat_scroll: ScrollHandle,
     /// Timeline agent chips that are on (empty = everyone).
     pub tl_agents: HashSet<u64>,
     /// Signature of the log bottom (working card, draft length, queue size) last frame.
@@ -648,6 +650,7 @@ impl ActivityUi {
             tl_focus: None,
             tl_jump: Cell::new(false),
             tl_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
             tl_agents: HashSet::new(),
             send_feedback: None,
             last_view_sig: 0,
@@ -2161,6 +2164,7 @@ impl GraphEditor {
     /// The chat box. `to` is the "To:" line (groups only); `queue_len` hides the "queued" note
     /// while the status strip above already shows the queue.
     fn render_composer(&self, to: Option<(String, u32)>, queue_len: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.chat.update(cx, |chat, _| chat.reveal_caret_in(&self.act.chat_scroll));
         let chat_text = self.chat.read(cx).text().to_string();
         let feedback_row = self
             .selected
@@ -2237,6 +2241,7 @@ impl GraphEditor {
                             .max_h(px(140.))
                             .overflow_x_hidden()
                             .overflow_y_scroll()
+                            .track_scroll(&self.act.chat_scroll)
                             .child(self.chat.clone()),
                     )
                     .children(feedback_row)
