@@ -49,6 +49,7 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 - **Timeouts**
   - Measured as **time without activity while running** (default 30 min, per node). The timer stops while waiting.
   - On timeout, the process is stopped and a `system_error` goes back to the requester.
+  - A turn that keeps producing output has no total time limit by default. A node's `max_turn_wall_min` above 0 sets one (the turn is stopped at that many minutes). Older backends read 0 as three times `timeout_min` and still stop such a turn there.
   - A reply that arrives after a timeout is delivered as `late_reply`. It doesn't affect the original request's pending count, and it does not wake the node (log only).
 - **Late replies**: a reply whose parent request is already closed.
   - If the sender closed that parent itself by answering it, the reply still wakes the sender with a new turn. The prompt names the parent and says it is closed; that turn is not sent anywhere as an automatic answer.

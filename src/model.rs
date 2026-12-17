@@ -267,7 +267,7 @@ pub struct AgentNode {
     pub max_turns_before: Option<u32>,
     pub timeout_min: u32,
     /// Longest one turn may run in total, even while it keeps producing output (minutes).
-    /// 0 = three times `timeout_min`.
+    /// 0 = no limit (backends before this rule read 0 as three times `timeout_min`).
     pub max_turn_wall_min: u32,
     /// Wait for every reply to a request's questions and read them in one turn, instead of
     /// starting a turn for each. An error reply still starts one right away. Off by default.
@@ -532,9 +532,10 @@ impl AgentNode {
         restore_limit(self.max_turns_before, 1, 1_000, Self::default().max_turns)
     }
 
-    /// The wall-clock limit of one turn, in minutes (`max_turn_wall_min`, else 3 × the timeout).
-    pub fn wall_limit_min(&self) -> u32 {
-        if self.max_turn_wall_min > 0 { self.max_turn_wall_min } else { self.timeout_min.max(1).saturating_mul(3) }
+    /// The wall-clock limit of one turn, in minutes: `max_turn_wall_min`, or none when it is 0.
+    /// A turn that stays silent is still stopped after `timeout_min`.
+    pub fn wall_limit_min(&self) -> Option<u32> {
+        (self.max_turn_wall_min > 0).then_some(self.max_turn_wall_min)
     }
 }
 

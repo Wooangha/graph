@@ -386,7 +386,7 @@ impl AgentRuntime {
             };
 
             if running {
-                if enforce_wall_clock_at(&mut s, id, node_cfg.wall_limit_min(), now)
+                if node_cfg.wall_limit_min().is_some_and(|limit| enforce_wall_clock_at(&mut s, id, limit, now))
                     || enforce_timeout_at(&mut s, id, node_cfg.timeout_min, now)
                 {
                     changed = true;
@@ -2327,8 +2327,9 @@ mod tests {
         {
             let mut s = rt.lock();
             let n = s.graph.node_mut(id).unwrap();
-            assert_eq!(n.wall_limit_min(), 3 * n.timeout_min, "the default is three times the timeout");
+            assert_eq!(n.wall_limit_min(), None, "no limit by default");
             n.max_turn_wall_min = 2;
+            assert_eq!(n.wall_limit_min(), Some(2));
         }
         prepare_test_turn(&rt, id);
         let started = rt.lock().nodes[&id].turn_started.unwrap();
@@ -2349,6 +2350,34 @@ mod tests {
         assert_eq!(n.status, Status::Error);
         assert!(n.turn_started.is_none());
         assert!(n.log.iter().any(|e| e.text.contains("최대 턴 실행 시간")));
+    }
+
+    /// By default a turn that keeps producing output runs as long as it needs; only silence stops it.
+    #[test]
+    fn by_default_a_turn_that_keeps_streaming_is_never_cut_off() {
+        let (rt, id) = runtime_with_node();
+        let timeout = {
+            let s = rt.lock();
+            let n = s.graph.node(id).unwrap();
+            assert_eq!(n.max_turn_wall_min, 0);
+            Duration::from_secs(u64::from(n.timeout_min) * 60)
+        };
+        prepare_test_turn(&rt, id);
+        let started = rt.lock().nodes[&id].turn_started.unwrap();
+        // Ten times the old default (three times the timeout), with output all along.
+        let mut at = started;
+        while at < started + timeout * 30 {
+            at += timeout / 2;
+            rt.lock().nodes.get_mut(&id).unwrap().last_activity = at;
+            rt.tick_at(at);
+            assert!(rt.lock().nodes[&id].kill_reason.is_none(), "cut off after {:?}", at - started);
+        }
+        assert_eq!(rt.lock().nodes[&id].status, Status::Running);
+        // Silence still stops it after the timeout.
+        let silent = at + timeout;
+        assert!(rt.tick_at(silent));
+        assert!(rt.lock().nodes[&id].kill_reason.is_some());
+        assert_ne!(rt.lock().nodes[&id].kill_reason, Some(KillReason::WallClock));
     }
 
     fn add_node(rt: &AgentRuntime, name: &str) -> u64 {
