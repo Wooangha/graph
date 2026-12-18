@@ -74,7 +74,7 @@ fn an_edit_is_logged_on_its_agent_and_on_every_agent_it_changed() {
     assert_eq!(line.text, "그래프 편집 · dev 지시사항 변경 · qa 추가 · head → qa 연결 · qa-lead → qa 연결");
     assert_eq!(line.graph_edit, Some(rev));
     let changed = last_line(&rt, dev);
-    assert_eq!(changed.text, "head가 지시사항을(를) 바꿨어요");
+    assert_eq!(changed.text, "head가 지시사항을 바꿨어요");
     assert_eq!(changed.graph_edit, Some(rev));
     let details = changed.details.unwrap();
     assert!(details.contains("dev instructions") && details.contains("new dev instructions"), "{details}");
@@ -186,13 +186,25 @@ fn an_added_agent_that_worked_or_changed_is_archived_and_a_busy_one_stays() {
     assert!(rt.lock().graph.node(qa).is_none());
 
     // It is working now.
-    let (rt, ids) = backend();
+    let (rt, ids @ [head, dev, _]) = backend();
     let (rev, qa) = typical_edit(&rt, ids);
     rt.lock().nodes.get_mut(&qa).unwrap().status = Status::Running;
     assert_eq!(rt.undo_graph_edit(rev).unwrap(), "head의 변경을 되돌렸어요 · qa는 일하는 중이라 남겨 뒀어요");
     let s = rt.lock();
     assert!(!s.graph.node(qa).unwrap().archived);
-    assert!(!s.graph.edges.iter().any(|e| e.to == qa), "its edges still go");
+    assert!(s.graph.edges.iter().any(|e| e.from == head && e.to == qa), "it keeps the edges it was given");
+    assert_eq!(s.graph.node(dev).unwrap().system_prompt, "dev instructions", "the rest is undone");
+    drop(s);
+
+    // The changes since fell out of the history: it can't be told whether someone changed it.
+    let (rt, ids) = backend();
+    let (rev, qa) = typical_edit(&rt, ids);
+    for i in 0..250 {
+        user_edit(&rt, |g| g.node_mut(ids[1]).unwrap().description = format!("d{i}"));
+    }
+    assert!(rt.lock().graph_history.is_too_old(rev));
+    assert_eq!(rt.undo_graph_edit(rev).unwrap(), "head의 변경을 되돌렸어요 · qa는 그 뒤에 바뀌어서 보관했어요");
+    assert!(rt.lock().graph.node(qa).unwrap().archived);
 }
 
 #[test]
@@ -234,6 +246,45 @@ fn undoing_an_archive_keeps_the_agent_limit_and_undoing_a_restore_spares_a_busy_
     assert!(rt.undo_graph_edit(rev).unwrap().contains("qa-lead는 일하는 중이라 남겨 뒀어요"));
     assert!(!rt.lock().graph.node(lead).unwrap().archived);
     let _ = dev;
+}
+
+#[test]
+fn undoing_two_archives_counts_both_against_the_agent_limit() {
+    // Limit 4; head archives dev and qa-lead (1 live), the user adds two (3 live): one fits back.
+    let (rt, [head, dev, lead]) = backend();
+    user_edit(&rt, |g| {
+        g.limits.set_unlimited(LimitKind::Nodes, false);
+        g.limits.max_nodes = 4;
+    });
+    let rev = agent_edit(&rt, head, &["archived dev", "archived qa-lead"], |g| {
+        g.node_mut(dev).unwrap().archived = true;
+        g.node_mut(lead).unwrap().archived = true;
+    });
+    user_edit(&rt, |g| {
+        g.add_agent(Runtime::ClaudeCli, 0., 300.);
+        g.add_agent(Runtime::ClaudeCli, 0., 400.);
+    });
+    let message = rt.undo_graph_edit(rev).unwrap();
+    assert!(message.contains("에이전트 수 한도(4) 때문에"), "{message}");
+    let s = rt.lock();
+    assert_eq!(s.graph.nodes.iter().filter(|n| !n.archived).count(), 4);
+    assert_eq!([dev, lead].iter().filter(|id| s.graph.node(**id).unwrap().archived).count(), 1);
+    drop(s);
+
+    // At the limit, what the same undo removes frees a place for what it restores.
+    let (rt, [head, dev, _]) = backend();
+    user_edit(&rt, |g| {
+        g.limits.set_unlimited(LimitKind::Nodes, false);
+        g.limits.max_nodes = 3;
+    });
+    let rev = agent_edit(&rt, head, &["archived dev", "added w"], |g| {
+        g.node_mut(dev).unwrap().archived = true;
+        g.add_agent(Runtime::ClaudeCli, 0., 300.);
+    });
+    assert_eq!(rt.undo_graph_edit(rev).unwrap(), "head의 변경을 되돌렸어요");
+    let s = rt.lock();
+    assert!(!s.graph.node(dev).unwrap().archived);
+    assert_eq!(s.graph.nodes.iter().filter(|n| !n.archived).count(), 3);
 }
 
 #[test]

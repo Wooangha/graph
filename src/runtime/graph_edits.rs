@@ -143,7 +143,8 @@ fn changed_agent_line(by: &str, before: &AgentNode, after: &AgentNode) -> Option
     let mut parts = Vec::new();
     if !changed.is_empty() {
         let labels: Vec<&str> = changed.iter().map(|(_, l)| *l).collect();
-        parts.push(format!("{by}가 {}을(를) 바꿨어요", labels.join("·")));
+        let labels = labels.join("·");
+        parts.push(format!("{by}가 {labels}{} 바꿨어요", object_particle(&labels)));
     }
     if before.archived != after.archived {
         parts.push(format!("{by}가 {}", if after.archived { "보관했어요" } else { "복원했어요" }));
@@ -157,6 +158,12 @@ fn changed_agent_line(by: &str, before: &AgentNode, after: &AgentNode) -> Option
         .collect::<Vec<_>>()
         .join("\n\n");
     Some((parts.join(" · "), details))
+}
+
+/// 을 after a final consonant, 를 otherwise.
+fn object_particle(word: &str) -> &'static str {
+    let last = word.chars().last().map_or(0, u32::from);
+    if (0xAC00..=0xD7A3).contains(&last) && !(last - 0xAC00).is_multiple_of(28) { "을" } else { "를" }
 }
 
 impl State {
@@ -301,6 +308,8 @@ enum Step {
 fn plan_undo(s: &State, edit: &GraphEdit) -> Vec<Step> {
     let g = &s.graph;
     let mut steps = Vec::new();
+    // Archived agents to restore, decided once the rest of the undo is known (the agent limit).
+    let mut restores = Vec::new();
     let since = edit.rev;
     for (id, before, after) in edit.diff.node_changes() {
         let id = *id;
@@ -314,7 +323,7 @@ fn plan_undo(s: &State, edit: &GraphEdit) -> Vec<Step> {
                     steps.push(Step::Keep(Some(format!("{}는 일하는 중이라 남겨 뒀어요", now.name))));
                 } else if s.has_worked(id) {
                     steps.push(Step::Archive(id, format!("{}는 대화가 있어서 보관했어요", now.name)));
-                } else if s.changed_after(since, id) {
+                } else if s.graph_history.is_too_old(since) || s.changed_after(since, id) {
                     steps.push(Step::Archive(id, format!("{}는 그 뒤에 바뀌어서 보관했어요", now.name)));
                 } else {
                     steps.push(Step::Remove(id));
@@ -338,17 +347,7 @@ fn plan_undo(s: &State, edit: &GraphEdit) -> Vec<Step> {
                     if now.archived != a.archived {
                         steps.push(Step::Keep(None));
                     } else if a.archived {
-                        // Undo an archive: restore, within the agent limit.
-                        let live = g.nodes.iter().filter(|n| !n.archived).count();
-                        let limits = g.limits;
-                        if !limits.is_unlimited(LimitKind::Nodes) && live >= limits.max_nodes as usize {
-                            steps.push(Step::Keep(Some(format!(
-                                "에이전트 수 한도({}) 때문에 {}는 되살리지 못했어요",
-                                limits.max_nodes, now.name
-                            ))));
-                        } else {
-                            steps.push(Step::Archived(id, false));
-                        }
+                        restores.push((id, now.name.clone()));
                     } else if s.busy(id) {
                         steps.push(Step::Keep(Some(format!("{}는 일하는 중이라 남겨 뒀어요", now.name))));
                     } else {
@@ -359,11 +358,44 @@ fn plan_undo(s: &State, edit: &GraphEdit) -> Vec<Step> {
             _ => {}
         }
     }
+    // Undo an archive: restore, within the agent limit, counting what this undo removes,
+    // archives and restores before it.
+    let leaving = |id: u64| g.node(id).is_some_and(|n| !n.archived);
+    let mut live = g.nodes.iter().filter(|n| !n.archived).count();
+    for step in &steps {
+        match step {
+            Step::Remove(id) | Step::Archive(id, _) | Step::Archived(id, true) if leaving(*id) => live -= 1,
+            _ => {}
+        }
+    }
+    let limits = g.limits;
+    for (id, name) in restores {
+        if !limits.is_unlimited(LimitKind::Nodes) && live >= limits.max_nodes as usize {
+            steps.push(Step::Keep(Some(format!(
+                "에이전트 수 한도({}) 때문에 {name}는 되살리지 못했어요",
+                limits.max_nodes
+            ))));
+        } else {
+            live += 1;
+            steps.push(Step::Archived(id, false));
+        }
+    }
     let removed: Vec<u64> =
         steps.iter().filter_map(|s| if let Step::Remove(id) = s { Some(*id) } else { None }).collect();
+    // An added agent left in place because it is working keeps the edges the edit gave it.
+    let left: Vec<u64> = edit
+        .diff
+        .node_changes()
+        .iter()
+        .filter(|(id, before, after)| before.is_none() && after.is_some() && s.busy(*id) && g.node(*id).is_some())
+        .map(|(id, _, _)| *id)
+        .collect();
     for (e, before, after) in edit.diff.edge_changes() {
         // An agent that is removed takes its edges with it.
         if removed.contains(&e.from) || removed.contains(&e.to) {
+            continue;
+        }
+        if !before && (left.contains(&e.from) || left.contains(&e.to)) {
             continue;
         }
         let there = g.edges.contains(e);
