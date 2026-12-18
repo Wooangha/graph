@@ -94,7 +94,7 @@ With the downloaded app, run the commands in its folder as `.\ai-graph.exe statu
 - **Request↔reply timeline:** open the **타임라인** tab in the side panel (or pick it from the toolbar's **⋯** menu) to inspect the parent→child request tree, live durations, statuses, late replies, the tokens and cost each request used (alone and including the requests it led to), and jump straight to any agent's log.
 - **Always-on backend:** agents run in a background process, so closing the window does not stop them. After a crash or reboot, unfinished work can be resumed (see below).
 - **Remote control (SSH):** reach another PC's backend through an SSH tunnel and use it in this window with the full UI, or in the web console.
-- **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) shows the whole graph. Zoom with `Ctrl`+wheel or `Ctrl`+`=` / `-` (25–200 %); below 60 % cards show only the name and status.
+- **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) shows the whole graph. Zoom with a touchpad pinch, `Ctrl`+wheel or `Ctrl`+`=` / `-` (25–200 %); below 60 % cards show only the name and status.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. The **■** button at the top right (it reads **● N 실행 중 | ■ 정지** while agents run) or Ctrl+. stops every agent. The graph-wide turn count shows up in the toolbar only once it reaches 80% of the cap.
 
 ### First run
@@ -136,11 +136,11 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | Escape | Clear selection / cancel rename / close the palette or an open menu |
 | Right-click (workspace sidebar) | Menu for a graph (rename, duplicate, delete), a folder (terminal, new graph, remove when empty) or an SSH machine |
 | Right-click (a message you sent: activity log, queue row or timeline) | While it waits: edit it in place (수정) or cancel it (대기 취소). While the agent works on it: stop (중지, which also stops the agent's queue and its sub-agents), or stop and rewrite it. Afterwards: rewrite and send again, or send again as is. Always: copy, and copy the selection (선택 복사) when text is selected. A half-written message in the composer is set aside and comes back |
-| Click a picture in a message | Open it large: the wheel zooms, a drag moves it, Esc or a click beside it closes it |
+| Click a picture in a message | Open it large: the wheel or a touchpad pinch zooms, a drag moves it, Esc or a click beside it closes it |
 | Click a link (log, timeline) | Open it in the browser |
 | ↑ / ↓ | Move in the palette (in the terminal: input history) |
 | Ctrl+0 | Fit graph in view (zooms out as needed) |
-| Ctrl+= / Ctrl+- , Ctrl+wheel | Zoom the canvas (25–200 %). The level shows next to the fit button; click it for 100 % |
+| Ctrl+= / Ctrl+- , Ctrl+wheel, touchpad pinch | Zoom the canvas (25–200 %). The level shows next to the fit button; click it for 100 % |
 | Ctrl+B | Toggle workspace sidebar |
 | Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기): a real PowerShell session. Drag, double-click (word) or triple-click (line) selects; Ctrl+C or right-click copies a selection; Ctrl+V or right-click pastes; Ctrl+Shift+C copies everything; Shift+PgUp/PgDn scrolls. Inside the terminal, every other shortcut goes to the shell |
 | Ctrl+. | Stop all |

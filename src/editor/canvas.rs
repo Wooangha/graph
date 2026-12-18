@@ -16,6 +16,7 @@ use super::clip::move_endpoints;
 use super::components::{OneLine, dot, ghost, port_dot, status_icon, status_label, status_pill_at, tip};
 use super::palette::pretty_key;
 use super::picker_cards::NewNodeSpot;
+use super::pinch::{TargetKind, pinch_target};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GROUP_HEAD, GROUP_PAD, MUTED,
     PORT, PURPLE, RAISED, RED, SURFACE, TEXT, add, alpha, preview, status_color, sub,
@@ -226,6 +227,14 @@ impl GraphEditor {
         if !matches!(self.drag, Drag::Pan { .. }) {
             self.viewport = viewport;
             cx.notify();
+        }
+    }
+
+    /// A touchpad pinch zooms around the pointer, as Ctrl+wheel does.
+    pub(super) fn pinch_canvas(&mut self, factor: f32, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let next = self.viewport.pinched(factor, sub(position, self.canvas_origin.get()));
+        if next != self.viewport {
+            self.set_viewport(next, cx);
         }
     }
 
@@ -1176,6 +1185,8 @@ impl GraphEditor {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::canvas_mouse_up))
             .on_scroll(cx.listener(Self::canvas_wheel))
             .child(painter)
+            // Behind the cards, so a pinch on a card zooms too.
+            .child(pinch_target(TargetKind::Canvas, cx.entity().downgrade(), self.pinch_targets.clone()))
             .children(empty_hint)
             .children(groups)
             .children(edge_buttons)

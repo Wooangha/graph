@@ -79,6 +79,13 @@ impl Viewport {
         self.zoomed(self.zoom * (dy * WHEEL_RATE).exp(), anchor)
     }
 
+    /// Zoomed by a pinch `factor` around `anchor`. At either end it stays exactly as it is, so
+    /// pinching on does not shift the view.
+    pub fn pinched(self, factor: f32, anchor: Point<Pixels>) -> Self {
+        let next = self.zoomed(self.zoom * factor, anchor);
+        if next.zoom == self.zoom { self } else { next }
+    }
+
     /// The next zoom level in (or out), around `anchor`.
     pub fn stepped(self, closer: bool, anchor: Point<Pixels>) -> Self {
         const EPS: f32 = 0.005;
