@@ -2,6 +2,8 @@
 //! noise, filter toggles, Markdown message cards, copy buttons, and the chat composer.
 
 mod feed_list;
+mod history;
+mod history_ui;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +20,7 @@ use crate::text_input::select::selection_layer;
 use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
+use self::history::{OlderHistory, OlderRow, OlderState, history_counts, joined_entries, older_row};
 use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
 use super::markdown::{InlineOptions, render_markdown, render_markdown_with_options};
 use super::message_menu::{MessageTarget, Rewrite};
@@ -633,6 +636,9 @@ pub struct ActivityUi {
     /// Where the output box of each opened step is scrolled to, by the step's seq.
     step_scrolls: RefCell<HashMap<u64, ScrollHandle>>,
     rows: FeedRows,
+    older: OlderHistory,
+    older_anchor: Option<Anchor>,
+    older_menu: Option<history_ui::OlderMenu>,
 }
 
 impl ActivityUi {
@@ -660,6 +666,9 @@ impl ActivityUi {
             list: FeedList::new(),
             step_scrolls: RefCell::default(),
             rows: FeedRows::default(),
+            older: OlderHistory::default(),
+            older_anchor: None,
+            older_menu: None,
         }
     }
 
@@ -687,10 +696,7 @@ struct FeedItem {
 
 /// One row of the feed.
 enum FeedRow {
-    /// Entries the runtime dropped past its log limit.
-    Dropped(u64, Option<String>),
-    /// Older entries not shown yet ("더 보기").
-    More(usize),
+    Older(OlderRow),
     Empty {
         title: &'static str,
         hint: &'static str,
@@ -860,14 +866,6 @@ fn whole_log(full: Option<(Vec<LogEntry>, u64)>, retained: Vec<LogEntry>, droppe
     }
 }
 
-/// Says why the feed starts where it does.
-fn dropped_note(n: u64, file: Option<&str>) -> String {
-    match file {
-        Some(file) => format!("더 오래된 항목 {n}개는 여기에 보이지 않아요 · 전체 로그 파일: {file}"),
-        None => format!("보관 한도를 넘어 더 오래된 항목 {n}개는 삭제됐어요"),
-    }
-}
-
 /// A node's log as Markdown, oldest first. `dropped` entries fell off the retained log.
 pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped: u64) -> String {
     let mut out = format!("# {name} 활동 로그\n\n- 내보낸 시각: {exported_at}\n- 항목 수: {}\n", log.len());
@@ -907,12 +905,15 @@ pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped:
 /// same cards, so they are only rebuilt when the log grows, is trimmed or cleared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrepKey {
+    machine: crate::machines::MachineId,
     graph: String,
     node: u64,
     filter: ActivityFilter,
     len: usize,
     first: Option<u64>,
     last: Option<u64>,
+    older_len: usize,
+    older_first: Option<u64>,
 }
 
 /// Cards made from a log, and their counts.
@@ -937,6 +938,7 @@ struct NodeSnap {
     running: Option<RunningTurn>,
     hidden_older: usize,
     dropped: u64,
+    omitted: u64,
     /// Where the backend keeps the whole log.
     log_file: Option<String>,
     draft: Option<LogEntry>,
@@ -971,11 +973,7 @@ struct FeedParams<'a> {
     /// The turn whose unanswered calls are still going.
     running: Option<RunningTurn>,
     stats: ActivityStats,
-    /// Older entries not rendered ("더 보기").
-    hidden_older: usize,
-    /// Entries the runtime dropped past its log limit.
-    dropped: u64,
-    log_file: Option<String>,
+    older: Option<OlderRow>,
     /// One-line fix for a failed node ("터미널에서 해당 CLI에 로그인해 주세요").
     failure_hint: Option<&'static str>,
     /// Scheduled automatic revival after a quota limit: `(node_id, retry_at_ms)`.
@@ -1334,17 +1332,31 @@ impl GraphEditor {
         let key = (self.active_graph_id.clone(), id);
         let now_ms = chrono::Local::now().timestamp_millis();
         let query = self.act.search.active_query();
-        let limit = self.act.limit(&key);
         let name_of = |n: u64| self.graph.node(n).map_or_else(|| format!("#{n}"), |x| x.name.clone());
         let filter = self.activity_filter;
+        let history_key = (self.active_machine.clone(), self.active_graph_id.clone(), id);
         let snap = {
             let s = self.runtime.lock();
             match s.nodes.get(&id) {
                 Some(st) => {
-                    let mut skip = st.log.len().saturating_sub(limit);
+                    let first = st.log.first().map(|e| e.seq);
+                    let anchor = self.act.list.card_anchor();
+                    if self.act.older.ensure(history_key.clone(), first) {
+                        self.act.limits.remove(&key);
+                        if let (Some(anchor), Some(first)) = (anchor, first)
+                            && matches!(anchor.id, RowId::Card(seq) if seq < first)
+                        {
+                            self.act.older_anchor = Some(Anchor { id: RowId::Card(first), offset: 0. });
+                        }
+                    }
+                    let limit = self.act.limit(&key);
+                    let older = &self.act.older.log.as_ref().unwrap().entries;
+                    // Plan the visible window by reference; clone text only when its cards change.
+                    let joined = joined_entries(older, &st.log);
+                    let mut skip = joined.len().saturating_sub(limit);
                     // Searching reaches back to the first hit, however old.
                     if !query.is_empty()
-                        && let Some(first) = st.log.iter().position(|e| e.text.to_lowercase().contains(&query))
+                        && let Some(first) = joined.iter().position(|e| e.text.to_lowercase().contains(&query))
                     {
                         skip = skip.min(first);
                     }
@@ -1356,26 +1368,31 @@ impl GraphEditor {
                             .map(|r| (now_ms - r.created_ms).max(0) as u64),
                         idle_ms: st.idle_ms(),
                     });
-                    let log = &st.log[skip..];
+                    let log = &joined[skip..];
                     let prep_key = PrepKey {
+                        machine: self.active_machine.clone(),
                         graph: self.active_graph_id.clone(),
                         node: id,
                         filter,
                         len: log.len(),
                         first: log.first().map(|e| e.seq),
                         last: log.last().map(|e| e.seq),
+                        older_len: older.len(),
+                        older_first: older.first().map(|e| e.seq),
                     };
                     // Only a changed log (or filter) is turned into cards again.
-                    let fresh = (self.act.prepared.as_ref().map(|p| &p.key) != Some(&prep_key))
-                        .then(|| prepare_activity_items(log, filter));
+                    let fresh = (self.act.prepared.as_ref().map(|p| &p.key) != Some(&prep_key)).then(|| {
+                        prepare_activity_items(&log.iter().map(|e| (**e).clone()).collect::<Vec<_>>(), filter)
+                    });
                     NodeSnap {
-                        working_tool: run.is_some().then(|| last_tool_line(log).unwrap_or_default()),
+                        working_tool: run.is_some().then(|| last_tool_line(&st.log).unwrap_or_default()),
                         total: log.last().map_or(0, |e| e.seq as usize + 1),
                         prepared: Some((prep_key, fresh)),
                         running: run.and_then(|_| Some(RunningTurn { id: log.last()?.turn_id?, now_ms })),
                         run,
                         hidden_older: skip,
                         dropped: st.dropped_entries,
+                        omitted: st.omitted_older,
                         log_file: st.log_file.clone(),
                         draft: st.draft.clone(),
                         failure: (st.status == Status::Error).then_some(st.failure_kind).flatten(),
@@ -1385,7 +1402,11 @@ impl GraphEditor {
                         retry: retryable_request(id, s.requests.values()),
                     }
                 }
-                None => NodeSnap::default(),
+                None => {
+                    self.act.older.ensure(history_key.clone(), None);
+                    self.act.prepared = None;
+                    NodeSnap::default()
+                }
             }
         };
         let NodeSnap {
@@ -1395,6 +1416,7 @@ impl GraphEditor {
             running,
             hidden_older,
             dropped,
+            omitted,
             log_file,
             draft,
             failure,
@@ -1440,9 +1462,22 @@ impl GraphEditor {
             live_turn,
             running,
             stats,
-            hidden_older,
-            dropped,
-            log_file,
+            older: {
+                let history = self.act.older.log.as_ref();
+                let state = history.map_or(&OlderState::Idle, |h| &h.state);
+                let (backend, lost) = history_counts(history, log_file.is_some(), dropped, omitted);
+                older_row(
+                    hidden_older,
+                    Some(backend),
+                    lost,
+                    state,
+                    self.act.older.old_backends.contains(&self.active_machine),
+                )
+                .map(|mut row| {
+                    row.file = log_file;
+                    row
+                })
+            },
             failure_hint: if quota_retry_at_ms.is_some() { None } else { failure.map(|f| f.hint()) },
             quota_retry: quota_retry_at_ms.map(|at| (id, at)),
             quota_note: quota_retry_at_ms.and_then(|_| self.limit_note(id)),
@@ -1736,6 +1771,7 @@ impl GraphEditor {
     /// The group's "팀" tab: every member's chat-level activity merged by time, with a sender
     /// badge on each card and member chips (status + show/hide) on top.
     pub(super) fn render_team_feed(&mut self, gid: u64, cx: &mut Context<Self>) -> AnyElement {
+        self.act.clear_older();
         self.log_views.begin_frame(format!("team:{}:{gid}", self.active_graph_id));
         let Some(group) = self.graph.group(gid).cloned() else { return div().into_any_element() };
         let filter = self.activity_filter;
@@ -1813,9 +1849,7 @@ impl GraphEditor {
             live_turn: None,
             running: None,
             stats,
-            hidden_older: 0,
-            dropped: 0,
-            log_file: None,
+            older: None,
             failure_hint: None,
             quota_retry: None,
             quota_note: None,
@@ -1892,16 +1926,11 @@ impl GraphEditor {
         let toolbar = self.render_feed_toolbar(p.member_chips.take(), p.export_node, cx);
         let search_bar = self.act.search.open.then(|| self.render_search_bar(cx));
 
-        // The "더 보기" and dropped-entries notes, when present, come before the first card.
         let mut rows: Vec<FeedRow> = Vec::with_capacity(feed.len() + 4);
-        if p.dropped > 0 {
-            rows.push(FeedRow::Dropped(p.dropped, p.log_file.take()));
-        }
-        if p.hidden_older > 0 {
-            rows.push(FeedRow::More(p.hidden_older));
-        }
+        rows.extend(p.older.take().map(FeedRow::Older));
         let lead = rows.len();
-        if feed.is_empty() {
+        let no_search_hits = !query.is_empty() && matches.is_empty();
+        if feed.is_empty() || no_search_hits {
             let (title, hint) = if !query.is_empty() || kind != KindFilter::Any {
                 ("조건에 맞는 항목이 없어요", "검색어나 상단의 필터를 바꿔 보세요")
             } else if p.stats.work_count > 0 && self.activity_filter == ActivityFilter::ChatOnly {
@@ -1911,7 +1940,9 @@ impl GraphEditor {
             };
             rows.push(FeedRow::Empty { title, hint });
         }
-        rows.extend(feed.into_iter().map(FeedRow::Card));
+        if !no_search_hits {
+            rows.extend(feed.into_iter().map(FeedRow::Card));
+        }
         rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(Box::new(entry), meta)));
         rows.extend(p.retry.map(|(rid, status)| FeedRow::Retry(rid, status)));
 
@@ -1923,6 +1954,10 @@ impl GraphEditor {
             (None, FollowAction::StickToBottom) => self.act.list.scroll_to_bottom(),
             (None, FollowAction::Restore(a)) => self.act.list.restore(a),
             (None, FollowAction::None) => {}
+        }
+        if let Some(anchor) = self.act.older_anchor.take() {
+            let anchor = history_ui::remap_anchor(anchor, &rows);
+            self.act.list.restore(anchor);
         }
         self.act.rows = FeedRows {
             key: p.key.clone(),
@@ -2052,8 +2087,7 @@ impl GraphEditor {
     /// A row's identity and what its height depends on.
     fn row_key(&self, row: &FeedRow, live_turn: Option<u64>) -> RowKey {
         let (id, sig) = match row {
-            FeedRow::Dropped(..) => (RowId::Dropped, (0, 0)),
-            FeedRow::More(_) => (RowId::More, (0, 0)),
+            FeedRow::Older(row) => (RowId::Older, (row.text.len() as u64, u8::from(row.failed))),
             FeedRow::Empty { .. } => (RowId::Empty, (0, 0)),
             FeedRow::Card(f) => {
                 let first = item_first(&f.item).seq;
@@ -2081,25 +2115,7 @@ impl GraphEditor {
         let Some(row) = feed.rows.get(ix) else { return div().into_any_element() };
         this.log_views.group.enter_row(this.row_key(row, feed.live_turn).id.num());
         let el = match row {
-            FeedRow::Dropped(n, file) => div()
-                .text_size(px(FS_BODY_SM))
-                .text_color(rgb(FAINT))
-                .child(dropped_note(*n, file.as_deref()))
-                .into_any_element(),
-            FeedRow::More(n) => {
-                let key = feed.key.clone();
-                ghost("log-more")
-                    .justify_center()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_size(px(FS_BODY_SM))
-                    .child(format!("이전 항목 {n}개 숨김 · 더 보기"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.act.show_more(&key);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }
+            FeedRow::Older(row) => this.render_older_row(row, &feed.key, cx),
             FeedRow::Empty { title, hint } => div()
                 .pt_10()
                 .flex()
@@ -3249,6 +3265,19 @@ mod tests {
     }
 
     #[test]
+    fn older_entries_receive_the_same_filters_and_search_as_memory() {
+        let old = vec![mk(1, LogKind::Error, "ancient failure"), mk(2, LogKind::UserIn, "older question")];
+        let memory = vec![mk(10, LogKind::Assistant, "recent answer")];
+        let joined = history::join_older(&old, &memory);
+        let (items, _) = prepare_activity_items(&joined, ActivityFilter::All);
+        assert!(items.iter().any(|item| item_contains(item, "ancient")));
+        assert_eq!(items.iter().filter(|item| passes_kind(item, KindFilter::Errors)).count(), 1);
+        let (chat, _) = prepare_activity_items(&joined, ActivityFilter::ChatOnly);
+        assert!(chat.iter().any(|item| item_contains(item, "older question")));
+        assert!(chat.iter().any(|item| item_contains(item, "recent answer")));
+    }
+
+    #[test]
     fn long_errors_are_cut_to_the_first_and_last_lines() {
         assert_eq!(error_preview("프로세스 종료 코드 1\nboom"), None);
         let long: String = (1..=40).map(|i| format!("line {i}\n")).collect();
@@ -3786,11 +3815,7 @@ mod tests {
     }
 
     #[test]
-    fn the_trim_note_names_the_log_file_and_the_export_takes_the_whole_log() {
-        let note = dropped_note(200, Some("/logs/g1/3.jsonl"));
-        assert!(note.contains("200개") && note.contains("/logs/g1/3.jsonl"));
-        assert!(dropped_note(5, None).contains("삭제됐어요"));
-
+    fn the_export_takes_the_whole_log() {
         let all: Vec<LogEntry> = (0..6).map(|i| mk(i, LogKind::Assistant, &format!("항목 {i}"))).collect();
         // Entry 5 came after the export was started and stays in the whole log.
         let (log, lost) = whole_log(Some((all.clone(), 0)), all[3..5].to_vec(), 3);

@@ -152,13 +152,7 @@ pub(super) fn route<'a>(
         }
         // The whole log, also what memory no longer holds, in pieces: ask again from `next_seq`
         // while there is `more`.
-        (Get, ["api", "node", id, "full_log"]) => {
-            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let (entries, more, lost) =
-                loaded.full_log(parse_id(id)?, since, FULL_LOG_PIECE).map_err(|e| api_err(404, format!("{e:#}")))?;
-            let next = entries.last().map_or(since, |e| e.seq + 1);
-            Ok(json!({ "entries": entries, "more": more, "next_seq": next, "lost": lost }))
-        }
+        (Get, ["api", "node", id, "full_log"]) => full_log_response(&loaded, parse_id(id)?, query),
         (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
         (Post, ["api", "request", id, "retry"]) => {
             let receipt = rt.retry_request(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
@@ -341,6 +335,34 @@ pub(super) fn make_directory(body: &Value) -> ApiResult {
     };
     let resolved = target.canonicalize().map_err(|error| mkdir_err(error, &target))?;
     Ok(json!({ "path": strip_windows_verbatim(&resolved) }))
+}
+
+pub(crate) fn full_log_response(loaded: &crate::daemon::Loaded, node: u64, query: &[(String, String)]) -> ApiResult {
+    if let Some(before) = query_get(query, "before") {
+        let before = before.parse::<u64>().map_err(|_| api_err(400, "invalid before sequence"))?;
+        let limit = match query_get(query, "limit") {
+            None => 500,
+            Some(limit) => limit
+                .parse::<usize>()
+                .ok()
+                .filter(|&limit| limit > 0)
+                .ok_or_else(|| api_err(400, "limit must be a positive integer"))?
+                .min(2000),
+        };
+        let page = loaded.older_log(node, before, limit, FULL_LOG_PIECE).map_err(|error| {
+            if error.to_string() == format!("unknown node {node}") {
+                api_err(404, "unknown node")
+            } else {
+                api_err(500, format!("{error:#}"))
+            }
+        })?;
+        return Ok(json!({ "entries": page.entries, "older": page.older, "lost": page.lost }));
+    }
+    let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let (entries, more, lost) =
+        loaded.full_log(node, since, FULL_LOG_PIECE).map_err(|e| api_err(404, format!("{e:#}")))?;
+    let next = entries.last().map_or(since, |e| e.seq + 1);
+    Ok(json!({ "entries": entries, "more": more, "next_seq": next, "lost": lost }))
 }
 
 /// About how much of a log one `full_log` answer carries; clients take at most 16 MiB.

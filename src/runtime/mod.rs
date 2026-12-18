@@ -62,6 +62,7 @@ mod tests;
 #[cfg(test)]
 mod unlimited_tests;
 
+pub use mirror::OlderPage;
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
 #[cfg(any(feature = "gui", test))]

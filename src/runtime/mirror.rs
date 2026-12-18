@@ -23,6 +23,13 @@ use super::{AgentRuntime, State};
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 const MAX_MIRROR_LOG: usize = 4000;
 
+#[derive(Clone, Debug)]
+pub struct OlderPage {
+    pub entries: Vec<LogEntry>,
+    pub older: Option<u64>,
+    pub lost: u64,
+}
+
 /// How long one mirror long-poll waits for news. Short enough that a tunnel that stopped
 /// answering (without closing) is noticed within seconds, not half a minute.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -521,6 +528,16 @@ impl AgentRuntime {
         collect_full_log(|since| client.call("GET", &b.path(&format!("/node/{node}/full_log?since={since}")), None))
     }
 
+    /// Reads one earlier page through the binding shared by local and SSH-backed app views.
+    #[allow(dead_code)] // The UI does not use this API in headless builds.
+    pub fn fetch_older_log(&self, node: u64, before: u64, limit: usize) -> Result<OlderPage, String> {
+        let binding = self.remote.as_ref().ok_or("no backend")?;
+        let client = binding.client.clone().with_timeout(Duration::from_secs(30));
+        let path = binding.path(&format!("/node/{node}/full_log?before={before}&limit={limit}"));
+        let (status, body) = client.request_raw("GET", &path, None).map_err(|error| format!("{error:#}"))?;
+        decode_older_page(status, &body)
+    }
+
     /// One poll's wire payload, also used by the headless persistence tests.
     #[cfg(test)]
     pub(super) fn apply_test_mirror(&self, value: &Value) -> u64 {
@@ -822,6 +839,28 @@ fn decode<T: serde::de::DeserializeOwned + Default>(v: &Value) -> T {
     T::deserialize(v).unwrap_or_default()
 }
 
+#[allow(dead_code)] // The UI does not use this decoder in headless builds.
+fn decode_older_page(status: u16, body: &str) -> Result<OlderPage, String> {
+    if status == 404 {
+        let value = serde_json::from_str::<Value>(body).ok();
+        let message =
+            value.as_ref().and_then(|value| value["error"].as_str().or_else(|| value.as_str())).unwrap_or(body).trim();
+        return if message == "not found" {
+            Ok(OlderPage { entries: Vec::new(), older: None, lost: 0 })
+        } else {
+            Err(message.into())
+        };
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}: {body}"));
+    }
+    let value: Value = serde_json::from_str(body).map_err(|error| format!("invalid log response: {error}"))?;
+    let entries =
+        Vec::<LogEntry>::deserialize(&value["entries"]).map_err(|error| format!("invalid log entries: {error}"))?;
+    let older = value.get("older").map(|value| value.as_u64().ok_or("invalid older count")).transpose()?;
+    Ok(OlderPage { entries, older, lost: value["lost"].as_u64().unwrap_or(0) })
+}
+
 /// Collects all pages before dropping earlier versions, including entries read before a rewrite.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(super) fn collect_full_log(
@@ -858,6 +897,7 @@ struct MirrorNode {
     notices: Vec<Notice>,
     current: Option<InboxItem>,
     dropped_entries: u64,
+    omitted_older: Option<u64>,
     log_file: Option<String>,
     resumed: bool,
     failure_kind: Option<super::health::FailureKind>,
@@ -906,6 +946,7 @@ impl MirrorNode {
                 }
             },
             dropped_entries: n["dropped_entries"].as_u64().unwrap_or(0),
+            omitted_older: n["omitted_older"].as_u64(),
             log_file: n["log_file"].as_str().map(String::from),
             resumed: n["resumed"].as_bool().unwrap_or(false),
             failure_kind: decode(&n["failure_kind"]),
@@ -926,6 +967,7 @@ impl MirrorNode {
     /// Writes this node into `st`. Returns whether anything the UI shows changed, apart from the
     /// idle clock and usage (both only move along with other news).
     fn apply(self, st: &mut NodeState) -> bool {
+        let omitted_older = self.omitted_older.unwrap_or(if self.reset { 0 } else { st.omitted_older });
         let news = st.status != self.status
             || st.turns != self.turns
             || st.active != self.active
@@ -935,6 +977,7 @@ impl MirrorNode {
             || st.notices != self.notices
             || st.current != self.current
             || st.dropped_entries != self.dropped_entries
+            || st.omitted_older != omitted_older
             || st.resumed != self.resumed
             || st.failure_kind != self.failure_kind
             || st.quota_retry_at_ms != self.quota_retry_at_ms
@@ -956,6 +999,7 @@ impl MirrorNode {
         st.notices = self.notices;
         st.current = self.current;
         st.dropped_entries = self.dropped_entries;
+        st.omitted_older = omitted_older;
         st.log_file = self.log_file;
         st.resumed = self.resumed;
         st.failure_kind = self.failure_kind;
@@ -990,6 +1034,89 @@ impl MirrorNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_log_client_decodes_pages_and_recognizes_old_backends() {
+        let entry = LogEntry { seq: 7, text: "entry".into(), ..Default::default() };
+        let body = json!({"entries":[entry],"older":9,"lost":4}).to_string();
+        let page = decode_older_page(200, &body).unwrap();
+        assert_eq!(page.entries[0].seq, 7);
+        assert_eq!(page.older, Some(9));
+        assert_eq!(page.lost, 4);
+        let old = decode_older_page(200, &json!({"entries":[],"lost":5}).to_string()).unwrap();
+        assert_eq!(old.older, None);
+        assert_eq!(old.lost, 5);
+    }
+
+    #[test]
+    fn older_log_client_only_treats_missing_routes_as_old_backends() {
+        for body in ["not found", r#"{"error":"not found"}"#, r#""not found""#] {
+            let page = decode_older_page(404, body).unwrap();
+            assert!(page.entries.is_empty());
+            assert_eq!(page.older, None);
+            assert_eq!(page.lost, 0);
+        }
+        for message in ["unknown graph \"gone\"", "unknown node", "unknown node 7", "no route", "unrelated error"] {
+            for body in [message.to_string(), json!({"error": message}).to_string()] {
+                assert_eq!(decode_older_page(404, &body).map(|_| ()), Err(message.to_string()), "body: {body}");
+            }
+        }
+        assert!(decode_older_page(404, "<html>not found</html>").is_err());
+    }
+
+    #[test]
+    fn older_log_client_reports_malformed_pages_and_other_http_failures() {
+        for body in [
+            "not json",
+            r#"{"entries":"wrong","older":0}"#,
+            r#"{"entries":[],"older":null}"#,
+            r#"{"entries":[],"older":-1}"#,
+        ] {
+            assert!(decode_older_page(200, body).is_err());
+        }
+        let error = decode_older_page(503, r#"{"error":"unavailable"}"#).unwrap_err();
+        assert!(error.contains("503") && error.contains("unavailable"));
+    }
+
+    #[test]
+    fn older_log_reader_requires_a_binding_without_contacting_a_live_backend() {
+        let rt = AgentRuntime::inert();
+        assert_eq!(rt.fetch_older_log(1, 10, 500).unwrap_err(), "no backend");
+    }
+
+    #[test]
+    fn omitted_older_changes_are_visible_to_the_mirror() {
+        let mut node = NodeState::new("test".into());
+        let payload = json!({"id":1,"status":"idle","omitted_older":42,"log":[]});
+        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert_eq!(node.omitted_older, 42);
+    }
+
+    #[test]
+    fn omitted_older_survives_incremental_updates_and_resets_when_a_reset_omits_it() {
+        let mut node = NodeState::new("test".into());
+        assert_eq!(node.omitted_older, 0);
+        MirrorNode::decode(&json!({"id":1,"reset":true,"omitted_older":12})).unwrap().apply(&mut node);
+        assert_eq!(node.omitted_older, 12);
+        MirrorNode::decode(&json!({"id":1})).unwrap().apply(&mut node);
+        assert_eq!(node.omitted_older, 12);
+        MirrorNode::decode(&json!({"id":1,"reset":true})).unwrap().apply(&mut node);
+        assert_eq!(node.omitted_older, 0);
+        node.omitted_older = 5;
+        node.clear_log();
+        assert_eq!(node.omitted_older, 0);
+    }
+
+    #[test]
+    fn omitted_older_is_not_saved_in_a_project() {
+        let rt = AgentRuntime::inert();
+        let mut graph = Graph::default();
+        let node = graph.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        rt.sync_graph(&graph);
+        rt.lock().nodes.get_mut(&node).unwrap().omitted_older = 17;
+        let saved = serde_json::to_string(&rt.snapshot(&graph)).unwrap();
+        assert!(!saved.contains("omitted_older"));
+    }
 
     #[test]
     fn resumed_marker_clears_when_the_backend_sends_false() {

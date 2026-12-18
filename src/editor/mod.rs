@@ -781,6 +781,7 @@ impl GraphEditor {
     }
 
     fn reset_view_state(&mut self) {
+        self.act.clear_older();
         self.confirm = None;
         self.drag = Drag::None;
         self.image_view = None;
@@ -1417,6 +1418,7 @@ impl GraphEditor {
             self.pending_delete = None;
         }
         self.stash_chat_draft(cx);
+        self.act.clear_older();
         self.selected = id;
         self.confirm = None;
         // The team tab belongs to groups only.
@@ -2271,6 +2273,7 @@ impl Render for GraphEditor {
         let toolbar = perf::time("toolbar", || self.render_toolbar(window, cx));
         let overlay = self.render_overlay(cx);
         let message_menu = self.render_message_menu(cx);
+        let older_menu = self.render_older_menu(cx);
         let image_view = self.render_image_view(window, cx);
         let nav = perf::time("nav", || self.nav_open.then(|| self.render_nav(window, cx)));
         let canvas = perf::time("canvas", || self.render_canvas(cx));
@@ -2325,6 +2328,7 @@ impl Render for GraphEditor {
             .child(toolbar)
             .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
             .children(message_menu)
+            .children(older_menu)
             .children(image_view)
             .children(overlay)
             .children(dialog)

@@ -124,12 +124,7 @@ impl Loaded {
     /// The entries of `node`'s whole log from seq `since` on, as many as fit in about `max_bytes`,
     /// whether there are more, and how many entries no file has (lost before logs had files).
     pub fn full_log(&self, node: u64, since: u64, max_bytes: usize) -> Result<(Vec<LogEntry>, bool, u64)> {
-        // No save meanwhile: what it writes would be missing from both halves.
-        let files = self.files();
-        let saved = crate::graph_logs::read_tail(&files.logs.node_path(node), usize::MAX)?.entries;
-        let (mut log, lost) = self.rt.with_unsaved_log(node, saved).ok_or_else(|| anyhow!("unknown node {node}"))?;
-        drop(files);
-        crate::runtime::drop_superseded(&mut log);
+        let (mut log, lost) = self.read_full_log(node)?;
         log.drain(..log.partition_point(|e| e.seq < since));
         let mut bytes = 0;
         let mut count = 0;
@@ -143,6 +138,41 @@ impl Loaded {
         let more = count < log.len();
         log.truncate(count);
         Ok((log, more, lost))
+    }
+
+    /// The newest earlier entries, after combining the file and pending writes and deduplicating rewrites.
+    pub fn older_log(
+        &self,
+        node: u64,
+        before: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<crate::runtime::OlderPage> {
+        let (mut log, lost) = self.read_full_log(node)?;
+        log.truncate(log.partition_point(|entry| entry.seq < before));
+        let mut bytes = 0usize;
+        let mut count = 0;
+        for entry in log.iter().rev().take(limit) {
+            let next = bytes.saturating_add(serde_json::to_vec(entry)?.len());
+            if count > 0 && next > max_bytes {
+                break;
+            }
+            bytes = next;
+            count += 1;
+        }
+        let older = log.len() - count;
+        log.drain(..older);
+        Ok(crate::runtime::OlderPage { entries: log, older: Some(older as u64), lost })
+    }
+
+    fn read_full_log(&self, node: u64) -> Result<(Vec<LogEntry>, u64)> {
+        // No save meanwhile: what it writes would be missing from both halves.
+        let files = self.files();
+        let saved = crate::graph_logs::read_tail(&files.logs.node_path(node), usize::MAX)?.entries;
+        let (mut log, lost) = self.rt.with_unsaved_log(node, saved).ok_or_else(|| anyhow!("unknown node {node}"))?;
+        drop(files);
+        crate::runtime::drop_superseded(&mut log);
+        Ok((log, lost))
     }
 }
 
@@ -779,6 +809,9 @@ pub fn run(args: &[String]) {
     server.stop();
     println!("Wovi 백엔드를 종료했어요.");
 }
+
+#[cfg(test)]
+mod log_history_tests;
 
 #[cfg(test)]
 mod tests {

@@ -24,6 +24,8 @@ use crate::runtime::{AgentRuntime, InboxItem, Party};
 use crate::terminal::{TermLineKind, TerminalRunner};
 #[cfg(test)]
 pub(crate) use routes::add_agent_with as test_add_agent;
+#[cfg(test)]
+pub(crate) use routes::full_log_response as test_full_log;
 
 /// Default bind address: loopback only, so the API is reached through an SSH tunnel.
 pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
@@ -629,6 +631,44 @@ mod tests {
             serde_json::from_value(client(&f).call("GET", "/api/health", None).unwrap()).unwrap();
         assert_eq!(health.runtimes.len(), 3);
         assert!(health.workdirs.iter().any(|w| w.node_id == f.node));
+    }
+
+    #[test]
+    fn older_log_pages_are_available_over_http_and_the_mirror_reader() {
+        let f = fixture();
+        let gid = f.hub.active().unwrap().id.clone();
+        let client = client(&f);
+        let mut seqs = Vec::new();
+        for index in 0..5 {
+            {
+                let mut s = f.rt.lock();
+                let node = s.nodes.get_mut(&f.node).unwrap();
+                node.push_log(crate::runtime::LogKind::System, format!("older line {index}"));
+                seqs.push(node.log.last().unwrap().seq);
+            }
+            if index == 2 {
+                f.hub.save_changed();
+            }
+        }
+        let endpoint = format!("/api/g/{gid}/node/{}/full_log", f.node);
+        let page =
+            client.call("GET", &format!("{endpoint}?before={}&limit=2&since={}", seqs[3], seqs[4] + 1), None).unwrap();
+        let got: Vec<_> =
+            page["entries"].as_array().unwrap().iter().map(|entry| entry["seq"].as_u64().unwrap()).collect();
+        assert_eq!(got, vec![seqs[1], seqs[2]]);
+        assert!(page["older"].is_u64());
+        for limit in ["0", "abc"] {
+            assert_eq!(
+                client.request_raw("GET", &format!("{endpoint}?before={}&limit={limit}", seqs[3]), None).unwrap().0,
+                400
+            );
+        }
+        let mirror = AgentRuntime::attach(client, &gid).unwrap();
+        let page = mirror.fetch_older_log(f.node, seqs[3], 2).unwrap();
+        assert_eq!(page.entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(), vec![seqs[1], seqs[2]]);
+        assert!(page.older.is_some());
+        assert_eq!(mirror.fetch_older_log(u64::MAX, seqs[3], 2).unwrap_err(), "unknown node");
+        mirror.shutdown();
     }
 
     #[test]

@@ -412,6 +412,8 @@ pub struct NodeState {
     pub draft: Option<LogEntry>,
     /// Entries that are no longer in `log`.
     pub dropped_entries: u64,
+    /// Entries omitted from a mirror reset; UI-only, never part of saved project state.
+    pub omitted_older: u64,
     /// Those of them that no log file has: they were dropped before logs had files.
     pub(super) lost_entries: u64,
     /// Entries from this seq on are not in the log file yet; `None` until a backend saves the log.
@@ -498,6 +500,7 @@ impl NodeState {
             next_seq: 0,
             draft: None,
             dropped_entries: 0,
+            omitted_older: 0,
             lost_entries: 0,
             log_saved: None,
             unsaved_log: Vec::new(),
@@ -590,6 +593,7 @@ impl NodeState {
         self.log.clear();
         self.draft = None;
         self.dropped_entries = 0;
+        self.omitted_older = 0;
         self.lost_entries = 0;
         self.unsaved_log.clear();
         self.log_clears = self.log_clears.wrapping_add(1);

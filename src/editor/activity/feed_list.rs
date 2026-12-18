@@ -14,8 +14,7 @@ const FOLLOW_TOLERANCE: f32 = 32.0;
 /// What a feed row is, stable while its content grows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowId {
-    Dropped,
-    More,
+    Older,
     Empty,
     /// A card, by the seq of its first entry.
     Card(u64),
@@ -30,8 +29,7 @@ impl RowId {
             RowId::Card(seq) => seq,
             RowId::Draft => u64::MAX,
             RowId::Retry(_) => u64::MAX - 1,
-            RowId::Dropped => u64::MAX - 2,
-            RowId::More => u64::MAX - 3,
+            RowId::Older => u64::MAX - 2,
             RowId::Empty => u64::MAX - 4,
         }
     }
@@ -80,6 +78,21 @@ impl FeedList {
         self.rows.get(top.item_ix).map(|r| Anchor { id: r.id, offset: f32::from(top.offset_in_item) })
     }
 
+    /// A history action anchors the first visible card, even when the older-history row is above it.
+    pub fn card_anchor(&self) -> Option<Anchor> {
+        let top = self.state.logical_scroll_top();
+        let (ix, row) =
+            self.rows.iter().enumerate().skip(top.item_ix).find(|(_, row)| matches!(row.id, RowId::Card(_)))?;
+        let offset = if ix == top.item_ix {
+            f32::from(top.offset_in_item)
+        } else {
+            self.state
+                .bounds_for_item(ix)
+                .map_or(0., |bounds| f32::from(self.state.viewport_bounds().top() - bounds.top()))
+        };
+        Some(Anchor { id: row.id, offset })
+    }
+
     /// Takes over this frame's rows. Only the rows that differ are measured again, and the row at
     /// the top of the viewport stays where it was. `same_log` is false when another log is shown.
     pub fn sync(&mut self, rows: Vec<RowKey>, same_log: bool) {
@@ -107,7 +120,9 @@ impl FeedList {
     pub fn restore(&self, anchor: Anchor) {
         let exact = self.rows.iter().position(|r| r.id == anchor.id);
         if let Some(item_ix) = exact {
-            self.state.scroll_to(ListOffset { item_ix, offset_in_item: px(anchor.offset) });
+            // A negative list offset leaves an unpainted band in GPUI 0.2.2. History actions
+            // finish the upward adjustment after layout has measured the preceding new rows.
+            self.state.scroll_to(ListOffset { item_ix, offset_in_item: px(anchor.offset.max(0.)) });
             return;
         }
         if let RowId::Card(seq) = anchor.id
@@ -115,6 +130,16 @@ impl FeedList {
         {
             self.scroll_to_row(item_ix);
         }
+    }
+
+    /// Completes an anchor below the viewport after the leading overdraw has been measured.
+    /// A reader who scrolled in the meantime keeps their new position.
+    pub fn finish_restore(&self, anchor: Anchor) -> bool {
+        if anchor.offset >= 0. || self.anchor() != Some(Anchor { id: anchor.id, offset: 0. }) {
+            return false;
+        }
+        self.state.scroll_by(px(anchor.offset));
+        true
     }
 
     /// Puts row `ix` at the top of the viewport (as far as the rows below it allow).
@@ -138,6 +163,32 @@ mod tests {
     fn at(list: &FeedList) -> (usize, f32) {
         let top = list.state.logical_scroll_top();
         (top.item_ix, f32::from(top.offset_in_item))
+    }
+
+    #[test]
+    fn a_card_below_the_viewport_never_sets_a_negative_list_offset() {
+        let mut list = FeedList::new();
+        list.sync(cards(&[1, 10, 20]), false);
+        list.restore(Anchor { id: RowId::Card(10), offset: -36.5 });
+        assert_eq!(at(&list), (1, 0.));
+        list.restore(Anchor { id: RowId::Card(10), offset: 7.5 });
+        assert!(!list.finish_restore(Anchor { id: RowId::Card(10), offset: -36.5 }));
+        assert_eq!(at(&list), (1, 7.5), "do not undo a reader's subsequent scroll");
+        assert!(!list.finish_restore(Anchor { id: RowId::Card(1), offset: -36.5 }));
+    }
+
+    #[test]
+    fn history_anchor_ignores_the_top_control_and_preserves_fractional_offsets() {
+        let mut list = FeedList::new();
+        let mut rows = vec![RowKey { id: RowId::Older, sig: (0, 0) }];
+        rows.extend(cards(&[10, 20]));
+        list.sync(rows, false);
+        assert_eq!(list.card_anchor(), Some(Anchor { id: RowId::Card(10), offset: 0. }));
+        list.restore(Anchor { id: RowId::Card(10), offset: 7.5 });
+        let anchor = list.card_anchor().unwrap();
+        list.sync(cards(&[1, 5, 10, 20]), true);
+        list.restore(anchor);
+        assert_eq!(at(&list), (2, 7.5));
     }
 
     #[test]

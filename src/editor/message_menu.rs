@@ -177,7 +177,9 @@ impl GraphEditor {
     }
 
     pub(super) fn close_popup_on_escape(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if e.keystroke.key == "escape" && (self.image_view.take().is_some() || self.message_menu.take().is_some()) {
+        if e.keystroke.key == "escape"
+            && (self.image_view.take().is_some() || self.message_menu.take().is_some() || self.act.close_older_menu())
+        {
             cx.stop_propagation();
             cx.notify();
         }
