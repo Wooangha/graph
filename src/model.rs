@@ -254,6 +254,10 @@ pub struct AgentNode {
     pub allow_web: bool,
     /// Let the agent create child agents with `spawn_node` (SPEC §5).
     pub allow_spawn: bool,
+    /// Let the agent read and change this graph with `get_graph` and `edit_graph`
+    /// (`docs/graph-edit-mcp-spec.md` 2). Off by default and for every agent an agent makes;
+    /// always written, so an older editor that leaves it out doesn't turn it off.
+    pub allow_edit_graph: bool,
     /// Retired: kept with its log, receives nothing.
     pub archived: bool,
     /// The agent that created this one, if it was created dynamically.
@@ -292,6 +296,7 @@ impl Default for AgentNode {
             allow_shell: true,
             allow_web: true,
             allow_spawn: false,
+            allow_edit_graph: false,
             archived: false,
             spawned_by: None,
             spawn_depth: 0,

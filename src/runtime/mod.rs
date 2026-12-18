@@ -18,6 +18,8 @@ mod limit_notice;
 pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MAX_GRAPH_CHANGES, SaveResult};
 #[allow(unused_imports)]
 pub use limit_notice::{LONG_BLOCK_MS, waits_long};
+mod graph_edit;
+mod graph_edits;
 mod graph_merge;
 pub(crate) use graph_merge::{RESERVED_IDS, Received};
 pub mod cli_jobs;
