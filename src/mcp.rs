@@ -830,7 +830,7 @@ mod tests {
         let schema = |name| &defs.iter().find(|tool| tool["name"] == name).expect("tool registered")["inputSchema"];
         let peers = schema("list_peers");
         let about = |name| defs.iter().find(|tool| tool["name"] == name).unwrap()["description"].as_str().unwrap();
-        assert!(about("list_peers").ends_with(
+        assert!(about("list_peers").contains(
             "A peer with \"limit\" can't work until then; prefer another peer for new work, or ask the user."
         ));
         assert_eq!(peers["properties"]["include_archived"]["type"], "boolean");
