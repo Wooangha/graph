@@ -303,6 +303,28 @@ impl GraphDiff {
         out
     }
 
+    /// The agents it changes: (id, before, after), `None` meaning absent.
+    pub fn node_changes(&self) -> &[(u64, Option<AgentNode>, Option<AgentNode>)] {
+        &self.nodes
+    }
+
+    /// The edges it adds or removes: (edge, there before, there after).
+    pub fn edge_changes(&self) -> &[(Edge, bool, bool)] {
+        &self.edges
+    }
+
+    /// Whether it changes the agent or group `id` (not only its place), or an edge of it.
+    pub fn touches(&self, id: u64) -> bool {
+        let placed = |n: &AgentNode| {
+            let mut n = n.clone();
+            (n.x, n.y) = (0.0, 0.0);
+            serde_json::to_value(n).ok()
+        };
+        self.nodes.iter().any(|(i, b, a)| *i == id && b.as_ref().and_then(placed) != a.as_ref().and_then(placed))
+            || self.groups.iter().any(|(i, _, _)| *i == id)
+            || self.edges.iter().any(|(e, _, _)| e.from == id || e.to == id)
+    }
+
     /// Whether this diff creates the agent or group `id`.
     pub fn adds(&self, id: u64) -> bool {
         self.nodes.iter().any(|(i, b, a)| *i == id && b.is_none() && a.is_some())

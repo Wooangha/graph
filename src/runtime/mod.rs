@@ -48,6 +48,8 @@ mod cancel_tests;
 #[cfg(test)]
 mod cost_tests;
 #[cfg(test)]
+mod graph_edit_tests;
+#[cfg(test)]
 mod graph_tests;
 #[cfg(test)]
 mod limit_tests;
