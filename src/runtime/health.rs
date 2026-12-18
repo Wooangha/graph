@@ -182,6 +182,41 @@ pub struct RuntimeHealth {
     /// The vendor's install command for the backend's OS.
     #[serde(default)]
     pub install: String,
+    /// Whether the CLI applies the app's permission limits (`docs/security-gaps-spec.md` 3.4).
+    /// Codex only; `None` for the others and from an older backend.
+    #[serde(default)]
+    pub guards: Option<Guards>,
+}
+
+/// What the backend found out about one group of Codex settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardState {
+    /// The installed CLI takes the settings and they work.
+    Ok,
+    /// The installed CLI rejects or ignores them: the limit is not applied.
+    Unsupported,
+    /// Not checked yet, or the check failed.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The Codex permission limits and whether each is applied (`docs/security-gaps-spec.md` 3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guards {
+    /// A read-only agent can't read the store folder.
+    #[serde(default)]
+    pub store_read: GuardState,
+    /// Web search off for an agent without the web.
+    #[serde(default)]
+    pub web_off: GuardState,
+    /// Connected apps (Gmail, GitHub, …) off.
+    #[serde(default)]
+    pub apps_off: GuardState,
+    /// The checks can't run on this machine (3.5).
+    #[serde(default)]
+    pub cannot_check: bool,
 }
 
 impl RuntimeHealth {
@@ -198,6 +233,7 @@ impl RuntimeHealth {
             login: LoginState::Unknown,
             job: None,
             install: super::cli_jobs::install_command(runtime, cfg!(windows)),
+            guards: None,
         }
     }
 }
@@ -532,6 +568,12 @@ pub fn stdout_within(mut cmd: Command, timeout: Duration, max_bytes: usize) -> O
 fn run_probe(mut cmd: Command, timeout: Duration) -> Result<(ExitStatus, String), VersionError> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_no_window(&mut cmd);
+    // Its own process group, so a timeout ends what it started too (`terminate`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| VersionError::Other(e.to_string()))?;
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
@@ -649,9 +691,10 @@ fn classify_login(runtime: Runtime, code: Option<i32>, output: &str, other_way_i
     }
 }
 
+static CACHE: OnceLock<Arc<Mutex<HealthReport>>> = OnceLock::new();
+
 /// Starts one bounded background scan per backend process; reads never spawn a CLI.
 pub fn cached() -> Arc<Mutex<HealthReport>> {
-    static CACHE: OnceLock<Arc<Mutex<HealthReport>>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
             let report = Arc::new(Mutex::new(HealthReport {
@@ -664,6 +707,23 @@ pub fn cached() -> Arc<Mutex<HealthReport>> {
             report
         })
         .clone()
+}
+
+/// Puts what the checks found about the Codex at `path` into `report`, if that is the Codex it
+/// shows.
+fn set_guards(report: &mut HealthReport, path: &Path, guards: Guards) {
+    let shown =
+        |h: &&mut RuntimeHealth| h.runtime == Runtime::CodexCli && h.path.as_deref().map(Path::new) == Some(path);
+    if let Some(h) = report.runtimes.iter_mut().find(shown) {
+        h.guards = Some(guards);
+    }
+}
+
+/// A turn checked Codex again (it changed): the health report shows that, without a rescan.
+pub(super) fn note_codex_guards(path: &Path, guards: Guards) {
+    if let Some(report) = CACHE.get() {
+        set_guards(&mut report.lock().unwrap_or_else(|e| e.into_inner()), path, guards);
+    }
 }
 
 /// Counts scans, so a slow older one can't overwrite what a newer one found.
@@ -680,19 +740,35 @@ fn start_scan(report: Arc<Mutex<HealthReport>>) {
             if SCAN.load(Ordering::Relaxed) != scan {
                 return;
             }
-            let new = probe(runtime);
+            let mut new = probe(runtime);
             drop(lock);
-            let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
-            if SCAN.load(Ordering::Relaxed) != scan {
-                return;
+            // Whether this Codex applies the permission limits (docs/security-gaps-spec.md 3):
+            // what is known shows at once, a check runs after the version is in.
+            let guarded = new
+                .path
+                .clone()
+                .filter(|_| runtime == Runtime::CodexCli && new.status == "available" && !cfg!(test))
+                .map(PathBuf::from);
+            if let Some(path) = &guarded {
+                new.guards = super::codex_guard::known(path);
             }
-            report.checked_ms = chrono::Utc::now().timestamp_millis();
-            if let Some(h) = report.runtimes.iter_mut().find(|h| h.runtime == runtime) {
-                let changed = (&h.version, h.login) != (&new.version, new.login);
-                if changed && !cfg!(test) {
-                    crate::model::refresh_models_in_background(runtime);
+            {
+                let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+                if SCAN.load(Ordering::Relaxed) != scan {
+                    return;
                 }
-                *h = new;
+                report.checked_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(h) = report.runtimes.iter_mut().find(|h| h.runtime == runtime) {
+                    let changed = (&h.version, h.login) != (&new.version, new.login);
+                    if changed && !cfg!(test) {
+                        crate::model::refresh_models_in_background(runtime);
+                    }
+                    *h = new;
+                }
+            }
+            if let Some(path) = guarded {
+                let guards = super::codex_guard::guards_for(&path);
+                set_guards(&mut report.lock().unwrap_or_else(|e| e.into_inner()), &path, guards);
             }
         });
     }
@@ -1044,5 +1120,54 @@ mod tests {
         assert!(h.login == LoginState::Unknown && h.job.is_none() && h.install.is_empty());
         let newer = r#"{"kind":"update","state":"something-new"}"#;
         assert_eq!(serde_json::from_str::<CliJob>(newer).unwrap().state, crate::runtime::cli_jobs::JobState::Unknown);
+    }
+
+    /// docs/security-gaps-spec.md test 16: an older backend sends no guards, a newer one may
+    /// send states and fields this app doesn't know.
+    #[test]
+    fn guards_from_an_older_or_newer_backend_still_read() {
+        let old = r#"{"runtime":"CodexCli","path":null,"version":"1","status":"available","failure_kind":null,
+            "hint":null,"diagnostic":null}"#;
+        assert_eq!(serde_json::from_str::<RuntimeHealth>(old).unwrap().guards, None);
+        let newer = r#"{"runtime":"CodexCli","path":null,"version":"1","status":"available","failure_kind":null,
+            "hint":null,"diagnostic":null,"guards":{"store_read":"ok","web_off":"half-way","later":1}}"#;
+        let guards = serde_json::from_str::<RuntimeHealth>(newer).unwrap().guards.unwrap();
+        assert_eq!(
+            guards,
+            Guards {
+                store_read: GuardState::Ok,
+                web_off: GuardState::Unknown,
+                apps_off: GuardState::Unknown,
+                cannot_check: false
+            }
+        );
+        let sent = serde_json::to_value(Guards { store_read: GuardState::Unsupported, ..Guards::default() }).unwrap();
+        assert_eq!(sent["store_read"], "unsupported");
+        assert_eq!(sent["cannot_check"], false);
+    }
+
+    /// A lookup that times out ends what it started too, not only the program (3.3).
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_lookup_ends_what_it_started() {
+        let dir = std::env::temp_dir().join(format!("aig-probe-group-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("sleep 30 & echo $! > \"$1\"; wait").arg("sh").arg(&pid_file);
+        assert_eq!(run_probe(cmd, Duration::from_millis(500)).unwrap_err(), VersionError::TimedOut);
+        let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while super::super::proc::pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = super::super::proc::pid_alive(pid);
+        if alive {
+            // SAFETY: only sends a signal to the process this test started.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!alive, "the child's child ended with it");
     }
 }

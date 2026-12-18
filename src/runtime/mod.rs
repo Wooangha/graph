@@ -11,6 +11,7 @@
 mod acp;
 mod blocks;
 mod cli;
+mod codex_guard;
 mod graph_change;
 mod limit_notice;
 #[allow(unused_imports)]

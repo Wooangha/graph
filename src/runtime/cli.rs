@@ -208,7 +208,15 @@ pub(super) fn spawn_cli(job: &TurnJob) -> anyhow::Result<(Child, String, Vec<Tur
             files.push(mcp);
             built
         }
-        Rt::CodexCli => build_codex_command(job, &program),
+        Rt::CodexCli => {
+            // A stand-in CLI isn't checked: it would answer like Codex only by accident.
+            let guards = if job.program.is_some() || cfg!(test) {
+                super::codex_guard::stand_in()
+            } else {
+                super::codex_guard::guards_for(&program)
+            };
+            build_codex_command_with(job, &program, &guards)
+        }
         Rt::Agy => anyhow::bail!("Antigravity는 ACP로 실행돼요"),
     };
 
@@ -379,7 +387,19 @@ fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &Path) -> (Co
     (cmd, prompt)
 }
 
+/// Codex's command without guard settings, as for a CLI that wasn't checked.
+#[cfg(test)]
 pub(super) fn build_codex_command(job: &TurnJob, program: &Path) -> (Command, String) {
+    build_codex_command_with(job, program, &super::codex_guard::stand_in())
+}
+
+/// Codex's command and the text for its stdin. `guards`: which of the app's permission settings
+/// this Codex takes (`docs/security-gaps-spec.md` 2); only those are passed.
+pub(super) fn build_codex_command_with(
+    job: &TurnJob,
+    program: &Path,
+    guards: &super::health::Guards,
+) -> (Command, String) {
     let n = &job.node;
     let mut cmd = Command::new(program);
     let sandbox = if n.allow_shell { "workspace-write" } else { "read-only" };
@@ -394,6 +414,7 @@ pub(super) fn build_codex_command(job: &TurnJob, program: &Path) -> (Command, St
         .arg(format!("sandbox_mode=\"{sandbox}\""))
         .arg("-c")
         .arg("approval_policy=\"never\"")
+        .args(super::codex_guard::guard_args(n, guards, &store_root()))
         .arg("-c")
         .arg(format!("mcp_servers.graph.url=\"{}\"", job.mcp_url));
     for t in OUR_TOOLS {

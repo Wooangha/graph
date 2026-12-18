@@ -214,9 +214,10 @@ impl Hub {
 
     /// `sources`: where the CLIs and their installers are (tests use fake ones).
     pub fn open_with(store: Store, sources: Sources) -> Result<Arc<Self>> {
-        crate::runtime::health::cached();
         // Turn files (MCP config with its token) live in this store, not a shared temp folder.
+        // First: the health scan checks that Codex keeps read-only agents out of this store.
         crate::runtime::set_turn_files_root(store.root());
+        crate::runtime::health::cached();
         let index = store.load_index().context("reading the store index")?;
         let settings: Settings = std::fs::read(store.root().join("settings.json"))
             .ok()
