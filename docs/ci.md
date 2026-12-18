@@ -7,10 +7,10 @@
 | Job | What it runs | Pull request | Push to main | Nightly (03:30 KST) | By hand |
 |---|---|---|---|---|---|
 | Ubuntu (Headless) | `cargo fmt --check`, clippy and tests without the GUI | ✓ | ✓ | ✓ | ✓ |
-| Windows MSVC clippy | clippy with and without the GUI, all targets | ✓ | ✓ | ✓ | ✓ |
-| Windows MSVC test | GUI build and tests | ✓ | ✓ | ✓ | ✓ |
-| Windows GNU clippy | clippy with and without the GUI, all targets | | ✓ | ✓ | ✓ |
-| Windows GNU test | GUI build and tests | | ✓ | ✓ | ✓ |
+| Windows MSVC (clippy) | clippy with and without the GUI, all targets | ✓ | ✓ | ✓ | ✓ |
+| Windows MSVC (test) | GUI build and tests | ✓ | ✓ | ✓ | ✓ |
+| Windows GNU (clippy) | clippy with and without the GUI, all targets | | ✓ | ✓ | ✓ |
+| Windows GNU (test) | GUI build and tests | | ✓ | ✓ | ✓ |
 | macOS (GUI) | clippy, tests, app bundle, start check with screenshots | | ✓ | ✓ | ✓ |
 
 - **Everyday** (pull requests): Ubuntu and Windows MSVC. Together they catch formatting, clippy and test failures on both feature sets and on the Windows GUI.
@@ -38,4 +38,5 @@ A failed run on main or a failed nightly run is reported by GitHub's own Actions
 - `Swatinem/rust-cache` keeps each job's `target` folder and the Cargo registry. A run reuses the cache of the same pull request, or of main. With a warm cache only this crate is rebuilt.
 - Windows clippy and tests run as separate jobs side by side instead of one after the other.
 - Debug info is off in CI (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`), so there is less to write and link.
-- The first run after `Cargo.lock` changes, or after a new Rust release, is cold and takes as long as before.
+- The first run after `Cargo.lock` changes, or after a new Rust release, is cold: about 10 minutes for a pull request and 15 for the heavy tier.
+- The caches of one branch take about 3.2 GB (all six jobs) and those of a pull request about 1.1 GB. GitHub keeps 10 GB per repository and drops the least recently used caches beyond that, so with many open pull requests some runs may start cold.

@@ -63,7 +63,7 @@ jobs:
   # MSVC is what most Windows users build with. Clippy and the tests build different things, so
   # they run side by side, each with its own cache.
   windows-msvc:
-    name: Windows MSVC ${{ matrix.task }}
+    name: Windows MSVC
     runs-on: windows-2025
     strategy:
       fail-fast: false
@@ -103,7 +103,7 @@ jobs:
 
   # The GNU toolchain is what this project is developed on.
   windows-gnu:
-    name: Windows GNU ${{ matrix.task }}
+    name: Windows GNU
     if: github.event_name != 'pull_request'
     runs-on: windows-2025
     strategy:
