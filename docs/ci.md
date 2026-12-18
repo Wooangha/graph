@@ -35,6 +35,7 @@ gh workflow run ci.yml --ref <branch>
 A failed run on main or a failed nightly run is reported by GitHub's own Actions notifications to whoever pushed or, for the nightly run, to whoever last changed the schedule in `ci.yml`. Check the Actions tab after a merge; a red main means the next pull request should fix it first.
 
 - macOS failures do not turn the run red and send no notification (`continue-on-error`, as before). Look at the macOS job and its `macos-start-check` artifact when a change touches the GUI.
+- When GitHub has no macOS runner free, the macOS job is cancelled after waiting ("The job was not acquired by Runner"). A cancelled job is not covered by `continue-on-error`, so the run turns red and sends a notification although the code is fine. Re-run only the macOS job.
 - GitHub turns off the nightly schedule by itself after 60 days without activity in the repository. Turn it back on in the Actions tab (CI → Enable workflow).
 
 ## Why it is fast
