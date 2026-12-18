@@ -181,11 +181,21 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         let rid = args["request_id"]
                             .as_u64()
                             .or_else(|| args["request_id"].as_str().and_then(|s| s.trim().parse().ok()));
-                        match (rid, args.get("reason")) {
-                            (None, _) => Err("cancel_request needs `request_id`".to_string()),
-                            (Some(r), None | Some(Value::Null)) => rt.tool_cancel_request(node, r, None),
-                            (Some(r), Some(Value::String(reason))) => rt.tool_cancel_request(node, r, Some(reason)),
-                            (Some(_), Some(_)) => Err("cancel_request `reason` must be a string".to_string()),
+                        let stop_waiting = match args.get("stop_waiting") {
+                            None | Some(Value::Null) => Ok(false),
+                            Some(Value::Bool(stop)) => Ok(*stop),
+                            Some(_) => Err("cancel_request `stop_waiting` must be a boolean".to_string()),
+                        };
+                        match (rid, args.get("reason"), stop_waiting) {
+                            (None, _, _) => Err("cancel_request needs `request_id`".to_string()),
+                            (_, _, Err(e)) => Err(e),
+                            (Some(r), None | Some(Value::Null), Ok(stop)) => {
+                                rt.tool_cancel_request(node, r, None, stop)
+                            }
+                            (Some(r), Some(Value::String(reason)), Ok(stop)) => {
+                                rt.tool_cancel_request(node, r, Some(reason), stop)
+                            }
+                            (Some(_), Some(_), _) => Err("cancel_request `reason` must be a string".to_string()),
                         }
                     }
                     "post_group" => match content {
@@ -345,7 +355,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "reply_message",
-            "description": "Answer a request you received. Each request can be answered once.",
+            "description": "Answer a request you received. Each request can be answered once. Refused while requests you sent for it are still open. After calling it, don't repeat the answer in your final message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -363,7 +373,8 @@ fn tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "request_id": { "type": "integer", "description": "The id send_message or post_group gave you." },
-                    "reason": { "type": "string", "maxLength": 500, "description": "Why, for the peer's log." }
+                    "reason": { "type": "string", "maxLength": 500, "description": "Why, for the peer's log." },
+                    "stop_waiting": { "type": "boolean", "default": false, "description": "Optional. If true and the request can't be cancelled because someone is working on it, stop waiting for it instead; its reply will only be logged." }
                 },
                 "required": ["request_id"],
                 "additionalProperties": false
@@ -594,16 +605,34 @@ mod tests {
         let tool = tools.iter().find(|t| t["name"] == "cancel_request").expect("listed");
         assert_eq!(tool["inputSchema"]["required"], json!(["request_id"]));
         assert_eq!(tool["inputSchema"]["properties"]["reason"]["maxLength"], 500);
+        assert_eq!(
+            tool["inputSchema"]["properties"]["stop_waiting"]["description"],
+            "Optional. If true and the request can't be cancelled because someone is working on it, stop waiting for it instead; its reply will only be logged."
+        );
+        let reply = tools.iter().find(|t| t["name"] == "reply_message").expect("listed");
+        assert_eq!(
+            reply["description"],
+            "Answer a request you received. Each request can be answered once. Refused while requests you sent for it are still open. After calling it, don't repeat the answer in your final message."
+        );
 
         let id = success(&rt.0, a, "send_message", json!({ "target": b.to_string(), "content": "x" }))["request_id"]
             .as_u64()
             .unwrap();
-        for args in [json!({}), json!({ "request_id": id, "reason": 5 })] {
+        for args in
+            [json!({}), json!({ "request_id": id, "reason": 5 }), json!({ "request_id": id, "stop_waiting": "yes" })]
+        {
             assert_eq!(call(&rt.0, a, "cancel_request", args.clone())["isError"], true, "{args}");
         }
         assert!(rt.0.lock().requests[&id].open);
         let out = success(&rt.0, a, "cancel_request", json!({ "request_id": id.to_string(), "reason": "not needed" }));
         assert_eq!(out["ok"], true);
+        assert!(!rt.0.lock().requests[&id].open);
+        // Nobody works on it: `stop_waiting` cancels it like before.
+        let id = success(&rt.0, a, "send_message", json!({ "target": b.to_string(), "content": "x" }))["request_id"]
+            .as_u64()
+            .unwrap();
+        let out = success(&rt.0, a, "cancel_request", json!({ "request_id": id, "stop_waiting": true }));
+        assert_eq!(out["note"], format!("Cancelled. {} won't do it.", rt.0.lock().graph.node(b).unwrap().name));
         assert!(!rt.0.lock().requests[&id].open);
     }
 

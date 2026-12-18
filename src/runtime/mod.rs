@@ -54,6 +54,8 @@ mod outside_tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
+mod reply_rule_tests;
+#[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
 mod save_tests;
@@ -436,14 +438,23 @@ impl AgentRuntime {
         }
         for mut req in project.requests.clone() {
             req.started_ms_missing = false;
-            if resume && req.open && req.started_ms.is_none() && (legacy_started.contains(&req.id) || req.pending > 0) {
-                req.started_ms = Some(req.created_ms);
-            }
-            if req.open && !resume {
-                interrupt_request(&mut req, now_ms);
-            }
             max_req_id = max_req_id.max(req.id);
             s.requests.insert(req.id, req);
+        }
+        // What an open request waits for is counted anew: an older version may have saved a
+        // count that is off (reply-rules spec 2.1).
+        let open: Vec<ReqId> = s.requests.values().filter(|r| r.open).map(|r| r.id).collect();
+        for id in open {
+            let children = s.open_children(id).len();
+            s.requests.get_mut(&id).unwrap().pending = children;
+        }
+        for req in s.requests.values_mut().filter(|r| r.open) {
+            if resume && req.started_ms.is_none() && (legacy_started.contains(&req.id) || req.pending > 0) {
+                req.started_ms = Some(req.created_ms);
+            }
+            if !resume {
+                interrupt_request(req, now_ms);
+            }
         }
         s.next_req = max_req_id.max(project.next_req);
 

@@ -485,6 +485,9 @@ pub struct NodeState {
     pub resumed: bool,
     /// Inbox length reported by a backend this state mirrors (0 in a real runtime).
     pub mirror_queued: usize,
+    /// The requests `reply_message` refused to answer in turn `.0`, because requests sent for
+    /// them are open: the same refusal again in that turn gets a short text.
+    pub(super) refused_replies: (u64, Vec<ReqId>),
 }
 
 impl NodeState {
@@ -542,6 +545,7 @@ impl NodeState {
             current: None,
             resumed: false,
             mirror_queued: 0,
+            refused_replies: (0, Vec::new()),
         }
     }
 

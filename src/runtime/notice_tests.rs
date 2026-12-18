@@ -659,7 +659,8 @@ fn a_status_notice_past_the_turn_cap_is_dropped_without_closing_the_parent() {
 }
 
 /// A notice can only be there for a request with no other open child when something closed its
-/// children under it; even then it doesn't keep the turn from answering.
+/// children under it (here: the part is closed, its notice not yet dropped); even then it doesn't
+/// keep the turn from answering.
 #[test]
 fn a_status_notice_does_not_keep_a_turn_from_answering_its_request() {
     let t = team();
@@ -669,6 +670,9 @@ fn a_status_notice_does_not_keep_a_turn_from_answering_its_request() {
         let mut s = t.rt.lock();
         let part = s.new_request(Party::Node(t.lead), t.core, "part".into(), Some(task));
         s.requests.get_mut(&task).unwrap().pending = 0;
+        let closed = s.requests.get_mut(&part).unwrap();
+        closed.open = false;
+        closed.status = RequestStatus::Cancelled;
         let notice = InboxItem::Reply { child: part, from: t.core, content: "held".into(), error: false, notice: true };
         s.nodes.get_mut(&t.lead).unwrap().inbox.push_back(notice);
     }

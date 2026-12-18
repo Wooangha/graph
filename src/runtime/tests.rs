@@ -3120,8 +3120,9 @@ fn a_stopped_sender_is_not_woken_by_the_reply() {
     assert!(s.nodes[&1].log.last().unwrap().text.contains("늦은 답장"));
 }
 
-/// Node 1 asks node 2 something while handling its task, then answers the task before node 2
-/// answers: node 2's reply comes after the request it was for is closed.
+/// Node 1 asks node 2 something while handling its task, and the task is answered before node 2
+/// answers: node 2's reply comes after the request it was for is closed. `reply_message` refuses
+/// that now (reply-rules spec 2.1), but a state saved by an older version can still hold it.
 fn asked_then_answered() -> (AgentRuntime, u64, u64) {
     let rt = offline(state().graph);
     let task = rt.user_message(1, "task".into()).unwrap().request_id;
@@ -3133,7 +3134,8 @@ fn asked_then_answered() -> (AgentRuntime, u64, u64) {
         n.status = Status::Running;
     }
     let sent = rt.tool_send(1, "2", "check this").unwrap();
-    rt.tool_reply(1, task, "done, the check is still running").unwrap();
+    assert!(rt.tool_reply(1, task, "done, the check is still running").is_err());
+    rt.lock().deliver_reply(task, "done, the check is still running".into(), false);
     let seq = rt.turn_seq_of(1);
     rt.finish_turn(1, seq, TurnOutcome { final_text: "bye".into(), error: None, ..Default::default() });
     let ask = sent["request_id"].as_u64().unwrap();

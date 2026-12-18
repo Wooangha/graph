@@ -344,7 +344,7 @@ fn local_time(ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
 }
 
 /// "Dec 20 02:24", in local time.
-fn clock(ms: i64) -> String {
+pub(super) fn clock(ms: i64) -> String {
     local_time(ms).map(|at| at.format("%b %-d %H:%M").to_string()).unwrap_or_default()
 }
 

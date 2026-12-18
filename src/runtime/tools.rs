@@ -145,6 +145,12 @@ impl AgentRuntime {
         if !req.open {
             return Err(format!("request {request_id} is already answered or closed"));
         }
+        // Not before what was asked for it is in (reply-rules spec 2.1).
+        let children = s.open_children(request_id);
+        let unread = s.unread_reply(node, request_id);
+        if !children.is_empty() || unread.is_some() {
+            return Err(refuse_reply(&mut s, node, request_id, &children, unread));
+        }
         s.deliver_reply(request_id, content.to_string(), false);
         drop(s);
         self.bump();
@@ -152,8 +158,15 @@ impl AgentRuntime {
     }
 
     /// `cancel_request`: `node` takes back a request it sent, with every open request under it
-    /// (quota-routing spec 3). Nobody gets a reply turn: the sender took it back itself.
-    pub fn tool_cancel_request(&self, node: u64, request_id: ReqId, reason: Option<&str>) -> Result<Value, String> {
+    /// (quota-routing spec 3). Nobody gets a reply turn: the sender took it back itself. With
+    /// `stop_waiting`, one that someone is working on is let go instead (reply-rules spec 3.4).
+    pub fn tool_cancel_request(
+        &self,
+        node: u64,
+        request_id: ReqId,
+        reason: Option<&str>,
+        stop_waiting: bool,
+    ) -> Result<Value, String> {
         let mut s = self.lock();
         let Some(req) = s.requests.get(&request_id) else {
             if request_id == 0 || request_id > s.next_req {
@@ -170,10 +183,20 @@ impl AgentRuntime {
         let to = req.to;
         let bundle = open_bundle(&s, request_id);
         if let Some(worker) = working_on(&s, &bundle) {
-            return Err(format!(
-                "{} is working on it now. Wait for its reply, or ask the user to stop it",
-                s.name(worker)
-            ));
+            if !stop_waiting {
+                return Err(format!(
+                    "{} is working on it now. Wait for its reply, or ask the user to stop it. Or stop waiting for it with cancel_request({request_id}, stop_waiting=true).",
+                    s.name(worker)
+                ));
+            }
+            stop_waiting_for(&mut s, node, request_id);
+            let to_name = s.name(to);
+            drop(s);
+            self.bump();
+            return Ok(json!({
+                "ok": true,
+                "note": format!("You no longer wait for request {request_id}. {to_name} keeps working; its reply will only be logged.")
+            }));
         }
         let reason = reason.map(str::trim).filter(|r| !r.is_empty()).map(|r| summarize(r, MAX_CANCEL_REASON));
         cancel_bundle(&mut s, node, &bundle, reason.as_deref());
@@ -513,6 +536,84 @@ fn open_bundle(s: &State, request: ReqId) -> Vec<ReqId> {
     bundle
 }
 
+/// Lets go of `request`, which `by` sent and someone is working on (reply-rules spec 3.4): it
+/// stays open and its work goes on, but nothing waits for it any more. Its reply will only be
+/// logged. The request it was sent for may then wait for nothing: that one gets a turn to finish.
+fn stop_waiting_for(s: &mut State, by: u64, request: ReqId) {
+    let Some(req) = s.requests.get_mut(&request) else { return };
+    let parent = req.parent.filter(|p| *p != super::state::GONE);
+    req.parent = Some(super::state::GONE);
+    if let Some(p) = parent.and_then(|p| s.requests.get_mut(&p)).filter(|p| p.open) {
+        p.pending = p.pending.saturating_sub(1);
+    }
+    if let Some(parent) = parent {
+        give_parent_a_turn(s, parent);
+    }
+    s.refresh_status(by);
+}
+
+/// Why `reply_message` doesn't answer `request` now (reply-rules spec 2.1, 2.2): `children` (the
+/// open requests sent for it) or an `unread` reply for it. A second refusal for the same request
+/// in the same turn is short.
+fn refuse_reply(s: &mut State, node: u64, request: ReqId, children: &[ReqId], unread: Option<(ReqId, u64)>) -> String {
+    let unread = unread.map(|(child, from)| (child, s.name(from)));
+    if children.is_empty() {
+        let (child, name) = unread.unwrap_or_default();
+        return format!(
+            "Not sent: a reply for request {request} arrived that you haven't read yet ({child} from {name}). End your turn to read it, then answer."
+        );
+    }
+    let again = s.nodes.get_mut(&node).is_some_and(|n| {
+        if n.refused_replies.0 != n.turn_seq {
+            n.refused_replies = (n.turn_seq, Vec::new());
+        }
+        let again = n.refused_replies.1.contains(&request);
+        if !again {
+            n.refused_replies.1.push(request);
+        }
+        again
+    });
+    let ids = || children.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
+    if again {
+        return format!("Not sent: request {request} still waits for {}. End your turn.", ids());
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut text = format!("Not sent: request {request} still waits for replies to requests you sent for it:\n");
+    for &child in children {
+        let to = s.requests.get(&child).map_or(0, |c| c.to);
+        text.push_str(&format!("- {child} to {}: {}\n", s.name(to), child_state(s, child, now_ms)));
+    }
+    text.push_str(&format!(
+        "Your final message in this turn won't be sent as the answer either.\n\
+         End your turn now. Their replies start a new turn, and you answer {request} then.\n\
+         To answer without them, take each back first with cancel_request(id). If cancel_request refuses because someone is working on it (or it went to another graph), use cancel_request(id, stop_waiting=true): it keeps working, you stop waiting, and its reply will only be logged."
+    ));
+    if let Some((child, name)) = unread {
+        text.push_str(&format!("\nA reply you haven't read yet is also waiting: {child} from {name}."));
+    }
+    text
+}
+
+/// Where open request `child` stands, for a refused `reply_message` (reply-rules spec 2.2): the
+/// first that fits of working on it, waiting for its own requests, held by a usage limit, queued.
+fn child_state(s: &State, child: ReqId, now_ms: i64) -> String {
+    let Some(to) = s.requests.get(&child).map(|c| c.to) else { return "queued".into() };
+    let n = s.nodes.get(&to);
+    if n.is_some_and(|n| n.status == Status::Running && n.active == Some(child)) {
+        return "working on it now".into();
+    }
+    if !s.open_children(child).is_empty() {
+        return "waiting for replies of its own".into();
+    }
+    // A reset time that isn't known is only the next try: no time to tell.
+    let queued =
+        n.is_some_and(|n| n.inbox.iter().any(|item| !item.is_notice() && item_request(s, item) == Some(child)));
+    match limit_notice::peer_limit(s, to, now_ms).filter(|limit| limit.known && queued) {
+        Some(limit) => format!("held by a usage limit until {}", limit_notice::clock(limit.until_ms)),
+        None => "queued".into(),
+    }
+}
+
 /// The request an inbox item is work on: a request itself, or the one whose handling asked for
 /// the replies (status notices included).
 fn item_request(s: &State, item: &InboxItem) -> Option<ReqId> {
@@ -630,9 +731,11 @@ fn cancel_bundle(s: &mut State, by: u64, bundle: &[ReqId], reason: Option<&str>)
 /// answers it as usual. Checked after a cancel, at the end of a turn on it, and when a status
 /// notice about its work is dropped. Returns whether it queued the turn.
 pub(super) fn give_parent_a_turn(s: &mut State, parent: ReqId) -> bool {
-    let Some(to) = s.requests.get(&parent).filter(|p| p.open && p.pending == 0).map(|p| p.to) else {
+    // The same count as `reply_message`'s (reply-rules spec 2.1).
+    let Some(to) = s.requests.get(&parent).filter(|p| p.open).map(|p| p.to) else { return false };
+    if !s.open_children(parent).is_empty() {
         return false;
-    };
+    }
     let Some(n) = s.nodes.get(&to) else { return false };
     // Running on it: the end of that turn answers it (or checks again).
     if n.status == Status::Running && n.active == Some(parent) {

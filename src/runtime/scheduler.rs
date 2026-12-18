@@ -879,13 +879,18 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
             if let Some((runtime, family)) = turn_cli(s, id) {
                 s.blocks.blocks.clear_covering(runtime, family);
             }
-            if let Some(r) = active {
-                let unread_reply = has_unread_reply_for(s, id, r);
-                let can_auto = !unread_reply && s.requests.get(&r).is_some_and(|q| q.open && q.pending == 0);
+            if let Some(r) = active.filter(|r| s.requests.get(r).is_some_and(|q| q.open)) {
+                // The same count as `reply_message`'s (reply-rules spec 2.1).
+                let children = s.open_children(r);
+                let can_auto = children.is_empty() && !has_unread_reply_for(s, id, r);
                 if can_auto {
                     let text =
                         if out.final_text.trim().is_empty() { "(빈 응답)".to_string() } else { out.final_text };
                     s.deliver_reply(r, text, false);
+                } else if !children.is_empty() {
+                    let line = waiting_line(s, r, &children);
+                    let meta = LogMeta { req_id: Some(r), turn_id: Some(seq), ..LogMeta::default() };
+                    s.log_with(id, LogKind::System, line, meta);
                 }
             }
         }
@@ -897,6 +902,21 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
     }
     s.refresh_status(id);
     true
+}
+
+/// The line a turn that ends on request `r`, still waiting for `children`, leaves in its agent's
+/// log (reply-rules spec 3.1): what it waits for, the first three by id.
+fn waiting_line(s: &State, r: ReqId, children: &[ReqId]) -> String {
+    let mut list = children
+        .iter()
+        .take(3)
+        .map(|c| format!("{c} {}", s.requests.get(c).map_or_else(String::new, |q| s.name(q.to))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if children.len() > 3 {
+        list.push_str(&format!(" 외 {}개", children.len() - 3));
+    }
+    format!("req {r}: 답장 {}개를 기다려요 ({list}) · 다 오면 이어서 답해요", children.len())
 }
 
 /// Records the block a quota failure of `id` with a known reset puts on its CLI (Antigravity's
@@ -1484,7 +1504,7 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                 s.log_with(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content), meta);
             }
             let prompt = format!(
-                "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer with reply_message(request_id={r}) or end your turn with the answer as your final message.",
+                "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer once: reply_message(request_id={r}), or end your turn with the answer as your final message. If you send requests for it, answer after their replies arrive.",
                 req.content
             );
             (Some(*r), prompt)
@@ -1493,7 +1513,7 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
         replies => {
             let parent = reply_parent(s, replies);
             let parent_req = parent.and_then(|p| s.requests.get(&p));
-            let pending = parent_req.map(|p| p.pending).unwrap_or(0);
+            let pending = parent.map(|p| s.open_children(p)).unwrap_or_default();
             // A late reply: the sender already answered the request it asked this for.
             let closed = parent_req.is_some_and(|p| !p.open);
             let parent_txt = match parent {
@@ -1523,10 +1543,18 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                 prompt.push_str(&format!(
                     "Request {p} is already closed, so this reply came late and nobody is waiting for a final answer from this turn; reply_message({p}) no longer works. Continue the work if there is any left; use send_message or notify to tell someone."
                 ));
-            } else if parent.is_some() {
-                prompt.push_str(&format!(
-                    "Replies still pending for that request: {pending}. Continue the work; if you are still waiting for other replies, end your turn."
-                ));
+            } else if let Some(p) = parent {
+                if pending.is_empty() {
+                    prompt.push_str(&format!(
+                        "All replies for request {p} are in. Finish it: answer once, with reply_message(request_id={p}) or as your final message."
+                    ));
+                } else {
+                    let ids = pending.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
+                    prompt.push_str(&format!(
+                        "Replies still pending for request {p}: {} ({ids}). You can't answer {p} until they arrive; do any other work, then end your turn.",
+                        pending.len()
+                    ));
+                }
             } else {
                 prompt.push_str(
                     "You sent it after answering the request you were handling then, so nobody is waiting for a final answer from this turn. Continue the work if there is any left; use send_message or notify to tell someone.",
@@ -1554,7 +1582,7 @@ fn finish_prompt(s: &mut State, id: u64, r: ReqId, turn_id: Option<u64>) -> Stri
     let meta = LogMeta { turn_id, req_id: Some(r), ..LogMeta::default() };
     s.log_with(id, LogKind::System, format!("req {r}: 더 기다릴 답장이 없어서 마무리하는 턴이에요"), meta);
     format!(
-        "Request {r} waits for nothing now{why}. Finish it: answer with reply_message(request_id={r}) or end your turn with the answer as your final message."
+        "Request {r} waits for nothing now{why}. Finish it: answer once with reply_message(request_id={r}) or end your turn with the answer as your final message."
     )
 }
 
@@ -1624,9 +1652,7 @@ fn begin_turn(
 /// meaning the turn's text is interim and must not auto-close `req_id`.
 /// A status notice is no reply: it doesn't keep the turn from closing the request.
 fn has_unread_reply_for(s: &State, node_id: u64, req_id: ReqId) -> bool {
-    s.nodes
-        .get(&node_id)
-        .is_some_and(|n| n.inbox.iter().any(|item| !item.is_notice() && reply_parent(s, item) == Some(req_id)))
+    s.unread_reply(node_id, req_id).is_some()
 }
 
 #[cfg(test)]
@@ -3089,7 +3115,11 @@ mod tests {
         assert!(prompt.contains("first answer") && prompt.contains("it broke"), "{prompt}");
         assert!(prompt.contains(&format!("[reply to your request {}", asks[0])));
         assert!(prompt.contains(&format!("[error for your request {}", asks[1])));
-        assert!(prompt.contains("pending for that request: 1."), "only what is left: {prompt}");
+        let left = format!(
+            "Replies still pending for request {task}: 1 ({}). You can't answer {task} until they arrive;",
+            asks[2]
+        );
+        assert!(prompt.contains(&left), "only what is left: {prompt}");
         assert_eq!(prompt.matches("--- end #").count(), 2, "each reply keeps its own header and footer");
         let kinds: Vec<_> = s.nodes[&boss].log.iter().map(|e| (e.kind, e.req_id)).collect();
         assert!(kinds.contains(&(LogKind::ReplyIn, Some(asks[0]))) && kinds.contains(&(LogKind::Error, Some(asks[1]))));

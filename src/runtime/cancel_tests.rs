@@ -93,7 +93,7 @@ impl Team {
     }
 
     fn cancel(&self, request: u64, reason: Option<&str>) -> Result<serde_json::Value, String> {
-        self.rt.tool_cancel_request(self.lead, request, reason)
+        self.rt.tool_cancel_request(self.lead, request, reason, false)
     }
 
     fn log_has(&self, node: u64, text: &str) -> bool {
@@ -169,13 +169,17 @@ fn refuses_a_request_that_an_agent_is_running_or_one_under_it() {
     let t = team();
     let (_, part) = t.lead_sends();
     let job = only(t.tick(1), t.core);
-    let refused = "dev-core is working on it now. Wait for its reply, or ask the user to stop it";
+    let refused = format!(
+        "dev-core is working on it now. Wait for its reply, or ask the user to stop it. Or stop waiting for it with cancel_request({part}, stop_waiting=true)."
+    );
     assert_eq!(t.cancel(part, None).unwrap_err(), refused);
     let check = t.send(t.core, "tester", "check it");
     stream(&t.rt, &job, &success(Runtime::CodexCli), t.now + 1);
 
     let tester = only(t.tick(2), t.tester);
-    let refused = "tester is working on it now. Wait for its reply, or ask the user to stop it";
+    let refused = format!(
+        "tester is working on it now. Wait for its reply, or ask the user to stop it. Or stop waiting for it with cancel_request({part}, stop_waiting=true)."
+    );
     assert_eq!(t.cancel(part, Some("too slow")).unwrap_err(), refused, "the request under it is running");
     let s = t.rt.lock();
     assert!(s.requests[&part].open && s.requests[&check].open);
@@ -415,7 +419,7 @@ fn a_parent_left_waiting_for_nothing_by_a_failed_turn_gets_a_short_turn_to_finis
     let job = only(jobs, t.lead);
     assert!(
         job.prompt.ends_with(&format!(
-            "Request {task} waits for nothing now (you cancelled {part}). Finish it: answer with reply_message(request_id={task}) or end your turn with the answer as your final message."
+            "Request {task} waits for nothing now (you cancelled {part}). Finish it: answer once with reply_message(request_id={task}) or end your turn with the answer as your final message."
         )),
         "{}",
         job.prompt
