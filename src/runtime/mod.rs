@@ -22,6 +22,7 @@ mod graph_merge;
 pub(crate) use graph_merge::{RESERVED_IDS, Received};
 pub mod cli_jobs;
 pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
+pub mod guard_notes;
 pub mod health;
 mod mirror;
 mod outside;

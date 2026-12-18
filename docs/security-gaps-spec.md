@@ -76,6 +76,7 @@
 
 - `<저장소>`는 `std::path::absolute(store_root())`예요. `store_root()`는 `AI_GRAPH_STORE`의 상대 경로를 그대로 돌려줄 수 있어서, acp.rs:462처럼 절대 경로로 바꿔요. TOML 문자열로 이스케이프해요(역슬래시, 따옴표). Windows 경로도 마찬가지예요.
 - **경로 표기**: `store_root()`와 `canonicalize(store_root())`가 다르면 두 표기를 모두 `"none"`으로 넣어요. 링크, macOS의 `/var` → `/private/var`, Windows 8.3 짧은 이름 같은 경우예요. 대소문자를 구분하지 않는 파일 시스템에서 다른 대소문자로 읽는 경우는 3장 점검이 잡아요.
+  - **구현에서 바꿈 (Unix)**: Linux·macOS에서는 `canonicalize` 표기 하나만 넣어요. codex 0.177.4의 bubblewrap은 링크 표기를 받으면 `Can't mount tmpfs on …: No such file or directory`로 시작하지 못해요(`codex sandbox`, `prompt-input` 모두). 해석된 표기 하나로도 링크로 읽으면 막히는 것을 확인했어요(시험 17). Windows는 두 표기를 모두 넣어요(`\\?\` 앞머리는 뗌).
 - 확인한 것:
   - `codex sandbox`에서 이 프로필로 저장소 안의 가짜 파일을 읽으면 `Permission denied`가 나요. 바깥 파일은 읽혀요.
   - `codex debug prompt-input`에서는 `<entry access="deny" escalatable="false"><path>…/.ai-graph</path>`로 바뀌어요. `sandbox_mode="read-only"`와 함께 줘도 같아요.
@@ -257,7 +258,7 @@ pub enum GuardState { Ok, Unsupported, #[default] #[serde(other)] Unknown }
 
 자동 시험:
 1. 명령 실행이 꺼진 Codex 노드: `store_read = Ok`이면 명령에 2.1의 `-c`들이 있고, `Unsupported`나 `Unknown`이면 없어요. 명령 실행이 켜진 노드에는 언제나 없어요.
-2. 저장소 경로에 빈칸, `"`, 역슬래시(`C:\Users\a b\.ai-graph`)가 있어도 `-c` 값이 올바른 TOML이에요. `toml::from_str`로 다시 읽으면 같은 경로가 나와요(`toml`을 `[dev-dependencies]`에 더해요. `docs/runtime-defaults-spec.md`가 구현되면 일반 의존성으로 이미 들어와 있을 거예요). 저장소가 링크면 원래 표기와 `canonicalize` 표기가 둘 다 `"none"`으로 들어가요.
+2. 저장소 경로에 빈칸, `"`, 역슬래시(`C:\Users\a b\.ai-graph`)가 있어도 `-c` 값이 올바른 TOML이에요. `toml::from_str`로 다시 읽으면 같은 경로가 나와요(`toml`을 `[dev-dependencies]`에 더해요. `docs/runtime-defaults-spec.md`가 구현되면 일반 의존성으로 이미 들어와 있을 거예요). 저장소가 링크면 Unix에서는 `canonicalize` 표기가, Windows에서는 두 표기가 모두 `"none"`으로 들어가요(2.1).
 3. 웹이 꺼진 Codex 노드: `web_off = Ok`이면 `web_search="disabled"`와 `sandbox_workspace_write.network_access=false`가 있어요. `Unsupported`나 `Unknown`이면 둘 다 없어요. 웹이 켜져 있으면 언제나 없어요.
 4. `apps_off = Ok`이면 모든 Codex 노드에 `features.apps=false`가 있고, 아니면 없어요. 웹 묶음과 따로 판정돼요(한쪽만 `Ok`인 경우도 시험해요).
 5. 설정 점검 판정(3.1): 묶음마다 다음 결과가 나와요.
