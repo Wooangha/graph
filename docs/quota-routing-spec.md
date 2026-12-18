@@ -59,7 +59,7 @@ blocks: [{ runtime, scope, reset_ms, window: "5h" | "weekly" | "unknown", first_
 |---|---|---|
 | Codex | 계정 전체 | 5시간과 주간 모두 계정 단위다 |
 | Claude, `five_hour`·`seven_day` | 계정 전체 | |
-| Claude, `seven_day_opus`·`seven_day_sonnet` | 쓰는 모델 이름에 `opus`(또는 `sonnet`)가 든 에이전트만. 모델이 기본값(`""`)이면 `Runtime::default_model()`로 본다. 둘 다 없는 모델(예: `fable`)은 막지 않는다 [추정: 이런 모델의 한도 창은 확인하지 못했다] | 다른 계열은 일할 수 있다 |
+| Claude, `seven_day_opus`·`seven_day_sonnet` | 쓰는 모델 이름에 `opus`(또는 `sonnet`)가 든 에이전트만. 모델이 기본값(`""`)이면 CLI 설정에서 읽은 실제 모델로 보고, 그것도 모르면 `Runtime::default_model()`로 본다(`docs/runtime-defaults-spec.md` 5장). 둘 다 없는 모델(예: `fable`)은 막지 않는다 [추정: 이런 모델의 한도 창은 확인하지 못했다] | 다른 계열은 일할 수 있다 |
 | Antigravity | 기록하지 않는다(그 에이전트만 기다린다) | 모델 묶음과 한도의 짝을 확실히 알 수 없다 [추정] |
 
 - 막힘은 `reset_ms`가 지나면 **시험 차례**가 된다. 막혀 있던 에이전트 가운데 하나만 먼저 턴을 시작한다. `probing`이 이것을 지킨다. 백엔드 전체에서 한 막힘에 하나다.
@@ -237,15 +237,16 @@ Request 30 is still open; don't answer it until the work is done.
 |---|---|
 | `request_id` | 필수. 내가 보냈고(`from = Node(나)`) 열려 있는 요청 |
 | `reason` | 선택. 받은 쪽의 로그에 남는다. 500자까지 |
+| `stop_waiting` | 선택. `true`면 실행 중이거나 `out`이라 거둘 수 없는 요청을 거두지 않고 놓아준다(`docs/reply-rules-spec.md` 3.4). 그 밖의 요청에는 거두기와 같다 |
 
 **거절**
 
 | 경우 | 글 |
 |---|---|
 | 남의 요청, 사용자의 요청, 닫힌 요청 | 지금 `reply_message`의 오류와 같은 모양 |
-| 그 요청이나 그 아래 요청을 어느 에이전트가 **실행 중**(`status == Running`이고 `active`나 `current`가 그 요청들 중 하나) | `dev-core is working on it now. Wait for its reply, or ask the user to stop it`. 남의 실행 중인 일을 에이전트가 끊지 못하게 한다 |
+| 그 요청이나 그 아래 요청을 어느 에이전트가 **실행 중**(`status == Running`이고 `active`나 `current`가 그 요청들 중 하나) | `dev-core is working on it now. Wait for its reply, or ask the user to stop it. Or stop waiting for it with cancel_request(41, stop_waiting=true).` 남의 실행 중인 일을 에이전트가 끊지 못하게 한다 |
 | 질문(`ask`가 있는 요청) | `questions close with your request; use reply_message with withdraw_questions` |
-| 다른 그래프로 보낸 요청(`out`) | `requests to another graph can't be cancelled yet` |
+| 다른 그래프로 보낸 요청(`out`) | `requests to another graph can't be cancelled yet. Stop waiting for it with cancel_request(41, stop_waiting=true).` |
 
 **동작.** 거둔 요청과 그 아래 열린 요청 전체를 "거둘 묶음"이라 한다.
 
@@ -300,12 +301,12 @@ Request 30 is still open; don't answer it until the work is done.
 
 | 꺼진 권한 | Claude | Codex | Antigravity |
 |---|---|---|---|
-| 파일 수정·명령 실행 | 된다: 막는 도구 목록, 저장소 폴더 읽기 금지 | **안 된다**: `sandbox_mode="read-only"`는 쓰기만 막고 저장소 폴더(백엔드 토큰이 있는 곳) 읽기를 막지 않는다 | 된다: ACP 권한 요청 거절, 저장소 폴더 읽기 금지 |
-| 웹 | 된다: 막는 도구 목록 | **안 된다**: 웹에 관한 설정을 넘기지 않으므로 사용자의 Codex 설정에 따른다 | 명령이 꺼져 있을 때만 된다. 명령이 켜지면 세션이 `auto` 모드라 `fetch`가 권한 요청 없이 돌 수 있다 [추정]. `search` 종류는 지금 막지 않는다 |
+| 파일 수정·명령 실행 | 된다: 막는 도구 목록, 저장소 폴더 읽기 금지 | 그 백엔드의 Codex 점검에서 `guards.store_read == Ok`일 때만 된다(`docs/security-gaps-spec.md` 2.1·3장). 아니면 안 된다: `sandbox_mode="read-only"`는 쓰기만 막고 저장소 폴더(백엔드 토큰이 있는 곳) 읽기를 막지 않는다 | 된다: ACP 권한 요청 거절, 저장소 폴더 읽기 금지 |
+| 웹 | 된다: 막는 도구 목록 | `guards.web_off == Ok`이고 `guards.apps_off == Ok`일 때만 된다(같은 규약 2.2·2.3). 아니면 안 된다 | 된다: 웹이 꺼진 노드는 `default` 모드로 열고, `approve()`가 웹 도구·모르는 종류·모드 바꾸기를 거부한다(같은 규약 4장). 이 규약이 들어가기 전의 백엔드에서는 명령이 꺼져 있을 때만 된다 |
 
-   - 그래서 Codex는 명령과 웹이 **모두 켜진** 에이전트만 대신한다.
-   - Antigravity는 웹이 꺼지고 명령이 켜진 에이전트를 대신하지 않는다.
-   - 위의 "안 된다"는 대신 실행과 상관없이 원래 Codex·Antigravity 에이전트에도 있는 빈틈이다. 따로 고칠 일로 남긴다(12절).
+   - 그래서 Codex는 꺼진 권한마다 해당 점검이 `Ok`일 때만 그 권한이 꺼진 에이전트를 대신한다. 점검이 `Unsupported`·`Unknown`이거나 `guards`가 없는 이전 백엔드면, 명령과 웹이 **모두 켜진** 에이전트만 대신한다.
+   - Antigravity는 `docs/security-gaps-spec.md` 4장이 들어간 백엔드에서는 모든 조합을 대신한다. 그 전 백엔드에서는 웹이 꺼지고 명령이 켜진 에이전트를 대신하지 않는다. 백엔드가 4장을 갖췄는지는 `guards` 필드가 있는지로 본다(같은 판에 들어가는 것을 전제로 한다).
+   - 명령이 켜진 Claude·Antigravity는 웹을 꺼도 명령(curl 등)으로 나갈 수 있다. 이건 원래 에이전트에도 같으니 대신 실행의 판단에는 넣지 않는다.
 
 4. **켜진 권한**을 대신할 실행 환경이 주지 못하면 권한이 **줄어든 채로** 실행하고 로그에 적는다: `Antigravity로 대신하는 동안 웹을 쓸 수 없어요`. 권한이 늘어나는 조합은 3에서 이미 빠진다.
 5. 모델과 생각 강도
@@ -438,7 +439,7 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
    - 같은 백엔드의 **다른 그래프**의 Codex 에이전트 B에 요청이 와도 턴이 시작되지 않고, 같은 시각의 한도 대기가 된다.
    - B의 대기함 항목은 그대로 있고 시작하지 않은 요청이라 취소·수정할 수 있다.
    - 그래프 상태는 `오류`가 아니라 `재시도`·`한도`로 센다. Claude 에이전트는 영향이 없다.
-2. 자: 시각을 모르는 한도(백오프)는 막힘을 만들지 않는다. Claude `seven_day_opus`는 Opus 에이전트만 막는다. 모델이 기본값인 에이전트는 기본 모델로 판정한다. 실패 글에 "weekly"가 없어도 계정 정보로 `weekly`가 된다.
+2. 자: 시각을 모르는 한도(백오프)는 막힘을 만들지 않는다. Claude `seven_day_opus`는 Opus 에이전트만 막는다. 모델이 기본값인 에이전트는 CLI 설정에서 읽은 실제 모델로 판정한다(Claude 설정이 `opus`면 막힌다). 실패 글에 "weekly"가 없어도 계정 정보로 `weekly`가 된다.
 3. 자: 시험 차례
    - 막힘의 시각이 지나면 두 그래프에 걸쳐 한 에이전트만 먼저 시작한다. 성공하면 나머지가 이어서 시작하고, 다시 한도면 새 시각으로 막힌다.
    - 시험 턴이 다른 오류로 끝나거나 중지되면 다음 에이전트가 시험한다.
@@ -518,10 +519,7 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 - **모델의 판단:** 상태 알림 턴은 맡긴 에이전트의 판단에 기댄다. 모델이 거두지 않고 기다리기만 할 수 있다. 사용자 항목이 함께 있으므로 놓치지는 않는다.
 - **품질:** 대신 실행은 대화가 이어지지 않아 품질이 떨어질 수 있다. 요약은 4,000자까지다.
 - **예상 소진:** 직선으로 본 값이다.
-- **원래부터 있는 권한 빈틈(대신 실행과 별개):** 5.2절 표의 "안 된다"는 원래 Codex 에이전트에도 있다. 따로 고칠 일로 head에게 알린다.
-  - 읽기 전용 Codex 에이전트는 저장소 폴더를 읽을 수 있다.
-  - Codex는 `allow_web`을 강제하지 않는다.
-  - Antigravity는 명령이 켜지면 `fetch`가 확인 없이 돌 수 있고 [추정], `search` 종류를 막지 않는다.
+- **원래부터 있는 권한 빈틈(대신 실행과 별개):** 읽기 전용 Codex의 저장소 읽기, Codex의 웹 끄기, Antigravity의 `fetch`·`search`는 `docs/security-gaps-spec.md`에서 막는다. 그 규약이 들어가기 전의 백엔드나 점검이 `Ok`가 아닌 Codex에서는 빈틈이 남는다. 그래서 5.2절 표는 점검 결과에 따라 대신 실행을 고른다.
 - **대신하는 CLI의 전역 설정:** 대신하는 CLI는 사용자의 전역 설정(예: `~/.codex`의 MCP 서버)을 따른다. 노드 권한은 늘지 않지만 쓸 수 있는 도구가 원래와 다를 수 있다.
 - **대신 실행 중에 만든 자식:** 막힘이 끝나도 대신하던 실행 환경으로 남는다. 만들 때 로그에 `자식 qa-2는 Claude로 만들었어요 (Codex 한도 동안)`를 남긴다.
 - **옛 백엔드로 되돌리면:** 상태 알림이 답장처럼 보이고, 막힘 공유가 사라진다.
