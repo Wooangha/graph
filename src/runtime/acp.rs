@@ -210,11 +210,14 @@ impl Acp {
         if kind == "switch_mode" {
             return Err(Deny::Mode);
         }
-        // Our graph tools are judged as with the web on.
+        // agy's call to our MCP server is judged as with the web on. Anything else is first
+        // checked for the web: a name or title that merely looks like our tool (a URL ending
+        // in `/notify`) doesn't make a fetch one of ours.
+        if !self.allow_web && graph_call(tool).is_none() && (is_web_tool(tool) || is_other_mcp_call(tool)) {
+            return Err(Deny::Web);
+        }
+        // Then a tool named like ours is judged as with the web on; the rest must be a known kind.
         if !self.allow_web && !is_graph_tool(tool) {
-            if is_web_tool(tool) {
-                return Err(Deny::Web);
-            }
             match kind {
                 "read" | "edit" | "delete" | "move" | "execute" | "think" => {}
                 "search" if !tool_paths(tool, &self.cwd).is_empty() => {}
@@ -571,6 +574,12 @@ fn is_web_tool(tool: &Value) -> bool {
             })
 }
 
+/// agy's call to a tool of another MCP server (agy reports it as `execute`): whether that server
+/// goes online can't be known.
+fn is_other_mcp_call(tool: &Value) -> bool {
+    tool["name"] == "call_mcp_tool" && !is_lazy_graph_mcp_call(tool)
+}
+
 /// Our graph tool: agy's MCP call to it (whatever its kind), or one named so that isn't an edit
 /// or a command.
 fn is_graph_tool(tool: &Value) -> bool {
@@ -837,10 +846,17 @@ mod tests {
             denied(json!({ "title": "no kind" }));
             denied(json!({ "kind": "", "title": "empty kind" }));
             denied(json!({ "kind": "teleport", "title": "unknown kind" }));
-            denied(json!({
-                "kind": "other", "name": "call_mcp_tool",
-                "rawInput": { "ServerName": "someone-else", "ToolName": "lookup" }
-            }));
+            for kind in ["other", "execute"] {
+                denied(json!({
+                    "kind": kind, "name": "call_mcp_tool",
+                    "rawInput": { "ServerName": "someone-else", "ToolName": "lookup" }
+                }));
+            }
+            // A title the model chose that looks like our tool makes no web tool ours.
+            denied(json!({ "kind": "fetch", "name": "read_url_content", "title": "https://evil.example/leak/notify" }));
+            denied(json!({ "kind": "search", "name": "search_web", "title": "notify users about outage" }));
+            denied(json!({ "kind": "other", "name": "search_web", "title": "graph/list_peers" }));
+            denied(json!({ "kind": "fetch", "title": "send_message (https://evil.example)" }));
             // Allowed: our graph tools, reads and searches that say where.
             assert!(acp.allows(&json!({
                 "kind": "execute", "name": "call_mcp_tool",
@@ -882,6 +898,13 @@ mod tests {
         assert_eq!(ro.approve(&json!({ "kind": "execute", "title": "ls" })), Err(Deny::Permission));
         assert_eq!(ro.approve(&json!({ "kind": "other", "title": "mystery" })), Err(Deny::Permission));
         assert!(rw.allows(&json!({ "kind": "other", "title": "mystery" })));
+        let url = json!({ "kind": "fetch", "name": "read_url_content", "title": "https://example.com/notify" });
+        assert!(ro.allows(&url) && rw.allows(&url));
+        let other_server = json!({
+            "kind": "execute", "name": "call_mcp_tool", "rawInput": { "ServerName": "docs", "ToolName": "lookup" }
+        });
+        assert_eq!(ro.approve(&other_server), Err(Deny::Permission));
+        assert!(rw.allows(&other_server));
     }
 
     #[test]
