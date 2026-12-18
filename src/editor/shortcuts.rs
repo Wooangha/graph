@@ -4,6 +4,8 @@
 
 use gpui::{App, KeyBinding};
 
+use crate::text_input::key_binding;
+
 use super::{
     CancelRename, ClearSelection, ClosePalette, CopySelected, DeleteSelected, DuplicateSelected, FindInLog, FitView,
     NewProject, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenPalette, OpenProject, PaletteDown, PaletteUp, PasteClip,
@@ -15,7 +17,7 @@ use super::{
 pub struct Binding {
     pub key: &'static str,
     pub context: Option<&'static str>,
-    make: fn(&'static str, Option<&'static str>) -> KeyBinding,
+    make: fn(&'static str, Option<&'static str>, &App) -> KeyBinding,
 }
 
 /// A line of the shortcut sheet and the bindings behind it.
@@ -28,7 +30,7 @@ pub struct Shortcut {
 
 macro_rules! bind {
     ($key:literal, $action:expr, $context:expr) => {
-        Binding { key: $key, context: $context, make: |k, c| KeyBinding::new(k, $action, c) }
+        Binding { key: $key, context: $context, make: |k, c, cx| key_binding(k, $action, c, cx) }
     };
 }
 
@@ -189,8 +191,8 @@ pub fn terminal_mask() -> Vec<&'static str> {
 /// palette's ↑/↓ win over plain cursor movement.
 pub fn bind_keys(cx: &mut App) {
     let mut all: Vec<KeyBinding> =
-        SHORTCUTS.iter().flat_map(|s| s.bindings.iter()).map(|b| (b.make)(b.key, b.context)).collect();
-    all.extend(terminal_mask().into_iter().map(|k| KeyBinding::new(k, gpui::NoAction, Some("Terminal"))));
+        SHORTCUTS.iter().flat_map(|s| s.bindings.iter()).map(|b| (b.make)(b.key, b.context, cx)).collect();
+    all.extend(terminal_mask().into_iter().map(|k| key_binding(k, gpui::NoAction, Some("Terminal"), cx)));
     cx.bind_keys(all);
 }
 
@@ -206,6 +208,20 @@ mod tests {
                     continue; // Cmd+` belongs to macOS
                 }
                 assert!(!b.key.starts_with("ctrl-") && !b.key.starts_with("cmd-"), "{} should use secondary-", b.key);
+            }
+        }
+    }
+
+    #[test]
+    fn every_key_parses_on_every_platform() {
+        // Parsed when the app starts: a bad key would stop it there.
+        use gpui::{Keystroke, OperatingSystem};
+        let all = SHORTCUTS.iter().flat_map(|s| s.bindings).map(|b| b.key).chain([TERMINAL_KEY]);
+        for k in all {
+            for os in [OperatingSystem::Mac, OperatingSystem::Windows, OperatingSystem::Linux] {
+                for stroke in k.split_whitespace() {
+                    assert!(Keystroke::parse_with_os(stroke, os).is_ok(), "{k} on {os:?}");
+                }
             }
         }
     }
@@ -239,7 +255,9 @@ mod tests {
     #[test]
     fn no_binding_is_registered_outside_the_table() {
         for (name, src) in [("mod.rs", include_str!("mod.rs")), ("palette.rs", include_str!("palette.rs"))] {
-            assert!(!src.contains("KeyBinding::new("), "{name} registers a key outside shortcuts.rs");
+            for call in ["KeyBinding::new(", "key_binding("] {
+                assert!(!src.contains(call), "{name} registers a key outside shortcuts.rs");
+            }
         }
     }
 }

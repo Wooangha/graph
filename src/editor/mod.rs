@@ -1127,7 +1127,7 @@ impl GraphEditor {
         let sub = cx.subscribe_in(&input, window, |this: &mut Self, _, _: &Submit, window, cx| {
             this.commit_rename(window, cx);
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.renaming_graph = Some((id, input, sub));
         cx.notify();
     }
@@ -1142,7 +1142,7 @@ impl GraphEditor {
             cx.notify();
             return;
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let machine = self.renaming_machine.clone();
         let renamed = id.clone();
         self.store_op(
@@ -1162,7 +1162,7 @@ impl GraphEditor {
 
     pub(super) fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.renaming_graph.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }

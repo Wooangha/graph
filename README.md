@@ -228,7 +228,7 @@ Installing the backend on a Linux or macOS machine uses the release of the same 
 
 ### Build from source
 
-You need Rust. On Windows both toolchains work: GNU (set up in `.cargo/config.toml`, linking with rustup's bundled lld) and MSVC. On macOS you also need Apple's command line tools (`xcode-select --install`). At run time, `claude`, `codex` and/or `agy` must be installed and logged in; `agy` is found on PATH or in `%LOCALAPPDATA%\agy\bin`.
+You need a recent stable Rust (1.95 or later; `rustup update stable`). On Windows both toolchains work: GNU (set up in `.cargo/config.toml`, linking with rustup's bundled lld) and MSVC. On macOS you also need Apple's command line tools (`xcode-select --install`). At run time, `claude`, `codex` and/or `agy` must be installed and logged in; `agy` is found on PATH or in `%LOCALAPPDATA%\agy\bin`.
 
 ```powershell
 cargo run

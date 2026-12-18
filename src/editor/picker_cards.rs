@@ -2,7 +2,7 @@
 //! first-run onboarding (O1) and the picker that adds an agent right on the canvas (E4).
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
+    Anchor, AnyElement, ClickEvent, Context, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     SharedString, Stateful, Window, anchored, deferred, div, prelude::*, px, relative, rgb,
 };
 
@@ -163,7 +163,7 @@ impl GraphEditor {
     /// Opens the picker that adds an agent at `spot`. The canvas takes the focus, so Esc closes it.
     pub(super) fn open_node_picker(&mut self, spot: NewNodeSpot, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard_edit(cx) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             self.node_picker = Some(spot);
             cx.notify();
         }
@@ -229,7 +229,7 @@ impl GraphEditor {
             .children(runtimes)
             .when(!presets.is_empty(), |d| d.child(title("내 프리셋")).children(presets));
         Some(
-            deferred(anchored().anchor(Corner::TopLeft).position(spot.menu).snap_to_window().child(panel))
+            deferred(anchored().anchor(Anchor::TopLeft).position(spot.menu).snap_to_window().child(panel))
                 .into_any_element(),
         )
     }

@@ -214,7 +214,7 @@ impl GraphEditor {
         subs.push(cx.subscribe(&identity, |this: &mut Self, _, _: &Changed, cx| this.refresh_key_check(cx)));
         let advanced =
             !f.ssh_port.is_empty() || !f.proxy_jump.is_empty() || !f.remote_cmd.is_empty() || !f.manual_port.is_empty();
-        window.focus(&target.focus_handle(cx));
+        window.focus(&target.focus_handle(cx), cx);
         self.machine_dialog = Some(MachineDialog {
             editing,
             base,
@@ -251,7 +251,7 @@ impl GraphEditor {
         if let Some(d) = self.machine_dialog.take() {
             d.stop_test();
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -514,7 +514,7 @@ impl GraphEditor {
     /// "연결" on the key setup drawer: save the machine (with the new key) and connect.
     pub(super) fn finish_key_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.setup_terminal = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let Some(cfg) = self.setup_connect.take() else { return };
         let id = self.save_machine_cfg(cfg, cx);
         self.open_graph(id, None, cx);

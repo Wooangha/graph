@@ -1,8 +1,8 @@
 //! Background history requests, row actions and the history row's context menu.
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Corner, CursorStyle, HighlightStyle, MouseButton, MouseDownEvent,
-    Pixels, Point, StyledText, Window, anchored, deferred, div, prelude::*, px, rgb,
+    AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, HighlightStyle, MouseButton, MouseDownEvent, Pixels,
+    Point, StyledText, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
 use super::history::{HistoryKey, OlderAction, OlderRow, PAGE_SIZE};
@@ -126,7 +126,7 @@ impl GraphEditor {
             this.toolbar_menu = None;
             this.nav_menu = None;
             this.message_menu = None;
-            window.focus(&this.focus);
+            window.focus(&this.focus, cx);
             this.act.older_menu = Some(OlderMenu { key: history_key.clone(), file: file.clone(), at: event.position });
             cx.notify();
         });
@@ -204,7 +204,7 @@ impl GraphEditor {
             },
         )));
         Some(
-            deferred(anchored().anchor(Corner::TopLeft).position(menu.at).snap_to_window().child(panel))
+            deferred(anchored().anchor(gpui::Anchor::TopLeft).position(menu.at).snap_to_window().child(panel))
                 .into_any_element(),
         )
     }

@@ -1,7 +1,7 @@
 //! Top toolbar, resizable right sidebar, overview, node/group settings, and multi-select panel.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, CursorStyle, FontWeight, MouseButton, MouseDownEvent, ScrollHandle,
+    Anchor, AnyElement, ClickEvent, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, ScrollHandle,
     SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative, rgb,
 };
 
@@ -113,7 +113,7 @@ impl GraphEditor {
                         }),
                     ));
                 deferred(
-                    anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(26.))).snap_to_window().child(items),
+                    anchored().anchor(Anchor::TopLeft).offset(point(px(0.), px(26.))).snap_to_window().child(items),
                 )
             });
             div()
@@ -191,7 +191,7 @@ impl GraphEditor {
                         })),
                 );
             }
-            deferred(anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(items))
+            deferred(anchored().anchor(Anchor::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(items))
         });
 
         // "⋯" dropdown: things used now and then.
@@ -233,7 +233,7 @@ impl GraphEditor {
                     this.toolbar_menu = None;
                     this.show_shortcuts(&ShowShortcuts, w, cx)
                 })));
-            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(34.))).snap_to_window().child(items))
+            deferred(anchored().anchor(Anchor::TopRight).offset(point(px(0.), px(34.))).snap_to_window().child(items))
         });
 
         let left = div()
@@ -1318,7 +1318,7 @@ impl GraphEditor {
                         }),
                     ),
                 );
-            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(items))
+            deferred(anchored().anchor(Anchor::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(items))
         });
 
         let header = div()
@@ -2485,7 +2485,7 @@ impl GraphEditor {
                         })),
                 );
             }
-            deferred(anchored().anchor(Corner::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(panel))
+            deferred(anchored().anchor(Anchor::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(panel))
         });
         div()
             .relative()

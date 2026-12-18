@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use gpui::{
     AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Point, ScrollWheelEvent, Size, Window, div, img, point, prelude::*, px, rgb,
+    Point, ScrollEvent, Size, Window, div, img, point, prelude::*, px, rgb,
 };
 
 use super::GraphEditor;
@@ -90,7 +90,7 @@ pub(super) fn message_image(
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 // Keys go to the picture now, not to the message being written behind it.
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 this.open_image(&open, cx);
             }))
             .child(picture),
@@ -127,7 +127,7 @@ impl GraphEditor {
         cx.notify();
     }
 
-    fn image_wheel(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn image_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let Some(view) = &mut self.image_view else { return };
         let (area, scale) = (window.viewport_size(), window.scale_factor());
@@ -204,7 +204,7 @@ impl GraphEditor {
                 .overflow_hidden()
                 .occlude()
                 .bg(alpha(BG, 0xe6))
-                .on_scroll_wheel(cx.listener(Self::image_wheel))
+                .on_scroll(cx.listener(Self::image_wheel))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {

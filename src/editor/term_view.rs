@@ -14,8 +14,8 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, FontStyle,
     FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollWheelEvent, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, point, prelude::*,
-    px, rgb,
+    Point, ScrollEvent, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, point, prelude::*, px,
+    rgb,
 };
 
 use crate::pty::{PtyTerminal, TermMode};
@@ -158,6 +158,13 @@ impl TerminalView {
         self.pty.as_ref().and_then(|p| p.title())
     }
 
+    /// Types an unfinished IME composition as it stands.
+    fn commit_marked(&mut self) {
+        if let (Some(text), Some(p)) = (self.marked.take(), &self.pty) {
+            p.write(text.as_bytes());
+        }
+    }
+
     /// Ends the shell; the next render starts a fresh one in the current directory.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.pty = None;
@@ -193,7 +200,7 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if let (Some(p), Some((point, side))) = (self.pty.clone(), self.cell_at(e.position)) {
             if e.modifiers.shift && p.has_selection() {
                 p.select_update(point, side);
@@ -346,7 +353,7 @@ impl TerminalView {
         // Plain characters fall through to the input handler (it also carries IME text).
     }
 
-    fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = &self.pty {
             let dy = f32::from(e.delta.pixel_delta(px(LINE_H)).y);
             let lines = whole_lines(&mut self.wheel_rest, dy);
@@ -533,6 +540,11 @@ impl Render for TerminalView {
         let cell_w = self.cell_width(window);
         let focused = self.focus.is_focused(window);
         let entity = cx.entity();
+        // Since gpui 0.3, Windows ends a composition when focus leaves and hands its result to
+        // whatever has focus then: type what was composed here instead.
+        if !focused {
+            self.commit_marked();
+        }
 
         // Snapshot the visible grid into styled rows.
         let mut rows: Vec<Row> = Vec::new();
@@ -671,7 +683,7 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -679,7 +691,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     // Like Windows Terminal: right-click copies a selection, else pastes.
                     if !this.copy_selection(cx) {
                         this.paste(cx);
@@ -766,8 +778,9 @@ impl EntityInputHandler for TerminalView {
         self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
     }
 
+    // The composition ends as it stands, e.g. on a click while composing (Linux; macOS since gpui 0.3).
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.commit_marked();
         cx.notify();
     }
 

@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, ScrollWheelEvent, SharedString, Window, canvas, div, point, prelude::*,
-    px, relative, rgb,
+    MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString, Window, canvas, div, point, prelude::*, px,
+    relative, rgb,
 };
 
 use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H, MEMBER_STEP, NODE_H, NODE_W};
@@ -230,7 +230,7 @@ impl GraphEditor {
     }
 
     /// The wheel scrolls the canvas; with Ctrl (Cmd) it zooms around the pointer.
-    fn canvas_wheel(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn canvas_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = e.delta.pixel_delta(window.line_height());
         if e.modifiers.control || e.modifiers.platform {
             let at = sub(e.position, self.canvas_origin.get());
@@ -377,7 +377,7 @@ impl GraphEditor {
 
     /// Left click/drag on empty canvas: select an edge if clicked on one, else rubber-band selection.
     fn canvas_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if self.pending_delete.as_ref().is_some_and(PendingDelete::on_canvas) {
             self.pending_delete = None;
         }
@@ -612,7 +612,7 @@ impl GraphEditor {
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        window.focus(&this.focus);
+                        window.focus(&this.focus, cx);
                         if e.modifiers.shift {
                             this.toggle_selected(gid, cx);
                             return;
@@ -1174,7 +1174,7 @@ impl GraphEditor {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::canvas_mouse_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::canvas_mouse_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::canvas_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::canvas_wheel))
+            .on_scroll(cx.listener(Self::canvas_wheel))
             .child(painter)
             .children(empty_hint)
             .children(groups)
@@ -1398,7 +1398,7 @@ impl GraphEditor {
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     if e.modifiers.shift {
                         this.toggle_selected(id, cx);
                         return;

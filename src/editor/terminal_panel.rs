@@ -61,12 +61,12 @@ impl GraphEditor {
                 Some((.., view)) => view.focus_handle(cx),
                 None => self.terminal(cx).focus_handle(cx),
             };
-            window.focus(&focus);
+            window.focus(&focus, cx);
         } else {
             if matches!(self.drag, Drag::ResizeTerminal { .. }) {
                 self.drag = Drag::None;
             }
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -107,7 +107,7 @@ impl GraphEditor {
         let focus = view.focus_handle(cx);
         self.setup_terminal = Some((badge, title, view));
         self.terminal_open = true;
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -250,7 +250,7 @@ impl GraphEditor {
                     .child(icon_button("term-setup-close", "×", "닫기").on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| {
                             this.setup_terminal = None;
-                            window.focus(&this.focus);
+                            window.focus(&this.focus, cx);
                             cx.notify();
                         },
                     )))
@@ -295,7 +295,7 @@ impl GraphEditor {
                             move |this, _: &ClickEvent, window, cx| {
                                 let term = this.terminal(cx);
                                 term.read(cx).send_text(&cmd);
-                                window.focus(&term.focus_handle(cx));
+                                window.focus(&term.focus_handle(cx), cx);
                             },
                         )))
                     })
@@ -311,7 +311,7 @@ impl GraphEditor {
                     .child(icon_button("term-restart", "↻", "새 셸").on_click(cx.listener(
                         |this, _: &ClickEvent, w, cx| {
                             this.terminal(cx).update(cx, |t, cx| t.restart(cx));
-                            w.focus(&this.terminal(cx).focus_handle(cx));
+                            w.focus(&this.terminal(cx).focus_handle(cx), cx);
                         },
                     )))
                     .children(self.external_terminal_button(cx))

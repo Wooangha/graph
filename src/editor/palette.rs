@@ -360,17 +360,17 @@ impl GraphEditor {
             }
         }
         match self.overlay.pending_focus.take() {
-            Some(FocusTarget::Chat) => window.focus(&self.chat.focus_handle(cx)),
+            Some(FocusTarget::Chat) => window.focus(&self.chat.focus_handle(cx), cx),
             Some(FocusTarget::NameField) => {
                 if let Some(f) = self.fields.first() {
-                    window.focus(&f.input.focus_handle(cx));
+                    window.focus(&f.input.focus_handle(cx), cx);
                 }
             }
             Some(FocusTarget::Palette) => match self.overlay.mode {
-                Mode::Palette => window.focus(&self.overlay.input.focus_handle(cx)),
-                _ => window.focus(&self.overlay.focus),
+                Mode::Palette => window.focus(&self.overlay.input.focus_handle(cx), cx),
+                _ => window.focus(&self.overlay.focus, cx),
             },
-            Some(FocusTarget::Canvas) => window.focus(&self.focus),
+            Some(FocusTarget::Canvas) => window.focus(&self.focus, cx),
             None => {}
         }
     }
