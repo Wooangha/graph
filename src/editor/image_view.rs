@@ -1,5 +1,5 @@
-//! A picture from a message, large: the wheel zooms, a drag moves it, Esc or a click beside it
-//! closes it.
+//! A picture from a message, large: the wheel or a touchpad pinch zooms, a drag moves it, Esc or
+//! a click beside it closes it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,6 +11,7 @@ use gpui::{
 
 use super::GraphEditor;
 use super::components::ghost;
+use super::pinch::{TargetKind, pinch_target};
 use super::sharp_image::{self, Dims, sharp_fill, sharp_image};
 use super::theme::{BG, BORDER, FS_BODY_SM, MUTED, PANEL, alpha};
 
@@ -56,6 +57,45 @@ fn zoomed_image(
     let new = (old * by).clamp(fit.min(1.), MAX_ZOOM);
     let offset = zoomed_offset(offset, at, new / old);
     if fit <= 1. && new <= fit { (None, Point::default()) } else { (Some(new), offset) }
+}
+
+/// A pinch: like [`zoomed_image`], but from the fitted state it starts where the picture is
+/// shown (lifted for the bar), as the first drag does, so it does not jump.
+fn pinched_image(
+    fit: f32,
+    zoom: Option<f32>,
+    offset: Point<Pixels>,
+    at: Point<Pixels>,
+    by: f32,
+) -> (Option<f32>, Point<Pixels>) {
+    let (zoom, offset) = match zoom {
+        None => (Some(fit), point(px(0.), px(-BAR_H / 2.))),
+        zoom => (zoom, offset),
+    };
+    zoomed_image(fit, zoom, offset, at, by)
+}
+
+impl ImageView {
+    /// Pinched by `by` around `at`. Back at fitted, a drag ends there: the picture stays in the
+    /// middle until it is pressed again.
+    fn pinch(&mut self, fit: f32, at: Point<Pixels>, by: f32) {
+        (self.zoom, self.offset) = pinched_image(fit, self.zoom, self.offset, at, by);
+        if self.zoom.is_none() {
+            self.drag = None;
+        }
+    }
+
+    /// The mouse moved to `position`: a drag moves the picture along. Whether it moved.
+    fn drag_to(&mut self, position: Point<Pixels>, left_down: bool) -> bool {
+        let Some(last) = self.drag else { return false };
+        if !left_down {
+            self.drag = None;
+            return false;
+        }
+        self.offset += position - last;
+        self.drag = Some(position);
+        true
+    }
 }
 
 fn is_gif(path: &Path) -> bool {
@@ -138,6 +178,15 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// A touchpad pinch, anywhere in the window, as the wheel zooms.
+    pub(super) fn pinch_picture(&mut self, by: f32, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.image_view else { return };
+        let (area, scale) = (window.viewport_size(), window.scale_factor());
+        let fit = fit_zoom(view.natural, area, scale);
+        view.pinch(fit, position - point(area.width / 2., area.height / 2.), by);
+        cx.notify();
+    }
+
     pub(super) fn render_image_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = self.image_view.as_ref()?;
         let (area, scale) = (window.viewport_size(), window.scale_factor());
@@ -214,14 +263,9 @@ impl GraphEditor {
                 )
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                     let Some(view) = &mut this.image_view else { return };
-                    let Some(last) = view.drag else { return };
-                    if e.pressed_button != Some(MouseButton::Left) {
-                        view.drag = None;
-                        return;
+                    if view.drag_to(e.position, e.pressed_button == Some(MouseButton::Left)) {
+                        cx.notify();
                     }
-                    view.offset += e.position - last;
-                    view.drag = Some(e.position);
-                    cx.notify();
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -231,6 +275,7 @@ impl GraphEditor {
                         }
                     }),
                 )
+                .child(pinch_target(TargetKind::Picture, cx.entity().downgrade(), self.pinch_targets.clone()))
                 .child(
                     div()
                         .id("image-view-picture")
@@ -316,5 +361,49 @@ mod tests {
         assert_eq!(zoom, Some(1.5));
         assert_ne!(offset, Point::default());
         assert_eq!(zoomed_image(1., zoom, offset, at, 0.5), (None, Point::default()));
+    }
+
+    fn view(zoom: Option<f32>, offset: Point<Pixels>) -> ImageView {
+        ImageView { path: PathBuf::from("a.png"), natural: (100, 100), zoom, offset, drag: None }
+    }
+
+    #[test]
+    fn pinch_a5_large_pictures_fit_again_and_small_ones_stay_at_one_hundred_percent() {
+        let at = point(px(120.), px(-60.));
+        // Large (fits at 40 %), being dragged: at the minimum it fits again, centered, and the
+        // drag ends there.
+        let mut large = view(Some(1.), point(px(35.), px(-45.)));
+        large.drag = Some(point(px(500.), px(400.)));
+        for _ in 0..30 {
+            large.pinch(0.4, at, 0.9);
+        }
+        assert_eq!((large.zoom, large.offset, large.drag), (None, Point::default(), None));
+        assert!(!large.drag_to(point(px(560.), px(470.)), true), "the button is still down");
+        assert_eq!(large.offset, Point::default(), "it stays in the middle");
+        // Small (opened at 200 %): it stops at 100 %, and pinching on changes nothing.
+        let mut small = view(None, Point::default());
+        for _ in 0..30 {
+            small.pinch(2., at, 0.9);
+        }
+        assert_eq!(small.zoom, Some(1.));
+        let rest = small.offset;
+        small.pinch(2., at, 0.5);
+        assert_eq!((small.zoom, small.offset), (Some(1.), rest));
+        small.pinch(2., at, 1.25);
+        assert_eq!(small.zoom, Some(1.25), "turning back counts at once");
+    }
+
+    #[test]
+    fn a_first_pinch_from_fitted_starts_where_the_picture_is_shown() {
+        let at = point(px(120.), px(-60.));
+        // Shown lifted by half the bar; a pinch by almost nothing leaves it there.
+        let (zoom, offset) = pinched_image(2., None, Point::default(), at, 1.0001);
+        assert!((zoom.unwrap() - 2.0002).abs() < 1e-4);
+        assert!(f32::from(offset.x).abs() < 0.1 && (f32::from(offset.y) + BAR_H / 2.).abs() < 0.1, "{offset:?}");
+        // Not fitted: it goes on from where it is.
+        let moved = point(px(30.), px(10.));
+        assert_eq!(pinched_image(2., Some(3.), moved, at, 1.5), zoomed_image(2., Some(3.), moved, at, 1.5));
+        // Large and fitted, pinched smaller: it stays fitted.
+        assert_eq!(pinched_image(0.4, None, Point::default(), at, 0.8), (None, Point::default()));
     }
 }

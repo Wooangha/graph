@@ -84,9 +84,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut { desc: "화면에 맞추기", bindings: &[bind!("secondary-0", FitView, None)], in_terminal: false },
     Shortcut {
         desc: if cfg!(target_os = "macos") {
-            "캔버스 확대 / 축소 (Cmd+휠도 가능)"
+            "캔버스 확대 / 축소 (Cmd+휠, 터치패드 핀치도 가능)"
         } else {
-            "캔버스 확대 / 축소 (Ctrl+휠도 가능)"
+            "캔버스 확대 / 축소 (Ctrl+휠, 터치패드 핀치도 가능)"
         },
         bindings: &[bind!("secondary-=", ZoomIn, None), bind!("secondary--", ZoomOut, None)],
         in_terminal: false,

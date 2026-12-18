@@ -24,6 +24,7 @@ mod nav;
 mod palette;
 mod perf;
 mod picker_cards;
+mod pinch;
 mod remote_backend_card;
 mod remote_fs_modal;
 mod remote_images;
@@ -299,6 +300,11 @@ pub struct GraphEditor {
     pub(super) nav_menu: Option<(nav::NavMenu, Point<Pixels>)>,
     /// The picture that is open large.
     image_view: Option<image_view::ImageView>,
+    /// The touchpad pinch being followed, where it can land in this frame, and what the
+    /// current event zooms (set in the capture phase, taken in the bubble phase).
+    pinch: pinch::Pinch,
+    pinch_targets: pinch::SharedTargets,
+    pinch_now: Option<(pinch::PinchOwner, f32)>,
     /// The right-click menu of a message the user sent.
     message_menu: Option<message_menu::MessageMenu>,
     /// Overview help card unfolded.
@@ -581,6 +587,9 @@ impl GraphEditor {
             toolbar_menu: None,
             nav_menu: None,
             image_view: None,
+            pinch: pinch::Pinch::default(),
+            pinch_targets: Rc::default(),
+            pinch_now: None,
             message_menu: None,
             rewrite: None,
             help_open: false,
@@ -2325,6 +2334,8 @@ impl Render for GraphEditor {
             .on_action(cx.listener(Self::palette_up))
             .on_action(cx.listener(Self::palette_down))
             .on_action(cx.listener(Self::rename_selected))
+            // First, so it sees every pinch before anything can stop it.
+            .child(pinch::pinch_root(cx.entity().downgrade(), self.pinch_targets.clone()))
             .child(toolbar)
             .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
             .children(message_menu)

@@ -44,7 +44,7 @@ To see who asked whom, how long it took and what it cost, click an empty spot on
 | To do this | Use |
 |---|---|
 | Add an agent | **+ 추가** in the toolbar, or double-click empty canvas |
-| Move around | Right-drag or wheel to pan, `Ctrl`+wheel to zoom, `Ctrl+0` to see everything |
+| Move around | Right-drag or wheel to pan, `Ctrl`+wheel or a touchpad pinch to zoom, `Ctrl+0` to see everything |
 | Select several | Drag a box, or `Shift`+click |
 | Copy agents, also to another graph | `Ctrl+C`, `Ctrl+V` |
 | Undo a canvas edit | `Ctrl+Z` |

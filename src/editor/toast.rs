@@ -8,6 +8,7 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, MouseButton, div, prelud
 
 use super::GraphEditor;
 use super::components::dot;
+use super::pinch::{TargetKind, pinch_target};
 use super::theme::{
     ACCENT, ACCENT_SOFT, AMBER, BORDER, BORDER_STRONG, CODE_BG, FAINT, MONO, MUTED, RED, SURFACE, TEXT, alpha,
 };
@@ -240,6 +241,7 @@ impl GraphEditor {
         if self.toasts.items.is_empty() {
             return None;
         }
+        let (editor, targets) = (cx.entity().downgrade(), self.pinch_targets.clone());
         let cards = self.toasts.items.iter().map(|t| {
             let id = t.id;
             let border = match t.severity {
@@ -337,9 +339,11 @@ impl GraphEditor {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            // Reading long details must not move the canvas behind.
+                            .relative()
+                            // Reading long details must not move the canvas behind, nor a pinch zoom it.
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(pinch_target(TargetKind::Swallow, editor.clone(), targets.clone()))
                             .child(
                                 div()
                                     .id(("toast-details-body", id))
