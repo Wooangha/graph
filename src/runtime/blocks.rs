@@ -75,10 +75,11 @@ impl Block {
     }
 }
 
-/// The model family a node's limit can be narrowed to: its model, or its CLI's default model when
-/// it leaves the model empty, names Opus or Sonnet. Other models only share account-wide blocks.
-pub fn model_family(graph: &Graph, node: &AgentNode) -> Option<QuotaScope> {
-    let model = graph.model_for(node);
+/// The model family a node's limit can be narrowed to: its model, else its CLI's default as `cli`
+/// (the backend's snapshot, `docs/runtime-defaults-spec.md` 5) or the app's, names Opus or Sonnet.
+/// Other models, and an unknown one, only share account-wide blocks.
+pub fn model_family(graph: &Graph, node: &AgentNode, cli: Option<&super::defaults::CliDefaults>) -> Option<QuotaScope> {
+    let (model, _) = super::defaults::agent_model(graph, node, cli);
     let model = if model.is_empty() { node.runtime.default_model().to_string() } else { model };
     let model = model.to_ascii_lowercase();
     if model.contains("opus") {

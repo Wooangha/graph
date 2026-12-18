@@ -204,9 +204,16 @@ pub fn profile(rt: Runtime, model: &str, effort: &str) -> Profile {
     Profile { summary, strengths, weaknesses, speed, cost }
 }
 
-/// The profile of a configured node, with project defaults applied.
-pub fn node_profile(graph: &crate::model::Graph, node: &AgentNode) -> Profile {
-    profile(node.runtime, &graph.model_for(node), &graph.effort_for(node))
+/// The profile of a configured node, with project defaults applied and then `cli`, its CLI's own
+/// (`docs/runtime-defaults-spec.md` 5; `None`: not known). Reads no file.
+pub fn node_profile(
+    graph: &crate::model::Graph,
+    node: &AgentNode,
+    cli: Option<&crate::runtime::defaults::CliDefaults>,
+) -> Profile {
+    let (model, _) = crate::runtime::defaults::agent_model(graph, node, cli);
+    let (effort, _) = crate::runtime::defaults::agent_effort(graph, node, cli);
+    profile(node.runtime, &model, &effort)
 }
 
 impl Profile {

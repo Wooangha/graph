@@ -72,14 +72,19 @@ impl AgentRuntime {
                     .map(|r| r.id)
                     .collect();
                 open_requests_from_me.sort_unstable();
+                let cli = s.cli_defaults(p);
+                let (model, model_from) = super::defaults::agent_model(&s.graph, p, cli.as_ref());
+                let (effort, effort_from) = super::defaults::agent_effort(&s.graph, p, cli.as_ref());
                 let mut peer = json!({
                     "id": p.id,
                     "name": p.name,
                     "description": p.description,
                     "runtime": p.runtime.label(),
-                    "model": s.graph.model_for(p),
-                    "effort": s.graph.effort_for(p),
-                    "profile": crate::capabilities::node_profile(&s.graph, p).to_json(),
+                    "model": model,
+                    "model_from": model_from.as_str(),
+                    "effort": effort,
+                    "effort_from": effort_from.as_str(),
+                    "profile": s.profile_of(p).to_json(),
                     "status": status,
                     "archived": p.archived,
                     "spawned_by": p.spawned_by,

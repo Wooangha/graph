@@ -50,6 +50,8 @@ mod cancel_tests;
 #[cfg(test)]
 mod cost_tests;
 #[cfg(test)]
+mod defaults_tests;
+#[cfg(test)]
 mod graph_edit_tests;
 #[cfg(test)]
 mod graph_edits_tests;
@@ -156,6 +158,7 @@ impl AgentRuntime {
                 saving: Default::default(),
                 create_graph: None,
                 blocks: Default::default(),
+                defaults: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -187,6 +190,11 @@ impl AgentRuntime {
     /// the graph is loaded.
     pub fn share_blocks(&self, blocks: Arc<RuntimeBlocks>, graph: &str) {
         self.lock().blocks = blocks::BlockLink { blocks, graph: graph.to_string() };
+    }
+
+    /// Makes this runtime look at the backend's snapshot of the CLIs' defaults.
+    pub fn share_defaults(&self, defaults: Arc<defaults::RuntimeDefaults>) {
+        self.lock().defaults = defaults;
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -517,7 +525,13 @@ impl AgentRuntime {
                         // block goes (see `block_gate`), not only at its own time.
                         st.on_block = !q.held_by_block
                             && q.quota_known
-                            && s.blocks.blocks.covering(n.runtime, model_family(&project.graph, n)).is_some();
+                            && s.blocks
+                                .blocks
+                                .covering(
+                                    n.runtime,
+                                    model_family(&project.graph, n, s.defaults.for_node(&project.graph, n).as_ref()),
+                                )
+                                .is_some();
                     }
                 }
             } else if st.log.last().is_some_and(|l| l.kind != LogKind::System || !l.text.starts_with("──")) {

@@ -1388,6 +1388,72 @@ mod tests {
             .unwrap();
         assert_eq!(code, 401);
     }
+
+    /// `docs/runtime-defaults-spec.md` 6, items 6, 19, 24–27: `/api/health` reads the CLIs'
+    /// defaults again first, per machine and per agent's folder, with nothing else from the files.
+    #[test]
+    fn health_reads_the_clis_defaults_again_and_nothing_else() {
+        use crate::runtime::defaults::{Origin, Sources};
+        let f = fixture();
+        let home = f.dir.join("home");
+        let work = f.dir.join("work");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(work.join(".claude")).unwrap();
+        let settings = home.join(".claude").join("settings.json");
+        let secret = "sk-test-SECRET";
+        let write = |effort: &str| {
+            let text = json!({"model": "opus", "effortLevel": effort, "env": {"ANTHROPIC_API_KEY": secret}});
+            std::fs::write(&settings, text.to_string()).unwrap();
+        };
+        write("xhigh");
+        std::fs::write(work.join(".claude").join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        f.hub.defaults().set_sources(Sources { home: Some(home.clone()), ..Sources::default() });
+        let mut g = f.rt.lock().graph.clone();
+        g.node_mut(f.node).unwrap().workdir = work.display().to_string();
+        f.rt.sync_graph(&g);
+        let gid = f.hub.active().unwrap().id.clone();
+
+        let health = || client(&f).call("GET", "/api/health", None).unwrap();
+        let claude =
+            |h: &Value| h["runtimes"].as_array().unwrap().iter().find(|r| r["runtime"] == "ClaudeCli").cloned();
+        let h = health();
+        let machine = claude(&h).expect("the Claude entry")["defaults"].clone();
+        assert_eq!(machine["model"]["value"], "opus");
+        assert_eq!(
+            machine["model"]["from"],
+            json!({"kind": "file", "path": "~/.claude/settings.json", "key": "model"})
+        );
+        assert_eq!(machine["effort"]["value"], "xhigh");
+        let node = h["workdirs"].as_array().unwrap().iter().find(|w| w["graph_id"] == gid.as_str()).unwrap().clone();
+        assert_eq!(node["defaults"]["model"]["value"], "sonnet", "the folder's settings come first");
+        let from: Origin = serde_json::from_value(node["defaults"]["model"]["from"].clone()).unwrap();
+        assert!(matches!(&from, Origin::File { path, .. } if path.ends_with("settings.json") && path.contains("work")));
+        assert!(!h.to_string().contains(secret));
+
+        // The agent's tools see the same snapshot.
+        let me = {
+            let s = f.rt.lock();
+            s.defaults.for_node(&s.graph, s.graph.node(f.node).unwrap())
+        };
+        assert_eq!(me.and_then(|d| d.model).map(|m| m.value).as_deref(), Some("sonnet"));
+
+        // Changed on disk: the next answer has it.
+        write("low");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&settings).unwrap().set_modified(later).unwrap();
+        assert_eq!(claude(&health()).unwrap()["defaults"]["effort"]["value"], "low");
+
+        // Broken right beside the secret: only where, never what.
+        std::fs::write(&settings, format!(r#"{{"env":{{"ANTHROPIC_API_KEY":"{secret}" x}}}}"#)).unwrap();
+        let h = health();
+        let machine = claude(&h).unwrap()["defaults"].clone();
+        assert!(machine["model"].is_null() && machine["effort"].is_null(), "{machine}");
+        let problem = machine["problems"][0].as_str().unwrap();
+        assert!(problem.contains("형식이 잘못됐어요"), "{problem}");
+        assert!(!h.to_string().contains(secret));
+        let log = std::fs::read_to_string(crate::daemon_log::path(&f.dir)).unwrap_or_default();
+        assert!(!log.contains(secret));
+    }
 }
 
 #[cfg(test)]

@@ -257,11 +257,11 @@ fn claude_weekly_opus_limit_holds_back_only_opus_agents() {
     // The graph's default model is the model an agent with no model of its own uses.
     let mut g = b.lock().graph.clone();
     g.default_models.insert(Runtime::ClaudeCli, "opus".into());
-    assert_eq!(super::model_family(&g, g.node(helper).unwrap()), Some(QuotaScope::Opus));
-    assert_eq!(super::model_family(&g, g.node(poet).unwrap()), None);
+    assert_eq!(super::model_family(&g, g.node(helper).unwrap(), None), Some(QuotaScope::Opus));
+    assert_eq!(super::model_family(&g, g.node(poet).unwrap(), None), None);
     let mut codex = g.node(helper).unwrap().clone();
     codex.runtime = Runtime::CodexCli;
-    assert_eq!(super::model_family(&Graph::default(), &codex), None, "Codex's default model");
+    assert_eq!(super::model_family(&Graph::default(), &codex, None), None, "Codex's default model");
 }
 
 // ---- 3. One agent tests the block when its time has come ----

@@ -186,6 +186,10 @@ pub struct RuntimeHealth {
     /// Codex only; `None` for the others and from an older backend.
     #[serde(default)]
     pub guards: Option<Guards>,
+    /// The CLI's own model and effort on this machine (`docs/runtime-defaults-spec.md` 2.1);
+    /// `None` from an older backend.
+    #[serde(default)]
+    pub defaults: Option<super::defaults::CliDefaults>,
 }
 
 /// What the backend found out about one group of Codex settings.
@@ -234,6 +238,7 @@ impl RuntimeHealth {
             job: None,
             install: super::cli_jobs::install_command(runtime, cfg!(windows)),
             guards: None,
+            defaults: None,
         }
     }
 }
@@ -244,6 +249,9 @@ pub struct WorkdirHealth {
     pub node_id: u64,
     pub path: String,
     pub exists: bool,
+    /// The node's CLI defaults in its folder; `None` from an older backend.
+    #[serde(default)]
+    pub defaults: Option<super::defaults::CliDefaults>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

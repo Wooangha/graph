@@ -39,9 +39,26 @@ pub struct State {
     pub create_graph: Option<CreateGraph>,
     /// The backend's usage-limit blocks, shared with its other graphs. Lock it after this state.
     pub blocks: super::blocks::BlockLink,
+    /// The CLIs' own defaults, shared with the backend's other graphs. Lock it last.
+    pub defaults: std::sync::Arc<super::defaults::RuntimeDefaults>,
 }
 
 impl State {
+    /// `node`'s CLI defaults as the backend last read them (`None`: not known).
+    pub(super) fn cli_defaults(&self, node: &AgentNode) -> Option<super::defaults::CliDefaults> {
+        self.defaults.for_node(&self.graph, node)
+    }
+
+    /// The model family a usage limit of `node` is narrowed to, its CLI's default included.
+    pub(super) fn family_of(&self, node: &AgentNode) -> Option<crate::quota::QuotaScope> {
+        super::model_family(&self.graph, node, self.cli_defaults(node).as_ref())
+    }
+
+    /// `node`'s profile, by the model and effort it really runs with.
+    pub(super) fn profile_of(&self, node: &AgentNode) -> crate::capabilities::Profile {
+        crate::capabilities::node_profile(&self.graph, node, self.cli_defaults(node).as_ref())
+    }
+
     /// Highest budget fraction computed from this graph's usage and current limits.
     /// Absent usage/cost remains unknown, including when mirroring an older backend.
     pub fn budget_fraction(&self) -> Option<f64> {
@@ -294,7 +311,7 @@ impl State {
              Your own profile: {me}\n\
              {guide}\n\
              Your peers right now:\n{peers}",
-            me = crate::capabilities::node_profile(&self.graph, node).one_line(),
+            me = self.profile_of(node).one_line(),
             guide = crate::capabilities::DELEGATION_GUIDE,
             ws = self
                 .graph
@@ -320,7 +337,7 @@ impl State {
             .iter()
             .filter(|p| !p.archived)
             .map(|p| {
-                let profile = crate::capabilities::node_profile(&self.graph, p).one_line();
+                let profile = self.profile_of(p).one_line();
                 (p.id, format!("{} (id {}): {}\n  profile: {profile}", p.name, p.id, p.description))
             })
             .collect()

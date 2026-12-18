@@ -183,6 +183,10 @@ fn hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// How often the backend reads the CLIs' defaults again with no editor asking
+/// (`docs/runtime-defaults-spec.md` 2.3).
+const DEFAULTS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Hub {
     /// For the runtimes it owns, whose agents can create graphs.
     me: Weak<Self>,
@@ -194,6 +198,8 @@ pub struct Hub {
     slots: Arc<crate::runtime::RuntimeSlots>,
     /// Usage limits that hold back a CLI in every graph (`runtime-blocks.json`).
     blocks: Arc<crate::runtime::RuntimeBlocks>,
+    /// The CLIs' own defaults, read outside every lock (`docs/runtime-defaults-spec.md` 2.3).
+    defaults: Arc<crate::runtime::defaults::RuntimeDefaults>,
     /// Installs and updates of this machine's CLIs.
     pub cli_jobs: Arc<CliJobs>,
     pub terminal: TerminalRunner,
@@ -241,6 +247,7 @@ impl Hub {
             settings: Mutex::new(settings),
             slots,
             blocks,
+            defaults: Arc::default(),
             cli_jobs,
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
@@ -259,31 +266,75 @@ impl Hub {
         if let Ok(g) = hub.active() {
             hub.sync_terminal_cwd(&g);
         }
+        if !cfg!(test) {
+            Self::read_defaults_every(Arc::downgrade(&hub), DEFAULTS_EVERY);
+        }
         Ok(hub)
     }
 
+    /// The CLIs and the agents' folders, with the CLIs' defaults read again first. Call it holding
+    /// no lock.
     pub fn health(&self) -> crate::runtime::health::HealthReport {
-        let mut report = crate::runtime::health::cached().lock().unwrap_or_else(|e| e.into_inner()).clone();
         let graphs: Vec<_> = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut workdirs = Vec::new();
+        for loaded in &graphs {
+            let s = loaded.rt.lock();
+            for node in &s.graph.nodes {
+                workdirs.push((loaded.id.clone(), node.id, node.runtime, s.graph.workdir_for(node)));
+            }
+        }
+        self.defaults.refresh(workdirs.iter().map(|(_, _, rt, dir)| (*rt, dir.clone())));
+        let mut report = crate::runtime::health::cached().lock().unwrap_or_else(|e| e.into_inner()).clone();
         for h in &mut report.runtimes {
             h.job = self.cli_jobs.get(h.runtime);
+            h.defaults = self.defaults.get(h.runtime, None);
             if let Some(job) = h.job.as_mut().filter(|j| j.state == JobState::Waiting) {
                 job.waiting_for = graphs.iter().flat_map(|g| g.rt.nodes_running(h.runtime)).collect();
             }
         }
-        for loaded in graphs {
-            let s = loaded.rt.lock();
-            for node in &s.graph.nodes {
-                let path = s.graph.workdir_for(node);
-                report.workdirs.push(crate::runtime::health::WorkdirHealth {
-                    graph_id: loaded.id.clone(),
-                    node_id: node.id,
-                    path: path.as_ref().map_or_else(|| "(선택 안 함)".to_string(), |p| p.display().to_string()),
-                    exists: path.is_some_and(|p| p.is_dir()),
-                });
-            }
+        for (graph_id, node_id, runtime, path) in workdirs {
+            report.workdirs.push(crate::runtime::health::WorkdirHealth {
+                graph_id,
+                node_id,
+                path: path.as_ref().map_or_else(|| "(선택 안 함)".to_string(), |p| p.display().to_string()),
+                exists: path.as_ref().is_some_and(|p| p.is_dir()),
+                defaults: self.defaults.get(runtime, path.as_deref()),
+            });
         }
         report
+    }
+
+    /// The CLIs' defaults as last read, for the agents' tools and limits.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn defaults(&self) -> &Arc<crate::runtime::defaults::RuntimeDefaults> {
+        &self.defaults
+    }
+
+    /// The agents of every loaded graph by (CLI, folder), read with each graph's state held briefly.
+    fn defaults_keys(&self) -> Vec<(crate::model::Runtime, Option<std::path::PathBuf>)> {
+        let graphs: Vec<_> = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut keys = Vec::new();
+        for loaded in graphs {
+            let s = loaded.rt.lock();
+            keys.extend(s.graph.nodes.iter().map(|n| (n.runtime, s.graph.workdir_for(n))));
+        }
+        keys
+    }
+
+    /// Reads the CLIs' defaults now and every `every` while the backend lives, so that
+    /// `list_peers` and the limits stay close to the files with no editor open.
+    fn read_defaults_every(hub: std::sync::Weak<Self>, every: std::time::Duration) {
+        std::thread::spawn(move || {
+            while let Some(hub) = hub.upgrade() {
+                if hub.quit.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let keys = hub.defaults_keys();
+                hub.defaults.refresh(keys);
+                drop(hub);
+                std::thread::sleep(every);
+            }
+        });
     }
 
     /// The usage limits that hold back a CLI in every graph now.
@@ -326,6 +377,7 @@ impl Hub {
         let project = self.store.load_graph(id)?;
         let rt = AgentRuntime::start_with(self.slots.clone())?;
         rt.share_blocks(self.blocks.clone(), id);
+        rt.share_defaults(self.defaults.clone());
         rt.resume_project(&project, self.settings().auto_resume);
         let log_dir = self.store.logs_dir(id);
         let hub = self.me.clone();

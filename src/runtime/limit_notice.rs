@@ -38,7 +38,7 @@ fn quota_waiting(n: &NodeState) -> bool {
 /// over or only follows such a block, are no limit any more: the agent is about to try again.
 pub(super) fn peer_limit(s: &State, node: u64, now_ms: i64) -> Option<PeerLimit> {
     let cfg = s.graph.node(node)?;
-    let family = super::model_family(&s.graph, cfg);
+    let family = s.family_of(cfg);
     if let Some(b) = s.blocks.blocks.covering_at(cfg.runtime, family, now_ms) {
         return Some(PeerLimit { runtime: cfg.runtime, until_ms: b.reset_ms, known: true, window: b.window });
     }
@@ -68,7 +68,7 @@ pub fn waits_long(n: &NodeState, now_ms: i64) -> bool {
 /// When the limit `node` waits for began: a notice older than this was about an earlier one.
 fn limit_began_ms(s: &State, node: u64) -> i64 {
     let block = s.graph.node(node).and_then(|cfg| {
-        let family = super::model_family(&s.graph, cfg);
+        let family = s.family_of(cfg);
         s.blocks.blocks.covering(cfg.runtime, family)
     });
     match block {
@@ -82,7 +82,7 @@ fn limit_began_ms(s: &State, node: u64) -> i64 {
 fn sender_blocked(s: &State, node: u64, now_ms: i64) -> bool {
     long_blocked(s, node, now_ms)
         || s.graph.node(node).is_some_and(|cfg| {
-            let family = super::model_family(&s.graph, cfg);
+            let family = s.family_of(cfg);
             s.blocks.blocks.covering(cfg.runtime, family).is_some_and(|b| b.wake_ms() - now_ms > LONG_BLOCK_MS)
         })
 }

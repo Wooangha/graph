@@ -66,7 +66,7 @@ pub fn held_agents(s: &State, now_ms: i64) -> Vec<(super::BlockKey, u64)> {
         .filter(|(_, n)| n.status != Status::Running && n.quota_retry_at_ms.is_some())
         .filter_map(|(&id, _)| {
             let cfg = s.graph.node(id)?;
-            let family = super::model_family(&s.graph, cfg);
+            let family = s.family_of(cfg);
             Some((s.blocks.blocks.covering_at(cfg.runtime, family, now_ms)?.key(), id))
         })
         .collect();

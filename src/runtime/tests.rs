@@ -48,6 +48,7 @@ fn state() -> State {
         saving: Default::default(),
         create_graph: None,
         blocks: Default::default(),
+        defaults: Default::default(),
     };
     for id in [a, b, c] {
         s.nodes.insert(id, NodeState::new(format!("t{id}")));
@@ -76,6 +77,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             saving: Default::default(),
             create_graph: None,
             blocks: Default::default(),
+            defaults: Default::default(),
         })),
         version: Arc::new(AtomicU64::new(0)),
         changed: Arc::default(),
@@ -1425,6 +1427,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         saving: Default::default(),
         create_graph: None,
         blocks: Default::default(),
+        defaults: Default::default(),
     };
     s.nodes.insert(member, NodeState::new("t".into()));
     let cfg = s.graph.node(member).unwrap().clone();

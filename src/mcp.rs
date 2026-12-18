@@ -338,11 +338,11 @@ fn check_args(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn tool_defs() -> Value {
+pub(crate) fn tool_defs() -> Value {
     json!([
         {
             "name": "list_peers",
-            "description": "List reachable peers with role, status, active request, inbox length, turn usage, idle time, last tool, and your open request ids. Archived peers are hidden by default. A peer with \"limit\" can't work until then; prefer another peer for new work, or ask the user.",
+            "description": "List reachable peers with role, status, active request, inbox length, turn usage, idle time, last tool, and your open request ids. Archived peers are hidden by default. A peer with \"limit\" can't work until then; prefer another peer for new work, or ask the user. When model_from or effort_from is \"cli\" or \"app\", the value is the default in use, not that agent's setting: a new agent doesn't need it written in.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

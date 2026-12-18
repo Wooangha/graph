@@ -346,7 +346,7 @@ pub(crate) fn clean_stale_turn_files(store_root: &Path) {
 /// Claude's command and the text for its stdin. The system prompt goes in a flag, except
 /// through a batch shim, where it can't be on the command line: then the first turn carries it
 /// in the prompt, as Codex's always does.
-fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &Path) -> (Command, String) {
+pub(super) fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &Path) -> (Command, String) {
     let n = &job.node;
     let mut cmd = Command::new(program);
     let mut tools: Vec<String> = OUR_TOOLS.iter().map(|t| format!("mcp__graph__{t}")).collect();

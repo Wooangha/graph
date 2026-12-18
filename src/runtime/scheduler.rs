@@ -937,7 +937,7 @@ fn record_block(s: &mut State, id: u64, plan: crate::quota::QuotaRetry, now_secs
         // agent's retry, or every held agent would test it at once, one after the other.
         s.blocks.blocks.extend(key, plan.at_secs * 1000 - super::WAKE_BUFFER_MS);
     }
-    let family = super::model_family(&s.graph, cfg);
+    let family = s.family_of(cfg);
     s.blocks.blocks.covering(cfg.runtime, family).is_some()
 }
 
@@ -948,7 +948,7 @@ fn turn_cli(s: &State, id: u64) -> Option<(Rt, Option<crate::quota::QuotaScope>)
     if let Some(runtime) = s.nodes.get(&id).and_then(|n| n.turn_runtime) {
         cfg.runtime = runtime;
     }
-    Some((cfg.runtime, super::model_family(&s.graph, &cfg)))
+    Some((cfg.runtime, s.family_of(&cfg)))
 }
 
 /// Stand-in CLIs for tests, by node name, so a test can run real turns through the scheduler.
@@ -1031,7 +1031,7 @@ fn block_hold_line(block: &super::Block) -> String {
 /// Decides whether the block of `id`'s CLI (and model family) lets it start a turn. Only for a node
 /// that has mail and runs no turn, in a graph that is not paused. Returns whether it changed.
 fn block_gate(s: &mut State, slots: &Arc<super::RuntimeSlots>, id: u64, cfg: &AgentNode, now_ms: i64) -> (Gate, bool) {
-    let family = super::model_family(&s.graph, cfg);
+    let family = s.family_of(cfg);
     let mut block = s.blocks.blocks.covering(cfg.runtime, family);
     let me = s.blocks.me(id);
     // A probe of this graph that is no longer running (its turn ended unnoticed) tests nothing.
@@ -1690,6 +1690,7 @@ mod tests {
             saving: Default::default(),
             create_graph: None,
             blocks: Default::default(),
+            defaults: Default::default(),
         };
         s.nodes.insert(id, NodeState::new("t".into()));
         let rt = AgentRuntime {
