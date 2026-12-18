@@ -467,3 +467,34 @@ fn a_diff_carries_the_edited_fields_not_the_whole_agent_and_the_history_has_a_by
     assert_eq!(s.graph_history.entries().back().unwrap().rev, s.graph_rev);
     assert!(s.graph_history.is_too_old(0));
 }
+
+/// The edit-graph switch goes on from an editor's save of either shape (also over HTTP:
+/// `PUT /graph`), and an editor that doesn't know the field (0.3.0) leaves it on
+/// (docs/graph-edit-mcp-spec.md 2, stage 2 test 13).
+#[test]
+fn the_edit_graph_switch_goes_on_from_a_save_and_an_old_editor_leaves_it_on() {
+    for shape in SHAPES {
+        let (rt, [a, b, _]) = backend();
+        let (known, seen) = graph_of(&rt);
+        assert!(!known.node(a).unwrap().allow_edit_graph, "off by default");
+        let on = edited(&known, |g| g.node_mut(a).unwrap().allow_edit_graph = true);
+        let merged = save(&rt, shape, "on", &known, seen, &on);
+        assert!(merged.node(a).unwrap().allow_edit_graph, "{shape:?}");
+        assert!(rt.tools_for(a).contains(&"edit_graph"), "{shape:?}");
+
+        // An old editor's whole graph without the field: still on.
+        let (known, seen) = graph_of(&rt);
+        let mut raw = serde_json::to_value(&known).unwrap();
+        for node in raw["nodes"].as_array_mut().unwrap() {
+            node.as_object_mut().unwrap().remove("allow_edit_graph");
+        }
+        raw["nodes"][1]["description"] = json!("renamed by an old editor");
+        let (merged, _) = rt.apply_editor_received(Received::Json(&raw), seen).unwrap();
+        assert!(merged.node(a).unwrap().allow_edit_graph, "{shape:?}");
+        assert_eq!(merged.node(b).unwrap().description, "renamed by an old editor");
+        assert!(
+            serde_json::to_value(merged.node(b).unwrap()).unwrap()["allow_edit_graph"] == json!(false),
+            "always written"
+        );
+    }
+}

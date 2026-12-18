@@ -89,6 +89,10 @@ pub struct GraphHistory {
     bytes: usize,
     saves: VecDeque<SaveResult>,
     renumbered: Vec<Renumbering>,
+    /// The last agents' graph edits, for the editors' record and undo (`graph_edits.rs`).
+    pub(super) edits: VecDeque<super::graph_edits::GraphEdit>,
+    /// A mirror of a backend that doesn't report graph edits (before 0.4): no switch, no undo.
+    pub(super) edits_unknown: bool,
 }
 
 #[allow(dead_code)]

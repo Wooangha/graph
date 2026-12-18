@@ -180,6 +180,14 @@ pub struct LogEntry {
     /// What the turn used, on its closing summary line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// The whole of what a short line stands for, shown when the line is opened (an agent's
+    /// instructions before and after a graph edit). Not in the text: `peek_log` and older
+    /// editors show the short line only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// The graph edit (`edit_graph`) this line records, by its number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_edit: Option<u64>,
 }
 
 impl LogEntry {
@@ -210,6 +218,8 @@ pub(super) struct LogMeta {
     pub note: Option<String>,
     pub turn_id: Option<u64>,
     pub usage: Option<Usage>,
+    pub details: Option<String>,
+    pub graph_edit: Option<u64>,
 }
 
 impl LogMeta {
@@ -639,6 +649,8 @@ impl NodeState {
             note: meta.note,
             turn_id: meta.turn_id.or_else(|| (self.status == Status::Running).then_some(self.turn_seq)),
             usage: meta.usage,
+            details: meta.details,
+            graph_edit: meta.graph_edit,
         });
         if let Some(draft) = &mut self.draft {
             draft.seq = self.next_seq;

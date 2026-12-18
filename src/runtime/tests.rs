@@ -1142,6 +1142,7 @@ fn every_tool_an_agent_can_have_is_on_the_clis_allowlists() {
     let gid = graph.add_group(GroupKind::Vector, 1, Runtime::ClaudeCli, 0., 0.);
     let leader = graph.group(gid).unwrap().members[0];
     graph.node_mut(leader).unwrap().allow_spawn = true;
+    graph.node_mut(leader).unwrap().allow_edit_graph = true;
     let rt = offline(graph);
     rt.lock().create_graph = Some(Arc::new(|_, _| Ok(String::new())));
     let mut tools = rt.tools_for(leader);

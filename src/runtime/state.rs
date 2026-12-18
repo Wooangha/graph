@@ -342,6 +342,9 @@ impl State {
                 note.push_str("\n- When the user wants a separate new graph, make it with `create_graph(name, agents?, groups?, edges?)`: a whole team for the same folder, in its own graph. Its agents are not your peers; the user opens it from the app's graph list and starts it with a message.");
             }
         }
+        if node.allow_edit_graph {
+            note.push_str("\n- You may change this graph with `get_graph` and `edit_graph`: add agents, edit their role and instructions, connect or disconnect them, archive or restore them. Do it only when the request calls for it, keep changes small, and say in your answer what you changed. You can't change limits, permissions or agents that have more permissions than you.");
+        }
         if let Some(group) = self.graph.group_of(node.id) {
             note.push_str(&self.format_group_note(node.id, group));
         }

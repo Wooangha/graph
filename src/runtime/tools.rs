@@ -24,6 +24,9 @@ impl AgentRuntime {
                 out.push("create_graph");
             }
         }
+        if n.allow_edit_graph && !n.archived {
+            out.extend(["get_graph", "edit_graph"]);
+        }
         if let Some(grp) = g.group_of(node) {
             out.push("post_group");
             if grp.kind == GroupKind::Vector {

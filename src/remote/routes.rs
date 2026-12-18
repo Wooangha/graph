@@ -191,6 +191,11 @@ pub(super) fn route<'a>(
             rt.clear_completed_requests();
             Ok(json!({ "ok": true }))
         }
+        (Post, ["api", "graph_undo"]) => {
+            let id = body["id"].as_u64().ok_or_else(|| api_err(400, "`id` of a graph edit is required"))?;
+            let message = rt.undo_graph_edit(id).map_err(|e| api_err(409, e))?;
+            Ok(json!({ "ok": true, "message": message }))
+        }
         (Post, ["api", "agent"]) => add_agent(rt, body),
         (Post, ["api", "edge"]) => edit_edge(rt, body, true),
         (tiny_http::Method::Delete, ["api", "edge"]) => edit_edge(rt, body, false),
@@ -447,6 +452,8 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
         "version": version,
         "graph_rev": s.graph_rev,
         "graph_changes": true,
+        // Agents' graph edits; an editor that finds none of this field talks to an older backend.
+        "graph_edits": s.graph_edits_json(),
         "graph": s.graph,
         "paused": s.paused,
         "total_turns": s.total_turns,

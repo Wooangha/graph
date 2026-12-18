@@ -584,6 +584,8 @@ mod tests {
             note: Some("List the files".into()),
             turn_id: Some(3),
             usage: Some(crate::runtime::Usage { input_tokens: 5, ..Default::default() }),
+            details: Some("before\n---\nafter".into()),
+            graph_edit: Some(9),
         };
         {
             let mut s = f.rt.lock();
@@ -610,6 +612,8 @@ mod tests {
                 && n.log[0].note.as_deref() == Some("List the files")
                 && n.log[0].turn_id == Some(3)
                 && n.log[0].usage.is_some_and(|u| u.input_tokens == 5)
+                && n.log[0].details.as_deref() == Some("before\n---\nafter")
+                && n.log[0].graph_edit == Some(9)
                 && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
         }));
         f.rt.set_archived(f.node, true);
@@ -1161,6 +1165,45 @@ mod tests {
             f.rt.lock().nodes[&f.node].log.iter().any(|e| e.kind == LogKind::System && e.text.contains("전체 정지"))
         );
         assert!(wait_for(|| f.rt.lock().requests.values().all(|r| !r.open)));
+    }
+
+    /// Over HTTP, as the user and an editor of this or another PC see it: the switch goes on with
+    /// a save, an agent's edit shows in `/mirror` and in a mirror, and the mirror's undo runs on
+    /// the backend (docs/graph-edit-mcp-spec.md 6, 7).
+    #[test]
+    fn an_agents_graph_edit_reaches_editors_and_is_undone_through_the_backend() {
+        let (f, others) = fixture_with_nodes(1);
+        let gid = f.hub.active().unwrap().id.clone();
+        let c = client(&f);
+        // The switch, without the editor: the graph as /mirror gives it, sent back changed.
+        let state = c.call("POST", &format!("/api/g/{gid}/mirror"), Some(&json!({}))).unwrap();
+        let mut graph = state["graph"].clone();
+        let boss = graph["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == f.node).unwrap();
+        boss["allow_edit_graph"] = json!(true);
+        let body = json!({ "graph": graph, "seen_rev": state["graph_rev"] });
+        c.call("PUT", &format!("/api/g/{gid}/graph"), Some(&body)).unwrap();
+        assert!(f.rt.tools_for(f.node).contains(&"edit_graph"));
+
+        let rev = f.rt.tool_get_graph(f.node, &json!({})).unwrap()["rev"].as_u64().unwrap();
+        let changes = json!([
+            { "op": "add_agent", "name": "qa", "description": "checks the work" },
+            { "op": "add_edge", "from": "agent-0", "to": "qa" }
+        ]);
+        let out = f.rt.tool_edit_graph(f.node, &json!({ "rev": rev, "changes": changes })).unwrap();
+        let edit = out["rev"].as_u64().unwrap();
+        let mirror_json = c.call("POST", &format!("/api/g/{gid}/mirror"), Some(&json!({}))).unwrap();
+        let listed = &mirror_json["graph_edits"][0];
+        assert_eq!((listed["id"].as_u64(), listed["by_name"].as_str()), (Some(edit), Some("boss")));
+        assert_eq!(listed["summary"], json!(["qa 추가", "agent-0 → qa 연결"]));
+
+        let mirror = AgentRuntime::attach(client(&f), &gid).unwrap();
+        assert!(wait_for(|| mirror.lock().graph_edits().is_some_and(|e| e.len() == 1)));
+        assert_eq!(mirror.undo_graph_edit(edit).unwrap(), "boss의 변경을 되돌렸어요");
+        assert!(!f.rt.lock().graph.nodes.iter().any(|n| n.name == "qa"));
+        assert!(wait_for(|| mirror.lock().graph_edits().is_some_and(|e| e[0].undone)));
+        assert!(mirror.undo_graph_edit(edit + 1000).is_err());
+        mirror.shutdown();
+        let _ = others;
     }
 
     #[test]

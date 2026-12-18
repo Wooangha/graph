@@ -243,6 +243,11 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         Some(t) => log_limit(args).and_then(|limit| rt.tool_peek_log(node, t, limit)),
                         None => Err("peek_log needs `target`".to_string()),
                     },
+                    "get_graph" => {
+                        check_args(&get_graph_schema(), args, "get_graph").and_then(|()| rt.tool_get_graph(node, args))
+                    }
+                    "edit_graph" => check_args(&edit_graph_schema(), args, "edit_graph")
+                        .and_then(|()| rt.tool_edit_graph(node, args)),
                     other => Err(format!("unknown tool {other}")),
                 }
             };
@@ -458,6 +463,16 @@ fn tool_defs() -> Value {
             }
         },
         {
+            "name": "get_graph",
+            "description": "Read this graph: its agents (id, role, runtime, model, permissions, status, whether you may change them and why not), groups, edges and rev. Pass `agents` to also get their full system_prompt. Call it before edit_graph.",
+            "inputSchema": get_graph_schema()
+        },
+        {
+            "name": "edit_graph",
+            "description": "Change this graph in one step: add agents, change their name, role, instructions, model or effort, archive or restore them, connect or disconnect them. Give the rev from get_graph. All changes apply or none do. You can't change limits, permissions, or agents with more permissions than you.",
+            "inputSchema": edit_graph_schema()
+        },
+        {
             "name": "peek_log",
             "description": "Read recent log entries of an agent you spawned, including your spawned group members. Requires spawn permission; each entry is summarized to at most 300 characters.",
             "inputSchema": {
@@ -471,6 +486,64 @@ fn tool_defs() -> Value {
             }
         }
     ])
+}
+
+fn get_graph_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "agents": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Names or ids of agents whose full system_prompt you want. Omit for the overview only."
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+/// One schema for every `op`, so every CLI takes it; which fields go with which op is checked by
+/// the backend (`docs/graph-edit-mcp-spec.md` 3.2).
+fn edit_graph_schema() -> Value {
+    let agent = agent_schema();
+    let field = |name: &str| agent["properties"][name].clone();
+    let mut effort = field("effort");
+    effort["enum"] = json!(["", "low", "medium", "high", "xhigh", "max"]);
+    effort["description"] = json!("Reasoning effort; \"\" goes back to the default.");
+    let mut model = field("model");
+    model["description"] = json!("Model id; \"\" goes back to the default.");
+    let change = json!({
+        "type": "object",
+        "properties": {
+            "op": {
+                "type": "string",
+                "description": "add_agent (name, description; optional system_prompt, runtime, model, effort, allow_shell, allow_web, allow_spawn), update_agent (agent and at least one of name, description, system_prompt, model, effort), archive_agent / restore_agent (agent), add_edge / remove_edge (from, to)."
+            },
+            "agent": { "type": "string", "description": "The agent to change: name or id. A name added or changed earlier in this call works." },
+            "name": { "type": "string", "description": "One line, at most 60 characters." },
+            "description": { "type": "string", "description": "Role: one line, at most 500 characters." },
+            "system_prompt": { "type": "string", "description": "The whole new instructions (at most 20000 characters)." },
+            "runtime": field("runtime"),
+            "model": model,
+            "effort": effort,
+            "allow_shell": field("allow_shell"),
+            "allow_web": field("allow_web"),
+            "allow_spawn": field("allow_spawn"),
+            "from": { "type": "string", "description": "Sender: agent or group name, or id. A group by its own name, not a member's." },
+            "to": { "type": "string", "description": "Receiver: agent or group name, or id." }
+        },
+        "required": ["op"],
+        "additionalProperties": false
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "rev": { "type": "integer", "minimum": 0, "description": "The rev of your last get_graph or edit_graph." },
+            "changes": { "type": "array", "items": change, "minItems": 1, "maxItems": 50, "description": "1 to 50 changes, applied in order. If one fails, nothing is changed." }
+        },
+        "required": ["rev", "changes"],
+        "additionalProperties": false
+    })
 }
 
 fn group_schema() -> Value {
@@ -574,6 +647,65 @@ mod tests {
         let result = call(rt, node, name, args);
         assert_eq!(result["isError"], false, "{result}");
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    /// Stage 2 test 1: hidden and refused while the switch is off, there right after it goes on;
+    /// arguments that don't fit the schema are refused before the backend looks at them.
+    #[test]
+    fn graph_edit_tools_follow_the_switch_and_their_schema() {
+        let rt = AgentRuntime::inert();
+        let mut graph = Graph::default();
+        let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+        rt.sync_graph(&graph);
+        let listed = |rt: &AgentRuntime| {
+            let out = handle(rt, caller, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+            let names: Vec<String> = out["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            (names.contains(&"get_graph".into()), names.contains(&"edit_graph".into()))
+        };
+        assert_eq!(listed(&rt), (false, false));
+        for tool in ["get_graph", "edit_graph"] {
+            let refused = call(&rt, caller, tool, json!({}));
+            assert_eq!(refused["isError"], true);
+            assert_eq!(refused["content"][0]["text"], format!("tool {tool} is not available to you"));
+        }
+        graph.node_mut(caller).unwrap().allow_edit_graph = true;
+        rt.sync_graph(&graph);
+        assert_eq!(listed(&rt), (true, true));
+        let text = |v: Value| v["content"][0]["text"].as_str().unwrap().to_string();
+        for (tool, args, want) in [
+            ("get_graph", json!({ "agent": ["x"] }), "get_graph has no field `agent`"),
+            ("get_graph", json!({ "agents": "x" }), "get_graph.agents must be of type array"),
+            ("edit_graph", json!({ "changes": [] }), "edit_graph needs `rev`"),
+            ("edit_graph", json!({ "rev": "3", "changes": [] }), "edit_graph.rev must be of type integer"),
+            (
+                "edit_graph",
+                json!({ "rev": 3, "changes": [{ "op": "add_edge", "form": "a" }] }),
+                "edit_graph.changes[0] has no field `form`",
+            ),
+            (
+                "edit_graph",
+                json!({ "rev": 3, "changes": [{ "op": "update_agent", "effort": "huge" }] }),
+                "edit_graph.changes[0].effort must be one of",
+            ),
+        ] {
+            let out = call(&rt, caller, tool, args);
+            assert_eq!(out["isError"], true);
+            assert!(text(out).starts_with(want), "{tool}: {want}");
+        }
+        // "" puts the model and effort back to the default: the schema lets it through.
+        let defs = tool_defs();
+        let effort = &defs.as_array().unwrap().iter().find(|t| t["name"] == "edit_graph").unwrap()["inputSchema"];
+        assert!(
+            effort["properties"]["changes"]["items"]["properties"]["effort"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(""))
+        );
     }
 
     #[test]

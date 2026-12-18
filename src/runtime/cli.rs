@@ -13,8 +13,8 @@ use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window
 use super::{AgentRuntime, LogKind, OUR_TOOLS as BASE_TOOLS, retained, short};
 
 /// Complete graph tool registry shared by CLI allowlists and ACP permissions.
-pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 4] = {
-    let mut tools = [""; BASE_TOOLS.len() + 4];
+pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 6] = {
+    let mut tools = [""; BASE_TOOLS.len() + 6];
     let mut i = 0;
     while i < BASE_TOOLS.len() {
         tools[i] = BASE_TOOLS[i];
@@ -24,6 +24,8 @@ pub(super) const OUR_TOOLS: [&str; BASE_TOOLS.len() + 4] = {
     tools[i + 1] = "archive_group";
     tools[i + 2] = "peek_log";
     tools[i + 3] = "create_graph";
+    tools[i + 4] = "get_graph";
+    tools[i + 5] = "edit_graph";
     tools
 };
 
@@ -499,6 +501,23 @@ fn call_brief(name: &str, input: &Value) -> String {
                     Some(reason) => format!("{head}: {}", short(reason, 140)),
                     None => head,
                 };
+            }
+        }
+        "edit_graph" => {
+            if let Some(changes) = input["changes"].as_array() {
+                let one = |c: &Value| {
+                    let op = c["op"].as_str().unwrap_or("?");
+                    let pick = |k: &str| c[k].as_str().or_else(|| c[k].as_u64().map(|_| "#")).unwrap_or("");
+                    match op {
+                        "add_edge" | "remove_edge" => format!("{op} {} → {}", pick("from"), pick("to")),
+                        "add_agent" => format!("{op} {}", pick("name")),
+                        _ => format!("{op} {}", pick("agent")),
+                    }
+                };
+                let list: Vec<String> = changes.iter().take(4).map(one).collect();
+                let more = changes.len().saturating_sub(4);
+                let tail = if more > 0 { format!(" 외 {more}개") } else { String::new() };
+                return short(&format!("edit_graph: {}{tail}", list.join(" · ")), 300);
             }
         }
         _ => {}

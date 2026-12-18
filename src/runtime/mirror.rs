@@ -751,6 +751,8 @@ impl AgentRuntime {
         });
         let nodes: Vec<MirrorNode> =
             v["nodes"].as_array().into_iter().flatten().filter_map(MirrorNode::decode).collect();
+        // `None` from a backend without agents' graph edits.
+        let graph_edits = v.get("graph_edits").map(super::graph_edits::decode_edits);
 
         let mut s = self.lock();
         let locked_at = Instant::now();
@@ -785,6 +787,7 @@ impl AgentRuntime {
             };
             s.graph_rev = rev;
         }
+        s.graph_history.mirror_edits(graph_edits);
         s.paused = v["paused"].as_bool().unwrap_or(false);
         s.total_turns = v["total_turns"].as_u64().unwrap_or(0) as u32;
         s.total_usage = total_usage;
