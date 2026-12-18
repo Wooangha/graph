@@ -136,7 +136,7 @@ impl TextGroup {
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.focus_handle(cx));
+        window.focus(&self.focus_handle(cx), cx);
     }
 
     pub(super) fn is_focused(&self, window: &Window) -> bool {

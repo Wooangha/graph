@@ -119,12 +119,12 @@ impl GraphEditor {
             let raw = input.read(cx).text().trim().to_string();
             let target = (!raw.is_empty()).then_some(raw);
             if let Some(focus) = this.remote_folder_picker.as_ref().map(|p| p.focus.clone()) {
-                window.focus(&focus);
+                window.focus(&focus, cx);
             }
             this.load_remote_folder(target, cx);
         });
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.remote_folder_picker = Some(RemoteFolderPicker {
             machine,
             purpose,
@@ -148,7 +148,7 @@ impl GraphEditor {
 
     pub(super) fn close_remote_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remote_folder_picker = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -219,7 +219,7 @@ impl GraphEditor {
         let sub = cx.subscribe_in(&input, window, |this: &mut GraphEditor, _, _: &Submit, _, cx| {
             this.submit_new_folder(cx);
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         if let Some(picker) = self.remote_folder_picker.as_mut() {
             picker.new_folder = Some(NewFolderDraft { input, error: None, _sub: sub });
         }
@@ -229,7 +229,7 @@ impl GraphEditor {
     fn cancel_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = self.remote_folder_picker.as_mut() {
             picker.new_folder = None;
-            window.focus(&picker.focus.clone());
+            window.focus(&picker.focus.clone(), cx);
         }
         cx.notify();
     }
@@ -507,7 +507,7 @@ impl GraphEditor {
                             (!text.is_empty()).then_some(text)
                         });
                         if let Some(focus) = this.remote_folder_picker.as_ref().map(|p| p.focus.clone()) {
-                            window.focus(&focus);
+                            window.focus(&focus, cx);
                         }
                         this.load_remote_folder(target, cx);
                     })),
@@ -729,7 +729,7 @@ impl GraphEditor {
                             if let Some(p) = this.remote_folder_picker.as_mut() {
                                 p.selected = i;
                                 let focus = p.focus.clone();
-                                window.focus(&focus);
+                                window.focus(&focus, cx);
                             }
                             if e.click_count >= 2 {
                                 this.load_remote_folder(Some(entry_path.clone()), cx);

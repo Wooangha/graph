@@ -63,11 +63,11 @@ impl GraphEditor {
     /// Focus goes back to whatever the question interrupted: an open dialog, or the window.
     fn restore_focus_after_askpass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.machine_dialog_focus(cx) {
-            window.focus(&f);
+            window.focus(&f, cx);
         } else if let Some(p) = &self.remote_folder_picker {
-            window.focus(&p.focus);
+            window.focus(&p.focus, cx);
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -90,9 +90,9 @@ impl GraphEditor {
             cx.subscribe_in(&input, window, |this: &mut Self, _, _: &Submit, w, cx| this.answer_askpass(true, w, cx));
         let focus = cx.focus_handle();
         if request.prompt.kind == AskpassKind::HostKeyConfirm {
-            window.focus(&focus);
+            window.focus(&focus, cx);
         } else {
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
         }
         self.askpass_dialog = Some(AskpassDialog { request, input, focus, revealed: false, _sub: sub });
         cx.notify();

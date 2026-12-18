@@ -7,6 +7,7 @@ pub mod select;
 use std::{
     collections::{BTreeSet, VecDeque},
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -55,6 +56,13 @@ actions!(
     ]
 );
 
+/// A key binding whose keys may use `secondary-`: Cmd on macOS, Ctrl elsewhere. Since gpui 0.3
+/// `KeyBinding::new` panics on it; only `KeyBinding::load` knows the platform.
+pub fn key_binding(keys: &str, action: impl gpui::Action, context: Option<&str>, cx: &App) -> KeyBinding {
+    let context = context.map(|c| gpui::KeyBindingContextPredicate::parse(c).expect("valid key context").into());
+    KeyBinding::load(keys, Box::new(action), context, false, None, cx).expect("valid keys")
+}
+
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("TextInput");
     cx.bind_keys([
@@ -86,14 +94,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-delete", DeleteWordRight, ctx),
         KeyBinding::new("enter", Newline, ctx),
         KeyBinding::new("shift-enter", ShiftNewline, ctx),
-        KeyBinding::new("secondary-a", SelectAll, ctx),
-        KeyBinding::new("secondary-v", Paste, ctx),
-        KeyBinding::new("secondary-c", Copy, ctx),
-        KeyBinding::new("secondary-x", Cut, ctx),
-        KeyBinding::new("secondary-z", Undo, ctx),
-        KeyBinding::new("secondary-shift-z", Redo, ctx),
-        KeyBinding::new("secondary-y", Redo, ctx),
     ]);
+    let secondary = [
+        key_binding("secondary-a", SelectAll, ctx, cx),
+        key_binding("secondary-v", Paste, ctx, cx),
+        key_binding("secondary-c", Copy, ctx, cx),
+        key_binding("secondary-x", Cut, ctx, cx),
+        key_binding("secondary-z", Undo, ctx, cx),
+        key_binding("secondary-shift-z", Redo, ctx, cx),
+        key_binding("secondary-y", Redo, ctx, cx),
+    ];
+    cx.bind_keys(secondary);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-left", Home, ctx),
@@ -400,7 +411,7 @@ struct Layout {
     origin: Point<Pixels>,
     line_height: Pixels,
     /// (byte offset of paragraph start, y offset of paragraph, shaped paragraph)
-    paragraphs: Vec<(usize, Pixels, WrappedLine)>,
+    paragraphs: Rc<[(usize, Pixels, WrappedLine)]>,
 }
 
 pub struct TextInput {
@@ -875,7 +886,7 @@ impl TextInput {
             cx.stop_propagation();
             return;
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         let ix = self.index_for_position(event.position);
         if event.modifiers.shift {
@@ -949,7 +960,7 @@ impl TextInput {
         }
         let layout = self.layout.as_ref()?;
         let local = position - layout.origin;
-        for (start, y, line) in &layout.paragraphs {
+        for (start, y, line) in layout.paragraphs.iter() {
             if local.y >= *y && local.y < *y + line.size(layout.line_height).height {
                 let index = line.index_for_position(point(local.x, local.y - *y), layout.line_height).ok()?;
                 return self.links.at_index(start + index).cloned();
@@ -1103,11 +1114,14 @@ fn clipboard_paste_content(entries: &[ClipboardEntry], read_only: bool, chat: bo
         return None;
     }
     if chat {
+        let has_text = entries.iter().any(|entry| matches!(entry, ClipboardEntry::String(_)));
         let images: Vec<_> = entries
             .iter()
             .filter_map(|entry| match entry {
+                // Windows offers copied Office text as a bitmap too, which gpui reads since 0.3.
+                ClipboardEntry::Image(image) if has_text && image.format() == gpui::ImageFormat::Bmp => None,
                 ClipboardEntry::Image(image) => Some(image.clone()),
-                ClipboardEntry::String(_) => None,
+                ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
             })
             .collect();
         if !images.is_empty() {
@@ -1120,6 +1134,17 @@ fn clipboard_paste_content(entries: &[ClipboardEntry], read_only: bool, chat: bo
         if let ClipboardEntry::String(string) = entry {
             text.push_str(string.text());
             has_text = true;
+        }
+    }
+    // Copied files paste as their paths, like `ClipboardItem::text` (gpui 0.2 gave them as text).
+    if !has_text {
+        for entry in entries {
+            if let ClipboardEntry::ExternalPaths(paths) = entry {
+                for path in paths.paths() {
+                    text.push_str(&path.display().to_string());
+                    has_text = true;
+                }
+            }
         }
     }
     has_text.then_some(ClipboardPaste::Text(text))
@@ -1210,6 +1235,21 @@ fn next_word_boundary(s: &str, offset: usize) -> usize {
     pos
 }
 
+impl TextInput {
+    /// Keeps the IME's composition as typed text.
+    fn end_composition(&mut self) {
+        self.marked_range = None;
+        if let Some(before) = self.history.pre_mark.take()
+            && before.content != self.content
+        {
+            let eff_range = before.selected_range.clone();
+            let eff_kind = if eff_range.is_empty() { EditKind::Insert } else { EditKind::Atomic };
+            let cursor = self.cursor_offset();
+            self.history.record_at(before, eff_range, cursor, eff_kind, Instant::now());
+        }
+    }
+}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -1232,15 +1272,7 @@ impl EntityInputHandler for TextInput {
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked_range = None;
-        if let Some(before) = self.history.pre_mark.take()
-            && before.content != self.content
-        {
-            let eff_range = before.selected_range.clone();
-            let eff_kind = if eff_range.is_empty() { EditKind::Insert } else { EditKind::Atomic };
-            let cursor = self.cursor_offset();
-            self.history.record_at(before, eff_range, cursor, eff_kind, Instant::now());
-        }
+        self.end_composition();
     }
 
     fn replace_text_in_range(
@@ -1348,15 +1380,8 @@ struct TextElement {
     input: Entity<TextInput>,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 struct Prepaint {
-    paragraphs: Vec<(usize, Pixels, WrappedLine)>,
+    paragraphs: Rc<[(usize, Pixels, WrappedLine)]>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
 }
@@ -1580,6 +1605,8 @@ impl Element for TextElement {
             start += len + 1; // skip the '\n'
             y += h;
         }
+        // Shared with the layout kept for hit testing: gpui's lines can't be copied.
+        let paragraphs: Rc<[_]> = paragraphs.into();
 
         let selected = input.selected_range.clone();
         let cursor_ix = input.cursor_offset();
@@ -1646,7 +1673,7 @@ impl Element for TextElement {
                 let offset = handle.offset();
                 let top = origin.y + p.y - view.top();
                 if let Some(y) =
-                    caret_reveal_offset(offset.y, top, top + line_height, view.size.height, handle.max_offset().height)
+                    caret_reveal_offset(offset.y, top, top + line_height, view.size.height, handle.max_offset().y)
                 {
                     handle.set_offset(point(offset.x, y));
                     // This frame is already placed; draw the next one at the new offset.
@@ -1678,6 +1705,14 @@ impl Element for TextElement {
             }
             None => focus_handle.is_focused(window),
         };
+        // Since gpui 0.3, Windows ends a composition when focus leaves the text and hands its
+        // result to whatever has focus then: keep what was composed here instead.
+        if !focused && self.input.read(cx).marked_range.is_some() {
+            self.input.update(cx, |input, cx| {
+                input.end_composition();
+                cx.notify();
+            });
+        }
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         if read_only && !self.input.read(cx).links.targets.is_empty() {
             let input = self.input.clone();
@@ -1715,7 +1750,7 @@ impl Element for TextElement {
         clip.size.width += px(2.);
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
             let line_height = window.line_height();
-            for (_, y, line) in &prepaint.paragraphs {
+            for (_, y, line) in prepaint.paragraphs.iter() {
                 line.paint_background(
                     origin + point(px(0.), *y),
                     line_height,
@@ -1732,7 +1767,7 @@ impl Element for TextElement {
                     window.paint_quad(q);
                 }
             }
-            for (_, y, line) in &prepaint.paragraphs {
+            for (_, y, line) in prepaint.paragraphs.iter() {
                 line.paint(origin + point(px(0.), *y), line_height, TextAlign::Left, Some(bounds), window, cx).ok();
             }
             if focused
@@ -1982,6 +2017,28 @@ mod tests {
             clipboard_paste_content(&entries, false, false),
             Some(ClipboardPaste::Text("alternate text".to_string())),
         );
+        // Cells copied from Excel on Windows: their text, not a picture of them.
+        let bitmap = Image::from_bytes(ImageFormat::Bmp, vec![7, 8, 9]);
+        let cells = vec![ClipboardEntry::from("a\tb".to_string()), ClipboardEntry::Image(bitmap.clone())];
+        assert_eq!(clipboard_paste_content(&cells, false, true), Some(ClipboardPaste::Text("a\tb".to_string())));
+        // A screenshot is a bitmap alone.
+        assert_eq!(
+            clipboard_paste_content(&[ClipboardEntry::Image(bitmap.clone())], false, true),
+            Some(ClipboardPaste::Images(vec![bitmap])),
+        );
+    }
+
+    #[test]
+    fn copied_files_paste_as_their_paths() {
+        let files = ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec!["C:\\a.txt".into()].into()));
+        for chat in [false, true] {
+            assert_eq!(
+                clipboard_paste_content(std::slice::from_ref(&files), false, chat),
+                Some(ClipboardPaste::Text("C:\\a.txt".to_string())),
+            );
+        }
+        let with_text = [ClipboardEntry::from("name".to_string()), files];
+        assert_eq!(clipboard_paste_content(&with_text, false, false), Some(ClipboardPaste::Text("name".to_string())));
     }
 
     #[test]

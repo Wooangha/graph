@@ -352,7 +352,7 @@ impl GraphEditor {
                                     .child(
                                         div()
                                             .flex_none()
-                                            .flex_grow()
+                                            .flex_grow_1()
                                             .max_w_full()
                                             .flex()
                                             .flex_wrap()

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, Font, FontWeight, MouseButton, MouseDownEvent, SharedString, TextRun,
+    Anchor, AnyElement, ClickEvent, Context, Font, FontWeight, MouseButton, MouseDownEvent, SharedString, TextRun,
     Window, anchored, deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb,
 };
 
@@ -110,7 +110,7 @@ impl GraphEditor {
         cx.listener(move |this, e: &MouseDownEvent, window, cx| {
             this.toolbar_menu = None;
             this.nav_menu = Some((menu.clone(), e.position));
-            window.focus(&this.focus);
+            window.focus(&this.focus, cx);
             cx.stop_propagation();
             cx.notify();
         })
@@ -156,7 +156,7 @@ impl GraphEditor {
                 cx.notify();
             }))
             .children(items);
-        Some(deferred(anchored().anchor(Corner::TopLeft).position(at).snap_to_window().child(panel)).into_any_element())
+        Some(deferred(anchored().anchor(Anchor::TopLeft).position(at).snap_to_window().child(panel)).into_any_element())
     }
 
     /// Deleting a graph or a machine only opens the row's usual confirmation.
@@ -1489,7 +1489,7 @@ impl GraphEditor {
                         this.open_machine_dialog(None, w, cx);
                     }),
                 ));
-            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(items))
+            deferred(anchored().anchor(Anchor::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(items))
         });
 
         let nav_header = div()

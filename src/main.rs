@@ -25,7 +25,7 @@ mod terminal;
 mod text_input;
 
 #[cfg(feature = "gui")]
-use gpui::{App, Application, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 
 /// Forgets what `cargo run` set for this process. The backend, its agents and the terminal would pass
 /// it on, and a `cargo build` there would rebuild `ring` and everything on top of it, gpui included
@@ -189,7 +189,14 @@ fn run_desktop(args: &[String]) {
             }
         }
     });
-    Application::new().run(move |cx: &mut App| {
+    // Without a display gpui 0.3 would run with no window at all; fail as before instead.
+    #[cfg(target_os = "linux")]
+    let app = gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11);
+    #[cfg(not(target_os = "linux"))]
+    let app = gpui_platform::application();
+    app.run(move |cx: &mut App| {
+        // gpui 0.3 hides the pointer while typing; it never did before.
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
         text_input::bind_keys(cx);
         editor::bind_keys(cx);
         let window_size = size(px(1600.), px(920.));
@@ -201,38 +208,48 @@ fn run_desktop(args: &[String]) {
             window_size.min(&size(screen.width, screen.height - px(100.)))
         });
         let bounds = Bounds::centered(None, window_size, cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(editor::title_bar::options()),
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|cx| editor::GraphEditor::new(backend, remote, open_workspace, cx)),
-            )
-            .expect("failed to open window");
-        let editor_entity = window
-            .update(cx, |view, window, cx| {
-                let entity = cx.entity();
-                let close_entity = entity.clone();
-                window.on_window_should_close(cx, move |_, cx| {
-                    close_entity.update(cx, |e, _| e.save_and_stop_all());
-                    true
-                });
-                window.focus(&view.focus_handle(cx));
-                cx.activate(true);
-                entity
+        // gpui opens the window on the next turn of its event loop.
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(editor::title_bar::options()),
+                // gpui 0.3 draws fewer frames while the window is in the background or the system
+                // saves power. Not before: a streaming terminal or log stays as smooth as ever.
+                inactive_frame_interval: None,
+                low_power_frame_interval: None,
+                thermal_frame_interval: None,
+                ..Default::default()
+            },
+            |_, cx| cx.new(|cx| editor::GraphEditor::new(backend, remote, open_workspace, cx)),
+        );
+        cx.spawn(async move |cx| {
+            let window = opening.await.expect("failed to open window");
+            cx.update(|cx| {
+                let editor_entity = window
+                    .update(cx, |view, window, cx| {
+                        let entity = cx.entity();
+                        let close_entity = entity.clone();
+                        window.on_window_should_close(cx, move |_, cx| {
+                            close_entity.update(cx, |e, _| e.save_and_stop_all());
+                            true
+                        });
+                        window.focus(&view.focus_handle(cx), cx);
+                        cx.activate(true);
+                        entity
+                    })
+                    .ok();
+                #[cfg(target_os = "macos")]
+                mac_app_menu(editor_entity.clone(), cx);
+                cx.on_window_closed(move |cx, _| {
+                    if cx.windows().is_empty() {
+                        if let Some(editor) = &editor_entity {
+                            editor.update(cx, |e, _| e.save_and_stop_all());
+                        }
+                        cx.quit();
+                    }
+                })
+                .detach();
             })
-            .ok();
-        #[cfg(target_os = "macos")]
-        mac_app_menu(editor_entity.clone(), cx);
-        cx.on_window_closed(move |cx| {
-            if cx.windows().is_empty() {
-                if let Some(editor) = &editor_entity {
-                    editor.update(cx, |e, _| e.save_and_stop_all());
-                }
-                cx.quit();
-            }
         })
         .detach();
     });

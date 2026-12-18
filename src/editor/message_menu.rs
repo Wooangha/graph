@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Corner, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    Anchor, AnyElement, App, ClickEvent, Context, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
@@ -159,7 +159,7 @@ impl GraphEditor {
             // The canvas takes the focus, so Esc closes the menu. A selection only shows while its
             // text has the focus and keeps it; Esc then comes through `close_popup_on_escape`.
             if selected.is_none() {
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
             }
             this.toolbar_menu = None;
             this.nav_menu = None;
@@ -223,7 +223,7 @@ impl GraphEditor {
                         .child("중지하면 이 에이전트의 지금 턴 전체와 대기 중인 요청, 하위 에이전트가 모두 멈춰요"),
                 )
             });
-        let at = anchored().anchor(Corner::TopLeft).position(menu.at).snap_to_window().child(panel);
+        let at = anchored().anchor(Anchor::TopLeft).position(menu.at).snap_to_window().child(panel);
         Some(deferred(at).into_any_element())
     }
 
@@ -321,7 +321,7 @@ impl GraphEditor {
         };
         self.rewrite = Some(Box::new(Rewrite { request, in_place, prior }));
         self.chat.update(cx, |c, cx| c.set_text(text, cx));
-        window.focus(&self.chat.focus_handle(cx));
+        window.focus(&self.chat.focus_handle(cx), cx);
         cx.notify();
         true
     }

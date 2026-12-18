@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    App, AvailableSpace, Bounds, Corners, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, RenderImage, Style, Window, point, px, size,
+    App, AvailableSpace, Bounds, Corners, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels,
+    RenderImage, Style, Window, point, px, size,
 };
 use image::imageops::FilterType;
 
@@ -110,10 +110,10 @@ fn paint(path: &Path, bounds: Bounds<Pixels>, corners: Pixels, window: &mut Wind
         make_copies(path.to_path_buf(), window, cx);
     }
     if let Some(image) = image {
-        // A hair under whole pixels: gpui rounds the size up.
-        let exact = |v: u32| px((v as f32 - 0.01) / scale);
-        let bounds = Bounds::new(bounds.origin, size(exact(shown.0), exact(shown.1)));
-        window.paint_image(bounds, Corners::all(corners), image, 0, false).ok();
+        // gpui rounds each edge to the nearest screen pixel: starting on one keeps the size whole.
+        let exact = |v: u32| px(v as f32 / scale);
+        let bounds = Bounds::new(window.pixel_snap_point(bounds.origin), size(exact(shown.0), exact(shown.1)));
+        window.paint_image(bounds, bounds, Corners::all(corners), image, 0, false).ok();
     }
     drop_unused(window);
 }
@@ -149,7 +149,7 @@ fn make_copies(path: PathBuf, window: &Window, cx: &mut App) {
                 }
                 done
             });
-            cx.update(|cx| cx.notify(view)).ok();
+            cx.update(|cx| cx.notify(view));
             if done {
                 break;
             }
@@ -204,14 +204,6 @@ pub(super) fn sharp_image(path: &Path, max_h: f32, corners: f32) -> Option<Sharp
 /// `path` stretched over its parent, which must have the picture's proportions.
 pub(super) fn sharp_fill(path: &Path) -> Option<SharpImage> {
     Some(SharpImage { fill: true, ..sharp_image(path, 0., 0.)? })
-}
-
-impl IntoElement for SharpImage {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for SharpImage {

@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Window, anchored, deferred, div, list, point,
-    prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    ScrollEvent, ScrollHandle, SharedString, Subscription, Window, anchored, deferred, div, list, point, prelude::*,
+    px, relative, rgb,
 };
 
 use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status, TOOL_FAILED};
@@ -2309,7 +2309,7 @@ impl GraphEditor {
             self.act.search.open = false;
         } else {
             self.act.search.open = true;
-            window.focus(&self.act.search.input.focus_handle(cx));
+            window.focus(&self.act.search.input.focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -2318,10 +2318,10 @@ impl GraphEditor {
     pub(super) fn find_in_log(&mut self, _: &super::FindInLog, window: &mut Window, cx: &mut Context<Self>) {
         let timeline_showing = self.selected.is_none() && self.overview_tab == OverviewTab::Timeline;
         if timeline_showing {
-            window.focus(&self.act.tl_search.input.focus_handle(cx));
+            window.focus(&self.act.tl_search.input.focus_handle(cx), cx);
         } else if self.selected.is_some() && self.tab != Tab::Settings {
             self.act.search.open = true;
-            window.focus(&self.act.search.input.focus_handle(cx));
+            window.focus(&self.act.search.input.focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -2547,7 +2547,9 @@ impl GraphEditor {
                         )),
                     )
                 });
-            deferred(anchored().anchor(Corner::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(panel))
+            deferred(
+                anchored().anchor(gpui::Anchor::TopRight).offset(point(px(0.), px(26.))).snap_to_window().child(panel),
+            )
         });
 
         div()
@@ -2995,7 +2997,7 @@ impl GraphEditor {
     fn step_scroll_box(&self, seq: u64, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let handle = self.act.step_scrolls.borrow_mut().entry(seq).or_default().clone();
         // As of the last frame.
-        let max = f32::from(handle.max_offset().height);
+        let max = f32::from(handle.max_offset().y);
         let view = f32::from(handle.bounds().size.height);
         let scrolled = -f32::from(handle.offset().y);
         let thumb = (max > 0. && view > 0.).then(|| {
@@ -3017,8 +3019,8 @@ impl GraphEditor {
                     .overflow_y_scroll()
                     .track_scroll(&handle)
                     .when(max > 0., |d| d.occlude())
-                    .on_scroll_wheel(cx.listener(move |this, _: &ScrollWheelEvent, _, cx| {
-                        let max = wheel.max_offset().height;
+                    .on_scroll(cx.listener(move |this, _: &ScrollEvent, _, cx| {
+                        let max = wheel.max_offset().y;
                         let off = wheel.offset();
                         if max <= px(0.) {
                             return;
