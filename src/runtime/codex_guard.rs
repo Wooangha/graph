@@ -845,16 +845,10 @@ mod tests {
         assert!(!lacks_commands("garbled", &["debug"]), "unreadable help proves nothing");
     }
 
-    /// Test 8: the probe files are gone after the check, and their fixed names don't pile up.
-    #[test]
-    fn probe_files_are_removed_and_never_pile_up() {
-        let root = std::env::temp_dir().join(format!("aig-guard-probe-{}", std::process::id()));
-        std::fs::remove_dir_all(&root).ok();
-        let (store_root, work) = (root.join("store"), root.join("work"));
-        std::fs::create_dir_all(&work).unwrap();
-        let store = store_spellings(&store_root);
-        let seen = Mutex::new(Vec::new());
-        let fake = |cmd: Command, _: Duration| {
+    /// A sandbox that refuses the store: `ok <control>` for the first file, `err` for every other
+    /// one, however many spellings of the store are read. Notes the files it was asked to read.
+    fn refusing_sandbox(seen: &Mutex<Vec<PathBuf>>) -> impl Fn(Command, Duration) -> Run + '_ {
+        move |cmd: Command, _: Duration| {
             let args: Vec<PathBuf> = cmd.get_args().map(PathBuf::from).collect();
             let files = &args[args.iter().position(|a| a == Path::new("sh")).unwrap() + 1..];
             seen.lock().unwrap().extend(files.iter().cloned());
@@ -869,19 +863,63 @@ mod tests {
                 files[1].is_file()
                     && files[1].ends_with(Path::new("turns").join(std::process::id().to_string()).join(PROBE_NAME))
             );
-            let out = format!("ok {}err\n", control);
+            let out = format!("ok {control}{}", "err\n".repeat(files.len() - 1));
             Run::Exited { success: true, stdout: out, stderr: String::new() }
-        };
-        for _ in 0..3 {
-            assert_eq!(effect_check(Path::new("codex"), &store_root, &store, &work, &fake), Ok);
         }
-        let seen = seen.into_inner().unwrap();
-        assert!(seen.iter().all(|f| !f.exists()), "removed: {seen:?}");
-        let names: std::collections::BTreeSet<_> = seen.iter().collect();
-        assert_eq!(names.len(), 2, "the same two names each time: {names:?}");
-        let turns = store_root.join("turns").join(std::process::id().to_string());
-        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 0);
-        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    }
+
+    /// Test 8: the probe files are gone after the check, and their fixed names don't pile up.
+    /// Also where another spelling reaches the store: a file system that ignores case (macOS's and
+    /// Windows' by default), here a link spelled in the other case. That spelling is read too.
+    #[test]
+    fn probe_files_are_removed_and_never_pile_up() {
+        for other_case in [false, cfg!(unix)] {
+            let root = std::env::temp_dir().join(format!("aig-guard-probe-{}-{other_case}", std::process::id()));
+            std::fs::remove_dir_all(&root).ok();
+            let (store_root, work) = (root.join("store"), root.join("work"));
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::create_dir_all(&store_root).unwrap();
+            let ignores_case = root.join("STORE").exists();
+            #[cfg(unix)]
+            if other_case && !ignores_case {
+                std::os::unix::fs::symlink(&store_root, root.join("STORE")).unwrap();
+            }
+            let store = store_spellings(&store_root);
+            let seen = Mutex::new(Vec::new());
+            for _ in 0..3 {
+                let state = effect_check(Path::new("codex"), &store_root, &store, &work, &refusing_sandbox(&seen));
+                assert_eq!(state, Ok, "other_case={other_case}");
+            }
+            let seen = seen.into_inner().unwrap();
+            assert!(seen.iter().all(|f| !f.exists()), "removed: {seen:?}");
+            let names: std::collections::BTreeSet<_> = seen.iter().collect();
+            let spellings = 2 + usize::from(other_case || ignores_case);
+            assert_eq!(names.len(), spellings, "the same names each time: {names:?}");
+            let turns = store_root.join("turns").join(std::process::id().to_string());
+            assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// A store reached through a link (macOS's temporary folders are under `/var`, a link to
+    /// `/private/var`): the check reads it under the spelling Codex is given, and passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_under_a_link_is_checked_under_its_resolved_spelling() {
+        let root = std::env::temp_dir().join(format!("aig-guard-under-link-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(root.join("real").join("store")).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let store_root = root.join("link").join("store");
+        let store = store_spellings(&store_root);
+        let resolved = std::fs::canonicalize(root.join("real").join("store")).unwrap();
+        assert_eq!(store, vec![resolved.clone()]);
+        let seen = Mutex::new(Vec::new());
+        let state = effect_check(Path::new("codex"), &store_root, &store, &root.join("work"), &refusing_sandbox(&seen));
+        assert_eq!(state, Ok);
+        assert!(seen.into_inner().unwrap()[1].starts_with(&resolved));
         std::fs::remove_dir_all(&root).ok();
     }
 
