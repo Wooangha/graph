@@ -1,0 +1,41 @@
+# CI
+
+`.github/workflows/ci.yml` runs in two tiers, so that a pull request gets its answer in about three minutes while every platform is still checked before and after a change lands.
+
+## When each check runs
+
+| Job | What it runs | Pull request | Push to main | Nightly (03:30 KST) | By hand |
+|---|---|---|---|---|---|
+| Ubuntu (Headless) | `cargo fmt --check`, clippy and tests without the GUI | ✓ | ✓ | ✓ | ✓ |
+| Windows MSVC clippy | clippy with and without the GUI, all targets | ✓ | ✓ | ✓ | ✓ |
+| Windows MSVC test | GUI build and tests | ✓ | ✓ | ✓ | ✓ |
+| Windows GNU clippy | clippy with and without the GUI, all targets | | ✓ | ✓ | ✓ |
+| Windows GNU test | GUI build and tests | | ✓ | ✓ | ✓ |
+| macOS (GUI) | clippy, tests, app bundle, start check with screenshots | | ✓ | ✓ | ✓ |
+
+- **Everyday** (pull requests): Ubuntu and Windows MSVC. Together they catch formatting, clippy and test failures on both feature sets and on the Windows GUI.
+- **Heavy** (every push to main, every night, or by hand): adds the Windows GNU toolchain and macOS. These take longer and the macOS runners often wait in a queue, so a pull request does not wait for them.
+- Nothing merged to main skips the heavy tier: each push to main runs every job. The nightly run also catches breakage from a new Rust release or runner image while nothing is merged.
+- macOS is allowed to fail without failing the run (`continue-on-error`), as before: the app is developed without a Mac, and the job shows what breaks there.
+
+To run the heavy tier on a branch before merging, for a change that may only break on GNU or macOS:
+
+```sh
+gh workflow run ci.yml --ref <branch>
+```
+
+## What is skipped
+
+- A change that only touches `docs/` or Markdown files runs nothing. Anything else, including `packaging/`, runs CI.
+- A new push to a pull request cancels the older run of that pull request. Runs on main are never cancelled.
+
+## Failures
+
+A failed run on main or a failed nightly run is reported by GitHub's own Actions notifications to whoever pushed or, for the nightly run, to whoever last changed the schedule in `ci.yml`. Check the Actions tab after a merge; a red main means the next pull request should fix it first.
+
+## Why it is fast
+
+- `Swatinem/rust-cache` keeps each job's `target` folder and the Cargo registry. A run reuses the cache of the same pull request, or of main. With a warm cache only this crate is rebuilt.
+- Windows clippy and tests run as separate jobs side by side instead of one after the other.
+- Debug info is off in CI (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`), so there is less to write and link.
+- The first run after `Cargo.lock` changes, or after a new Rust release, is cold and takes as long as before.
