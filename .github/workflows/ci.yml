@@ -21,9 +21,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request makes its older run pointless. Runs on main always finish.
+# A new push to a pull request makes its older run pointless. Every other run gets a group of its
+# own: in a shared group GitHub would cancel a waiting run when the next one arrives, even without
+# cancel-in-progress, and that push to main would skip the heavy tier.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -147,6 +149,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     continue-on-error: true
+    env:
+      # Line numbers in a crash report from the start check, as in a local build.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7.0.1
         with:

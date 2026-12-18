@@ -27,16 +27,20 @@ gh workflow run ci.yml --ref <branch>
 ## What is skipped
 
 - A change that only touches `docs/` or Markdown files runs nothing. Anything else, including `packaging/`, runs CI.
-- A new push to a pull request cancels the older run of that pull request. Runs on main are never cancelled.
+- A new push to a pull request cancels the older run of that pull request. Every other run (main, nightly, by hand) runs on its own and is never cancelled, so each push to main gets its own heavy run.
+- `main` has no required checks. If a required check is ever added, a pull request that only touches docs never gets that check and stays blocked: required checks and `paths-ignore` need to be set up together.
 
 ## Failures
 
 A failed run on main or a failed nightly run is reported by GitHub's own Actions notifications to whoever pushed or, for the nightly run, to whoever last changed the schedule in `ci.yml`. Check the Actions tab after a merge; a red main means the next pull request should fix it first.
 
+- macOS failures do not turn the run red and send no notification (`continue-on-error`, as before). Look at the macOS job and its `macos-start-check` artifact when a change touches the GUI.
+- GitHub turns off the nightly schedule by itself after 60 days without activity in the repository. Turn it back on in the Actions tab (CI → Enable workflow).
+
 ## Why it is fast
 
 - `Swatinem/rust-cache` keeps each job's `target` folder and the Cargo registry. A run reuses the cache of the same pull request, or of main. With a warm cache only this crate is rebuilt.
 - Windows clippy and tests run as separate jobs side by side instead of one after the other.
-- Debug info is off in CI (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`), so there is less to write and link.
+- Debug info is off in CI (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`), so there is less to write and link. The macOS job keeps line tables (`line-tables-only`, as in a local build) for crash reports from the start check.
 - The first run after `Cargo.lock` changes, or after a new Rust release, is cold: about 10 minutes for a pull request and 15 for the heavy tier.
-- The caches of one branch take about 3.2 GB (all six jobs) and those of a pull request about 1.1 GB. GitHub keeps 10 GB per repository and drops the least recently used caches beyond that, so with many open pull requests some runs may start cold.
+- The caches of one branch take about 3.2 GB (all six jobs) and those of a pull request about 1.1 GB. GitHub keeps 10 GB per repository and drops the least recently used caches beyond that, so with many open pull requests some runs may start cold. Main's caches are least likely to go: every pull request's first run reads them, which counts as use.
