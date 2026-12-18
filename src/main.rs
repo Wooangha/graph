@@ -142,6 +142,7 @@ fn mac_app_menu(editor: Option<gpui::Entity<editor::GraphEditor>>, cx: &mut App)
             MenuItem::separator(),
             MenuItem::action("Wovi 종료", editor::Quit),
         ],
+        disabled: false,
     }]);
     cx.on_app_quit(move |cx| {
         if let Some(editor) = &editor {
