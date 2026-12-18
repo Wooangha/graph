@@ -1473,7 +1473,7 @@ impl GraphEditor {
             }),
             cx,
         );
-        let profile = crate::capabilities::node_profile(&self.graph, node);
+        let profile = crate::capabilities::node_profile(&self.graph, node, None);
         let effort_box = div()
             .flex()
             .flex_col()

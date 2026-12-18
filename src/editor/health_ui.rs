@@ -466,7 +466,13 @@ mod tests {
         let report = HealthReport {
             checked_ms: 0,
             runtimes: vec![rt(Runtime::ClaudeCli, "available"), rt(Runtime::CodexCli, "unavailable")],
-            workdirs: vec![WorkdirHealth { graph_id: "g".into(), node_id: 3, path: "D:/gone".into(), exists: false }],
+            workdirs: vec![WorkdirHealth {
+                graph_id: "g".into(),
+                node_id: 3,
+                path: "D:/gone".into(),
+                exists: false,
+                defaults: None,
+            }],
             actions: vec![],
         };
         let text = health_text(&report);

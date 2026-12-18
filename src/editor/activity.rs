@@ -1322,7 +1322,7 @@ impl GraphEditor {
     fn limit_note(&self, id: u64) -> Option<String> {
         let node = self.graph.node(id)?;
         let blocks = &self.machine(&self.active_machine)?.blocks;
-        let family = crate::runtime::model_family(&self.graph, node);
+        let family = crate::runtime::model_family(&self.graph, node, None);
         let block = super::attention::block_for(blocks, &self.active_graph_id, id, node.runtime, family)?;
         Some(super::attention::limit_band_note(block, &self.active_graph_id, id))
     }

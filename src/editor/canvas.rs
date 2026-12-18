@@ -723,7 +723,7 @@ impl GraphEditor {
                 }
                 Status::Error => match st.quota_retry_at_ms {
                     Some(at_ms) => {
-                        let family = crate::runtime::model_family(&self.graph, n);
+                        let family = crate::runtime::model_family(&self.graph, n, None);
                         let block = super::attention::block_for(blocks, &self.active_graph_id, id, n.runtime, family);
                         let long = crate::runtime::waits_long(st, now_ms);
                         let text =
