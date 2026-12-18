@@ -1,27 +1,74 @@
 name: CI
 
+# Two tiers, described in docs/ci.md:
+# - Everyday (every pull request and every push to main): Ubuntu headless, and the Windows MSVC
+#   GUI build with clippy and tests as parallel jobs.
+# - Heavy (every push to main, nightly, and by hand): the Windows GNU toolchain, and macOS with its
+#   app start check. Nothing merged to main skips it.
+# A change to docs or Markdown alone runs nothing.
+
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
   pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
+  schedule:
+    # Nightly, 03:30 in Korea.
+    - cron: '30 18 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new push to a pull request makes its older run pointless. Runs on main always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
+  # No debug info: much less to write and link, and smaller caches.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
-  windows-gui:
-    name: Windows ${{ matrix.toolchain }} (GUI + Headless)
+  # ---- Everyday ----
+
+  ubuntu-headless:
+    name: Ubuntu (Headless)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with clippy & rustfmt
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add clippy rustfmt
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (headless, all targets)
+        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Build & test (headless)
+        run: cargo test --no-default-features --locked
+
+  # MSVC is what most Windows users build with. Clippy and the tests build different things, so
+  # they run side by side, each with its own cache.
+  windows-msvc:
+    name: Windows MSVC ${{ matrix.task }}
     runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
-        # MSVC is what most Windows users build with; the GNU toolchain is what this project is
-        # developed on.
-        toolchain: [stable-x86_64-pc-windows-msvc, stable-x86_64-pc-windows-gnu]
+        task: [clippy, test]
     defaults:
       run:
         shell: bash
@@ -30,27 +77,73 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain with clippy & rustfmt
+      - name: Install Rust toolchain
         run: |
-          rustup toolchain install ${{ matrix.toolchain }} --profile minimal
-          rustup default ${{ matrix.toolchain }}
-          rustup component add clippy rustfmt
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: msvc-${{ matrix.task }}
 
-      - name: Clippy (all targets)
+      - name: Clippy (GUI, all targets)
+        if: matrix.task == 'clippy'
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Clippy (headless, all targets)
+        if: matrix.task == 'clippy'
+        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
+
       - name: Build & test (GUI)
+        if: matrix.task == 'test'
         run: cargo test --locked
 
-      - name: Check headless build
-        run: cargo check --no-default-features --locked
+  # ---- Heavy: not on pull requests ----
+
+  # The GNU toolchain is what this project is developed on.
+  windows-gnu:
+    name: Windows GNU ${{ matrix.task }}
+    if: github.event_name != 'pull_request'
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [clippy, test]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          rustup component add clippy
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: gnu-${{ matrix.task }}
+
+      - name: Clippy (GUI, all targets)
+        if: matrix.task == 'clippy'
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Clippy (headless, all targets)
+        if: matrix.task == 'clippy'
+        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Build & test (GUI)
+        if: matrix.task == 'test'
+        run: cargo test --locked
 
   # The app is developed without a Mac: this shows what breaks there, without failing the others.
   macos-gui:
     name: macOS (GUI)
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     timeout-minutes: 60
     continue-on-error: true
@@ -64,6 +157,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup component add clippy
+
+      - uses: Swatinem/rust-cache@v2.9.3
 
       - name: Clippy (all targets)
         id: clippy
@@ -94,22 +189,3 @@ jobs:
         with:
           name: macos-start-check
           path: start-check
-
-  ubuntu-headless:
-    name: Ubuntu (Headless)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain with clippy & rustfmt
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup component add clippy rustfmt
-
-      - name: Clippy (headless, all targets)
-        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
-
-      - name: Build & test (headless)
-        run: cargo test --no-default-features --locked
