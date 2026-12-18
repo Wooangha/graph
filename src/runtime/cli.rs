@@ -422,6 +422,16 @@ pub(super) fn build_codex_command(job: &TurnJob, program: &Path) -> (Command, St
 const COMMAND_CHARS: usize = 2000;
 
 pub(super) fn tool_brief(name: &str, input: &Value) -> String {
+    let brief = call_brief(name, input);
+    // A request sent for another open request than the turn's says which (reply-rules spec 2.4).
+    let id = |key: &str| input[key].as_u64().or_else(|| input[key].as_str().and_then(|s| s.trim().parse().ok()));
+    match (name.strip_prefix("mcp__graph__").unwrap_or(name), id("for_request")) {
+        ("send_message" | "post_group", Some(r)) => format!("{brief} → req {r}"),
+        _ => brief,
+    }
+}
+
+fn call_brief(name: &str, input: &Value) -> String {
     let name = name.strip_prefix("mcp__graph__").unwrap_or(name);
     let pick = |keys: &[&str]| keys.iter().find_map(|key| input[*key].as_str());
     let path = pick(&["file_path", "path", "file", "target_file", "TargetFile", "AbsolutePath"]);
@@ -458,9 +468,15 @@ pub(super) fn tool_brief(name: &str, input: &Value) -> String {
         }
         "cancel_request" => {
             if let Some(id) = input["request_id"].as_u64() {
+                // Only asked to stop waiting: the work may go on (reply-rules spec 3.4).
+                let head = if input["stop_waiting"] == true {
+                    format!("✕ req {id} (기다리지 않기)")
+                } else {
+                    format!("✕ req {id}")
+                };
                 return match input["reason"].as_str().filter(|r| !r.trim().is_empty()) {
-                    Some(reason) => format!("✕ req {id}: {}", short(reason, 140)),
-                    None => format!("✕ req {id}"),
+                    Some(reason) => format!("{head}: {}", short(reason, 140)),
+                    None => head,
                 };
             }
         }

@@ -446,6 +446,7 @@ fn the_texts_say_to_answer_once_and_after_the_replies() {
     let system = s.system_text(s.graph.node(t.lead).unwrap());
     assert!(system.contains("\n- Answer each request once: with reply_message, or by ending your turn with the answer as your final message. Not both: after reply_message, end the turn without repeating the answer (one short line at most).\n- You can't answer a request while requests you sent for it are still open: reply_message is refused and your final message is not sent. End your turn; their replies wake you, and you answer then. To answer without them, cancel_request them first (or cancel_request(id, stop_waiting=true) if the receiver is already working on it). Other requests you got are not held back by this: answer each when its own replies are in.\n"));
     assert!(!system.contains("Answer the request you are handling"));
+    assert!(system.contains("\n- A request you send belongs to the request of this turn. If it is for another open request of yours, pass for_request=<id>.\n"));
     drop(s);
 
     // The finishing turn.
@@ -630,4 +631,153 @@ fn a_reply_for_a_parent_that_ran_out_of_time_keeps_its_text() {
     let late = format!("늦은 답장 (req {part}, dev-core) — 원래 요청이 이미 끝나서 기록만 남겨요:\nfinished");
     assert!(t.log(t.lead).iter().any(|e| e.text == late));
     assert!(!t.log(t.lead).iter().any(|e| e.text.contains("기다리지 않기로")));
+}
+
+// Stage 2: `for_request` (spec 2.4).
+
+fn send_for(t: &Team, to: &str, for_request: Option<u64>) -> Result<u64, String> {
+    t.rt.tool_send_for(t.lead, to, "part", for_request).map(|out| out["request_id"].as_u64().unwrap())
+}
+
+/// Test 14: a request sent in request 2's turn belongs to 2, or to 1 with `for_request: 1`; then
+/// 1 waits for it and 2 doesn't.
+#[test]
+fn for_request_puts_a_request_under_another_open_request() {
+    // Without it: under the turn's request (and the same with the turn's own id).
+    let t = team();
+    let (first, job) = t.task(true, 0);
+    t.send(t.lead, "writer", "write it");
+    t.end(&job, 0);
+    let second = t.rt.user_message(t.lead, "second".into()).unwrap().request_id;
+    let jobs = t.tick(1);
+    let plain = send_for(&t, "tester", None).unwrap();
+    let same = send_for(&t, "tester", Some(second)).unwrap();
+    {
+        let s = t.rt.lock();
+        assert_eq!((s.requests[&plain].parent, s.requests[&same].parent), (Some(second), Some(second)));
+        assert_eq!((s.requests[&first].pending, s.requests[&second].pending), (1, 2));
+    }
+    t.end(job_for(&jobs, t.lead), 1);
+    assert!(t.open(second), "it waits for its own");
+
+    // With it: under request 1, which waits for it; request 2 is answered.
+    let t = team();
+    let (first, job) = t.task(true, 0);
+    t.send(t.lead, "writer", "write it");
+    t.end(&job, 0);
+    let second = t.rt.user_message(t.lead, "second".into()).unwrap().request_id;
+    let jobs = t.tick(1);
+    let more = send_for(&t, "dev-core", Some(first)).unwrap();
+    {
+        let s = t.rt.lock();
+        assert_eq!(s.requests[&more].parent, Some(first));
+        assert_eq!((s.requests[&first].pending, s.requests[&second].pending), (2, 0));
+    }
+    assert_eq!(t.reply(t.lead, second).unwrap(), json!({ "ok": true }));
+    assert!(t.reply(t.lead, first).unwrap_err().contains(&format!("- {more} to dev-core: queued")));
+    t.end(job_for(&jobs, t.lead), 1);
+}
+
+/// Test 15: `for_request` must be an open request to the sender that it has read; otherwise
+/// nothing is sent.
+#[test]
+fn for_request_must_be_an_open_request_the_sender_has_read() {
+    let t = team();
+    let (done, job) = t.task(true, 0);
+    assert!(t.reply(t.lead, done).is_ok());
+    t.end(&job, 0);
+    let others = t.send(t.lead, "writer", "the writer's");
+    t.rt.user_message(t.lead, "the user's".into()).unwrap();
+    let jobs = t.tick(1);
+    let job = job_for(&jobs, t.lead);
+    let unread = t.send(t.boss, "lead", "not read yet");
+    let before = t.rt.lock().requests.len();
+    for bad in [done, others, unread, 999] {
+        assert_eq!(
+            send_for(&t, "tester", Some(bad)).unwrap_err(),
+            format!("for_request {bad} must be an open request sent to you that you have started")
+        );
+    }
+    assert_eq!(t.rt.lock().requests.len(), before, "nothing was sent");
+    assert!(t.rt.lock().nodes[&t.lead].inbox.contains(&InboxItem::Request(unread)), "still to read");
+    t.end(job, 1);
+
+    // The same for `post_group`.
+    let mut g = Graph::default();
+    let gid = g.add_group(GroupKind::Vector, 3, Runtime::ClaudeCli, 0., 0.);
+    let m = g.group(gid).unwrap().members.clone();
+    let rt = AgentRuntime::inert();
+    rt.sync_graph(&g);
+    let now = crate::quota::now_secs();
+    let done = rt.user_message(m[0], "done".into()).unwrap().request_id;
+    let job = start(&rt, now);
+    stream(&rt, &job, &success(Runtime::ClaudeCli), now);
+    let others = rt.user_message(m[1], "the other's".into()).unwrap().request_id;
+    let unread = rt.user_message(m[0], "not read yet".into()).unwrap().request_id;
+    let before = rt.lock().requests.len();
+    for bad in [done, others, unread, 999] {
+        assert_eq!(
+            rt.tool_post_group_for(m[0], "split it", &[], Some(bad)).unwrap_err(),
+            format!("for_request {bad} must be an open request sent to you that you have started")
+        );
+    }
+    assert_eq!(rt.lock().requests.len(), before, "nothing was sent");
+}
+
+/// Test 15a: put under a request that had a turn queued to finish it, the request is not handed
+/// over again: the queued turn goes, and the new request's reply starts the turn that answers it.
+#[test]
+fn for_request_on_a_request_due_to_finish_takes_its_finishing_turn_back() {
+    let t = team();
+    let (first, job) = t.task(true, 0);
+    let part = t.send(t.lead, "dev-core", "build it");
+    t.end(&job, 0);
+    let second = t.rt.user_message(t.lead, "second".into()).unwrap().request_id;
+    let jobs = t.tick(1);
+    t.rt.tool_cancel_request(t.lead, part, None, true).unwrap();
+    {
+        let s = t.rt.lock();
+        assert!(s.requests[&first].finish_due);
+        assert!(s.nodes[&t.lead].inbox.contains(&InboxItem::Request(first)));
+    }
+    let more = send_for(&t, "writer", Some(first)).unwrap();
+    {
+        let s = t.rt.lock();
+        assert!(!s.requests[&first].finish_due);
+        assert!(!s.nodes[&t.lead].inbox.contains(&InboxItem::Request(first)), "the finishing turn went");
+        assert_eq!(s.requests[&first].pending, 1);
+    }
+    t.end(job_for(&jobs, t.lead), 1);
+    assert_eq!(t.rt.lock().requests[&second].status, RequestStatus::Answered);
+
+    let writer = only(t.tick(2), t.writer);
+    assert_eq!(t.rt.lock().nodes[&t.lead].status, Status::Waiting, "no turn hands request 1 over again");
+    t.end(&writer, 2);
+    let job = only(t.tick(3), t.lead);
+    assert!(job.prompt.contains(&format!("[reply to your request {more}, from writer")), "{}", job.prompt);
+    assert!(job.prompt.contains(&format!("All replies for request {first} are in.")), "{}", job.prompt);
+    assert!(t.reply(t.lead, first).is_ok());
+    t.end(&job, 3);
+    let read = t.log(t.lead).iter().filter(|e| e.kind == LogKind::RequestIn && e.req_id == Some(first)).count();
+    assert_eq!(read, 1, "request 1 was handed over once");
+    t.end(job_for(&jobs, t.core), 4);
+}
+
+/// The log line of a tool call names the request a request is for, and a `cancel_request` that
+/// only stops waiting.
+#[test]
+fn tool_lines_show_for_request_and_stop_waiting() {
+    let brief = super::cli::tool_brief;
+    let send = json!({ "target": "writer", "content": "write it", "for_request": 12 });
+    assert_eq!(brief("mcp__graph__send_message", &send), "→ writer: write it → req 12");
+    let send = json!({ "target": "writer", "content": "write it", "for_request": "12" });
+    assert_eq!(brief("mcp__graph__send_message", &send), "→ writer: write it → req 12");
+    assert_eq!(brief("mcp__graph__send_message", &json!({ "target": "writer", "content": "x" })), "→ writer: x");
+    let post = brief("mcp__graph__post_group", &json!({ "content": "split it", "for_request": 7 }));
+    assert!(post.starts_with("post_group(") && post.ends_with(" → req 7"), "{post}");
+    let stop = json!({ "request_id": 41, "stop_waiting": true });
+    assert_eq!(brief("mcp__graph__cancel_request", &stop), "✕ req 41 (기다리지 않기)");
+    let stop = json!({ "request_id": 41, "stop_waiting": true, "reason": "too slow" });
+    assert_eq!(brief("mcp__graph__cancel_request", &stop), "✕ req 41 (기다리지 않기): too slow");
+    assert_eq!(brief("mcp__graph__cancel_request", &json!({ "request_id": 41, "stop_waiting": false })), "✕ req 41");
 }

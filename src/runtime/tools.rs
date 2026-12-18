@@ -104,10 +104,24 @@ impl AgentRuntime {
         result
     }
 
+    /// For the request of this turn; tests send this way.
+    #[cfg(test)]
     pub fn tool_send(&self, node: u64, target: &str, content: &str) -> Result<Value, String> {
+        self.tool_send_for(node, target, content, None)
+    }
+
+    /// `send_message`, for the open request `for_request` of `node`'s (reply-rules spec 2.4), or
+    /// for the request of its turn.
+    pub fn tool_send_for(
+        &self,
+        node: u64,
+        target: &str,
+        content: &str,
+        for_request: Option<ReqId>,
+    ) -> Result<Value, String> {
         let mut s = self.lock();
         let to = reachable(&s, node, target)?;
-        let parent = s.nodes.get(&node).and_then(|n| n.active);
+        let parent = parent_for(&mut s, node, for_request)?;
         let id = s.new_request(Party::Node(node), to, content.to_string(), parent);
         let to_name = s.name(to);
         let warning = limit_warning(&mut s, to, id);
@@ -463,12 +477,26 @@ impl AgentRuntime {
         Ok(json!({ "notified": names, "note": NOTICE_NOTE }))
     }
 
-    /// `post_group`: sends the same request to group mates (all, or the mentioned ones).
-    /// Each copy is a normal request: its reply comes back to the poster as a new turn.
+    /// For the request of this turn; tests send this way.
+    #[cfg(test)]
     pub fn tool_post_group(&self, caller: u64, content: &str, mentions: &[String]) -> Result<Value, String> {
+        self.tool_post_group_for(caller, content, mentions, None)
+    }
+
+    /// `post_group`: sends the same request to group mates (all, or the mentioned ones).
+    /// Each copy is a normal request: its reply comes back to the poster as a new turn. It is for
+    /// the open request `for_request` of `caller`'s, or the request of its turn (see
+    /// [`Self::tool_send_for`]).
+    pub fn tool_post_group_for(
+        &self,
+        caller: u64,
+        content: &str,
+        mentions: &[String],
+        for_request: Option<ReqId>,
+    ) -> Result<Value, String> {
         let mut s = self.lock();
         let (targets, peer) = group_post_targets(&s, caller, mentions)?;
-        let parent = s.nodes.get(&caller).and_then(|n| n.active);
+        let parent = parent_for(&mut s, caller, for_request)?;
         let mut ids = Vec::new();
         let mut warnings = Vec::new();
         for &t in &targets {
@@ -534,6 +562,28 @@ fn open_bundle(s: &State, request: ReqId) -> Vec<ReqId> {
         i += 1;
     }
     bundle
+}
+
+/// The request a request `node` sends now is for: the one of its turn, or `for_request` (reply-rules
+/// spec 2.4), which must be an open request to `node` that it has read. That one waits for the new
+/// request then: a turn queued to finish it would hand over its text again, so it goes.
+fn parent_for(s: &mut State, node: u64, for_request: Option<ReqId>) -> Result<Option<ReqId>, String> {
+    let Some(r) = for_request else { return Ok(s.nodes.get(&node).and_then(|n| n.active)) };
+    let fits = s.requests.get(&r).is_some_and(|q| q.to == node && q.open && q.started_ms.is_some());
+    if !fits {
+        return Err(format!("for_request {r} must be an open request sent to you that you have started"));
+    }
+    if s.requests.get(&r).is_some_and(|q| q.finish_due)
+        && let Some(n) = s.nodes.get_mut(&node)
+        && let Some(at) = n.inbox.iter().position(|item| *item == InboxItem::Request(r))
+    {
+        n.inbox.remove(at);
+        // The next item is not what an interrupted turn was doing.
+        if at == 0 {
+            n.resumed = false;
+        }
+    }
+    Ok(Some(r))
 }
 
 /// Lets go of `request`, which `by` sent and someone is working on (reply-rules spec 3.4): it

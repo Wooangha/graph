@@ -159,7 +159,9 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         Some(_) => Err("list_peers `include_archived` must be a boolean".to_string()),
                     },
                     "send_message" => match (args["target"].as_str().or(args["to"].as_str()), content) {
-                        (Some(t), Some(c)) => rt.tool_send(node, t, c),
+                        (Some(t), Some(c)) => {
+                            for_request(args, "send_message").and_then(|r| rt.tool_send_for(node, t, c, r))
+                        }
                         _ => Err("send_message needs `target` and `content`".to_string()),
                     },
                     "notify" => match (args["target"].as_str().or(args["to"].as_str()), content) {
@@ -211,7 +213,11 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                                 None | Some(Value::Null | Value::Bool(false)) if args.get("ttl_min").is_some() => {
                                     Err("post_group `ttl_min` needs `fyi: true`".to_string())
                                 }
-                                None | Some(Value::Null | Value::Bool(false)) => rt.tool_post_group(node, c, &mentions),
+                                None | Some(Value::Null | Value::Bool(false)) => for_request(args, "post_group")
+                                    .and_then(|r| rt.tool_post_group_for(node, c, &mentions, r)),
+                                Some(Value::Bool(true)) if !args["for_request"].is_null() => {
+                                    Err("post_group `for_request` is for requests, not with `fyi: true`".to_string())
+                                }
                                 Some(Value::Bool(true)) => {
                                     ttl_min(args).and_then(|ttl| rt.tool_post_group_fyi(node, c, &mentions, ttl))
                                 }
@@ -261,6 +267,20 @@ fn log_limit(args: &Value) -> Result<Option<usize>, String> {
             .map(Some)
             .ok_or_else(|| "peek_log `limit` must be a non-negative integer".to_string()),
     }
+}
+
+/// The request a new request is for (`for_request`), given as a number or a numeric string;
+/// `None` = the request of this turn.
+fn for_request(args: &Value, tool: &str) -> Result<Option<u64>, String> {
+    let value = &args["for_request"];
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+        .map(Some)
+        .ok_or_else(|| format!("{tool} `for_request` must be a request id"))
 }
 
 /// How long a notice waits to be read, in minutes; `None` = until it is.
@@ -333,7 +353,8 @@ fn tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "Peer name or id (see list_peers)." },
-                    "content": { "type": "string", "description": "The request. Include all context the peer needs." }
+                    "content": { "type": "string", "description": "The request. Include all context the peer needs." },
+                    "for_request": { "type": "integer", "description": "Optional. An open request sent to you that this one is for. Defaults to the request of this turn." }
                 },
                 "required": ["target", "content"],
                 "additionalProperties": false
@@ -389,7 +410,8 @@ fn tool_defs() -> Value {
                     "content": { "type": "string", "description": "The request, with all context the members need." },
                     "mentions": { "type": "array", "items": { "type": "string" }, "description": "Member names to address. Omit for the whole group." },
                     "fyi": { "type": "boolean", "default": false, "description": "Leave a notice instead of sending requests: no turn, no reply." },
-                    "ttl_min": { "type": "integer", "minimum": 1, "description": "With `fyi`: drop the notice if still unread after this many minutes." }
+                    "ttl_min": { "type": "integer", "minimum": 1, "description": "With `fyi`: drop the notice if still unread after this many minutes." },
+                    "for_request": { "type": "integer", "description": "Optional. An open request sent to you that this one is for. Defaults to the request of this turn." }
                 },
                 "required": ["content"],
                 "additionalProperties": false
@@ -585,10 +607,34 @@ mod tests {
             ("notify", json!({ "target": peer, "content": "x", "ttl_min": 0 })),
             ("post_group", json!({ "content": "x", "fyi": "yes" })),
             ("post_group", json!({ "content": "x", "ttl_min": 5 })),
+            ("post_group", json!({ "content": "x", "fyi": true, "for_request": 1 })),
+            ("post_group", json!({ "content": "x", "for_request": "first" })),
+            ("post_group", json!({ "content": "x", "for_request": 99 })),
+            ("send_message", json!({ "target": peer, "content": "x", "for_request": [1] })),
+            ("send_message", json!({ "target": peer, "content": "x", "for_request": 99 })),
         ] {
             assert_eq!(call(&rt.0, m[0], tool, args.clone())["isError"], true, "{tool} {args}");
         }
         assert!(rt.0.lock().requests.is_empty(), "a bad call sends nothing");
+    }
+
+    #[test]
+    fn send_message_and_post_group_list_for_request() {
+        let mut g = Graph::default();
+        let gid = g.add_group(crate::model::GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+        let m = g.group(gid).unwrap().members.clone();
+        let rt = RunningMcp(AgentRuntime::start().unwrap());
+        rt.0.lock().paused = true; // nothing starts a turn
+        rt.0.sync_graph(&g);
+        let listed = handle(&rt.0, m[0], json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        for name in ["send_message", "post_group"] {
+            let tool = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["for_request"]["description"],
+                "Optional. An open request sent to you that this one is for. Defaults to the request of this turn.",
+                "{name}"
+            );
+        }
     }
 
     #[test]
