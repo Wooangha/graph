@@ -304,13 +304,14 @@ pub fn toggle_row(id: &'static str, title: &'static str, desc: String, on: bool)
         .child(switch(on))
 }
 
-/// One-line settings switch. The explanation is a tooltip; `warn` is shown under the title
-/// only while on, for the one thing worth reading every time (what an enabled permission allows).
+/// One-line settings switch. The explanation is a tooltip; `warn` lines are shown under the
+/// title, for what is worth reading every time (what an enabled permission allows, a limit the
+/// CLI doesn't apply). The caller decides when they show.
 pub fn toggle_line(
     id: &'static str,
     title: &'static str,
     explain: impl Into<SharedString>,
-    warn: Option<&'static str>,
+    warn: impl IntoIterator<Item = &'static str>,
     on: bool,
 ) -> Stateful<gpui::Div> {
     div()
@@ -332,7 +333,7 @@ pub fn toggle_line(
                 .child(div().flex_1().min_w_0().text_size(px(FS_BODY_SM)).text_color(rgb(TEXT)).child(title))
                 .child(switch(on)),
         )
-        .when_some(warn.filter(|_| on), |d, w| d.child(meta_text(w).text_color(rgb(AMBER))))
+        .children(warn.into_iter().map(|w| meta_text(w).text_color(rgb(AMBER))))
 }
 
 /// Bar color for a used fraction: green, amber from 80%, red when exhausted.

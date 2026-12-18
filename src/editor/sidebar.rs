@@ -1542,11 +1542,19 @@ impl GraphEditor {
                     }),
             );
 
+        let cli = self.health.as_ref().and_then(|r| r.runtimes.iter().find(|h| h.runtime == node.runtime));
+        let notes = crate::runtime::guard_notes::permission_notes(
+            node.runtime,
+            node.allow_shell,
+            node.allow_web,
+            cli.and_then(|h| h.guards.as_ref()),
+        );
+        let trust = "파일을 고치고 명령을 실행할 수 있어요 · 이 PC의 다른 그래프도 건드릴 수 있을 만큼 신뢰해야 해요";
         let permission = toggle_line(
             "perm",
             "파일 수정 · 명령 실행",
             "켜면 작업 폴더에서 파일을 만들고 고치고 명령을 실행할 수 있어요. 끄면 읽기만 해요.",
-            Some("파일을 고치고 명령을 실행할 수 있어요 · 이 PC의 다른 그래프도 건드릴 수 있을 만큼 신뢰해야 해요"),
+            node.allow_shell.then_some(trust).or(notes.shell_warn),
             node.allow_shell,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1557,20 +1565,14 @@ impl GraphEditor {
             cx.notify();
         }));
 
-        let web = toggle_line(
-            "perm-web",
-            "웹 검색 · 가져오기",
-            "켜면 웹을 검색하고 페이지를 가져올 수 있어요. 끄면 웹에 접근하지 않아요.",
-            None,
-            node.allow_web,
-        )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            if let Some(n) = this.graph.node_mut(id) {
-                n.allow_web = !n.allow_web;
-            }
-            this.sync();
-            cx.notify();
-        }));
+        let web = toggle_line("perm-web", "웹 검색 · 가져오기", notes.web_explain, notes.web_warn, node.allow_web)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(n) = this.graph.node_mut(id) {
+                    n.allow_web = !n.allow_web;
+                }
+                this.sync();
+                cx.notify();
+            }));
 
         let l = self.graph.limits;
         let spawn = toggle_line("perm-spawn", "에이전트 만들기", spawn_hint(&l), None, node.allow_spawn).on_click(
@@ -1588,7 +1590,7 @@ impl GraphEditor {
             "archive",
             "보관",
             "일을 마친 에이전트를 멈추고 보관해요. 로그는 남고 메시지는 받지 않아요.",
-            Some("보관됨 · 메시지를 받지 않아요"),
+            archived.then_some("보관됨 · 메시지를 받지 않아요"),
             archived,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_archived(id, !archived, cx)));

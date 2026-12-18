@@ -7,6 +7,7 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, Stateful, 
 use crate::machines::MachineId;
 use crate::model::Runtime;
 use crate::runtime::cli_jobs::{CliJob, JobKind, JobState};
+use crate::runtime::guard_notes::{Tone, guard_card_line};
 use crate::runtime::health::{
     Busy, CliLock, LoginState, RuntimeHealth, docs_url, login_args, login_command, program, use_cli,
 };
@@ -222,6 +223,10 @@ impl GraphEditor {
                     .children(step),
             )
             .children(unavailable_hint(h).map(|t| div().text_xs().text_color(rgb(RED)).child(t)))
+            .children(guard_card_line(h.guards.as_ref()).map(|(tone, text, tooltip)| {
+                let color = if tone == Tone::Warn { AMBER } else { FAINT };
+                div().id(row_id("guards", rt)).text_xs().text_color(rgb(color)).tooltip(tip(tooltip)).child(text)
+            }))
             .when(asking, |d| d.children(self.render_install_question(h, cx)))
             .children(h.job.as_ref().and_then(|job| self.render_cli_job(rt, job, cx)))
             // Also the way in when this backend can't install.
