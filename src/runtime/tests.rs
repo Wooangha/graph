@@ -1055,10 +1055,10 @@ fn orchestration_tools_are_registered_for_codex_and_acp_without_shell_access() {
     let acp = Acp::new(&job);
     for tool in ["spawn_group", "archive_group", "peek_log", "notify"] {
         assert!(args.contains(&format!("mcp_servers.graph.tools.{tool}.approval_mode=\"approve\"")));
-        assert!(acp.approve(&json!({
+        assert!(acp.allows(&json!({
             "kind": "other", "title": format!("mcp__graph__{tool}")
         })));
-        assert!(acp.approve(&json!({
+        assert!(acp.allows(&json!({
             "kind": "other", "title": "call_mcp_tool",
             "rawInput": {"ServerName": "graph", "ToolName": tool, "Arguments": {}}
         })));
@@ -1197,28 +1197,28 @@ fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
     let acp = Acp::new(&job);
 
     // Must reject shell command even if arguments contain a graph tool name.
-    assert!(!acp.approve(&json!({
+    assert!(!acp.allows(&json!({
         "kind": "execute",
         "title": "run_command",
         "rawInput": { "CommandLine": "rm -rf . # send_message" }
     })));
     // Must reject edit even if title mentions send_message.
-    assert!(!acp.approve(&json!({
+    assert!(!acp.allows(&json!({
         "kind": "edit",
         "title": "edit send_message.rs"
     })));
     // Must allow read-only tools that say what they read.
-    assert!(acp.approve(&json!({ "kind": "read", "title": "read_file", "locations": [{ "path": "src/main.rs" }] })));
+    assert!(acp.allows(&json!({ "kind": "read", "title": "read_file", "locations": [{ "path": "src/main.rs" }] })));
     // Must allow direct graph MCP tools.
-    assert!(acp.approve(&json!({ "kind": "other", "title": "mcp__graph__send_message" })));
+    assert!(acp.allows(&json!({ "kind": "other", "title": "mcp__graph__send_message" })));
     // Must allow lazy MCP wrapper targeting server "graph" and our tool.
-    assert!(acp.approve(&json!({
+    assert!(acp.allows(&json!({
         "kind": "other",
         "title": "call_mcp_tool",
         "rawInput": { "ServerName": "graph", "ToolName": "send_message", "Arguments": {} }
     })));
     // Must reject lazy MCP wrapper targeting another server.
-    assert!(!acp.approve(&json!({
+    assert!(!acp.allows(&json!({
         "kind": "other",
         "title": "call_mcp_tool",
         "rawInput": { "ServerName": "other", "ToolName": "send_message" }

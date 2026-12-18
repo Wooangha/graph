@@ -183,7 +183,7 @@ impl Acp {
                 vec![Self::req(ACP_MODEL, "session/set_model", json!({ "sessionId": sid, "modelId": self.model }))]
             }
             ACP_OPEN | ACP_MODEL => {
-                let mode = if self.allow_shell { "auto" } else { "default" };
+                let mode = self.mode();
                 vec![Self::req(ACP_MODE, "session/set_mode", json!({ "sessionId": sid, "modeId": mode }))]
             }
             _ => vec![Self::req(
@@ -194,37 +194,49 @@ impl Acp {
         }
     }
 
-    /// Whether to approve a permission request. Our graph tools and read-only tools always pass;
-    /// edits and commands pass only when the node may edit files.
-    pub(super) fn approve(&self, tool: &Value) -> bool {
+    /// The session mode. In `auto` agy approves some tools itself (its own reviewer lets URL reads
+    /// through) and never asks us, so only a node that may do everything gets it; any other node
+    /// asks for every tool and [`Self::approve`] decides (`docs/security-gaps-spec.md` 4.1).
+    fn mode(&self) -> &'static str {
+        if self.allow_shell && self.allow_web { "auto" } else { "default" }
+    }
+
+    /// Whether to approve a permission request, and if not, why. No mode switch ever passes (the
+    /// app picks the mode). A node without the web passes only kinds it knows: no web tool, no
+    /// search without a path, no unknown kind. Otherwise our graph tools and reads always pass,
+    /// edits and commands only when the node may edit files, and no read reaches into the store.
+    pub(super) fn approve(&self, tool: &Value) -> Result<(), Deny> {
         let kind = tool["kind"].as_str().unwrap_or("");
-        if kind == "fetch" && !self.allow_web {
-            return false;
+        if kind == "switch_mode" {
+            return Err(Deny::Mode);
+        }
+        // Our graph tools are judged as with the web on.
+        if !self.allow_web && !is_graph_tool(tool) {
+            if is_web_tool(tool) {
+                return Err(Deny::Web);
+            }
+            match kind {
+                "read" | "edit" | "delete" | "move" | "execute" | "think" => {}
+                "search" if !tool_paths(tool, &self.cwd).is_empty() => {}
+                // Maybe a web search, or another MCP server's tool that may go online.
+                _ => return Err(Deny::Web),
+            }
         }
         if matches!(kind, "read" | "search") {
             let paths = tool_paths(tool, &self.cwd);
             // The store holds every token; no read reaches in, whatever the node may do.
             if paths.iter().any(|p| is_under(p, &self.store_root)) {
-                return false;
+                return Err(Deny::Store);
             }
             // A read-only node's read must say where it reads.
             if paths.is_empty() && !self.allow_shell {
-                return false;
+                return Err(Deny::Permission);
             }
         }
-        if self.allow_shell || graph_call(tool).is_some() {
-            return true;
+        if self.allow_shell || is_graph_tool(tool) || matches!(kind, "read" | "search" | "fetch" | "think") {
+            return Ok(());
         }
-        if matches!(kind, "read" | "search" | "fetch" | "think") {
-            return true;
-        }
-        if matches!(kind, "execute" | "edit" | "delete" | "move") {
-            return false;
-        }
-        if ["title", "name", "toolName"].iter().filter_map(|k| tool[*k].as_str()).any(is_our_graph_tool) {
-            return true;
-        }
-        is_lazy_graph_mcp_call(tool)
+        Err(Deny::Permission)
     }
 
     /// Returns `(events for the log, messages to send back, turn finished)`.
@@ -261,7 +273,8 @@ impl Acp {
     }
 
     fn handle_permission_request(&self, rid: &Value, params: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
-        let allow = self.approve(&params["toolCall"]);
+        let decision = self.approve(&params["toolCall"]);
+        let allow = decision.is_ok();
         let want: &[&str] = if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
         let options = params["options"].as_array().cloned().unwrap_or_default();
         let pick = options
@@ -273,12 +286,9 @@ impl Acp {
             Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
             None => json!({ "outcome": "cancelled" }),
         };
-        if !allow {
+        if let Err(why) = decision {
             let title = params["toolCall"]["title"].as_str().unwrap_or("tool");
-            ev.push(Ev::Log(
-                LogKind::System,
-                format!("권한 거부: {} (파일 수정·명령 실행이 꺼져 있어요)", short(title, 120)),
-            ));
+            ev.push(Ev::Log(LogKind::System, format!("권한 거부: {} ({})", short(title, 120), why.reason())));
         }
         send.push(json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": outcome } }));
     }
@@ -455,27 +465,120 @@ fn tool_paths(tool: &Value, cwd: &str) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Whether `path` is `dir` or inside it, as written or after following links (`/var` and
+/// `/private/var` on macOS, a store reached through a link, a Windows short name).
+fn is_under(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    is_under_as_written(path, dir) || is_under_as_written(&resolved(path), &resolved(dir))
+}
+
+/// `path` with its links followed: the longest part that exists is canonicalized and the rest
+/// (a file still to be made) appended.
+fn resolved(path: &std::path::Path) -> std::path::PathBuf {
+    let path = lexical(path);
+    let mut rest = Vec::new();
+    let mut base = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                base = parent;
+            }
+            _ => return path,
+        }
+    }
+}
+
+/// `path` made absolute, with `.` and `..` resolved by name.
+fn lexical(path: &std::path::Path) -> std::path::PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether `path` is `dir` or inside it, after resolving `..` and (on Windows) ignoring case
 /// and slash direction.
-fn is_under(path: &std::path::Path, dir: &std::path::Path) -> bool {
+fn is_under_as_written(path: &std::path::Path, dir: &std::path::Path) -> bool {
     let norm = |p: &std::path::Path| {
-        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut out = std::path::PathBuf::new();
-        for c in p.components() {
-            match c {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::CurDir => {}
-                c => out.push(c),
-            }
-        }
-        let s = out.display().to_string().replace('\\', "/");
+        let s = lexical(p).display().to_string().replace('\\', "/");
         let s = s.trim_end_matches('/').to_string();
         if cfg!(windows) { s.to_lowercase() } else { s }
     };
     let (p, d) = (norm(path), norm(dir));
     !d.is_empty() && (p == d || p.starts_with(&format!("{d}/")))
+}
+
+/// Why a permission request was turned down: the log says it, so the user can tell what to turn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Deny {
+    /// A web tool, or (with the web off) a kind that may go online.
+    Web,
+    /// The agent tried to switch the session mode.
+    Mode,
+    /// A read or search in the store folder.
+    Store,
+    /// Edits and commands are off.
+    Permission,
+}
+
+impl Deny {
+    /// The reason in the log line (`docs/security-gaps-spec.md` 4.3).
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Web => "웹 검색 · 가져오기가 꺼져 있어요",
+            Self::Mode => "모드는 앱이 정해요",
+            Self::Store => "앱 저장소 폴더는 읽을 수 없어요",
+            Self::Permission => "파일 수정·명령 실행이 꺼져 있어요",
+        }
+    }
+}
+
+/// agy's web tools (agy 1.6.0). A command's title is the model's summary of the command, so the
+/// names count for every kind but `execute`.
+const WEB_TOOLS: [&str; 10] = [
+    "read_url_content",
+    "search_web",
+    "open_browser_url",
+    "read_browser_page",
+    "list_browser_pages",
+    "browser_subagent",
+    "execute_browser_javascript",
+    "click_browser_pixel",
+    "capture_browser_screenshot",
+    "http_get",
+];
+
+fn is_web_tool(tool: &Value) -> bool {
+    let kind = tool["kind"].as_str().unwrap_or("");
+    kind == "fetch"
+        || kind != "execute"
+            && ["title", "name", "toolName"].iter().filter_map(|k| tool[*k].as_str()).any(|name| {
+                let name = name.trim().to_ascii_lowercase();
+                WEB_TOOLS.iter().any(|w| name.starts_with(w))
+                    || name.starts_with("browser_")
+                    || name.contains("_browser_")
+            })
+}
+
+/// Our graph tool: agy's MCP call to it (whatever its kind), or one named so that isn't an edit
+/// or a command.
+fn is_graph_tool(tool: &Value) -> bool {
+    let kind = tool["kind"].as_str().unwrap_or("");
+    graph_call(tool).is_some()
+        || !matches!(kind, "execute" | "edit" | "delete" | "move")
+            && (["title", "name", "toolName"].iter().filter_map(|k| tool[*k].as_str()).any(is_our_graph_tool)
+                || is_lazy_graph_mcp_call(tool))
 }
 
 fn is_our_graph_tool(s: &str) -> bool {
@@ -516,7 +619,13 @@ mod tests {
 
     use crate::model::{AgentNode, Runtime};
 
-    use super::{Acp, TurnJob};
+    use super::{Acp, Deny, TurnJob};
+
+    impl Acp {
+        pub(crate) fn allows(&self, tool: &serde_json::Value) -> bool {
+            self.approve(tool).is_ok()
+        }
+    }
 
     #[test]
     fn streams_a_throttled_draft_and_keeps_complete_tool_output() {
@@ -579,17 +688,17 @@ mod tests {
         };
         let acp = Acp::new(&job);
         for tool in ["spawn_group", "archive_group", "peek_log", "notify"] {
-            assert!(acp.approve(&json!({ "kind": "other", "name": format!("mcp__graph__{tool}") })));
-            assert!(acp.approve(&json!({
+            assert!(acp.allows(&json!({ "kind": "other", "name": format!("mcp__graph__{tool}") })));
+            assert!(acp.allows(&json!({
                 "kind": "other", "name": "call_mcp_tool",
                 "rawInput": { "ServerName": "graph", "ToolName": tool }
             })));
-            assert!(!acp.approve(&json!({
+            assert!(!acp.allows(&json!({
                 "kind": "other", "name": "call_mcp_tool",
                 "rawInput": { "ServerName": "other", "ToolName": tool }
             })));
         }
-        assert!(!acp.approve(&json!({ "kind": "execute", "name": "shell" })));
+        assert!(!acp.allows(&json!({ "kind": "execute", "name": "shell" })));
     }
 
     /// Messages as agy 1.5.30 sends them.
@@ -604,10 +713,10 @@ mod tests {
             })
         };
         for tool in super::OUR_TOOLS {
-            assert!(acp.approve(&call("graph", tool, json!({}))), "{tool}");
+            assert!(acp.allows(&call("graph", tool, json!({}))), "{tool}");
         }
-        assert!(!acp.approve(&call("other", "list_peers", json!({}))), "another server's tool of the same name");
-        assert!(!acp.approve(&call("graph", "delete_all", json!({}))));
+        assert!(!acp.allows(&call("other", "list_peers", json!({}))), "another server's tool of the same name");
+        assert!(!acp.allows(&call("graph", "delete_all", json!({}))));
         let command = |text: &str| {
             json!({
                 "sessionUpdate": "tool_call", "kind": "execute", "name": "run_command", "title": text,
@@ -615,7 +724,7 @@ mod tests {
             })
         };
         for text in ["list_peers ; rm -r notes", "graph/list_peers", "mcp__graph__list_peers", "call_mcp_tool"] {
-            assert!(!acp.approve(&command(text)), "{text}");
+            assert!(!acp.allows(&command(text)), "{text}");
         }
 
         let mut logged = |update: serde_json::Value| {
@@ -657,20 +766,18 @@ mod tests {
         for shell in [false, true] {
             let acp = acp_for(shell, true, &root);
             let read = json!({ "kind": "read", "locations": [{ "path": token.display().to_string() }] });
-            assert!(!acp.approve(&read), "shell={shell}");
+            assert!(!acp.allows(&read), "shell={shell}");
             let search = json!({ "kind": "search", "rawInput": { "path": root.display().to_string() } });
-            assert!(!acp.approve(&search));
+            assert!(!acp.allows(&search));
             // Sneaking in with `..` doesn't help.
             let sneaky = root.join("sub").join("..").join("daemon-token");
-            assert!(
-                !acp.approve(&json!({ "kind": "read", "rawInput": { "file_path": sneaky.display().to_string() } }))
-            );
+            assert!(!acp.allows(&json!({ "kind": "read", "rawInput": { "file_path": sneaky.display().to_string() } })));
         }
         // A sibling folder that only starts with the same name is not the store.
         let sibling = std::env::temp_dir().join("aig-store-guard-other").join("f.txt");
         assert!(
             acp_for(false, true, &root)
-                .approve(&json!({ "kind": "read", "locations": [{ "path": sibling.display().to_string() }] }))
+                .allows(&json!({ "kind": "read", "locations": [{ "path": sibling.display().to_string() }] }))
         );
     }
 
@@ -678,17 +785,166 @@ mod tests {
     fn a_read_only_node_must_say_what_it_reads_and_the_web_follows_allow_web() {
         let root = std::env::temp_dir().join("aig-store-guard-2");
         let ro = acp_for(false, true, &root);
-        assert!(!ro.approve(&json!({ "kind": "read", "title": "read_file" })), "no path, no read");
-        assert!(ro.approve(&json!({ "kind": "read", "locations": [{ "path": "notes.md" }] })));
-        assert!(ro.approve(&json!({ "kind": "fetch", "title": "web" })));
-        assert!(!acp_for(false, false, &root).approve(&json!({ "kind": "fetch", "title": "web" })));
+        assert!(!ro.allows(&json!({ "kind": "read", "title": "read_file" })), "no path, no read");
+        assert!(ro.allows(&json!({ "kind": "read", "locations": [{ "path": "notes.md" }] })));
+        assert!(ro.allows(&json!({ "kind": "fetch", "title": "web" })));
+        assert!(!acp_for(false, false, &root).allows(&json!({ "kind": "fetch", "title": "web" })));
         assert!(
-            !acp_for(true, false, &root).approve(&json!({ "kind": "fetch", "title": "web" })),
+            !acp_for(true, false, &root).allows(&json!({ "kind": "fetch", "title": "web" })),
             "the web is separate from the shell"
         );
         assert!(
-            acp_for(true, true, &root).approve(&json!({ "kind": "search", "title": "grep" })),
+            acp_for(true, true, &root).allows(&json!({ "kind": "search", "title": "grep" })),
             "a trusted node may search anywhere else"
         );
+    }
+
+    #[test]
+    fn only_a_node_with_commands_and_the_web_runs_in_auto_mode() {
+        let root = std::env::temp_dir().join("aig-store-guard-mode");
+        for (shell, web, mode) in
+            [(true, true, "auto"), (true, false, "default"), (false, true, "default"), (false, false, "default")]
+        {
+            let mut acp = acp_for(shell, web, &root);
+            let sent = acp.after_open(super::ACP_OPEN);
+            assert_eq!(sent[0]["method"], "session/set_mode");
+            assert_eq!(sent[0]["params"]["modeId"], mode, "shell={shell} web={web}");
+        }
+    }
+
+    #[test]
+    fn without_the_web_only_known_kinds_pass_and_no_web_tool() {
+        let root = std::env::temp_dir().join("aig-store-guard-web");
+        let outside = std::env::temp_dir().join("aig-store-guard-web-outside").join("f.txt");
+        let outside = outside.display().to_string();
+        for shell in [false, true] {
+            let acp = acp_for(shell, false, &root);
+            let denied = |tool: serde_json::Value| {
+                assert_eq!(acp.approve(&tool), Err(Deny::Web), "shell={shell} {tool}");
+            };
+            for name in super::WEB_TOOLS {
+                for key in ["title", "name", "toolName"] {
+                    denied(json!({ "kind": "read", key: name }));
+                    denied(json!({ "kind": "other", key: format!("{name} https://example.com") }));
+                }
+            }
+            denied(json!({ "kind": "think", "name": "browser_click_element" }));
+            denied(json!({ "kind": "read", "title": "Browser_get_dom" }));
+            denied(json!({ "kind": "edit", "name": "agent_browser_tool" }));
+            denied(json!({ "kind": "fetch", "title": "anything" }));
+            denied(json!({ "kind": "search", "title": "search" }));
+            denied(json!({ "kind": "other", "title": "x" }));
+            denied(json!({ "title": "no kind" }));
+            denied(json!({ "kind": "", "title": "empty kind" }));
+            denied(json!({ "kind": "teleport", "title": "unknown kind" }));
+            denied(json!({
+                "kind": "other", "name": "call_mcp_tool",
+                "rawInput": { "ServerName": "someone-else", "ToolName": "lookup" }
+            }));
+            // Allowed: our graph tools, reads and searches that say where.
+            assert!(acp.allows(&json!({
+                "kind": "execute", "name": "call_mcp_tool",
+                "rawInput": { "ServerName": "graph", "ToolName": "send_message" }
+            })));
+            assert!(acp.allows(&json!({ "kind": "other", "name": "mcp__graph__list_peers" })));
+            assert!(acp.allows(&json!({ "kind": "read", "locations": [{ "path": outside }] })));
+            assert!(acp.allows(&json!({ "kind": "search", "rawInput": { "path": outside } })));
+            assert!(acp.allows(&json!({ "kind": "think", "title": "plan" })));
+            // A command whose summary starts like a web tool is a command, judged as one.
+            let command = json!({ "kind": "execute", "name": "run_command", "title": "search_web.sh" });
+            assert_eq!(acp.allows(&command), shell);
+            assert_eq!(acp.allows(&json!({ "kind": "edit", "title": "edit notes.md" })), shell);
+        }
+        // Still no read into the store.
+        let token = root.join("daemon-token").display().to_string();
+        let read = json!({ "kind": "read", "locations": [{ "path": token }] });
+        assert_eq!(acp_for(true, false, &root).approve(&read), Err(Deny::Store));
+    }
+
+    #[test]
+    fn no_node_may_switch_its_mode() {
+        let root = std::env::temp_dir().join("aig-store-guard-switch");
+        for (shell, web) in [(true, true), (true, false), (false, true), (false, false)] {
+            let tool = json!({ "kind": "switch_mode", "title": "Switch to auto" });
+            assert_eq!(acp_for(shell, web, &root).approve(&tool), Err(Deny::Mode));
+        }
+    }
+
+    #[test]
+    fn with_the_web_on_the_judgement_is_as_before() {
+        let root = std::env::temp_dir().join("aig-store-guard-web-on");
+        let (ro, rw) = (acp_for(false, true, &root), acp_for(true, true, &root));
+        for name in ["search_web", "read_url_content", "browser_get_dom"] {
+            assert!(ro.allows(&json!({ "kind": "fetch", "title": name })));
+            assert!(rw.allows(&json!({ "kind": "other", "title": name })));
+        }
+        assert!(ro.allows(&json!({ "kind": "search", "locations": [{ "path": "notes" }] })));
+        assert_eq!(ro.approve(&json!({ "kind": "execute", "title": "ls" })), Err(Deny::Permission));
+        assert_eq!(ro.approve(&json!({ "kind": "other", "title": "mystery" })), Err(Deny::Permission));
+        assert!(rw.allows(&json!({ "kind": "other", "title": "mystery" })));
+    }
+
+    #[test]
+    fn a_denial_says_why_in_the_log() {
+        let root = std::env::temp_dir().join("aig-store-guard-log");
+        let token = root.join("daemon-token").display().to_string();
+        for (shell, web, tool, reason) in [
+            (
+                true,
+                false,
+                json!({ "kind": "fetch", "title": "read_url_content" }),
+                "(웹 검색 · 가져오기가 꺼져 있어요)",
+            ),
+            (true, false, json!({ "kind": "other", "title": "mystery" }), "(웹 검색 · 가져오기가 꺼져 있어요)"),
+            (true, true, json!({ "kind": "switch_mode", "title": "auto" }), "(모드는 앱이 정해요)"),
+            (
+                true,
+                true,
+                json!({ "kind": "read", "title": "token", "locations": [{ "path": token }] }),
+                "(앱 저장소 폴더는 읽을 수 없어요)",
+            ),
+            (false, true, json!({ "kind": "edit", "title": "notes.md" }), "(파일 수정·명령 실행이 꺼져 있어요)"),
+        ] {
+            let mut acp = acp_for(shell, web, &root);
+            let request = json!({
+                "jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
+                "params": { "toolCall": tool, "options": [
+                    { "kind": "allow_once", "optionId": "yes" }, { "kind": "reject_once", "optionId": "no" }
+                ] }
+            });
+            let (events, sent, _) = acp.on_message(&request);
+            assert_eq!(sent[0]["result"]["outcome"]["optionId"], "no");
+            let title = tool["title"].as_str().unwrap();
+            assert!(
+                matches!(events.as_slice(), [super::Ev::Log(super::LogKind::System, line)]
+                    if line == &format!("권한 거부: {title} {reason}")),
+                "{} events",
+                events.len()
+            );
+        }
+    }
+
+    /// The store reached through a link is still the store (`docs/security-gaps-spec.md` 7).
+    #[cfg(unix)]
+    #[test]
+    fn no_read_reaches_the_store_through_a_link() {
+        let base = std::env::temp_dir().join(format!("aig-store-link-{}", crate::runtime::new_token()));
+        let store = base.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(&store, base.join("alias")).unwrap();
+        let ro = acp_for(false, true, &store);
+        for path in [base.join("alias").join("daemon-token"), base.join("alias").join("turns").join("new")] {
+            let read = json!({ "kind": "read", "locations": [{ "path": path.display().to_string() }] });
+            assert_eq!(ro.approve(&read), Err(Deny::Store), "{}", path.display());
+        }
+        // And the store named through the link guards its real path.
+        let linked = acp_for(false, true, &base.join("alias"));
+        let read =
+            json!({ "kind": "read", "locations": [{ "path": store.join("daemon-token").display().to_string() }] });
+        assert_eq!(linked.approve(&read), Err(Deny::Store));
+        let elsewhere =
+            json!({ "kind": "read", "locations": [{ "path": base.join("other.txt").display().to_string() }] });
+        assert!(ro.allows(&elsewhere));
+        std::fs::remove_dir_all(&base).ok();
     }
 }
