@@ -845,13 +845,23 @@ mod tests {
         assert!(!lacks_commands("garbled", &["debug"]), "unreadable help proves nothing");
     }
 
+    /// The files a sandbox check asks to read, from its command: after `sh` on Unix, inside the
+    /// `type "…"` of `cmd /c` on Windows (`read_command`).
+    fn files_read_by(cmd: &Command) -> Vec<PathBuf> {
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        if let Some(i) = args.iter().position(|a| a == "sh") {
+            return args[i + 1..].iter().map(PathBuf::from).collect();
+        }
+        let reads = args.last().map(String::as_str).unwrap_or_default();
+        reads.split("type \"").skip(1).filter_map(|p| p.split('"').next()).map(PathBuf::from).collect()
+    }
+
     /// A sandbox that refuses the store: `ok <control>` for the first file, `err` for every other
-    /// one, however many spellings of the store are read. Notes the files it was asked to read.
-    fn refusing_sandbox(seen: &Mutex<Vec<PathBuf>>) -> impl Fn(Command, Duration) -> Run + '_ {
+    /// one, however many spellings of the store are read. Notes the files of each call.
+    fn refusing_sandbox(calls: &Mutex<Vec<Vec<PathBuf>>>) -> impl Fn(Command, Duration) -> Run + '_ {
         move |cmd: Command, _: Duration| {
-            let args: Vec<PathBuf> = cmd.get_args().map(PathBuf::from).collect();
-            let files = &args[args.iter().position(|a| a == Path::new("sh")).unwrap() + 1..];
-            seen.lock().unwrap().extend(files.iter().cloned());
+            let files = files_read_by(&cmd);
+            calls.lock().unwrap().push(files.clone());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -885,21 +895,37 @@ mod tests {
                 std::os::unix::fs::symlink(&store_root, root.join("STORE")).unwrap();
             }
             let store = store_spellings(&store_root);
-            let seen = Mutex::new(Vec::new());
+            let calls = Mutex::new(Vec::new());
             for _ in 0..3 {
-                let state = effect_check(Path::new("codex"), &store_root, &store, &work, &refusing_sandbox(&seen));
+                let state = effect_check(Path::new("codex"), &store_root, &store, &work, &refusing_sandbox(&calls));
                 assert_eq!(state, Ok, "other_case={other_case}");
             }
-            let seen = seen.into_inner().unwrap();
+            let calls = calls.into_inner().unwrap();
+            let seen: Vec<&PathBuf> = calls.iter().flatten().collect();
             assert!(seen.iter().all(|f| !f.exists()), "removed: {seen:?}");
+            // Each call reads the same files: the control, and the probe under each spelling.
+            let per_call = calls[0].len();
+            assert!(calls.iter().all(|c| *c == calls[0]), "{calls:?}");
             let names: std::collections::BTreeSet<_> = seen.iter().collect();
-            let spellings = 2 + usize::from(other_case || ignores_case);
-            assert_eq!(names.len(), spellings, "the same names each time: {names:?}");
+            assert_eq!(names.len(), per_call, "{names:?}");
+            assert_eq!(per_call > 2, other_case || ignores_case || store.len() > 1, "{names:?}");
             let turns = store_root.join("turns").join(std::process::id().to_string());
             assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 0);
             assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
             std::fs::remove_dir_all(&root).ok();
         }
+    }
+
+    #[test]
+    fn a_check_reads_the_files_its_command_names_on_either_shell() {
+        let mut unix = Command::new("codex");
+        unix.args(["sandbox", "--", "/bin/sh", "-c", "for f; do …; done", "sh", "/a b/control", "/s/turns/1/p"]);
+        assert_eq!(files_read_by(&unix), [PathBuf::from("/a b/control"), PathBuf::from("/s/turns/1/p")]);
+        let mut windows = Command::new("codex");
+        windows.args(["sandbox", "--", "cmd", "/d", "/c"]).arg(
+            r#"(type "C:\a b\control" 2>nul && echo. || echo err) & (type "C:\s\turns\1\p" 2>nul && echo. || echo err)"#,
+        );
+        assert_eq!(files_read_by(&windows), [PathBuf::from(r"C:\a b\control"), PathBuf::from(r"C:\s\turns\1\p")]);
     }
 
     /// A store reached through a link (macOS's temporary folders are under `/var`, a link to
@@ -916,10 +942,11 @@ mod tests {
         let store = store_spellings(&store_root);
         let resolved = std::fs::canonicalize(root.join("real").join("store")).unwrap();
         assert_eq!(store, vec![resolved.clone()]);
-        let seen = Mutex::new(Vec::new());
-        let state = effect_check(Path::new("codex"), &store_root, &store, &root.join("work"), &refusing_sandbox(&seen));
+        let calls = Mutex::new(Vec::new());
+        let state =
+            effect_check(Path::new("codex"), &store_root, &store, &root.join("work"), &refusing_sandbox(&calls));
         assert_eq!(state, Ok);
-        assert!(seen.into_inner().unwrap()[1].starts_with(&resolved));
+        assert!(calls.into_inner().unwrap()[0][1].starts_with(&resolved));
         std::fs::remove_dir_all(&root).ok();
     }
 
