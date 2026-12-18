@@ -1164,7 +1164,8 @@ mod tests {
         let pid_file = dir.join("pid");
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg("sleep 30 & echo $! > \"$1\"; wait").arg("sh").arg(&pid_file);
-        assert_eq!(run_probe(cmd, Duration::from_millis(500)).unwrap_err(), VersionError::TimedOut);
+        // Long enough for the shell to write the pid file in a loaded test run.
+        assert_eq!(run_probe(cmd, Duration::from_secs(2)).unwrap_err(), VersionError::TimedOut);
         let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while super::super::proc::pid_alive(pid) && Instant::now() < deadline {

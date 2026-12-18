@@ -1394,6 +1394,7 @@ mod tests {
     #[test]
     fn health_reads_the_clis_defaults_again_and_nothing_else() {
         use crate::runtime::defaults::{Origin, Sources};
+        use std::path::MAIN_SEPARATOR as SEP;
         let f = fixture();
         let home = f.dir.join("home");
         let work = f.dir.join("work");
@@ -1421,7 +1422,7 @@ mod tests {
         assert_eq!(machine["model"]["value"], "opus");
         assert_eq!(
             machine["model"]["from"],
-            json!({"kind": "file", "path": "~/.claude/settings.json", "key": "model"})
+            json!({"kind": "file", "path": format!("~{SEP}.claude{SEP}settings.json"), "key": "model"})
         );
         assert_eq!(machine["effort"]["value"], "xhigh");
         let node = h["workdirs"].as_array().unwrap().iter().find(|w| w["graph_id"] == gid.as_str()).unwrap().clone();

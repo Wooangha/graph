@@ -119,16 +119,16 @@ impl RuntimeDefaults {
                 keys.push(key);
             }
         }
-        let fresh: HashMap<Key, CliDefaults> = {
-            let mut reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
-            let (sources, cache) = &mut *reading;
-            keys.into_iter()
-                .map(|(rt, dir)| {
-                    let found = (self.read)(rt, dir.as_deref(), sources, cache);
-                    ((rt, dir), found)
-                })
-                .collect()
-        };
+        let mut reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let (sources, cache) = &mut *reading;
+        let fresh: HashMap<Key, CliDefaults> = keys
+            .into_iter()
+            .map(|(rt, dir)| {
+                let found = (self.read)(rt, dir.as_deref(), sources, cache);
+                ((rt, dir), found)
+            })
+            .collect();
+        // Still holding `reading`: a refresh that began earlier with older keys can't land after.
         *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
     }
 }

@@ -433,7 +433,7 @@ mod tests {
         }
 
         fn shown(&self, rel: &str) -> String {
-            self.0.join(rel).display().to_string()
+            rel.split('/').fold(self.0.clone(), |path, part| path.join(part)).display().to_string()
         }
     }
 
