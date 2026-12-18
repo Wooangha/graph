@@ -38,7 +38,8 @@ pub struct Clip {
     edges: Vec<Edge>,
 }
 
-/// An agent's setup. Its session, whether it was archived and who spawned it stay behind.
+/// An agent's setup. Its session, whether it was archived, who spawned it and whether it may
+/// edit the graph stay behind.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ClipNode {
     id: u64,
@@ -99,6 +100,9 @@ impl ClipNode {
             x,
             y,
             session_id: _,
+            // Not copied: a pasted agent can't edit the graph until the user allows it, as an
+            // agent `edit_graph` adds can't (docs/graph-edit-mcp-spec.md 2).
+            allow_edit_graph: _,
         } = n.clone();
         Self {
             id,
@@ -501,6 +505,18 @@ mod tests {
         assert!(Clip::capture(&g, &HashSet::new()).is_none());
         assert!(Clip::capture(&g, &HashSet::from([u64::MAX])).is_none());
         assert!(clip.nodes.iter().all(|n| n.id != a));
+    }
+
+    #[test]
+    fn a_pasted_agent_may_not_edit_the_graph() {
+        let (mut g, a, ..) = sample();
+        g.node_mut(a).unwrap().allow_edit_graph = true;
+        let text = Clip::capture(&g, &HashSet::from([a])).unwrap().to_json();
+        assert!(!text.contains("allow_edit_graph"), "{text}");
+        let added = paste(&mut g, Clip::parse(&text).unwrap(), None);
+        assert_eq!(added.len(), 1);
+        assert!(!g.node(*added.iter().next().unwrap()).unwrap().allow_edit_graph);
+        assert!(g.node(a).unwrap().allow_edit_graph, "the original keeps it");
     }
 
     #[test]
