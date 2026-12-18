@@ -213,7 +213,8 @@ impl State {
 
     /// The last agents' graph edits, newest last; `None` when the backend has none (an older
     /// one): the editor then dims the switch (`docs/graph-edit-mcp-spec.md` 6.1, 7).
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    /// Read by the editor's list, which comes in a later stage.
+    #[allow(dead_code)]
     pub fn graph_edits(&self) -> Option<&std::collections::VecDeque<GraphEdit>> {
         (!self.graph_history.edits_unknown).then_some(&self.graph_history.edits)
     }
