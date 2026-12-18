@@ -287,11 +287,18 @@ impl GraphEditor {
     }
 
     pub(super) fn palette_up(&mut self, _: &PaletteUp, _: &mut Window, cx: &mut Context<Self>) {
+        // ↑/↓ are the IME's while it composes (they win over the field's own ↑/↓).
+        if self.overlay.input.read(cx).is_composing() {
+            return;
+        }
         self.overlay.selected = self.overlay.selected.saturating_sub(1);
         cx.notify();
     }
 
     pub(super) fn palette_down(&mut self, _: &PaletteDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.input.read(cx).is_composing() {
+            return;
+        }
         let last = self.palette_results().len().saturating_sub(1);
         self.overlay.selected = (self.overlay.selected + 1).min(last);
         cx.notify();

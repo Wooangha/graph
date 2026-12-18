@@ -48,6 +48,7 @@ actions!(
         DeleteWordRight,
         Newline,
         ShiftNewline,
+        Escape,
         Paste,
         Cut,
         Copy,
@@ -94,6 +95,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-delete", DeleteWordRight, ctx),
         KeyBinding::new("enter", Newline, ctx),
         KeyBinding::new("shift-enter", ShiftNewline, ctx),
+        // Only to keep Esc from outer bindings while composing; otherwise it goes on to them.
+        KeyBinding::new("escape", Escape, ctx),
     ]);
     let secondary = [
         key_binding("secondary-a", SelectAll, ctx, cx),
@@ -787,26 +790,49 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
-        if self.submit_on_enter {
-            if self.marked_range.is_none() {
-                cx.emit(Submit);
-            }
-        } else if self.multiline {
-            let before_sel = self.selected_range.clone();
-            let before_rev = self.selection_reversed;
-            let range = self.marked_range.clone().unwrap_or_else(|| before_sel.clone());
-            self.apply_edit(range, "\n", EditKind::Atomic, before_sel, before_rev, cx);
-        } else if self.marked_range.is_none() {
-            cx.emit(Submit);
-        }
+        self.enter(false, cx);
     }
 
     fn shift_newline(&mut self, _: &ShiftNewline, _: &mut Window, cx: &mut Context<Self>) {
-        if self.multiline {
-            let before_sel = self.selected_range.clone();
-            let before_rev = self.selection_reversed;
-            let range = self.marked_range.clone().unwrap_or_else(|| before_sel.clone());
-            self.apply_edit(range, "\n", EditKind::Atomic, before_sel, before_rev, cx);
+        self.enter(true, cx);
+    }
+
+    fn enter(&mut self, shift: bool, cx: &mut Context<Self>) {
+        match enter_key(self.is_composing(), shift, self.multiline, self.submit_on_enter) {
+            EnterKey::Submit => cx.emit(Submit),
+            EnterKey::Newline => {
+                let before_sel = self.selected_range.clone();
+                let before_rev = self.selection_reversed;
+                self.apply_edit(before_sel.clone(), "\n", EditKind::Atomic, before_sel, before_rev, cx);
+            }
+            EnterKey::Nothing => {}
+        }
+    }
+
+    /// Esc is the IME's while it composes. Otherwise it goes on to the outer bindings (closing
+    /// the palette, cancelling a rename) and key handlers (closing a dialog).
+    fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_composing() {
+            cx.propagate();
+        }
+    }
+
+    /// The IME is composing (Korean syllable not yet committed).
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
+    /// Runs a caret or editing key only while the IME isn't composing. gpui 0.3 on Windows hands
+    /// the app such keys before the IME has committed the syllable (0.2 held them back). The key
+    /// is taken, not passed on, so no outer binding acts on it either; the IME has already seen
+    /// it, as the message loop translates every key before gpui gets it.
+    fn unless_composing<A: gpui::Action>(
+        f: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
+        move |this, action, window, cx| {
+            if !this.is_composing() {
+                f(this, action, window, cx);
+            }
         }
     }
 
@@ -1105,6 +1131,24 @@ impl TextInput {
 enum ClipboardPaste {
     Text(String),
     Images(Vec<gpui::Image>),
+}
+
+/// What Enter (with `shift`, Shift+Enter) does in a field.
+#[derive(Debug, PartialEq, Eq)]
+enum EnterKey {
+    Nothing,
+    Submit,
+    Newline,
+}
+
+fn enter_key(composing: bool, shift: bool, multiline: bool, submit_on_enter: bool) -> EnterKey {
+    match (shift, multiline, submit_on_enter) {
+        // The IME commits the syllable with it; nothing is sent and no line is added.
+        _ if composing => EnterKey::Nothing,
+        (false, _, true) | (false, false, false) => EnterKey::Submit,
+        (_, true, _) => EnterKey::Newline,
+        (true, false, _) => EnterKey::Nothing,
+    }
 }
 
 /// A chat paste prefers images so alternate text from the same clipboard item is not inserted.
@@ -1797,30 +1841,31 @@ impl Render for TextInput {
             .when(self.group.is_none(), |d| d.track_focus(&self.focus_handle(cx)))
             .cursor(if hovered.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
             .when_some(tip, |d, url| d.tooltip(crate::editor::link_tooltip(link_tooltip_text(&url))))
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::up))
-            .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::unless_composing(Self::backspace)))
+            .on_action(cx.listener(Self::unless_composing(Self::delete)))
+            .on_action(cx.listener(Self::unless_composing(Self::left)))
+            .on_action(cx.listener(Self::unless_composing(Self::right)))
+            .on_action(cx.listener(Self::unless_composing(Self::up)))
+            .on_action(cx.listener(Self::unless_composing(Self::down)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_left)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_right)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_up)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_down)))
             .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::select_home))
-            .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::delete_word_left))
-            .on_action(cx.listener(Self::delete_to_line_start))
-            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(Self::unless_composing(Self::home)))
+            .on_action(cx.listener(Self::unless_composing(Self::end)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_home)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_end)))
+            .on_action(cx.listener(Self::unless_composing(Self::word_left)))
+            .on_action(cx.listener(Self::unless_composing(Self::word_right)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_word_left)))
+            .on_action(cx.listener(Self::unless_composing(Self::select_word_right)))
+            .on_action(cx.listener(Self::unless_composing(Self::delete_word_left)))
+            .on_action(cx.listener(Self::unless_composing(Self::delete_to_line_start)))
+            .on_action(cx.listener(Self::unless_composing(Self::delete_word_right)))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::shift_newline))
+            .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -1910,8 +1955,8 @@ fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot, MAX_UNDO_HISTORY,
-        TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content,
+        COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot, EnterKey, MAX_UNDO_HISTORY,
+        TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content, enter_key,
         next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history, single_line_scroll,
         styled_text_runs, undo_history,
     };
@@ -2547,6 +2592,48 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.content, "한글");
         assert!(ed.marked.is_none());
+    }
+
+    #[test]
+    fn enter_while_composing_neither_sends_nor_adds_a_line() {
+        // (multiline, submit_on_enter): single line, multiline, chat composer.
+        let kinds = [(false, false), (true, false), (true, true)];
+        let press = |ed: &mut TestEditor, shift: bool, (multiline, chat): (bool, bool)| match enter_key(
+            ed.marked.is_some(),
+            shift,
+            multiline,
+            chat,
+        ) {
+            EnterKey::Submit => true,
+            EnterKey::Newline => {
+                let at = ed.sel.clone();
+                ed.edit(at, "\n", EditKind::Atomic);
+                false
+            }
+            EnterKey::Nothing => false,
+        };
+        for kind in kinds {
+            for shift in [false, true] {
+                let mut ed = TestEditor::new("안");
+                ed.content = "안녕".to_string();
+                ed.marked = Some(3..6);
+                ed.sel = 6..6;
+                assert!(!press(&mut ed, shift, kind), "{kind:?} shift {shift}: sent while composing");
+                assert_eq!(ed.content, "안녕", "{kind:?} shift {shift}");
+                assert_eq!(ed.marked, Some(3..6));
+            }
+        }
+        // Once committed, Enter keeps its meaning.
+        assert_eq!(enter_key(false, false, false, false), EnterKey::Submit);
+        assert_eq!(enter_key(false, true, false, false), EnterKey::Nothing);
+        assert_eq!(enter_key(false, false, true, false), EnterKey::Newline);
+        assert_eq!(enter_key(false, true, true, false), EnterKey::Newline);
+        assert_eq!(enter_key(false, false, true, true), EnterKey::Submit);
+        assert_eq!(enter_key(false, true, true, true), EnterKey::Newline);
+        let mut ed = TestEditor::new("안녕");
+        assert!(press(&mut ed, false, (true, true)));
+        assert!(!press(&mut ed, true, (true, true)));
+        assert_eq!(ed.content, "안녕\n");
     }
 
     #[test]

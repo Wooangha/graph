@@ -177,7 +177,14 @@ impl GraphEditor {
     }
 
     pub(super) fn close_popup_on_escape(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A text field keeps Esc itself while composing; a terminal only sees it after this.
+        let terminal_composing = self
+            .terminals
+            .values()
+            .chain(self.setup_terminal.as_ref().map(|(_, _, view)| view))
+            .any(|view| view.read(cx).is_composing());
         if e.keystroke.key == "escape"
+            && !terminal_composing
             && (self.image_view.take().is_some() || self.message_menu.take().is_some() || self.act.close_older_menu())
         {
             cx.stop_propagation();

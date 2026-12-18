@@ -158,6 +158,11 @@ impl TerminalView {
         self.pty.as_ref().and_then(|p| p.title())
     }
 
+    /// The IME is composing here (it only does while this has the focus).
+    pub fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     /// Types an unfinished IME composition as it stands.
     fn commit_marked(&mut self) {
         if let (Some(text), Some(p)) = (self.marked.take(), &self.pty) {
@@ -329,6 +334,9 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        if self.marked.is_some() {
+            return; // the IME owns keys while composing
+        }
         if k.key == "escape" && p.has_selection() {
             p.clear_selection();
             cx.notify();
@@ -340,9 +348,6 @@ impl TerminalView {
             p.scroll(if k.key == "pageup" { rows as i32 - 1 } else { 1 - rows as i32 });
             cx.stop_propagation();
             return;
-        }
-        if self.marked.is_some() {
-            return; // the IME owns keys while composing
         }
         // Option types its own characters on macOS (Option+B is "∫"), where a shell expects Alt+B.
         let key_char = if cfg!(target_os = "macos") && m.alt { None } else { k.key_char.as_deref() };
