@@ -1,6 +1,7 @@
 # 기본값이 실제로 무엇인지 보여 주기
 
-상태: 확정 (요청 229, head). design-check가 코드와 대조했고(230), qa-lead가 조건부 통과를 줬어요(231, 반드시 고칠 것 6개 반영, 다시 검토하지 않음). 구현은 나중에 해요.
+상태: 확정 (요청 229, head). design-check가 코드와 대조했고(230), qa-lead가 조건부 통과를 줬어요(231, 반드시 고칠 것 6개 반영, 다시 검토하지 않음).
+구현 상태: 백엔드(2·4·5장) 완료, 3장 화면 남음. main의 650e9d4(`src/runtime/defaults.rs`, `src/runtime/defaults_read.rs`, `src/runtime/tools.rs`의 `list_peers`, `src/mcp.rs`의 도구 설명)에 맞춰 2·5장을 고쳤어요(요청 299).
 범위: 개요 설정의 `기본 모델` 카드, 에이전트 설정의 모델·강도 칸, 캔버스 노드 카드, `list_peers`, 한도 판정(`model_family`).
 하지 않을 일: CLI에 넘기는 인자 바꾸기(4장의 Codex 결정 포함), 설정 파일에 쓰기, Antigravity의 기본 모델 추측.
 
@@ -42,19 +43,21 @@ pub struct CliDefaults {
     pub effort: Option<Found>,
     pub problems: Vec<String>,  // 읽지 못한 파일과 이유, 화면 툴팁용
 }
-pub struct Found { pub value: String, pub from: From }
-pub enum From {                  // serde: {"kind": "...", ...}
+pub struct Found { pub value: String, #[serde(default)] pub from: Origin }
+pub enum Origin {                // serde: {"kind": "...", ...} (snake_case)
     App,                         // 앱 고정값 (Codex 모델)
-    Env { name: String },        // 백엔드 프로세스의 환경 변수, 또는 설정 파일의 env 블록
-    File { path: String, key: String }, // path는 홈을 `~`로 줄여서
-    #[serde(other)] Unknown,     // 나중에 더할 출처: 이전 앱은 이것으로 읽어요
+    Env { name: String },        // 백엔드 프로세스의 환경 변수만
+    File { path: String, key: String }, // path는 홈을 `~`로 줄여서. 파일 안 env 블록도 여기예요
+    #[default] #[serde(other)] Unknown, // 나중에 더할 출처: 이전 앱은 이것으로 읽어요
 }
 ```
 
-- `From`에는 처음부터 `#[serde(other)] Unknown`을 둬요. 출처 종류를 나중에 더해도 이전 앱의 `/api/health` 읽기가 깨지지 않게 하려는 거예요(`LoginState`와 같은 방식). `Unknown` 출처의 값은 그대로 보여 주고, 툴팁에는 `{머신}의 CLI 설정에서 읽었어요`라고 써요.
+- 출처 enum의 Rust 이름은 `Origin`이에요(`std::convert::From`을 가리지 않으려고). JSON 모양 `{"kind": …}`는 그대로예요.
+- **설정 파일 안의 `env` 블록에서 읽은 값의 출처는 `File`이에요.** `key`에 블록 안 경로를 그대로 적어요: 모델은 `File{path, key: "env.ANTHROPIC_MODEL"}`, 강도는 `File{path, key: "env.CLAUDE_CODE_EFFORT_LEVEL"}`. `Env`는 백엔드 프로세스의 환경 변수(`ANTHROPIC_MODEL`, `CLAUDE_CODE_EFFORT_LEVEL`)에서 읽은 값만이에요.
+- `Origin`에는 처음부터 `#[serde(other)] Unknown`을 둬요. 출처 종류를 나중에 더해도 이전 앱의 `/api/health` 읽기가 깨지지 않게 하려는 거예요(`LoginState`와 같은 방식). `Unknown` 출처의 값은 그대로 보여 주고, 툴팁에는 `{머신}의 CLI 설정에서 읽었어요`라고 써요.
 - `RuntimeHealth.defaults: Option<CliDefaults>`: 그 CLI의 머신 단위 값이에요(작업 폴더 설정은 빼요). 카드에서 써요.
 - `WorkdirHealth.defaults: Option<CliDefaults>`: 그 노드의 런타임과 작업 폴더 기준 값이에요. 에이전트 칸, 노드 카드, 에이전트 설정의 프로필 한 줄에서 써요.
-  - 작업 폴더는 `graph.workdir_for(node)`의 `Option<PathBuf>`로 정해요. `None`이면 작업 폴더 단계만 건너뛰어요. 화면용 `path` 문자열(`"(선택 안 함)"`)은 경로로 쓰지 않아요.
+  - 작업 폴더는 `graph.workdir_for(node)`의 `Option<PathBuf>`로 정해요. `None`이면 작업 폴더 단계만 건너뛰고, 스냅숏 키 `(런타임, None)`의 **머신 단위 값**을 그대로 써요. 화면용 `path` 문자열(`"(선택 안 함)"`)은 경로로 쓰지 않아요.
   - `Hub::health`는 메모리에 올라온 그래프의 노드만 담아요(daemon.rs:243). 그래서 화면은 지금 보는 그래프가 올라온 뒤에 다시 물어요(3.7).
 - 이 값은 **CLI 단계만** 담아요. 에이전트 설정과 프로젝트 기본값은 화면과 `list_peers`가 이 위에 얹어요(3.1).
 
@@ -75,7 +78,7 @@ pub enum From {                  // serde: {"kind": "...", ...}
 
 **Codex**
 - 모델: 언제나 `Found{ value: Runtime::CodexCli.default_model(), from: App }`이에요(4장).
-- 강도: `crate::quota::codex_home()`(quota.rs:1060: `CODEX_HOME`, 없으면 `~/.codex`)의 `config.toml`을 봐요. 맨 위에 `profile = "x"`가 있으면 `[profiles.x].model_reasoning_effort`를 먼저 보고, 없으면 맨 위의 `model_reasoning_effort`를 봐요. 값이 `effort_options(CodexCli)`에 없으면 Claude와 같이 그 단계에서 멈추고 `None`과 `{경로}: "model_reasoning_effort" 값을 앱이 몰라요`를 넣어요. profile 안의 값이 모르는 값이면 맨 위 값으로 넘어가지 않아요. 작업 폴더의 Codex 설정은 읽지 않아요 [추정: 지원 여부를 확인하지 못했어요].
+- 강도: `CODEX_HOME`, 없으면 `~/.codex`의 `config.toml`을 봐요. 맨 위에 `profile = "x"`가 있으면 `[profiles.x].model_reasoning_effort`를 먼저 보고, 없으면 맨 위의 `model_reasoning_effort`를 봐요. 출처의 `key`는 profile 값이면 `profiles.{x}.model_reasoning_effort`, 맨 위 값이면 `model_reasoning_effort`예요. 값이 `effort_options(CodexCli)`에 없으면 Claude와 같이 그 단계에서 멈추고 `None`과 `{경로}: "model_reasoning_effort" 값을 앱이 몰라요`를 넣어요. profile 안의 값이 모르는 값이면 맨 위 값으로 넘어가지 않아요. 작업 폴더의 Codex 설정은 읽지 않아요 [추정: 지원 여부를 확인하지 못했어요].
 
 **Antigravity**
 - 모델과 강도 모두 `None`이에요. 기본값을 알려 주는 명령이 없기 때문이에요(`agy models`는 목록만 줘요). 나중에 알 방법이 생기면 이 표에 출처를 더해요.
@@ -92,17 +95,18 @@ pub enum From {                  // serde: {"kind": "...", ...}
   2. 백엔드가 시작할 때와, 그 뒤 60초마다 [추정] 백그라운드 스레드에서. 화면을 열어 두지 않아도 `list_peers`와 한도 판정이 너무 낡지 않게 하려는 거예요.
   - 파일마다 (경로, 수정 시각, 크기)를 기억해서, 바뀌지 않았으면 다시 파싱하지 않아요.
 - 스냅숏만 보는 곳: `list_peers`, 시스템 프롬프트의 프로필(`node_profile`), `model_family`.
-  - `model_family(graph, node, defaults: &RuntimeDefaults)`처럼 인자를 하나 더 받아요. 호출처는 모두 `AgentRuntime`이 가진 `Arc`를 넘겨요.
-  - 스냅숏에 그 (런타임, 작업 폴더)가 없으면(방금 더한 노드, 바꾼 작업 폴더) 모르는 것으로 봐요. 그러면 지금과 같은 동작이에요. 다음에 새로 읽을 때 채워져요.
+  - `model_family`와 `node_profile`은 `cli: Option<&CliDefaults>`를 받아요. 백엔드 호출처는 `RuntimeDefaults::for_node(graph, node)`로 스냅숏에서 꺼낸 값을, 화면은 health의 그 노드 값이나 `None`을 넘겨요.
+  - 스냅숏에 그 (런타임, 작업 폴더)가 없으면(방금 더한 노드, 바꾼 작업 폴더) 모르는 것으로 봐요. Codex도 마찬가지라 그때 `list_peers`의 모델은 `""`, `model_from`은 `"unknown"`이에요. 다음에 새로 읽을 때 채워져요.
+  - 한도 판정(`model_family`)은 모델을 모르면(`""`) 그 런타임의 앱 기본 모델(`Runtime::default_model()`, Codex는 `gpt-6.1-sol`)로 판정해요. 스냅숏이 없어도 CLI에 실제로 넘기는 값과 같게 판정하려는 거예요.
 - 시험: `RuntimeDefaults`는 값을 직접 넣을 수 있게 만들어요(`RuntimeDefaults::with(...)`). 읽는 함수는 홈 폴더, 환경 변수, 관리자 설정 경로를 인자로 받아요.
   - `cfg!(test)`에서는 백그라운드 읽기를 하지 않고, 스냅숏이 비어 있어요. 그래서 개발자 PC의 `~/.claude/settings.json`이나 `ANTHROPIC_MODEL`이 기존 시험(`block_tests` 등)에 섞이지 않아요.
 - 깨진 파일:
-  - JSON이나 TOML이 깨져 있으면 그 런타임의 해당 값은 `None`이에요. 더 아래 순위의 파일로 넘어가지 않아요. 깨진 파일을 CLI가 어떻게 다루는지 모르기 때문이에요.
+  - JSON이나 TOML이 깨져 있으면, 그 단계에서 **아직 찾지 못한** 모델과 강도는 `None`이에요. 더 아래 순위의 파일로 넘어가지 않아요. 깨진 파일을 CLI가 어떻게 다루는지 모르기 때문이에요. 위 순위(환경 변수나 앞 파일)에서 이미 정해진 값은 그대로예요. Codex는 모델이 늘 `App`이라 깨진 `config.toml`이어도 모델은 남고 강도만 `None`이에요.
   - **`problems`에는 위치만 넣어요**: `{경로}: 형식이 잘못됐어요 ({줄}:{칸})`. 위치를 모르면 `{경로}: 형식이 잘못됐어요`예요.
   - 파서 오류 글의 원문은 응답에도 로그에도 넣지 않아요. TOML·JSON 파서의 오류 글에는 문제 줄의 원문(토큰이나 env 값)이 들어갈 수 있고, 그 글이 `/api/health`를 타고 원격 앱까지 가기 때문이에요.
   - 읽기 오류(권한 등)는 `{경로}: 읽을 수 없어요 ({io::ErrorKind})`로 써요.
 - 파일이 없는 것은 문제가 아니에요. 조용히 다음 순위로 넘어가요.
-- 구현 메모: `toml`은 지금 직접 의존성이 아니라서 `Cargo.toml`에 더해야 해요(Cargo.lock에는 이미 있어요).
+- 구현 메모: `toml` 크레이트는 더하지 않았어요. 이미 있던 `toml_edit`(`parse` 기능만)을 dependencies로 옮겨 `config.toml`을 읽어요.
 
 ## 3. 화면
 
@@ -139,7 +143,7 @@ pub enum From {                  // serde: {"kind": "...", ...}
 |---|---|
 | 프로젝트 기본값 (에이전트 칸) | 모델 `개요 설정의 기본 모델에서 정했어요` / 강도 `개요 설정의 기본 강도에서 정했어요` |
 | `File` | `{머신}의 {path}에 있는 "{key}" 값이에요` |
-| `Env` | `{머신}에서 백엔드의 환경 변수 {name} 값이에요` |
+| `Env` | `{머신}에서 백엔드의 환경 변수 {name} 값이에요` (백엔드 프로세스의 환경 변수만. 설정 파일의 `env` 블록은 `File` 줄이에요, 2.1) |
 | `App` | `모델을 비워 두면 앱이 이 모델을 넘겨요. Codex 설정의 model은 쓰지 않아요` |
 | `Unknown` | `{머신}의 CLI 설정에서 읽었어요` |
 | 모델을 모름, `problems` 없음 | Claude `{머신}의 Claude 설정에 모델이 없어서 계정 기본값을 써요` / Antigravity `Antigravity는 기본 모델을 알려 주지 않아요` |
@@ -220,13 +224,13 @@ pub enum From {                  // serde: {"kind": "...", ...}
 - `list_peers`의 각 동료:
   - `model`, `effort`: 3.1의 값(에이전트 기준)이고, 모르면 `""`예요.
   - `model_from`, `effort_from`: `"agent" | "graph" | "cli" | "app" | "unknown"` 중 하나예요(새 필드).
-  - `list_peers` 도구 설명에 한 줄을 더해요: `model_from이 "cli"나 "app"이면 그 에이전트의 설정값이 아니라 지금 쓰이는 기본값이에요. 새 에이전트를 만들 때 이 값을 그대로 적을 필요는 없어요.` 실제 값을 본 에이전트가 자식을 만들 때 모델을 굳혀 넣는 일을 줄이려는 거예요.
+  - `list_peers` 도구 설명(`src/mcp.rs`)에 한 줄을 더해요: `When model_from or effort_from is "cli" or "app", the value is the default in use, not that agent's setting: a new agent doesn't need it written in.` 실제 값을 본 에이전트가 자식을 만들 때 모델을 굳혀 넣는 일을 줄이려는 거예요.
   - `create_graph`의 응답(tools.rs:272)은 바꾸지 않아요. 만든 그래프의 설정을 그대로 돌려주는 곳이라, 거기에 실제 값을 넣으면 에이전트가 그 값을 설정으로 다시 써넣을 수 있어요. 앞으로 만들 그래프 편집 MCP의 `get_graph`도 같아요. 저장된 값(`""`)을 그대로 돌려줘요(`docs/graph-edit-mcp-spec.md`와 같아요).
 - `capabilities::node_profile`도 이 값으로 프로필을 만들어요. 그래서 기본값인 Claude 에이전트도 Opus 프로필을 받아요.
-  - 함수 안에서 설정 파일을 읽지 않아요. 대신 `node_profile(graph, node, cli: Option<&CliDefaults>)`처럼 읽은 값을 받아요.
+  - 함수 안에서 설정 파일을 읽지 않아요. 대신 `node_profile(graph, node, cli: Option<&CliDefaults>)`로 읽은 값을 받아요.
   - 백엔드(`list_peers` tools.rs:79, 시스템 프롬프트 state.rs:272·298)는 2.3의 스냅숏 값을 넘겨요.
   - 앱의 에이전트 설정 프로필 한 줄(sidebar.rs:1476)은 `self.health`의 그 노드 `WorkdirHealth.defaults`를 넘겨요. 앱이 이 PC의 파일을 읽으면 원격 머신의 에이전트를 잘못 보여 주고, 매 프레임 UI 스레드에서 디스크를 읽게 되기 때문이에요. 값이 없으면 `None`을 넘기고, 그러면 지금과 같아요.
-- `blocks::model_family`도 이 값을 써요(2.3의 스냅숏에서, 인자로 받아요). Claude 모델이 비어 있고 CLI 설정이 `opus`면 Opus 계열로 판정해요. 호출처(scheduler.rs의 `block_gate` 등, limit_notice.rs, outside.rs, runtime/mod.rs)는 상태 잠금을 쥔 채 부르니, 스냅숏 말고는 아무것도 읽지 않아요. `docs/quota-routing-spec.md` 1.1 표와 시험 2의 해당 문장을 같이 고쳤어요.
+- `blocks::model_family(graph, node, cli: Option<&CliDefaults>)`도 이 값을 써요(2.3의 스냅숏에서, 인자로 받아요). Claude 모델이 비어 있고 CLI 설정이 `opus`면 Opus 계열로 판정해요. 호출처(scheduler.rs의 `block_gate` 등, limit_notice.rs, outside.rs, runtime/mod.rs)는 상태 잠금을 쥔 채 부르니, 스냅숏 말고는 아무것도 읽지 않아요. `docs/quota-routing-spec.md` 1.1 표와 시험 2의 해당 문장을 같이 고쳤어요.
   - 판정은 지금처럼 소문자 `contains("opus")`·`contains("sonnet")`이에요. 그래서 `opusplan`, `claude-opus-…`도 Opus예요. `default`처럼 계열이 안 보이는 값은 계열을 모르는 것(계정 전체 막힘만 걸림)이 맞아요.
   - **사용자에게 새로 보이는 변화**: 업그레이드 직후 저장돼 있던 Opus 주간 막힘(`runtime-blocks.json`)이, CLI 설정이 opus인 기본값 Claude 에이전트도 곧바로 붙잡아요. `list_peers`의 `limit`도 그 에이전트들에게 붙기 시작해요. 실제로 그 에이전트들이 Opus를 쓰니까 의도한 동작이에요. 릴리스 노트에 한 줄 적어 주세요(release 담당).
 - **CLI 명령을 만드는 곳(scheduler.rs:1575, cli.rs의 build_*_command)은 지금처럼 `model_for`, `effort_for`를 써요.** 읽은 기본값을 인자로 넘기지 않아요. 넘기면 CLI가 스스로 정하던 것을 앱이 덮어쓰게 되고, 환경 변수와 별칭 해석이 달라질 수 있어요.
@@ -234,10 +238,10 @@ pub enum From {                  // serde: {"kind": "...", ...}
 ## 6. 완료 기준
 
 자동 시험:
-1. Claude 읽기 순서: 임시 HOME과 작업 폴더에서 `ANTHROPIC_MODEL` > `settings.local.json` > `settings.json`(작업 폴더) > `~/.claude/settings.json` 순서가 지켜져요. `env.ANTHROPIC_MODEL`이 같은 파일의 `model`보다 먼저예요. 관리자 설정 경로는 함수 인자로 바꿀 수 있게 해서 시험해요.
+1. Claude 읽기 순서: 임시 HOME과 작업 폴더에서 `ANTHROPIC_MODEL` > `settings.local.json` > `settings.json`(작업 폴더) > `~/.claude/settings.json` 순서가 지켜져요. `env.ANTHROPIC_MODEL`이 같은 파일의 `model`보다 먼저이고, 그 출처는 `File{path, key: "env.ANTHROPIC_MODEL"}`이에요(강도의 `env.CLAUDE_CODE_EFFORT_LEVEL`도 같은 모양). 환경 변수에서 읽은 것만 `Env`예요. 관리자 설정 경로는 함수 인자로 바꿀 수 있게 해서 시험해요.
 2. `CLAUDE_CONFIG_DIR`가 있으면 그 폴더의 settings.json을 읽어요.
-3. 깨진 JSON이면 `None`과 `problems` 한 줄(`형식이 잘못됐어요 (줄:칸)`)이 나오고, 아래 순위 파일의 값은 쓰지 않아요. 파일이 없으면 `problems`가 비어 있어요. 위 순위의 `effortLevel`이 모르는 값(`"turbo"`)이면, 아래 파일에 `medium`이 있어도 `None`과 `"effortLevel" 값을 앱이 몰라요`가 나와요. Codex profile 안의 모르는 값도 같아요.
-4. Codex: 모델은 언제나 `App`과 `default_model()`이에요. 강도는 `profile`이 있으면 `[profiles.x]` 값이, 없으면 맨 위 값이 나와요. `CODEX_HOME`도 지켜요.
+3. 깨진 JSON이면 아직 찾지 못한 값은 `None`과 `problems` 한 줄(`형식이 잘못됐어요 (줄:칸)`)이 나오고, 아래 순위 파일의 값은 쓰지 않아요. 위 순위에서 이미 정해진 값(예: 환경 변수의 모델)은 그대로예요. 파일이 없으면 `problems`가 비어 있어요. 위 순위의 `effortLevel`이 모르는 값(`"turbo"`)이면, 아래 파일에 `medium`이 있어도 `None`과 `"effortLevel" 값을 앱이 몰라요`가 나와요. Codex profile 안의 모르는 값도 같아요.
+4. Codex: 모델은 언제나 `App`과 `default_model()`이에요. 강도는 `profile`이 있으면 `[profiles.x]` 값(key `profiles.x.model_reasoning_effort`)이, 없으면 맨 위 값(key `model_reasoning_effort`)이 나와요. `CODEX_HOME`도 지켜요.
 5. Antigravity는 `None`, `None`이에요.
 6. 읽은 키 말고는 결과에 아무것도 없어요. settings.json에 `env.ANTHROPIC_API_KEY`를 넣어도 직렬화한 health 응답에 그 문자열이 없어요. 비밀값 바로 옆이 깨진 JSON(`{"env":{"ANTHROPIC_API_KEY":"sk-test-SECRET" x}}`)과 TOML(`api_key = "sk-test-SECRET" x`)에서도 응답, `problems`, 로그에 `sk-test-SECRET`이 없어요.
 7. `shown_default`가 3.2 표의 모든 칸 글을 돌려줘요.
