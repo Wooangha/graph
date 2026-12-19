@@ -304,6 +304,12 @@ impl Request {
         self.ask.as_ref().is_some_and(|a| a.to_user)
     }
 
+    /// Whether this went to the user: a question to the user, or a request to 0 that an older
+    /// backend saved without its `ask`, in a graph with no agent 0 (ask-user spec 2.1, 6).
+    pub fn went_to_user(&self, graph: &crate::model::Graph) -> bool {
+        self.is_user_question() || (self.to == 0 && self.ask.is_none() && graph.node(0).is_none())
+    }
+
     /// A question its agent waits for (no default to go on with).
     pub fn is_blocking_question(&self) -> bool {
         self.ask.as_ref().is_some_and(|a| a.default.is_none())

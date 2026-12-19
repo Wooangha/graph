@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H, MEMBER_STEP, NODE_H, NODE_W};
-use crate::runtime::{LogEntry, LogKind, Party, Status, format_duration_ms};
+use crate::runtime::{LogEntry, LogKind, Party, Request, Status, format_duration_ms};
 
 use super::clip::move_endpoints;
 use super::components::{OneLine, dot, ghost, port_dot, status_icon, status_label, status_pill_at, tip};
@@ -703,14 +703,14 @@ impl GraphEditor {
         let mut live = CanvasLive { paused: s.paused, group_turns: s.group_turns.clone(), ..Default::default() };
         // Per target: summed pending child replies and the newest open request's creation time.
         let mut pending: HashMap<u64, usize> = HashMap::new();
-        // Questions each agent waits for the user to answer: part of its requests' `pending`.
-        let mut asked: HashMap<u64, usize> = HashMap::new();
+        // Questions each agent waits for the user to answer.
+        let mut asked: HashMap<u64, Vec<&Request>> = HashMap::new();
         let mut newest_open: HashMap<u64, i64> = HashMap::new();
         for r in s.requests.values().filter(|r| r.open) {
             live.open_requests += 1;
             if r.is_user_question() {
                 if let (true, Party::Node(f)) = (r.is_blocking_question(), r.from) {
-                    *asked.entry(f).or_default() += 1;
+                    asked.entry(f).or_default().push(r);
                 }
                 continue;
             }
@@ -735,9 +735,9 @@ impl GraphEditor {
                     (Some((left, right, color)), warn)
                 }
                 Status::Waiting => {
-                    let questions = asked.get(&id).copied().unwrap_or(0);
-                    let children = pending.get(&id).copied().unwrap_or(0).saturating_sub(questions);
-                    (Some((waiting_telemetry_text(children, questions), None, BLUE)), false)
+                    let pending = pending.get(&id).copied().unwrap_or(0);
+                    let line = waiting_line(pending, asked.get(&id).into_iter().flatten().copied());
+                    (Some((line, None, BLUE)), false)
                 }
                 Status::Error => match st.quota_retry_at_ms {
                     Some(at_ms) => {
@@ -1803,6 +1803,18 @@ pub(super) fn error_telemetry_text(log: &[LogEntry]) -> String {
     "⚠ 오류가 발생했어요".to_string()
 }
 
+/// A waiting agent's line from what its open requests wait for (`pending`, summed) and the
+/// questions it asked the user that it waits for: a question asked for a request is one of that
+/// request's `pending`, a separate question is part of none.
+pub(super) fn waiting_line<'a>(pending: usize, asked: impl IntoIterator<Item = &'a Request>) -> String {
+    let (mut questions, mut held) = (0, 0);
+    for q in asked {
+        questions += 1;
+        held += usize::from(q.parent.is_some());
+    }
+    waiting_telemetry_text(pending.saturating_sub(held), questions)
+}
+
 /// What a waiting agent waits for: its children's replies, the user's answers (ask-user spec 2.1).
 pub(super) fn waiting_telemetry_text(pending_children: usize, questions: usize) -> String {
     match (questions, pending_children) {
@@ -1968,6 +1980,20 @@ mod tests {
         assert_eq!(waiting_telemetry_text(3, 0), "⏳ 자식 응답 3건 대기");
         assert_eq!(waiting_telemetry_text(0, 1), "⏳ 사용자의 답 1건 대기");
         assert_eq!(waiting_telemetry_text(2, 1), "⏳ 사용자의 답 1건 · 자식 응답 2건 대기");
+    }
+
+    /// A separate question to the user is in no request's `pending`: the children's count keeps
+    /// what the request waits for besides its own questions (ask-user spec 2.1).
+    #[test]
+    fn a_separate_question_does_not_take_a_childs_reply_off_the_waiting_line() {
+        let q = |parent| Request { parent, ..Default::default() };
+        // The request waits for a child and a question of its own (pending 2); a separate question
+        // from an older turn is open too.
+        let (for_request, separate) = (q(Some(5)), q(None));
+        assert_eq!(waiting_line(2, [&for_request, &separate]), "⏳ 사용자의 답 2건 · 자식 응답 1건 대기");
+        assert_eq!(waiting_line(0, [&separate]), "⏳ 사용자의 답 1건 대기");
+        assert_eq!(waiting_line(1, [&for_request]), "⏳ 사용자의 답 1건 대기");
+        assert_eq!(waiting_line(3, []), "⏳ 자식 응답 3건 대기");
     }
 
     #[test]

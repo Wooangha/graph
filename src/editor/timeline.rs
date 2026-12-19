@@ -52,20 +52,22 @@ impl GraphEditor {
                 .node(id)
                 .map(|n| n.name.clone())
                 .or_else(|| names.get(&id).cloned())
-                .unwrap_or_else(|| format!("#{id}"))
+                .unwrap_or_else(|| if id == 0 { "사용자".to_string() } else { format!("#{id}") })
         };
         let party_name = |p: Party| match p {
             Party::User => "사용자".to_string(),
             Party::Node(id) => name_of(id),
         };
         // A question to the user goes to `사용자`, not to an agent 0 (ask-user spec 2.1).
-        let to_name = |r: &Request| if r.is_user_question() { "사용자".to_string() } else { name_of(r.to) };
+        // An older backend's question has no `ask`, but went to 0 all the same.
+        let to_user = |r: &Request| r.went_to_user(&self.graph);
+        let to_name = |r: &Request| if to_user(r) { "사용자".to_string() } else { name_of(r.to) };
 
         // Agent chips: everyone who sent or received a request.
         let mut involved: Vec<(u64, String)> = all_reqs
             .iter()
             .flat_map(|r| {
-                [(!r.is_user_question()).then_some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }]
+                [(!to_user(r)).then_some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }]
             })
             .flatten()
             .collect::<std::collections::BTreeSet<u64>>()
@@ -121,9 +123,9 @@ impl GraphEditor {
                     Party::Node(id) if self.graph.node(id).is_some() => Some(id),
                     _ => None,
                 };
-                let to_node = self.graph.node(req.to).map(|n| n.id).filter(|_| !req.is_user_question());
+                let to_node = self.graph.node(req.to).map(|n| n.id).filter(|_| !to_user(req));
                 // A question can't be sent again: its request can (ask-user spec 2.1).
-                let can_retry = req.ask.is_none();
+                let can_retry = req.ask.is_none() && !to_user(req);
                 let reply_preview = req.reply.as_deref().map(|r| preview(r, 110));
                 let full_reply = req.reply.clone();
                 let full_content = req.content.clone();
