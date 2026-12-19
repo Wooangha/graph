@@ -629,11 +629,14 @@ pub struct NodeState {
     pub(super) turn_standin: bool,
     /// What the running turn was told once; a failed turn tells it again.
     pub(super) turn_note: Option<super::standin_engine::TurnNote>,
-    /// The user stopped the stand-in run of this limit: it is not started again on its own
-    /// until the agent's own CLI ran a turn.
-    pub(super) standin_declined: bool,
+    /// The limit whose stand-in run the user stopped: it is not started again on its own until
+    /// that limit is over (or another holds the agent back), or the agent's own CLI ran a turn.
+    pub(super) standin_declined: Option<super::standin::StandinBlock>,
     /// Its stand-in run's limit is over: the next turn takes the run's own work first.
     pub(super) standin_finishing: bool,
+    /// The stand-in run the user stopped while a turn of it ran: the rest of that turn is still
+    /// the run's (its session and cost). Gone when the turn ends.
+    pub(super) ended_standin: Option<super::standin::Standin>,
 }
 
 impl NodeState {
@@ -700,8 +703,9 @@ impl NodeState {
             standin_return: None,
             turn_standin: false,
             turn_note: None,
-            standin_declined: false,
+            standin_declined: None,
             standin_finishing: false,
+            ended_standin: None,
         }
     }
 

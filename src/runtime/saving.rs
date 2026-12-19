@@ -220,6 +220,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     let mut standin = HashMap::new();
     let mut usage_by_runtime = HashMap::new();
     let mut standin_return = HashMap::new();
+    let mut standin_declined = HashMap::new();
     let mut dropped_entries = HashMap::new();
     for n in &mut graph.nodes {
         if let Some(st) = s.nodes.get(&n.id) {
@@ -229,8 +230,14 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             if let Some(baseline) = &st.claude_cost {
                 claude_cost.insert(n.id, baseline.clone());
             }
+            // A turn cut off here runs again, so what it announced counts as not yet said: the
+            // peers its stand-in run was told, or its own session.
+            let on_run = st.status == Status::Running && st.turn_standin;
             if let Some(run) = &st.standin {
                 let mut run = run.clone();
+                if on_run && st.peers_before.is_some() {
+                    run.peers_seen = st.peers_before.clone();
+                }
                 // A first turn cut off here runs again, and gets the handover again.
                 if st.status == Status::Running && st.turn_note == Some(super::standin_engine::TurnNote::Handover) {
                     run.handed_over = false;
@@ -248,6 +255,9 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             if let Some(text) = told.or(st.standin_return.as_ref()) {
                 standin_return.insert(n.id, text.clone());
             }
+            if let Some(block) = st.standin_declined {
+                standin_declined.insert(n.id, block);
+            }
             if with_logs {
                 logs.insert(n.id, st.log.clone());
                 dropped_entries.insert(n.id, st.dropped_entries);
@@ -255,8 +265,8 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
                 // The rest of what memory dropped is in the log file.
                 dropped_entries.insert(n.id, st.lost_entries);
             }
-            // A turn cut off here runs again, so what it announced counts as not yet said.
-            if let Some(peers) = st.peers_before.as_ref().or(st.peers_seen.as_ref()) {
+            let own_before = st.peers_before.as_ref().filter(|_| !on_run);
+            if let Some(peers) = own_before.or(st.peers_seen.as_ref()) {
                 peers_seen.insert(n.id, peers.clone());
             }
             if let Some(setup) = st.setup_before.or(st.setup_seen) {
@@ -307,6 +317,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
         standin,
         usage_by_runtime,
         standin_return,
+        standin_declined,
         dropped_entries,
         log_files: HashMap::new(),
     }

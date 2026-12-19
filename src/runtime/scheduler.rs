@@ -744,6 +744,9 @@ fn logged_quota_clock_retries(
 fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
     let probe = s.nodes.get(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)).and_then(|n| n.probe);
     let finished = end_turn_inner(s, id, seq, out, now_secs);
+    if finished && let Some(n) = s.nodes.get_mut(&id) {
+        n.ended_standin = None;
+    }
     // A probe that neither got past the limit nor hit it again (another error, a stop) tests
     // nothing any more: the next held agent may.
     if finished && let Some(key) = probe {
@@ -784,7 +787,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
         // The agent may never have read them.
         n.notices.splice(0..0, sent);
         if peers_before.is_some() {
-            n.peers_seen = peers_before;
+            *n.turn_peers_seen() = peers_before;
         }
         if setup_before.is_some() {
             n.setup_seen = setup_before;
@@ -915,7 +918,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
             if let Some(n) = s.nodes.get_mut(&id) {
                 // Its own CLI works again: a later limit may be stood in for on its own.
                 if !n.turn_standin {
-                    n.standin_declined = false;
+                    n.standin_declined = None;
                 }
                 n.quota_retries = 0;
                 n.quota_retry_at_ms = None;
@@ -996,7 +999,11 @@ fn record_block(s: &mut State, id: u64, plan: crate::quota::QuotaRetry, now_secs
 fn turn_cli(s: &State, id: u64) -> Option<(Rt, Option<crate::quota::QuotaScope>)> {
     let n = s.nodes.get(&id);
     // A stand-in turn ran with the stand-in run's model.
-    let mut cfg = if n.is_some_and(|n| n.turn_standin) { s.run_cfg(id)? } else { s.graph.node(id)?.clone() };
+    let mut cfg = s.graph.node(id)?.clone();
+    if let Some(st) = n.and_then(NodeState::turn_run) {
+        cfg = super::standin::standin_node(&s.graph, &cfg, st.runtime);
+        cfg.model = st.model.clone();
+    }
     if let Some(runtime) = n.and_then(|n| n.turn_runtime) {
         cfg.runtime = runtime;
     }
@@ -1611,9 +1618,15 @@ fn turn_nonce() -> String {
 fn peer_changes(s: &mut State, id: u64) -> Option<String> {
     let now = s.peer_list(id);
     let n = s.nodes.get_mut(&id)?;
-    let before = n.peers_seen.replace(now.clone())?;
+    // A stand-in run's session knows what it was told; the agent's own session is told what
+    // changed meanwhile when it is back.
+    let (seen, first_done) = match n.standin.as_mut() {
+        Some(st) => (&mut st.peers_seen, st.session_id.is_some()),
+        None => (&mut n.peers_seen, n.first_turn_done),
+    };
+    let before = seen.replace(now.clone())?;
     // A new session reads the current list in its system prompt.
-    if before == now || !n.first_turn_done {
+    if before == now || !first_done {
         return None;
     }
     let mut lines = Vec::new();

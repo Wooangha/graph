@@ -1490,6 +1490,10 @@ pub struct Project {
     /// What an agent's own CLI is told at its next turn after a stand-in run.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub standin_return: HashMap<u64, String>,
+    /// The limits whose stand-in run the user stopped (`대신하기 그만`), by node: not started
+    /// again on its own until that limit is over.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub standin_declined: HashMap<u64, crate::runtime::StandinBlock>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub dropped_entries: HashMap<u64, u64>,
     /// What the node log files held when this was read from a store.

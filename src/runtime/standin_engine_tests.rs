@@ -451,3 +451,233 @@ fn stopping_goes_back_to_waiting_and_doesnt_start_again_on_its_own() {
     assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
     assert_eq!(t.turn(t.now).node.runtime, Runtime::ClaudeCli);
 }
+
+// ---- A stop is kept with its limit ----
+
+/// dev-core (Codex) stood in on Claude under a weekly Codex limit 3 days long, and the user
+/// stopped it; more work waits.
+fn stopped() -> T {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "task");
+    let job = t.turn(t.now);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    t.send(core, "more");
+    t
+}
+
+fn reopened(t: &T, saved: Value) -> T {
+    let again = AgentRuntime::inert();
+    again.resume_project(&serde_json::from_value(saved).unwrap(), true);
+    again.share_blocks(t.blocks.clone(), "g");
+    again.lock().ready = ReadySource::fixed(Runtime::ALL.map(|r| (r, Readiness::READY)));
+    T { blocks: t.blocks.clone(), rt: again, ids: t.ids.clone(), now: t.now }
+}
+
+fn saved(t: &T) -> Value {
+    let graph = t.rt.lock().graph.clone();
+    serde_json::to_value(t.rt.snapshot(&graph)).unwrap()
+}
+
+fn declined(t: &T, node: u64) -> Option<super::StandinBlock> {
+    t.rt.lock().nodes[&node].standin_declined
+}
+
+#[test]
+fn a_stop_outlives_a_restart_until_its_limit_is_over_and_a_new_limit_is_stood_in_for_again() {
+    let t = stopped();
+    let core = t.ids[0];
+    let next = reopened(&t, saved(&t));
+    let mark = declined(&next, core).expect("the stop is saved");
+    assert_eq!((mark.runtime, mark.scope, mark.window), (Runtime::CodexCli, QuotaScope::Account, QuotaWindow::Weekly));
+    assert!(next.ticks(next.now).is_empty(), "it waits for its own limit");
+    assert!(next.standin(core).is_none());
+
+    // The limit is over: the mark goes with it, and its own CLI goes on.
+    next.lift(Runtime::CodexCli);
+    let job = next.turn(next.now);
+    assert_eq!(job.node.runtime, Runtime::CodexCli);
+    assert!(declined(&next, core).is_none(), "the limit is over before its turn ends");
+    stream(&next.rt, &job, &success(Runtime::CodexCli), next.now);
+    // A new limit is stood in for on its own again.
+    next.block(Runtime::CodexCli, 3 * DAY);
+    next.send(core, "later");
+    assert_eq!(next.turn(next.now).node.runtime, Runtime::ClaudeCli);
+}
+
+#[test]
+fn the_same_limit_going_on_keeps_a_stop_and_another_limit_clears_it() {
+    let t = stopped();
+    let core = t.ids[0];
+    let key = BlockKey { runtime: Runtime::CodexCli, scope: QuotaScope::Account };
+    // Another agent finds the same weekly limit lasts longer: still the one the user stopped for.
+    t.blocks.record(key, (t.now + 4 * DAY) * 1000, QuotaWindow::Weekly, "dev-api", "g", t.now * 1000);
+    assert!(t.ticks(t.now).is_empty());
+    assert!(declined(&t, core).is_some());
+    // A 5-hour limit is another one.
+    t.blocks.record(key, (t.now + 5 * DAY) * 1000, QuotaWindow::FiveHour, "dev-api", "g", t.now * 1000);
+    assert_eq!(t.turn(t.now).node.runtime, Runtime::ClaudeCli);
+    assert!(declined(&t, core).is_none());
+}
+
+#[test]
+fn an_older_save_without_the_stop_or_the_runs_peers_opens() {
+    let t = stopped();
+    let core = t.ids[0];
+    let mut old = saved(&t);
+    assert!(old["standin_declined"].get(core.to_string()).is_some(), "{old}");
+    old.as_object_mut().unwrap().remove("standin_declined");
+    let next = reopened(&t, old);
+    assert!(declined(&next, core).is_none());
+    // As an older version did: it stands in on its own again.
+    assert_eq!(next.turn(next.now).node.runtime, Runtime::ClaudeCli);
+
+    // A run saved before it kept the peers its session knows of.
+    let mut old = saved(&next);
+    let run = &mut old["standin"][core.to_string()];
+    assert!(run.get("handed_over").is_some(), "{run}");
+    run.as_object_mut().unwrap().remove("peers_seen");
+    let again = reopened(&next, old);
+    let st = again.standin(core).unwrap();
+    assert_eq!((st.runtime, st.peers_seen), (Runtime::ClaudeCli, None));
+}
+
+// ---- A turn of the run ends as the run's ----
+
+#[test]
+fn a_stand_in_turn_stopped_midway_counts_its_session_and_cost_as_the_runs() {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    t.rt.lock().nodes.get_mut(&core).unwrap().session_id = Some("codex-own".into());
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "first");
+    let job = t.turn(t.now);
+    stream(&t.rt, &job, &claude_turn("claude-1", 0.5), t.now);
+    t.send(core, "second");
+    let job = t.turn(t.now);
+    assert_eq!((job.node.runtime, job.session.as_deref()), (Runtime::ClaudeCli, Some("claude-1")));
+    // `대신하기 그만` while the turn runs: it ends on Claude, in Claude's session.
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    stream(&t.rt, &job, &claude_turn("claude-1", 0.75), t.now);
+
+    let s = t.rt.lock();
+    let n = &s.nodes[&core];
+    assert_eq!(n.session_id.as_deref(), Some("codex-own"), "its own session stays");
+    assert!(n.claude_cost.is_none(), "a Codex agent has no Claude baseline of its own");
+    assert!(n.ended_standin.is_none(), "gone with its turn");
+    assert!(n.log.iter().any(|e| e.text.contains("비용 $0.2500")), "the turn cost what it added");
+    assert_eq!(n.usage_by_runtime[&Runtime::ClaudeCli].usage.cost_usd, 0.75);
+    assert_eq!(n.usage.cost_usd, 0.75);
+    drop(s);
+    // Its own CLI is next, in its own session.
+    t.lift(Runtime::CodexCli);
+    t.send(core, "third");
+    let job = t.turn(t.now);
+    assert_eq!((job.node.runtime, job.session.as_deref()), (Runtime::CodexCli, Some("codex-own")));
+}
+
+#[test]
+fn a_claude_agents_own_session_and_cost_stay_when_its_codex_turn_is_stopped_midway() {
+    let t = graph(LongBlock::StandIn, &[("writer", Runtime::ClaudeCli)]);
+    let writer = t.ids[0];
+    {
+        let mut s = t.rt.lock();
+        let n = s.nodes.get_mut(&writer).unwrap();
+        n.session_id = Some("claude-own".into());
+        n.claude_cost = Some(super::ClaudeCostBaseline { session_id: "claude-own".into(), total_cost_usd: Some(1.5) });
+    }
+    t.block(Runtime::ClaudeCli, 3 * DAY);
+    t.send(writer, "write");
+    let job = t.turn(t.now);
+    assert_eq!(job.node.runtime, Runtime::CodexCli);
+    let codex = |thread: &str| {
+        let mut events = vec![json!({"type":"thread.started","thread_id":thread})];
+        events.extend(success(Runtime::CodexCli));
+        events
+    };
+    stream(&t.rt, &job, &codex("codex-1"), t.now);
+    t.send(writer, "more");
+    let job = t.turn(t.now);
+    assert_eq!(job.session.as_deref(), Some("codex-1"));
+    assert_eq!(t.rt.standin_off(writer), Ok(()));
+    stream(&t.rt, &job, &codex("codex-2"), t.now);
+
+    let s = t.rt.lock();
+    let n = &s.nodes[&writer];
+    assert_eq!(n.session_id.as_deref(), Some("claude-own"));
+    let cost = n.claude_cost.as_ref().map(|c| (c.session_id.as_str(), c.total_cost_usd));
+    assert_eq!(cost, Some(("claude-own", Some(1.5))));
+    assert_eq!(n.usage_by_runtime[&Runtime::CodexCli].turns, 2);
+    assert!(!n.usage_by_runtime.contains_key(&Runtime::ClaudeCli));
+}
+
+// ---- What the run's session knows of its peers ----
+
+/// Adds a Claude agent `name` that `to` may send to.
+fn add_peer(t: &T, to: u64, name: &str) {
+    let mut g = t.rt.lock().graph.clone();
+    let id = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    g.node_mut(id).unwrap().name = name.into();
+    g.add_edge(to, id).unwrap();
+    t.rt.sync_graph(&g);
+}
+
+#[test]
+fn the_run_is_told_peer_changes_after_its_start_and_the_own_session_all_of_them_when_back() {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    {
+        // Its own session has had a turn, and was told its peers (none).
+        let mut s = t.rt.lock();
+        let peers = s.peer_list(core);
+        let n = s.nodes.get_mut(&core).unwrap();
+        n.session_id = Some("codex-own".into());
+        n.first_turn_done = true;
+        n.peers_seen = Some(peers);
+    }
+    add_peer(&t, core, "dan");
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "first");
+    // A new session: its system prompt has the list.
+    let job = t.turn(t.now);
+    assert_eq!((job.node.runtime, job.first_turn), (Runtime::ClaudeCli, true));
+    assert!(!job.prompt.contains("[peers changed]"), "{}", job.prompt);
+    stream(&t.rt, &job, &claude_turn("claude-1", 0.1), t.now);
+    t.send(core, "second");
+    let job = t.turn(t.now);
+    assert!(!job.prompt.contains("[peers changed]"), "not told again: {}", job.prompt);
+    stream(&t.rt, &job, &claude_turn("claude-1", 0.2), t.now);
+
+    // A change after it started is the run's to be told; a failed turn tells it again.
+    add_peer(&t, core, "eve");
+    t.send(core, "third");
+    let job = t.turn(t.now);
+    let told =
+        |prompt: &str, name: &str| prompt.contains("[peers changed]") && prompt.contains(&format!("+ new: {name} "));
+    assert!(told(&job.prompt, "eve") && !told(&job.prompt, "dan"), "{}", job.prompt);
+    {
+        // Saved while it runs: neither session has been told for sure.
+        let again = restarted(&t.rt);
+        let s = again.lock();
+        let names = |list: &Option<super::PeerList>| list.as_ref().map(|l| l.len());
+        assert_eq!(names(&s.nodes[&core].standin.as_ref().unwrap().peers_seen), Some(1), "dan only");
+        assert_eq!(names(&s.nodes[&core].peers_seen), Some(0), "its own session was told none");
+    }
+    stream(&t.rt, &job, &[failure(Runtime::ClaudeCli, "boom")], t.now);
+    t.send(core, "fourth");
+    let job = t.turn(t.now);
+    assert!(told(&job.prompt, "eve"), "{}", job.prompt);
+    stream(&t.rt, &job, &claude_turn("claude-1", 0.3), t.now);
+
+    // Back on its own CLI: its session knows of neither.
+    t.lift(Runtime::CodexCli);
+    t.send(core, "fifth");
+    let job = t.turn(t.now);
+    assert_eq!((job.node.runtime, job.session.as_deref()), (Runtime::CodexCli, Some("codex-own")));
+    assert!(told(&job.prompt, "dan") && told(&job.prompt, "eve"), "{}", job.prompt);
+    stream(&t.rt, &job, &success(Runtime::CodexCli), t.now);
+    t.send(core, "sixth");
+    assert!(!t.turn(t.now).prompt.contains("[peers changed]"));
+}
