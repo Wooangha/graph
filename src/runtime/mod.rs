@@ -44,6 +44,8 @@ pub(crate) use proc::{ProcessTree, pid_alive, tree_command};
 mod saving;
 mod scheduler;
 mod slots;
+mod standin;
+pub use standin::ReadySource;
 mod state;
 #[cfg(any(feature = "gui", test))]
 mod timeline;
@@ -186,6 +188,7 @@ impl AgentRuntime {
                 blocks: Default::default(),
                 defaults: Default::default(),
                 trim_keep: Default::default(),
+                ready: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
