@@ -637,6 +637,8 @@ pub struct ActivityUi {
     step_scrolls: RefCell<HashMap<u64, ScrollHandle>>,
     rows: FeedRows,
     older: OlderHistory,
+    /// The mirror told to keep what it cuts from the log whose history is loaded (5.1).
+    older_mirror: Option<crate::runtime::AgentRuntime>,
     older_anchor: Option<Anchor>,
     older_menu: Option<history_ui::OlderMenu>,
 }
@@ -667,6 +669,7 @@ impl ActivityUi {
             step_scrolls: RefCell::default(),
             rows: FeedRows::default(),
             older: OlderHistory::default(),
+            older_mirror: None,
             older_anchor: None,
             older_menu: None,
         }
@@ -1336,12 +1339,13 @@ impl GraphEditor {
         let filter = self.activity_filter;
         let history_key = (self.active_machine.clone(), self.active_graph_id.clone(), id);
         let snap = {
-            let s = self.runtime.lock();
+            let mut s = self.runtime.lock();
+            let (first, discarded) = history::sync_with_mirror(&mut self.act.older, &mut s, &history_key);
+            self.act.older_mirror = self.act.older.keeping().map(|_| self.runtime.clone());
             match s.nodes.get(&id) {
                 Some(st) => {
-                    let first = st.log.first().map(|e| e.seq);
                     let anchor = self.act.list.card_anchor();
-                    if self.act.older.ensure(history_key.clone(), first) {
+                    if discarded {
                         self.act.limits.remove(&key);
                         if let (Some(anchor), Some(first)) = (anchor, first)
                             && matches!(anchor.id, RowId::Card(seq) if seq < first)

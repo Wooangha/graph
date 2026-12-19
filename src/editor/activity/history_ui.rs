@@ -5,7 +5,7 @@ use gpui::{
     Point, StyledText, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
-use super::history::{HistoryKey, OlderAction, OlderRow, PAGE_SIZE};
+use super::history::{HistoryKey, OlderAction, OlderRow, PAGE_SIZE, sync_with_mirror};
 use super::{ActivityUi, Anchor, FeedRow, RowId, item_first, item_last_seq};
 use crate::editor::components::{OneLine, ghost, tip};
 use crate::editor::sidebar::{menu_item, toolbar_menu_panel};
@@ -23,7 +23,7 @@ impl ActivityUi {
         if let Some(log) = &self.older.log {
             self.limits.remove(&(log.key.1.clone(), log.key.2));
         }
-        self.older.clear();
+        super::history::let_go(&mut self.older, &mut self.older_mirror);
         self.prepared = None;
         self.older_anchor = None;
         self.older_menu = None;
@@ -50,17 +50,37 @@ pub(super) fn remap_anchor(anchor: Anchor, rows: &[FeedRow]) -> Anchor {
 
 impl GraphEditor {
     fn load_older(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(log) = self.act.older.log.as_ref() else { return };
-        let key = log.key.clone();
-        let before = log.entries.first().map(|e| e.seq).or(log.joined_at).unwrap_or(0);
-        let Some(request) = self.act.older.begin() else { return };
+        let Some(key) = self.act.older.log.as_ref().map(|log| log.key.clone()) else { return };
         let rt = self.runtime.clone();
+        let request = {
+            // What was cut so far is joined first, so the request starts from the real front.
+            let mut s = rt.lock();
+            sync_with_mirror(&mut self.act.older, &mut s, &key);
+            let request = self.act.older.begin();
+            s.keep_trimmed_for(self.act.older.keeping());
+            request
+        };
+        let Some(request) = request else { return };
+        self.act.older_mirror = Some(rt.clone());
+        let before = request.before;
         let future = cx.background_executor().spawn(async move { rt.fetch_older_log(key.2, before, PAGE_SIZE) });
         cx.spawn_in(window, async move |this, cx| {
             let page = future.await;
             this.update_in(cx, |this, window, cx| {
                 let current_key = (this.active_machine.clone(), this.active_graph_id.clone(), request.key.2);
-                let first = this.runtime.lock().nodes.get(&request.key.2).and_then(|st| st.log.first()).map(|e| e.seq);
+                // Cut entries are joined before the answer is checked against the front (5.3).
+                let first = {
+                    let mut s = this.runtime.lock();
+                    if this.act.older.log.as_ref().is_some_and(|log| log.key == current_key) {
+                        let (first, discarded) = sync_with_mirror(&mut this.act.older, &mut s, &current_key);
+                        if discarded {
+                            this.act.limits.remove(&(current_key.1.clone(), current_key.2));
+                        }
+                        first
+                    } else {
+                        s.nodes.get(&request.key.2).and_then(|st| st.log.first()).map(|e| e.seq)
+                    }
+                };
                 let previous = this.act.older.log.as_ref().map_or(0, |log| log.entries.len());
                 let anchor = (this.tab == Tab::Activity).then(|| this.act.list.card_anchor()).flatten();
                 if this.act.older.apply(&request, &current_key, first, page) {
