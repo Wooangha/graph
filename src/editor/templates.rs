@@ -218,13 +218,10 @@ impl Preset {
     /// Adds an agent with this setup at (x, y); the name gets a number when it is taken.
     pub fn add_to(&self, g: &mut Graph, x: f32, y: f32) -> u64 {
         let id = g.add_agent(self.runtime, x, y);
-        let base = if self.name.trim().is_empty() { "agent" } else { self.name.trim() };
-        let mut name = base.to_string();
-        let mut i = 2;
-        while g.validate_name(&name, Some(id)).is_err() {
-            name = format!("{base}-{i}");
-            i += 1;
-        }
+        // A preset saved before names were checked may not be one now (ask-user spec 5.2):
+        // `free_name` makes it one, so a number always makes it free.
+        let wanted = if self.name.trim().is_empty() { "agent" } else { self.name.as_str() };
+        let name = crate::graph_diff::free_name(g, wanted).unwrap_or_else(|| wanted.trim().to_string());
         if let Some(n) = g.node_mut(id) {
             n.name = name;
             n.description = self.description.clone();
@@ -527,6 +524,35 @@ mod tests {
         assert_eq!(n.system_prompt, "write tests");
         assert_eq!(preset.add_to(&mut g, 0., 0.), copy + 1);
         assert_eq!(g.node(copy + 1).unwrap().name, "tester-3");
+    }
+
+    /// A preset with the longest name, added twice beside its agent, and one saved before names
+    /// were checked (too long, on two lines, hidden characters): each gets a name it can have,
+    /// with no endless search for a free one (ask-user spec 5.2).
+    #[test]
+    fn a_preset_with_a_long_or_older_name_gets_a_name_it_can_have() {
+        let mut g = Graph::default();
+        let id = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let forty = "n".repeat(40);
+        g.node_mut(id).unwrap().name = forty.clone();
+        assert!(g.validate_name(&forty, Some(id)).is_ok());
+        let preset = Preset::from_node(g.node(id).unwrap());
+        let first = preset.add_to(&mut g, 0., 0.);
+        let second = preset.add_to(&mut g, 0., 0.);
+        let names = [g.node(first).unwrap().name.clone(), g.node(second).unwrap().name.clone()];
+        // Taken: made short enough for a number, which the second one needs.
+        assert_eq!(names, ["n".repeat(36), format!("{}-2", "n".repeat(36))]);
+
+        let older = Preset { name: format!("old\u{202E}\n{}", "o".repeat(45)), ..preset.clone() };
+        for _ in 0..2 {
+            let added = older.add_to(&mut g, 0., 0.);
+            let name = g.node(added).unwrap().name.clone();
+            assert!(g.validate_name(&name, Some(added)).is_ok(), "{name:?}");
+            assert!(name.starts_with("old o"), "{name:?}");
+        }
+        let unnamed = Preset { name: " ".into(), ..preset };
+        let added = unnamed.add_to(&mut g, 0., 0.);
+        assert_eq!(g.node(added).unwrap().name, "agent");
     }
 
     #[test]

@@ -208,3 +208,52 @@ fn names_are_one_short_line_and_never_the_users() {
     assert!(s.nodes[&ko].log.iter().any(|e| e.text == "이름 '사용자'는 사용자 전용이라 '사용자-2'(으)로 바꿨어요"));
     assert!(s.nodes[&en].log.iter().any(|e| e.text == "이름 'user'는 사용자 전용이라 'user-2'(으)로 바꿨어요"));
 }
+
+/// What pruning keeps for the inbox is what the inbox lists: answers to the user's requests and
+/// defaults, not the user's requests that failed, so twenty answers stay (ask-user spec 2.2, 3).
+#[test]
+fn pruning_keeps_the_replies_the_inbox_lists() {
+    use super::{Request, RequestStatus};
+    let (rt, dev) = one_agent("dev");
+    let mut s = rt.lock();
+    for id in 1..=30u64 {
+        let status = if id % 2 == 0 { RequestStatus::Error } else { RequestStatus::Answered };
+        let r = Request {
+            id,
+            from: Party::User,
+            to: dev,
+            status,
+            reply: Some("done".into()),
+            finished_ms: Some(id as i64),
+            ..Default::default()
+        };
+        s.requests.insert(id, r);
+    }
+    let kept = s.inbox_replies(5);
+    assert_eq!(kept, vec![29, 27, 25, 23, 21]);
+    assert!(kept.iter().all(|id| s.requests[id].is_inbox_reply()));
+    assert!(!s.requests[&30].is_inbox_reply());
+}
+
+/// Undoing a rename to a name from before names were checked says why it kept the name, not
+/// that another agent has it (ask-user spec 5.2).
+#[test]
+fn an_undo_that_cant_give_back_an_older_name_says_why() {
+    let (rt, head) = one_agent("head");
+    let long = "l".repeat(45);
+    rt.lock().graph.node_mut(head).unwrap().name = long.clone();
+    let edit = {
+        let mut s = rt.lock();
+        s.change_graph(ChangeSource::agent(head), |g| {
+            g.node_mut(head).unwrap().name = "short".into();
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let rev = s.graph_rev;
+        s.remember_graph_edit(head, rev, &["head: name changed".to_string()], &[]);
+        rev
+    };
+    let said = rt.undo_graph_edit(edit).unwrap();
+    assert!(said.contains(&format!("이름 {long}로 되돌리지 않았어요: 이름은 40자까지예요")), "{said}");
+    assert_eq!(rt.lock().graph.node(head).unwrap().name, "short");
+}

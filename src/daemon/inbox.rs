@@ -148,10 +148,11 @@ impl Source<'_> {
             .filter_map(|r| self.question(r))
             .collect();
         questions.sort_by_key(|q| (q.created_ms, q.id));
-        let mut replies: Vec<InboxReply> =
-            self.requests.values().filter(|r| !r.open).filter_map(|r| self.reply(r)).collect();
-        replies.sort_by_key(|r| std::cmp::Reverse((r.finished_ms, r.id)));
-        replies.truncate(REPLIES_PER_GRAPH);
+        // The newest first, and only those are made: this runs under the runtime's lock.
+        let mut newest: Vec<&Request> = self.requests.values().copied().filter(|r| r.is_inbox_reply()).collect();
+        newest.sort_by_key(|r| std::cmp::Reverse((r.finished_ms.unwrap_or(r.created_ms), r.id)));
+        newest.truncate(REPLIES_PER_GRAPH);
+        let replies: Vec<InboxReply> = newest.into_iter().filter_map(|r| self.reply(r)).collect();
         GraphInbox { version, name: self.name.to_string(), questions, replies }
     }
 }

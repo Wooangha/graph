@@ -583,6 +583,9 @@ fn ask_t08_deadlines() {
     let w1 = g.turn("w1");
     g.ask_id("w1", json!({ "question": "which?", "to": "user" }));
     g.end(&w1, "asked");
+    // The ticks before ran on the real clock while w1 worked, which counts: from here on
+    // nothing may (a busy machine made those few milliseconds show).
+    g.rt.lock().requests.get_mut(&task).unwrap().waited_ms = 0;
     let t0 = Instant::now();
     g.rt.collect_tick_with(t0, g.now);
     g.rt.collect_tick_with(t0 + Duration::from_secs(300), g.now);

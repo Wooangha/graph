@@ -593,7 +593,10 @@ async function poll(){
   }catch(e){if(e.message!=="401")setConn(false);}
   finally{busy=false;}
 }
-function setTab(t){tab=t;for(const b of document.querySelectorAll(".tab"))b.classList.toggle("on",b.dataset.tab===t);for(const v of ["log","timeline","term","ask"])$("v-"+v).classList.toggle("on",v===t);}
+function setTab(t){
+  // Leaving the questions: what was answered or closed here has been seen.
+  if(t!=="ask")for(const [k,c] of cards)if(c.dataset.answered||c.dataset.closed){c.remove();cards.delete(k);}
+  tab=t;for(const b of document.querySelectorAll(".tab"))b.classList.toggle("on",b.dataset.tab===t);for(const v of ["log","timeline","term","ask"])$("v-"+v).classList.toggle("on",v===t);}
 for(const b of document.querySelectorAll(".tab"))b.onclick=()=>{setTab(b.dataset.tab);poll();};
 async function send(){
   const t=$("msg").value;if(!t.trim())return;
@@ -761,6 +764,7 @@ mod tests {
             "j.paused?",
             r#"n.waiting_for_user?el("span","badge interrupted","질문 대기")"#,
             r#"asking?el("span","badge interrupted","답 기다림")"#,
+            r#"if(t!=="ask")for(const [k,c] of cards)if(c.dataset.answered||c.dataset.closed){c.remove();cards.delete(k);}"#,
         ] {
             assert!(script.contains(part), "{part}");
         }

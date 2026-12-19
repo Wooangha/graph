@@ -402,8 +402,18 @@ fn plan_undo(s: &State, edit: &GraphEdit) -> Vec<Step> {
                     }
                     if field(now, key) != new {
                         steps.push(Step::Keep(None));
-                    } else if key == "name" && g.validate_name(&old, Some(id)).is_err() {
-                        steps.push(Step::Keep(Some(format!("이름 {old}는 다른 에이전트가 쓰고 있어서 그대로 뒀어요"))));
+                    } else if key == "name"
+                        && let Err(why) = g.validate_name(&old, Some(id))
+                    {
+                        // Taken, or a name from before names were checked (ask-user spec 5.2).
+                        let taken = g.nodes.iter().any(|n| n.id != id && n.name.trim() == old.trim())
+                            || g.groups.iter().any(|x| x.name.trim() == old.trim());
+                        let note = if taken {
+                            format!("이름 {old}는 다른 에이전트가 쓰고 있어서 그대로 뒀어요")
+                        } else {
+                            format!("이름 {old}로 되돌리지 않았어요: {why}")
+                        };
+                        steps.push(Step::Keep(Some(note)));
                     } else {
                         steps.push(Step::Field(id, key, old));
                     }
