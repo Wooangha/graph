@@ -91,9 +91,10 @@ pub use state::State;
 pub use timeline::{build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage};
 #[cfg_attr(not(feature = "gui"), allow(unused_imports))]
 pub use trimmed::{KEEP_ENTRIES, KEEP_TEXT_BYTES, Trimmed};
+#[allow(unused_imports)]
 pub use types::{
-    ClaudeCostBaseline, InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, PeerList,
-    ReqId, Request, RequestStatus, RetryState, SavedQueue, Status,
+    Ask, AskOption, AskOutcome, ClaudeCostBaseline, InboxItem, KillReason, LogEntry, LogKind, MessageReceipt,
+    NodeState, Notice, Party, PeerList, ReqId, Request, RequestStatus, RetryState, SavedQueue, Status,
 };
 #[allow(unused_imports)]
 pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superseded};
