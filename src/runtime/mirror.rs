@@ -584,13 +584,16 @@ impl AgentRuntime {
     /// Queues what the editor changed for the backend; the merged result comes back through the
     /// runtime's version like any other backend change. The editor keeps its edit meanwhile: the
     /// graph shown is the backend's with every diff not yet answered applied.
-    pub(super) fn push_graph(&self, b: &Binding, graph: &mut Graph, _seen_rev: &mut u64) {
+    pub(super) fn push_graph(&self, b: &Binding, graph: &mut Graph, seen_rev: &mut u64) {
         let mut s = self.lock();
         let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
         let (before, base_rev) = match e.view.take() {
             Some(view) => (view, e.view_rev),
             None => (s.graph.clone(), s.graph_rev),
         };
+        // The backend deletes nothing made after the graph the editor last took: a connection
+        // made since (after a restart, say) has no view of its own yet.
+        let base_rev = base_rev.min(*seen_rev);
         // The editor's graph is the view now; what it was based on stays.
         e.view = Some(graph.clone());
         e.view_rev = base_rev;

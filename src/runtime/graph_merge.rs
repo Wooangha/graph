@@ -450,3 +450,7 @@ impl AgentRuntime {
         Ok(start)
     }
 }
+
+#[cfg(test)]
+#[path = "save_record_tests.rs"]
+mod save_record_tests;
