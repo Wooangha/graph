@@ -16,7 +16,7 @@ impl AgentRuntime {
     pub fn tools_for(&self, node: u64) -> Vec<&'static str> {
         let s = self.lock();
         let g = &s.graph;
-        let mut out = vec!["list_peers", "send_message", "notify", "reply_message", "cancel_request"];
+        let mut out = vec!["list_peers", "send_message", "notify", "reply_message", "cancel_request", "ask"];
         let Some(n) = g.node(node) else { return out };
         if n.allow_spawn && !n.archived && (n.group.is_none() || g.is_leader(node)) {
             out.extend(["spawn_node", "archive_node", "spawn_group", "archive_group", "peek_log"]);
@@ -98,6 +98,10 @@ impl AgentRuntime {
                     "last_tool": last_tool,
                     "open_requests_from_me": open_requests_from_me,
                 });
+                // Asking the user and waiting for the answer: no need to hurry it (ask-user 1.6).
+                if s.waits_for_user(p.id) {
+                    peer["waiting_for_user"] = json!(true);
+                }
                 // Only for a peer that a usage limit keeps from working.
                 if let Some(limit) = limit_notice::peer_limit(&s, p.id, now_ms) {
                     peer["limit"] = limit_notice::limit_json(limit, now_ms);
@@ -148,8 +152,26 @@ impl AgentRuntime {
         Ok(result)
     }
 
+    /// Without taking questions back; tests answer this way.
+    #[cfg(test)]
     pub fn tool_reply(&self, node: u64, request_id: ReqId, content: &str) -> Result<Value, String> {
+        self.tool_reply_with(node, request_id, content, false)
+    }
+
+    /// `reply_message`; with `withdraw_questions`, the questions asked for the request are taken
+    /// back first (ask-user spec 1.5).
+    pub fn tool_reply_with(
+        &self,
+        node: u64,
+        request_id: ReqId,
+        content: &str,
+        withdraw_questions: bool,
+    ) -> Result<Value, String> {
         let mut s = self.lock();
+        // Only the user answers a question to the user, whoever it seems to be sent to (2.1).
+        if s.requests.get(&request_id).is_some_and(|r| r.is_user_question()) {
+            return Err(format!("request {request_id} is a question to the user; only the user answers it"));
+        }
         let Some(req) = s.requests.get(&request_id) else {
             if request_id == 0 || request_id > s.next_req {
                 return Err(format!("unknown request {request_id}"));
@@ -167,6 +189,24 @@ impl AgentRuntime {
         }
         if !req.open {
             return Err(format!("request {request_id} is already answered or closed"));
+        }
+        // Not while it waits for questions, nor before their answers are read (ask-user spec 1.5).
+        let questions = s.open_questions(request_id, true);
+        if !questions.is_empty() && !withdraw_questions {
+            let ids = questions.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "request {request_id} has open questions ({ids}). End your turn and wait, or pass withdraw_questions:true to drop them and answer now"
+            ));
+        }
+        if withdraw_questions {
+            for q in s.open_questions(request_id, false) {
+                s.close_question(q, super::AskOutcome::Withdrawn);
+            }
+        }
+        if let Some((question, _)) = s.unread_answer(node, request_id) {
+            drop(s);
+            self.bump();
+            return Err(format!("the answer to question {question} has arrived; end your turn to read it first"));
         }
         // Not before what was asked for it is in (reply-rules spec 2.1).
         let children = s.open_children(request_id);
@@ -202,6 +242,13 @@ impl AgentRuntime {
         }
         if !req.open {
             return Err(format!("request {request_id} is already answered or closed"));
+        }
+        // A question is taken back, not cancelled (ask-user spec 1.5).
+        if req.ask.is_some() {
+            s.close_question(request_id, super::AskOutcome::Withdrawn);
+            drop(s);
+            self.bump();
+            return Ok(json!({ "ok": true, "note": format!("Question {request_id} is taken back.") }));
         }
         let to = req.to;
         let bundle = open_bundle(&s, request_id);
@@ -559,12 +606,17 @@ fn limit_warning(s: &mut State, to: u64, request: ReqId) -> Option<String> {
 const MAX_CANCEL_REASON: usize = 500;
 
 /// `request` and every open request under it, `request` first.
+/// Questions are not in it: they close with the request they were asked for (ask-user spec 2.2).
 fn open_bundle(s: &State, request: ReqId) -> Vec<ReqId> {
     let mut bundle = vec![request];
     let mut i = 0;
     while let Some(&parent) = bundle.get(i) {
-        let mut children: Vec<ReqId> =
-            s.requests.values().filter(|r| r.open && r.parent == Some(parent)).map(|r| r.id).collect();
+        let mut children: Vec<ReqId> = s
+            .requests
+            .values()
+            .filter(|r| r.open && r.parent == Some(parent) && r.ask.is_none())
+            .map(|r| r.id)
+            .collect();
         children.sort_unstable();
         children.retain(|c| !bundle.contains(c));
         bundle.extend(children);
@@ -775,6 +827,7 @@ fn cancel_bundle(s: &mut State, by: u64, bundle: &[ReqId], reason: Option<&str>)
             s.blocks.blocks.end_probe(key, &me);
         }
     }
+    s.close_orphan_questions();
     if let Some(parent) = parent {
         give_parent_a_turn(s, parent);
     }

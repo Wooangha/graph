@@ -9,6 +9,7 @@
 //!   logged, never enqueued.
 
 mod acp;
+mod ask;
 mod blocks;
 mod cli;
 mod codex_guard;
@@ -104,6 +105,8 @@ pub use types::{GraphEditLine, MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superse
 use types::LogMeta;
 
 #[allow(unused_imports)]
+pub use ask::{AnswerError, ChatReceipt, MessageIntent, QuestionClosed, USER_NAME, UserAnswer};
+#[allow(unused_imports)]
 pub use blocks::{BLOCKS_FILE, Block, BlockKey, Prober, RuntimeBlocks, WAKE_BUFFER_MS, model_family};
 pub use slots::{RuntimeLimits, RuntimeSlots};
 
@@ -115,7 +118,7 @@ use std::time::{Duration, Instant};
 use crate::model::{Graph, Project};
 
 /// Graph MCP tool names exposed to agents.
-const OUR_TOOLS: [&str; 9] = [
+const OUR_TOOLS: [&str; 10] = [
     "list_peers",
     "send_message",
     "notify",
@@ -125,6 +128,7 @@ const OUR_TOOLS: [&str; 9] = [
     "add_member",
     "spawn_node",
     "archive_node",
+    "ask",
 ];
 
 #[derive(Clone)]
@@ -403,9 +407,13 @@ impl AgentRuntime {
             }
             s.log_unstarted_stop(id, queued);
         }
-        for r in s.requests.values_mut().filter(|r| r.open) {
+        for r in s.requests.values_mut().filter(|r| r.open && r.ask.is_none()) {
             interrupt_request(r, now_ms);
         }
+        for &id in &ids {
+            s.close_separate_questions(id, "멈췄던 작업을 버려서 닫혔어요");
+        }
+        s.close_orphan_questions();
         for id in ids {
             s.refresh_status(id);
         }
@@ -562,6 +570,18 @@ impl AgentRuntime {
             }
         }
         if resume {
+            // A question an older backend kept without its `ask` can't go on: its agent hears so
+            // (ask-user spec 6).
+            let mut legacy: Vec<ReqId> = s
+                .requests
+                .values()
+                .filter(|r| r.open && r.to == 0 && r.ask.is_none() && matches!(r.from, Party::Node(_)))
+                .map(|r| r.id)
+                .collect();
+            legacy.sort_unstable();
+            for r in legacy {
+                s.deliver_reply(r, LEGACY_QUESTION.into(), true);
+            }
             requeue_orphans(&mut s);
             let ids: Vec<u64> = s.nodes.keys().copied().collect();
             for &id in &ids {
@@ -611,7 +631,9 @@ impl AgentRuntime {
     /// A chat message from the user to any node (edges don't apply to the user).
     pub fn user_message(&self, node: u64, text: String) -> anyhow::Result<MessageReceipt> {
         if let Some(b) = &self.remote {
-            let v = b.post_result(&format!("/node/{node}/message"), serde_json::json!({ "content": text }))?;
+            // Always a new request, even where questions are open (ask-user spec 4.6).
+            let body = serde_json::json!({ "content": text, "new_request": true });
+            let v = b.post_result(&format!("/node/{node}/message"), body)?;
             return Ok(serde_json::from_value(v)?);
         }
         let mut s = self.lock();
@@ -637,10 +659,14 @@ impl AgentRuntime {
                     n.status = Status::Idle;
                 }
             }
-        } else if let Some(n) = s.nodes.get_mut(&node)
-            && n.status == Status::Error
-        {
-            n.status = Status::Idle;
+        } else {
+            // Only the user's answers are awaited: a new task, but other agents keep their errors.
+            s.restart_counts_for_user(node);
+            if let Some(n) = s.nodes.get_mut(&node)
+                && n.status == Status::Error
+            {
+                n.status = Status::Idle;
+            }
         }
         let request_id = s.new_request(Party::User, node, text.clone(), None);
         if let Some(n) = s.nodes.get_mut(&node)
@@ -666,11 +692,12 @@ impl AgentRuntime {
         let (to, content) = {
             let s = self.lock();
             let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
+            anyhow::ensure!(req.ask.is_none(), "질문은 다시 보낼 수 없어요. 물었던 요청을 다시 보내 주세요");
             anyhow::ensure!(
                 !req.open && matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted),
                 "실패하거나 중단된 요청만 다시 보낼 수 있어요"
             );
-            (req.to, req.content.clone())
+            (req.to, s.retry_text(req))
         };
         self.user_message(to, content)
     }
@@ -698,6 +725,7 @@ impl AgentRuntime {
             parent.pending = parent.pending.saturating_sub(1);
         }
         s.log(to, LogKind::System, format!("요청 #{request_id} · 대기 취소"));
+        s.close_orphan_questions();
         s.refresh_status(to);
         drop(s);
         self.bump();
@@ -812,11 +840,16 @@ impl AgentRuntime {
             s.log_unstarted_stop(id, requests);
         }
         for r in s.requests.values_mut() {
-            if r.open {
+            if r.open && r.ask.is_none() {
                 interrupt_request(r, now_ms);
             }
         }
+        // Every question closes with what it was asked for, or as a separate one.
         let ids: Vec<u64> = s.nodes.keys().copied().collect();
+        for &id in &ids {
+            s.close_separate_questions(id, "전체 정지로 닫혔어요");
+        }
+        s.close_orphan_questions();
         for id in ids {
             let archived = s.graph.node(id).is_some_and(|n| n.archived);
             if let Some(n) = s.nodes.get_mut(&id)
@@ -922,7 +955,11 @@ impl AgentRuntime {
         let mut s = self.lock();
         // A reply that is still queued finds its way through its request.
         let referenced = s.referenced_requests();
-        s.requests.retain(|id, r| r.open || referenced.contains(id));
+        // A closed question under an open request stays: asked again, it gives its answer (2.2).
+        let open: std::collections::HashSet<ReqId> = s.requests.values().filter(|r| r.open).map(|r| r.id).collect();
+        s.requests.retain(|id, r| {
+            r.open || referenced.contains(id) || (r.ask.is_some() && r.parent.is_some_and(|p| open.contains(&p)))
+        });
         drop(s);
         self.bump();
     }
@@ -1002,12 +1039,19 @@ fn remove_deleted_node(s: &mut State, id: u64) {
     for rid in open_to_gone {
         s.deliver_reply(rid, "[system_error] 대상 에이전트가 삭제됐어요".into(), true);
     }
+    s.close_separate_questions(id, "물은 에이전트가 삭제됐어요");
     let now_ms = chrono::Local::now().timestamp_millis();
+    let asked: Vec<ReqId> =
+        s.requests.values().filter(|r| r.open && r.ask.is_some() && r.from == Party::Node(id)).map(|r| r.id).collect();
+    for q in asked {
+        s.close_question(q, AskOutcome::Closed { reason: "물은 에이전트가 삭제됐어요".into() });
+    }
     for r in s.requests.values_mut() {
         if r.open && r.from == Party::Node(id) {
             interrupt_request(r, now_ms);
         }
     }
+    s.close_orphan_questions();
     if let Some(n) = s.nodes.remove(&id) {
         // A deleted probe tests nothing: the next agent may.
         if let Some(key) = n.probe {
@@ -1046,6 +1090,10 @@ fn stop_node_locked(s: &mut State, node: u64) {
     let mut targets = vec![node];
     targets.extend(s.graph.spawned_descendants(node));
     let cascade_count = targets.len().saturating_sub(1);
+    // Before `detach_own_requests`, which would leave them open with no request (ask-user 2.2).
+    for &target in &targets {
+        s.close_separate_questions(target, "물은 에이전트를 중지했어요");
+    }
     for &target in &targets {
         s.detach_own_requests(target);
     }
@@ -1093,6 +1141,10 @@ fn stop_node_locked(s: &mut State, node: u64) {
     }
 }
 
+/// What closes a question saved by an older backend, which dropped its `ask` (ask-user spec 6).
+const LEGACY_QUESTION: &str =
+    "[system_error] 예전 버전에서 저장돼 질문을 이어 갈 수 없어요. 필요하면 다시 물어보세요";
+
 /// A node's MCP token: who is calling. Random, as hard to guess as the API token.
 fn new_token() -> String {
     crate::remote::random_token()
@@ -1130,7 +1182,7 @@ fn requeue_orphans(s: &mut State) {
     let mut orphans: Vec<(ReqId, u64)> = s
         .requests
         .values()
-        .filter(|r| r.open && r.pending == 0 && !queued.contains(&r.id))
+        .filter(|r| r.open && r.pending == 0 && !queued.contains(&r.id) && !r.is_user_question())
         .map(|r| (r.id, r.to))
         .collect();
     orphans.sort_unstable();

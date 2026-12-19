@@ -270,10 +270,11 @@ fn turns_dir() -> PathBuf {
 }
 
 /// What Claude must not use for `node`, as `--disallowedTools` rules (a deny wins over the user's
-/// own allow rules in ~/.claude). A read-only node can't edit or run anything, nor read the
+/// own allow rules in ~/.claude). Its own question tool never; a read-only node can't edit or run anything, nor read the
 /// store, where the tokens are; a node without the web can't search or fetch.
 pub(super) fn claude_denied_tools(node: &crate::model::AgentNode, store_root: &Path) -> Vec<String> {
-    let mut denied = Vec::new();
+    // Nobody can answer it in a run that only gives output; `ask` asks (ask-user spec 1.6).
+    let mut denied = vec!["AskUserQuestion".to_string()];
     if !node.allow_shell {
         denied.extend(["Edit", "Write", "Bash", "NotebookEdit", "MultiEdit"].map(String::from));
         for path in claude_path_patterns(store_root) {
@@ -482,6 +483,12 @@ fn call_brief(name: &str, input: &Value) -> String {
         "notify" => {
             if let Some(to) = pick(&["target", "to"]) {
                 return format!("→ {to} (알림): {}", short(input["content"].as_str().unwrap_or(""), 140));
+            }
+        }
+        "ask" => {
+            if let Some(question) = input["question"].as_str() {
+                let head = if input["to"] == "user" { "사용자에게 질문" } else { "질문" };
+                return format!("{head}: {}", short(question, 140));
             }
         }
         "reply_message" => {

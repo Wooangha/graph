@@ -596,6 +596,9 @@ pub struct NodeState {
     /// The requests `reply_message` refused to answer in turn `.0`, because requests sent for
     /// them are open: the same refusal again in that turn gets a short text.
     pub(super) refused_replies: (u64, Vec<ReqId>),
+    /// Requests whose held replies go once even though the request still waits: a deadline found
+    /// only questions to the user left to wait for (ask-user spec 2.4).
+    pub(super) release_held: Vec<ReqId>,
 }
 
 impl NodeState {
@@ -654,6 +657,7 @@ impl NodeState {
             resumed: false,
             mirror_queued: 0,
             refused_replies: (0, Vec::new()),
+            release_held: Vec::new(),
         }
     }
 

@@ -444,7 +444,9 @@ fn the_texts_say_to_answer_once_and_after_the_replies() {
     let t = team();
     let s = t.rt.lock();
     let system = s.system_text(s.graph.node(t.lead).unwrap());
-    assert!(system.contains("\n- Answer each request once: with reply_message, or by ending your turn with the answer as your final message. Not both: after reply_message, end the turn without repeating the answer (one short line at most).\n- You can't answer a request while requests you sent for it are still open: reply_message is refused and your final message is not sent. End your turn; their replies wake you, and you answer then. To answer without them, cancel_request them first (or cancel_request(id, stop_waiting=true) if the receiver is already working on it). Other requests you got are not held back by this: answer each when its own replies are in.\n"));
+    // The guide on asking comes between (ask-user spec 1.6).
+    assert!(system.contains("\n- Answer each request once: with reply_message, or by ending your turn with the answer as your final message. Not both: after reply_message, end the turn without repeating the answer (one short line at most).\n- Your answer closes the request. If you need a decision"));
+    assert!(system.contains("\n  - In your answer, say what the user decided.\n- You can't answer a request while requests you sent for it are still open: reply_message is refused and your final message is not sent. End your turn; their replies wake you, and you answer then. To answer without them, cancel_request them first (or cancel_request(id, stop_waiting=true) if the receiver is already working on it). Other requests you got are not held back by this: answer each when its own replies are in.\n"));
     assert!(!system.contains("Answer the request you are handling"));
     assert!(system.contains("\n- A request you send belongs to the request of this turn. If it is for another open request of yours, pass for_request=<id>.\n"));
     drop(s);

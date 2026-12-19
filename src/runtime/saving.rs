@@ -11,6 +11,8 @@ use super::{AgentRuntime, State};
 
 /// Closed requests a graph keeps; past this, finished request trees move to `requests.jsonl`.
 pub const MAX_CLOSED_REQUESTS: usize = 500;
+/// Replies the user's inbox keeps per graph, whatever is pruned (ask-user spec 3) [추정].
+pub const INBOX_REPLIES: usize = 20;
 
 /// Where a graph's history goes, and what still has to be written there.
 #[derive(Default)]
@@ -92,13 +94,31 @@ impl State {
         out
     }
 
+    /// The latest `count` replies the user's inbox shows (ask-user spec 3): answers to the user's
+    /// requests, and questions closed with the agent's default.
+    pub(super) fn inbox_replies(&self, count: usize) -> Vec<ReqId> {
+        let mut replies: Vec<&Request> = self
+            .requests
+            .values()
+            .filter(|r| !r.open)
+            .filter(|r| {
+                r.from == super::Party::User
+                    || matches!(r.ask.as_ref().and_then(|a| a.outcome.as_ref()), Some(super::AskOutcome::Default))
+            })
+            .collect();
+        replies.sort_unstable_by_key(|r| std::cmp::Reverse((r.finished_ms.unwrap_or(r.created_ms), r.id)));
+        replies.into_iter().take(count).map(|r| r.id).collect()
+    }
+
     /// Takes closed requests beyond `cap` out, oldest first and only as whole trees: one that has
     /// an open request, or one that anything still refers to, stays complete. Returns whether any
     /// left; they wait in `saving` to be written to `requests.jsonl`.
     pub(super) fn prune_closed_requests(&mut self, cap: usize) -> bool {
         let closed = self.requests.values().filter(|r| !r.open).count();
         let Some(mut excess) = closed.checked_sub(cap).filter(|n| *n > 0) else { return false };
-        let referenced = self.referenced_requests();
+        let mut referenced = self.referenced_requests();
+        // The latest replies the inbox shows stay, with their trees (ask-user spec 2.2).
+        referenced.extend(self.inbox_replies(INBOX_REPLIES));
         // By root id, which is also by age. A parent that is gone makes its child a root.
         let mut trees: BTreeMap<ReqId, (Vec<ReqId>, bool)> = BTreeMap::new();
         for r in self.requests.values() {

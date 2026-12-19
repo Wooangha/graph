@@ -2396,9 +2396,10 @@ fn claude_denies_what_the_node_may_not_do() {
     let trusted_offline = AgentNode { allow_shell: true, allow_web: false, ..AgentNode::default() };
     assert_eq!(
         super::cli::claude_denied_tools(&trusted_offline, root),
-        vec!["WebSearch".to_string(), "WebFetch".to_string()]
+        vec!["AskUserQuestion".to_string(), "WebSearch".to_string(), "WebFetch".to_string()]
     );
-    assert!(super::cli::claude_denied_tools(&AgentNode::default(), root).is_empty());
+    // Nobody could answer Claude's own question tool: `ask` asks (ask-user spec 1.6).
+    assert_eq!(super::cli::claude_denied_tools(&AgentNode::default(), root), vec!["AskUserQuestion".to_string()]);
 }
 
 /// Nobody can be named "user", in any case or way of creating it; old graphs get renamed.

@@ -174,8 +174,14 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         let rid = args["request_id"]
                             .as_u64()
                             .or_else(|| args["request_id"].as_str().and_then(|s| s.trim().parse().ok()));
-                        match (rid, content) {
-                            (Some(r), Some(c)) => rt.tool_reply(node, r, c),
+                        let withdraw = match args.get("withdraw_questions") {
+                            None | Some(Value::Null) => Ok(false),
+                            Some(Value::Bool(w)) => Ok(*w),
+                            Some(_) => Err("reply_message `withdraw_questions` must be a boolean".to_string()),
+                        };
+                        match (rid, content, withdraw) {
+                            (_, _, Err(e)) => Err(e),
+                            (Some(r), Some(c), Ok(w)) => rt.tool_reply_with(node, r, c, w),
                             _ => Err("reply_message needs `request_id` and `content`".to_string()),
                         }
                     }
@@ -226,6 +232,7 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         }
                         None => Err("post_group needs `content`".to_string()),
                     },
+                    "ask" => rt.tool_ask(node, args),
                     "add_member" => rt.tool_add_member(node, args),
                     "spawn_node" => rt.tool_spawn_node(node, args),
                     "spawn_group" => rt.tool_spawn_group(node, args),
@@ -381,14 +388,44 @@ pub(crate) fn tool_defs() -> Value {
         },
         {
             "name": "reply_message",
-            "description": "Answer a request you received. Each request can be answered once. Refused while requests you sent for it are still open. After calling it, don't repeat the answer in your final message.",
+            "description": "Answer a request you received. Each request can be answered once. Refused while requests you sent for it are still open, while questions you asked for it are open, and while an answer to them waits unread. After calling it, don't repeat the answer in your final message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "request_id": { "type": "integer", "description": "The id from the [request N from ...] header." },
-                    "content": { "type": "string", "description": "Your answer." }
+                    "content": { "type": "string", "description": "Your answer." },
+                    "withdraw_questions": { "type": "boolean", "default": false, "description": "Optional. Take back the questions you asked for this request (ask) and answer now." }
                 },
                 "required": ["request_id", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ask",
+            "description": "Asks without closing your request; the answer comes as a new turn. Use to:\"user\" only for what only the user can decide. By default it asks whoever sent you the request you are handling. One question per call; ask everything you need before ending your turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "maxLength": 300, "description": "One question." },
+                    "context": { "type": "string", "maxLength": 2000, "description": "Only the background needed to answer." },
+                    "options": {
+                        "type": "array", "minItems": 2, "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string", "maxLength": 80 },
+                                "detail": { "type": "string", "maxLength": 200 }
+                            },
+                            "required": ["label"],
+                            "additionalProperties": false
+                        },
+                        "description": "Choices, each with a different label."
+                    },
+                    "recommend": { "type": "string", "description": "The label you recommend." },
+                    "default": { "type": "string", "maxLength": 300, "description": "Only with to:\"user\" while handling a request: what you go on with meanwhile (a label if there are options). You keep working; the answer comes only if the user chooses something else." },
+                    "to": { "type": "string", "enum": ["requester", "user"], "default": "requester", "description": "requester: whoever sent you the request you are handling. user: the user, directly." }
+                },
+                "required": ["question"],
                 "additionalProperties": false
             }
         },
@@ -790,7 +827,7 @@ mod tests {
         let reply = tools.iter().find(|t| t["name"] == "reply_message").expect("listed");
         assert_eq!(
             reply["description"],
-            "Answer a request you received. Each request can be answered once. Refused while requests you sent for it are still open. After calling it, don't repeat the answer in your final message."
+            "Answer a request you received. Each request can be answered once. Refused while requests you sent for it are still open, while questions you asked for it are open, and while an answer to them waits unread. After calling it, don't repeat the answer in your final message."
         );
 
         let id = success(&rt.0, a, "send_message", json!({ "target": b.to_string(), "content": "x" }))["request_id"]
