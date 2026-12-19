@@ -345,8 +345,10 @@ pub struct GraphEditor {
     /// Failures and answers out of sight, not looked at yet.
     attention: attention::Attention,
     notify_settings: attention::NotifySettings,
-    /// The daily look for a newer version.
+    /// The daily look for a newer version (`update.json`).
     update_check: update_check::UpdateCheck,
+    /// The 앱 업데이트 card: what it shows, and what it is doing.
+    update: update_check::UpdateUi,
     /// The window has the keyboard focus (as of the last redraw).
     window_active: bool,
     /// Deferred node selection/retry waiting for an async graph/machine switch from a toast action.
@@ -679,6 +681,7 @@ impl GraphEditor {
             attention: attention::Attention::default(),
             notify_settings,
             update_check,
+            update: update_check::UpdateUi::new(),
             window_active: true,
             pending_toast_nav: None,
             pending_budget_action: None,
@@ -749,10 +752,7 @@ impl GraphEditor {
             self.ask_kept_defaults(cx);
         }
 
-        // A little after the start, then about once a minute (it asks GitHub at most once a day).
-        if ticks % 750 == 60 {
-            self.check_for_update(cx);
-        }
+        changed |= self.tick_update(ticks, cx);
         if ticks == 1 {
             self.connect_saved_machines(cx);
         }
@@ -1355,6 +1355,13 @@ impl GraphEditor {
             }
             toast::ToastAction::UndoGraphEdit(graph, edit) => self.undo_graph_edit_from_toast(graph, *edit, cx),
             toast::ToastAction::ShowGraphEdit(node, edit) => self.show_graph_edit(node, *edit, cx),
+            // The progress shows on the card only (2.4): it is opened.
+            toast::ToastAction::StartUpdate => {
+                self.open_update_card(cx);
+                self.start_update(cx);
+            }
+            toast::ToastAction::RestartToUpdate => self.restart_to_update(cx),
+            toast::ToastAction::OpenUpdateCard => self.open_update_card(cx),
         }
         cx.notify();
     }

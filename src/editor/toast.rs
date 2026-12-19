@@ -83,6 +83,12 @@ pub enum ToastAction {
     UndoGraphEdit(GraphRef, u64),
     /// Opens the activity of the agent that made a graph edit at its record line.
     ShowGraphEdit(NodeRef, u64),
+    /// The app update card's `업데이트`: downloads the new version (the card shows how far).
+    StartUpdate,
+    /// The app update card's `다시 시작`: switches to the downloaded version.
+    RestartToUpdate,
+    /// Opens the app update card in the settings.
+    OpenUpdateCard,
 }
 
 /// Input specification for pushing a toast onto [`ToastStack`].
@@ -94,12 +100,20 @@ pub struct ToastSpec {
     pub message: String,
     pub details: Option<String>,
     pub actions: Vec<(String, ToastAction)>,
+    /// Stays until closed, whatever its severity (an `Info` one too).
+    pub sticky: bool,
 }
 
 #[allow(dead_code)]
 impl ToastSpec {
     pub fn new(severity: Severity, message: impl Into<String>) -> Self {
-        Self { key: None, severity, message: message.into(), details: None, actions: Vec::new() }
+        Self { key: None, severity, message: message.into(), details: None, actions: Vec::new(), sticky: false }
+    }
+
+    /// Keeps the toast until it is closed (or replaced by one with the same key).
+    pub fn sticky(mut self) -> Self {
+        self.sticky = true;
+        self
     }
 
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
@@ -130,6 +144,14 @@ pub struct Toast {
     pub details_open: bool,
     pub created: Instant,
     pub actions: Vec<(String, ToastAction)>,
+    pub sticky: bool,
+}
+
+impl Toast {
+    /// How long it stays by itself; `None` until closed.
+    fn lifetime(&self) -> Option<Duration> {
+        if self.sticky { None } else { self.severity.lifetime() }
+    }
 }
 
 #[derive(Default)]
@@ -184,6 +206,7 @@ impl ToastStack {
             }
             existing.details = spec.details;
             existing.actions = spec.actions;
+            existing.sticky = spec.sticky;
             existing.created = now;
             return;
         }
@@ -197,13 +220,16 @@ impl ToastStack {
             details_open: false,
             created: now,
             actions: spec.actions,
+            sticky: spec.sticky,
         });
         while self.items.len() > MAX_TOASTS {
+            // A sticky one waits for its close button: the ones that would go by themselves first.
+            let passing = |s: Severity| move |t: &Toast| t.severity == s && !t.sticky;
             let victim = self
                 .items
                 .iter()
-                .position(|t| t.severity == Severity::Info)
-                .or_else(|| self.items.iter().position(|t| t.severity == Severity::Warn))
+                .position(passing(Severity::Info))
+                .or_else(|| self.items.iter().position(passing(Severity::Warn)))
                 .unwrap_or(0);
             self.items.remove(victim);
         }
@@ -212,7 +238,7 @@ impl ToastStack {
     /// Drops non-sticky toasts past their lifetime. True when something went away.
     pub fn expire(&mut self, now: Instant) -> bool {
         let before = self.items.len();
-        self.items.retain(|t| t.severity.lifetime().is_none_or(|ttl| now.duration_since(t.created) < ttl));
+        self.items.retain(|t| t.lifetime().is_none_or(|ttl| now.duration_since(t.created) < ttl));
         self.items.len() != before
     }
 
@@ -478,6 +504,27 @@ mod tests {
         assert!(s.items[0].details_open);
         // Upgraded to Error, so it no longer expires.
         assert!(!s.expire(t0 + Duration::from_secs(30)));
+    }
+
+    /// docs/app-update-spec.md 2.4: "준비됨" is an `Info` toast that stays until closed, and the
+    /// same key turns the new-version toast into it.
+    #[test]
+    fn a_sticky_info_toast_stays_until_closed() {
+        let t0 = Instant::now();
+        let mut s = ToastStack::default();
+        s.push_spec(ToastSpec::new(Severity::Info, "새 버전").with_key("update"), t0);
+        s.push_spec(ToastSpec::new(Severity::Info, "준비됐어요").with_key("update").sticky(), t0);
+        assert_eq!(s.items.len(), 1);
+        assert!(!s.expire(t0 + Duration::from_secs(600)));
+        // Three more: the sticky one is not the first to go.
+        for m in ["a", "b", "c"] {
+            s.push(m, Severity::Info, t0);
+        }
+        assert!(s.items.iter().any(|t| t.message == "준비됐어요"));
+        // Replaced by a passing one with the same key: it goes by itself again.
+        s.push_spec(ToastSpec::new(Severity::Info, "업데이트했어요").with_key("update"), t0);
+        assert!(s.expire(t0 + Duration::from_secs(6)));
+        assert!(s.items.iter().all(|t| t.key.as_deref() != Some("update")));
     }
 
     #[test]

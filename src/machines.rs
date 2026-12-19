@@ -1072,7 +1072,27 @@ pub fn bootstrap_with_options<F: FnMut(ConnectStep)>(
             info.os = ping["os"].as_str().unwrap_or_default().to_string();
         }
     }
+    prefer_running_version(&mut info, &backend.info);
     Ok((backend, tunnel, info, discovered_command))
+}
+
+/// The version the remote card compares is the running backend's (`/api/ping`), not the installed
+/// file's that `connect-info` reports: after an install the old backend may still run
+/// (docs/app-update-spec.md 7). An older backend that does not tell keeps `connect-info`'s.
+fn prefer_running_version(info: &mut ConnectInfo, running: &crate::daemon::DaemonInfo) {
+    if !running.app_version.trim().is_empty() {
+        info.app_version = running.app_version.clone();
+    }
+}
+
+/// The version installed at `~/.ai-graph/bin/ai-graph` on `cfg`'s machine, from its
+/// `connect-info --json`; `None` when there is none or it can't be read (`machine install` then
+/// installs as before, docs/app-update-spec.md 7).
+pub fn installed_app_version(cfg: &MachineCfg) -> Option<String> {
+    let command = ssh_command_with_options(cfg, &discover_daemon_command(), None).ok()?;
+    let output = run_cancellable_command(command, None).ok()?;
+    let info = parse_connect_info_stdout(&String::from_utf8_lossy(&output.stdout)).ok()?;
+    Some(info.app_version).filter(|v| !v.trim().is_empty())
 }
 
 fn discover_daemon_command() -> String {
@@ -1114,6 +1134,38 @@ fn discovered_daemon_path(stdout: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 8.12: the running backend's version comes first.
+    #[test]
+    fn the_running_backends_version_is_compared() {
+        let mut info = super::ConnectInfo {
+            ok: true,
+            port: 1,
+            token: "t".into(),
+            pid: 1,
+            build_id: String::new(),
+            app_version: "0.4.0".into(),
+            proto: 0,
+            os: String::new(),
+            store_root: String::new(),
+            home: String::new(),
+            error: None,
+        };
+        let running = |v: &str| crate::daemon::DaemonInfo {
+            pid: 1,
+            addr: String::new(),
+            port: 1,
+            token: String::new(),
+            started_ms: 0,
+            version: String::new(),
+            app_version: v.into(),
+            proto: 0,
+        };
+        super::prefer_running_version(&mut info, &running("0.3.1"));
+        assert_eq!(info.app_version, "0.3.1", "installed 0.4.0, still running 0.3.1");
+        super::prefer_running_version(&mut info, &running(""));
+        assert_eq!(info.app_version, "0.3.1", "an older backend that does not tell");
+    }
+
     use super::*;
 
     struct TestDir(std::path::PathBuf);

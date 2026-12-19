@@ -1,0 +1,495 @@
+//! The restart (docs/app-update-spec.md 4.4 step 5, 4.5): the old app swaps and starts the new one
+//! with `--after-update {pid}`, then waits for its mark or rolls back; the new app marks that it
+//! started, waits for the old one to end and cleans up.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use super::download::{UpdateLock, lock_holder, updates_dir};
+use super::error::{Reason, UpdateError};
+use super::platform::{Os, Platform, update_target};
+use super::state::{Applied, Staged, UpdateCheck};
+use super::swap::{Layout, SwapPlan, execute, plan, remove_leftovers, undo};
+use crate::release::{self, APP_VERSION};
+
+/// How long the new app waits for the old one to end before it opens anyway.
+pub const OLD_APP_WAIT: Duration = Duration::from_secs(15);
+/// How long the old app waits for the new one's mark before it rolls back.
+pub const STARTED_WAIT: Duration = Duration::from_secs(20);
+
+static AFTER_UPDATE: OnceLock<u32> = OnceLock::new();
+
+/// Called by `main` when the app was started with `--after-update <pid>`.
+pub fn set_after_update_pid(pid: u32) {
+    AFTER_UPDATE.set(pid).ok();
+}
+
+/// The old app's pid when this app was started by an update (`--after-update <pid>`).
+pub fn after_update_pid() -> Option<u32> {
+    AFTER_UPDATE.get().copied()
+}
+
+fn now_ms() -> i64 {
+    chrono::Local::now().timestamp_millis()
+}
+
+/// Waits up to `timeout` for process `pid` to end. True when it did.
+pub fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while crate::runtime::pid_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// The new app's mark (4.5 step 1): `applied = {from, to: current, started_ms: now}`. `from` comes
+/// from the note the old app left. Written without the lock, which the old app still holds.
+pub fn mark_started(store: &Path, current: &str, now_ms: i64) -> anyhow::Result<()> {
+    UpdateCheck::change(store, |s| {
+        let from = s.applied.as_ref().filter(|a| a.to == current).map(|a| a.from.clone()).unwrap_or_default();
+        s.applied = Some(Applied { from, to: current.to_string(), started_ms: now_ms });
+    })
+    .map(drop)
+}
+
+/// `main`, before `client::connect_local()`: the mark, then up to 15 s for the old app to end.
+pub fn begin_after_update(store: &Path, old_pid: u32) {
+    if let Err(e) = mark_started(store, APP_VERSION, now_ms()) {
+        eprintln!("업데이트: 켜짐 표시를 쓰지 못했어요: {e:#}");
+    }
+    if !wait_for_exit(old_pid, OLD_APP_WAIT) {
+        eprintln!("업데이트: 이전 앱(pid {old_pid})이 15초 안에 끝나지 않았어요. 그대로 켜요.");
+    }
+}
+
+/// Whether the new app (version `to`) marked that it started at or after `since_ms`.
+pub fn started(store: &Path, to: &str, since_ms: i64) -> bool {
+    UpdateCheck::load(store).applied.is_some_and(|a| a.to == to && a.started_ms > 0 && a.started_ms >= since_ms)
+}
+
+/// Polls [`started`] until `timeout`.
+#[cfg_attr(not(test), allow(dead_code))] // The screen waits with `Swapped::wait_started`.
+pub fn wait_for_started(store: &Path, to: &str, since_ms: i64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if started(store, to, since_ms) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A swap that is done and a new app that was started. Keep it until the new app's mark is seen
+/// (then quit) or [`Swapped::roll_back`].
+#[derive(Debug)]
+pub struct Swapped {
+    pub plan: SwapPlan,
+    /// The new version.
+    pub to: String,
+    /// When the new app was started (before spawning it).
+    pub launched_ms: i64,
+    child: Option<Child>,
+    _lock: Option<UpdateLock>,
+}
+
+impl Swapped {
+    /// Waits up to `timeout` (use [`STARTED_WAIT`]) for the new app's mark. False early when the
+    /// new process already ended.
+    pub fn wait_started(&mut self, store: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if started(store, &self.to, self.launched_ms) {
+                return true;
+            }
+            let ended = self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+            if ended && !started(store, &self.to, self.launched_ms) {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// 4.5's automatic roll back: ends the new process if it still runs, moves the new app to
+    /// `.bad-{new}` and the old one back, and forgets `staged` and the marks. Returns what the card
+    /// shows: [`Reason::NotStarted`], or [`Reason::Swap`] when even that failed.
+    pub fn roll_back(mut self, store: &Path) -> UpdateError {
+        if let Some(child) = self.child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            child.kill().ok();
+            child.wait().ok();
+        }
+        let undone = undo(&self.plan);
+        UpdateCheck::change(store, |s| {
+            s.staged = None;
+            s.applied = None;
+        })
+        .ok();
+        match undone {
+            Ok(()) => UpdateError::new(Reason::NotStarted, format!("v{} did not start in time", self.to)),
+            Err(e) => e,
+        }
+    }
+}
+
+/// Starts the app at `exe` on its own, with `--after-update {old_pid}`. It outlives this one.
+pub fn launch_detached(exe: &Path, old_pid: u32) -> std::io::Result<Child> {
+    spawn_detached(exe, &["--after-update".to_string(), old_pid.to_string()])
+}
+
+/// This app's arguments for starting it again: its own, without `--after-update <pid>` (a plain
+/// restart is not an update, and must not leave an "I started" mark).
+pub fn relaunch_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--after-update" {
+            args.next();
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// The 2.3 line's `앱 다시 시작`: starts this app again on its own with its arguments, without
+/// swapping anything. The caller then ends this one (`save_and_stop_all()`, `cx.quit()`).
+pub fn relaunch_self() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    // Linux names an executable replaced on disk (a rebuild) `… (deleted)`; the path is the new one.
+    let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(path) if cfg!(target_os = "linux") => PathBuf::from(path),
+        _ => exe,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    spawn_detached(&exe, &relaunch_args(&args)).map(drop)
+}
+
+/// Starts `exe` with `args` on its own: no console, its own process group, so it outlives this app.
+pub fn spawn_detached(exe: &Path, args: &[String]) -> std::io::Result<Child> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        if let Ok(child) = cmd.spawn() {
+            return Ok(child);
+        }
+        // Not allowed to leave the job (some terminals and CI runners): stay in it.
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
+}
+
+/// `다시 시작` on Windows (4.4): swaps the running exe for the staged one and starts it. Then wait
+/// with [`Swapped::wait_started`]; seen: `save_and_stop_all()` and `cx.quit()`; not seen:
+/// [`Swapped::roll_back`]. Other systems get an error (macOS: 4.3 is not built yet).
+pub fn swap_and_launch(store: &Path, staged: &Staged) -> Result<Swapped, UpdateError> {
+    let platform = Platform::current();
+    if platform.os != Os::Windows {
+        return Err(UpdateError::new(
+            Reason::Swap("이 시스템에서는 아직 바꾸지 않아요".into()),
+            format!("{platform:?}"),
+        ));
+    }
+    let exe = std::env::current_exe().map_err(|e| UpdateError::new(Reason::Swap(e.to_string()), "current_exe"))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = PathBuf::from(exe.display().to_string().trim_start_matches(r"\\?\"));
+    let target = update_target(platform, &exe).unwrap_or(exe);
+    swap_and_launch_with(store, staged, Layout::File, &target, APP_VERSION, std::process::id(), &mut |exe, pid| {
+        launch_detached(exe, pid).map(Some)
+    })
+}
+
+/// [`swap_and_launch`] over given paths; `launch` starts the swapped-in app.
+pub fn swap_and_launch_with(
+    store: &Path,
+    staged: &Staged,
+    layout: Layout,
+    target: &Path,
+    current: &str,
+    pid: u32,
+    launch: &mut dyn FnMut(&Path, u32) -> std::io::Result<Option<Child>>,
+) -> Result<Swapped, UpdateError> {
+    if !release::is_newer(&staged.version, current) {
+        return Err(UpdateError::new(Reason::BadRelease, format!("v{} is not newer than {current}", staged.version)));
+    }
+    let from = staged.full_path(store);
+    if !from.exists() {
+        return Err(UpdateError::new(Reason::Content, format!("{} is gone", from.display())));
+    }
+    let lock = UpdateLock::acquire(store)?;
+    let plan = plan(layout, target, &from, current, &staged.version, pid);
+    // The note the new app turns into its mark (it learns `from` from it).
+    let note = Applied { from: current.to_string(), to: staged.version.clone(), started_ms: 0 };
+    UpdateCheck::change(store, |s| s.applied = Some(note))
+        .map_err(|e| UpdateError::new(Reason::Swap(format!("{e:#}")), "writing update.json"))?;
+    let forget = || {
+        UpdateCheck::change(store, |s| s.applied = None).ok();
+    };
+    if let Err(e) = execute(&plan) {
+        forget();
+        return Err(e);
+    }
+    let launched_ms = now_ms();
+    match launch(&plan.target, pid) {
+        Ok(child) => Ok(Swapped { plan, to: staged.version.clone(), launched_ms, child, _lock: Some(lock) }),
+        Err(e) => {
+            let undone = undo(&plan);
+            forget();
+            Err(undone.err().unwrap_or_else(|| UpdateError::new(Reason::NotStarted, format!("starting it: {e}"))))
+        }
+    }
+}
+
+/// What the start-up step did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupNote {
+    /// Show `v{새}로 업데이트했어요.` (with `바뀐 점 보기`) once: this app is the new version of an
+    /// update that just happened.
+    pub updated_to: Option<String>,
+    /// Leftovers that could not be removed (an old exe still running): tried at the next start.
+    pub not_removed: Vec<PathBuf>,
+}
+
+/// The start-up step, after the window opened (4.5 steps 3–4 and the last bullet): reads and clears
+/// the mark, drops a stale `staged` (6) and removes the update's leftovers. `after_update` is
+/// [`after_update_pid`]. Touches the disk: off the UI thread is better, but it is quick.
+pub fn on_startup(store: &Path, after_update: Option<u32>) -> StartupNote {
+    let platform = Platform::current();
+    let layout = if platform.os == Os::Mac { Layout::Bundle } else { Layout::File };
+    let target = std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
+        .filter(|exe| !super::platform::built_from_source(platform, exe))
+        .and_then(|exe| update_target(platform, &exe));
+    on_startup_with(store, target.as_deref().map(|t| (t, layout)), APP_VERSION, after_update.is_some())
+}
+
+pub fn on_startup_with(
+    store: &Path,
+    target: Option<(&Path, Layout)>,
+    current: &str,
+    after_update: bool,
+) -> StartupNote {
+    let mut note = StartupNote::default();
+    let mut state = UpdateCheck::load(store);
+    let before = state.clone();
+    if let Some(applied) = state.applied.take()
+        && applied.to == current
+        && applied.started_ms > 0
+    {
+        note.updated_to = Some(current.to_string());
+    }
+    if after_update {
+        state.staged = None;
+    }
+    state.drop_stale_staged(store, current);
+    // Another window is downloading or swapping: its files stay.
+    let busy = lock_holder(&updates_dir(store).join(".lock"))
+        .is_some_and(|pid| pid != std::process::id() && crate::runtime::pid_alive(pid));
+    if state.staged.is_none() && !busy {
+        if let Some((target, layout)) = target {
+            note.not_removed.extend(remove_leftovers(target, layout));
+        }
+        let updates = updates_dir(store);
+        if updates.exists() && std::fs::remove_dir_all(&updates).is_err() {
+            note.not_removed.push(updates);
+        }
+    }
+    if state != before {
+        state.save(store).ok();
+    }
+    note
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wovi-after-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// A Windows-shaped app folder `D` with the running `ai-graph.exe` (0.3.1), and a staged 0.4.0.
+    fn setup(name: &str) -> (PathBuf, PathBuf, Staged) {
+        let root = temp(name);
+        let store = root.join("store");
+        let d = root.join("D");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("ai-graph.exe"), "0.3.1").unwrap();
+        std::fs::create_dir_all(store.join("updates/v0.4.0/app")).unwrap();
+        std::fs::write(store.join("updates/v0.4.0/app/wovi.exe"), "0.4.0").unwrap();
+        let staged = Staged { version: "0.4.0".into(), path: "updates/v0.4.0/app/wovi.exe".into() };
+        UpdateCheck::change(&store, |s| s.staged = Some(staged.clone())).unwrap();
+        (root, store, staged)
+    }
+
+    /// 8.11a: no mark, rolled back with `.bad`; a mark, kept.
+    #[test]
+    fn a_new_app_that_does_not_mark_its_start_is_rolled_back() {
+        let (root, store, staged) = setup("rollback");
+        let d = root.join("D");
+        let mut launched = Vec::new();
+        let mut swapped = swap_and_launch_with(
+            &store,
+            &staged,
+            Layout::File,
+            &d.join("ai-graph.exe"),
+            "0.3.1",
+            42,
+            &mut |exe, pid| {
+                launched.push((exe.to_path_buf(), pid));
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert_eq!(launched, [(d.join("ai-graph.exe"), 42)], "the new app keeps E's name");
+        assert_eq!(std::fs::read_to_string(d.join("ai-graph.exe")).unwrap(), "0.4.0");
+        assert_eq!(UpdateCheck::load(&store).applied.unwrap().started_ms, 0, "only the note so far");
+        assert!(UpdateLock::acquire(&store).is_err(), "held until it ends");
+        assert!(!swapped.wait_started(&store, Duration::from_millis(300)));
+        let err = swapped.roll_back(&store);
+        assert_eq!(err.text(), "새 버전이 켜지지 않아 이전 버전으로 돌아왔어요");
+        assert_eq!(names(&d), ["ai-graph.exe", "ai-graph.exe.bad-0.4.0"]);
+        assert_eq!(std::fs::read_to_string(d.join("ai-graph.exe")).unwrap(), "0.3.1");
+        let state = UpdateCheck::load(&store);
+        assert_eq!((state.staged, state.applied), (None, None));
+        assert!(!store.join("updates/.lock").exists(), "let go");
+
+        // The next start removes the `.bad` and `updates/`.
+        let note = on_startup_with(&store, Some((&d.join("ai-graph.exe"), Layout::File)), "0.3.1", false);
+        assert_eq!(note, StartupNote::default());
+        assert_eq!(names(&d), ["ai-graph.exe"]);
+        assert!(!store.join("updates").exists());
+        std::fs::remove_dir_all(&root).ok();
+
+        let (root, store, staged) = setup("marked");
+        let d = root.join("D");
+        let mut swapped =
+            swap_and_launch_with(&store, &staged, Layout::File, &d.join("ai-graph.exe"), "0.3.1", 42, &mut |_, _| {
+                Ok(None)
+            })
+            .unwrap();
+        // What the new app does first.
+        mark_started(&store, "0.4.0", swapped.launched_ms + 5).unwrap();
+        assert_eq!(UpdateCheck::load(&store).applied.unwrap().from, "0.3.1");
+        assert!(swapped.wait_started(&store, Duration::from_secs(2)));
+        assert!(wait_for_started(&store, "0.4.0", swapped.launched_ms, Duration::ZERO));
+        assert!(!wait_for_started(&store, "0.4.0", swapped.launched_ms + 10, Duration::ZERO), "an older mark");
+        assert_eq!(names(&d), ["ai-graph.exe", "ai-graph.exe.old-0.3.1"]);
+        drop(swapped);
+
+        // The new app's start-up: one "업데이트했어요", the old exe and the download are removed.
+        let note = on_startup_with(&store, Some((&d.join("ai-graph.exe"), Layout::File)), "0.4.0", true);
+        assert_eq!(note.updated_to.as_deref(), Some("0.4.0"));
+        assert_eq!(names(&d), ["ai-graph.exe"]);
+        assert!(!store.join("updates").exists());
+        let state = UpdateCheck::load(&store);
+        assert_eq!((state.staged, state.applied), (None, None));
+        let again = on_startup_with(&store, Some((&d.join("ai-graph.exe"), Layout::File)), "0.4.0", false);
+        assert_eq!(again.updated_to, None, "only once");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 8.1 at the last step, and a failed launch puts the old app back.
+    #[test]
+    fn a_swap_refuses_an_older_version_and_undoes_a_failed_launch() {
+        let (root, store, staged) = setup("refuse");
+        let d = root.join("D");
+        let target = d.join("ai-graph.exe");
+        for current in ["0.4.0", "0.5.0"] {
+            let err = swap_and_launch_with(&store, &staged, Layout::File, &target, current, 42, &mut |_, _| Ok(None))
+                .unwrap_err();
+            assert_eq!(err.reason, Reason::BadRelease);
+        }
+        assert_eq!(names(&d), ["ai-graph.exe"]);
+        let err = swap_and_launch_with(&store, &staged, Layout::File, &target, "0.3.1", 42, &mut |_, _| {
+            Err(std::io::Error::other("bad exe"))
+        })
+        .unwrap_err();
+        assert_eq!(err.reason, Reason::NotStarted);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "0.3.1");
+        assert_eq!(names(&d), ["ai-graph.exe", "ai-graph.exe.bad-0.4.0"]);
+        assert_eq!(UpdateCheck::load(&store).applied, None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 8.11: the start-up cleanup without `--after-update`, and only when nothing is staged.
+    #[test]
+    fn start_up_removes_leftovers_only_when_nothing_newer_waits() {
+        let (root, store, _) = setup("startup");
+        let d = root.join("D");
+        for f in ["ai-graph.exe.old-0.3.1", "ai-graph.exe.new", "x.old", "notes.old", "other.exe.old-1"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let target = d.join("ai-graph.exe");
+        // 0.4.0 is staged and newer than 0.3.1: kept, nothing removed.
+        let note = on_startup_with(&store, Some((&target, Layout::File)), "0.3.1", false);
+        assert_eq!(note, StartupNote::default());
+        assert!(store.join("updates/v0.4.0/app/wovi.exe").exists());
+        assert_eq!(names(&d).len(), 6);
+        // Replaced by hand with 0.4.0: the same clean-up.
+        on_startup_with(&store, Some((&target, Layout::File)), "0.4.0", false);
+        assert_eq!(UpdateCheck::load(&store).staged, None);
+        assert!(!store.join("updates").exists());
+        assert_eq!(names(&d), ["ai-graph.exe", "notes.old", "other.exe.old-1", "x.old"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 2.3: a plain restart keeps the folder and `--remote`, never `--after-update`.
+    #[test]
+    fn a_restart_keeps_the_arguments_but_not_the_update_mark() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(relaunch_args(&args(&[])), args(&[]));
+        assert_eq!(
+            relaunch_args(&args(&["--remote", "me@box", "--after-update", "42", "/work"])),
+            args(&["--remote", "me@box", "/work"])
+        );
+        assert_eq!(relaunch_args(&args(&["/work", "--after-update"])), args(&["/work"]));
+    }
+
+    #[test]
+    fn waits_for_an_old_process_to_end() {
+        let mut child = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit"]).spawn().unwrap()
+        } else {
+            Command::new("true").spawn().unwrap()
+        };
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(wait_for_exit(pid, Duration::from_secs(1)));
+        assert!(!wait_for_exit(std::process::id(), Duration::from_millis(150)));
+    }
+}

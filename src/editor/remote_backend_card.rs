@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, div, prelude::*, px, relative, rgb};
 use serde_json::Value;
 
+use crate::app_update::{RemoteAction, remote_action};
 use crate::machines::{ConnState, MachineId};
 
 use super::GraphEditor;
 use super::components::{card, copy_button, dot, ghost, section_label};
+use super::machines_ui::MachineConn;
 use super::theme::{ACCENT, AMBER, BORDER, CODE_BG, FAINT, GREEN, MONO, MUTED, RAISED, RED, TEXT, alpha};
 
 const LOCAL_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,12 +30,19 @@ fn running_agent_count(graph_status: &HashMap<String, Value>) -> u64 {
     graph_status.values().map(|v| v["running"].as_u64().unwrap_or(0)).sum()
 }
 
-/// Returns whether the remote daemon differs from this app and should offer an update.
-fn version_mismatch(remote_version: Option<&str>, proto_mismatch: bool, local_version: &str) -> bool {
-    if proto_mismatch {
-        return true;
-    }
-    remote_version.map(str::trim).filter(|v| !v.is_empty()).is_some_and(|v| v != local_version.trim())
+/// What the card offers for `remote_version` against this app (docs/app-update-spec.md 7): a newer
+/// remote is never put back to this app's version.
+fn version_action(remote_version: Option<&str>, proto_mismatch: bool, local_version: &str) -> RemoteAction {
+    remote_action(remote_version.unwrap_or(""), local_version, proto_mismatch)
+}
+
+/// [`version_action`] for a connected machine: the running backend's version (`ConnectInfo`, which
+/// `machines::bootstrap_with_options` fills from `/api/ping` first). Also `update_remote_daemon`'s
+/// check before it installs.
+pub(super) fn remote_action_of(m: &MachineConn) -> RemoteAction {
+    let proto_mismatch = matches!(m.state, ConnState::Connected { proto_mismatch: true, .. });
+    let remote = m.info.as_ref().map(|i| i.app_version.trim()).filter(|v| !v.is_empty());
+    version_action(remote, proto_mismatch, LOCAL_APP_VERSION)
 }
 
 fn os_display_label(os: &str) -> &str {
@@ -103,14 +112,14 @@ impl GraphEditor {
         let machine_id = m.id.clone();
         let label = m.label().to_string();
         let connected = m.connected();
-        let proto_mismatch = matches!(m.state, ConnState::Connected { proto_mismatch: true, .. });
         let info = m.info.as_ref();
         let os_raw =
             if !m.remote_os().trim().is_empty() { m.remote_os() } else { info.map(|i| i.os.as_str()).unwrap_or("") };
         let os_label = os_display_label(os_raw).to_string();
         let pid = info.and_then(|i| (i.pid > 0).then_some(i.pid));
         let remote_ver = info.map(|i| i.app_version.trim()).filter(|v| !v.is_empty()).map(String::from);
-        let mismatch = version_mismatch(remote_ver.as_deref(), proto_mismatch, LOCAL_APP_VERSION);
+        let action = remote_action_of(m);
+        let mismatch = matches!(action, RemoteAction::UpdateRemote | RemoteAction::UpdateApp { .. });
         let running = running_agent_count(&self.graph_status);
         let confirming_update = self.confirm_remote_update.as_ref() == Some(&machine_id);
 
@@ -130,7 +139,42 @@ impl GraphEditor {
             parts.join("  ·  ")
         };
 
-        let update_section = mismatch.then(|| {
+        // The remote is newer: this app is the one to update (no remote update button), or the
+        // versions can't be compared (nothing to press).
+        let app_note = action.note(LOCAL_APP_VERSION).map(|note| {
+            let newer = matches!(action, RemoteAction::UpdateApp { .. });
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(rgb(if newer { AMBER } else { MUTED }))
+                        .child(note),
+                )
+                .when(newer, |d| {
+                    d.child(
+                        div().flex().items_center().gap_2().child(
+                            ghost("remote-app-update")
+                                .border_1()
+                                .border_color(alpha(ACCENT, 0x77))
+                                .bg(alpha(ACCENT, 0x18))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ACCENT))
+                                .child("앱 업데이트")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.open_update_card(cx);
+                                    this.check_update_now(cx);
+                                })),
+                        ),
+                    )
+                })
+        });
+
+        let update_section = action.updates_remote().then(|| {
             let id_update = machine_id.clone();
             div()
                 .flex()
@@ -304,6 +348,7 @@ impl GraphEditor {
                         )
                         .child(div().text_xs().text_color(rgb(MUTED)).child(meta_line))
                         .children(update_section)
+                        .children(app_note)
                         .child(
                             div().flex().items_center().gap_2().child(
                                 ghost("remote-log-toggle")
@@ -348,15 +393,29 @@ mod tests {
         assert_eq!(running_agent_count(&status), 5);
     }
 
+    /// The old `version_mismatch` cases keep their meaning; a newer remote now asks for the app
+    /// update instead (docs/app-update-spec.md 7, 8.12).
     #[test]
-    fn version_mismatch_checks_semver_and_proto() {
-        assert!(!version_mismatch(Some("0.1.0"), false, "0.1.0"));
-        assert!(!version_mismatch(Some(" 0.1.0 "), false, "0.1.0"));
-        assert!(version_mismatch(Some("0.0.9"), false, "0.1.0"));
-        assert!(!version_mismatch(None, false, "0.1.0"));
-        assert!(!version_mismatch(Some(""), false, "0.1.0"));
-        assert!(version_mismatch(None, true, "0.1.0"));
-        assert!(version_mismatch(Some("0.1.0"), true, "0.1.0"));
+    fn the_remote_update_is_offered_only_for_an_older_or_other_protocol_remote() {
+        let offers = |v: Option<&str>, proto: bool| version_action(v, proto, "0.1.0").updates_remote();
+        assert!(!offers(Some("0.1.0"), false));
+        assert!(!offers(Some(" 0.1.0 "), false));
+        assert!(offers(Some("0.0.9"), false));
+        assert!(!offers(None, false));
+        assert!(!offers(Some(""), false));
+        assert!(offers(None, true));
+        assert!(offers(Some("0.1.0"), true));
+        // Newer: never put back, with or without another protocol.
+        for proto in [false, true] {
+            let newer = version_action(Some("0.2.0"), proto, "0.1.0");
+            assert_eq!(newer, RemoteAction::UpdateApp { remote: "0.2.0".into() });
+            assert_eq!(
+                newer.note("0.1.0").as_deref(),
+                Some("원격 백엔드(v0.2.0)가 이 앱(v0.1.0)보다 새 버전이에요. 앱을 업데이트해 주세요.")
+            );
+        }
+        let odd = version_action(Some("0.2.0-dev"), false, "0.1.0");
+        assert!(!odd.updates_remote() && matches!(odd, RemoteAction::Incomparable { .. }));
     }
 
     #[test]
