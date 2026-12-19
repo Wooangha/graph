@@ -326,6 +326,15 @@ pub(super) fn runtimes_json(s: &State, now_ms: i64) -> Value {
         }
         out.insert(key.to_string(), v);
     }
+    // How much of the week each account used, and whether it lasts at this pace (spec 6).
+    for runtime in [Runtime::ClaudeCli, Runtime::CodexCli, Runtime::Agy] {
+        if let Some(usage) = crate::quota_ahead::runtime_usage(runtime, now_ms.div_euclid(1000)) {
+            let entry = out.entry(super::health::program(runtime)).or_insert_with(|| json!({}));
+            if let Some(entry) = entry.as_object_mut() {
+                entry.extend(usage);
+            }
+        }
+    }
     Value::Object(out)
 }
 
