@@ -186,3 +186,39 @@ fn kinds_have_the_names_of_the_web_console() {
         .collect();
     assert_eq!(names, ["\"closing\"", "\"same\"", "\"delivered\""]);
 }
+
+#[test]
+fn a_failed_call_logged_as_an_error_is_a_step() {
+    // Logs from before failed calls were results.
+    let failed = |seq| line(seq, LogKind::Error, "command failed", Some(1));
+    let log = vec![
+        request(1, 1),
+        step(2, LogKind::Tool, "c1", 1),
+        failed(3),
+        text(4, "그래도 이렇게 했어요", Some(1)),
+        end(5, 1),
+    ];
+    assert!(fold_marks(&log, None).is_empty());
+    let log = vec![
+        request(1, 1),
+        answer(2, R, "the result", Some(1)),
+        step(3, LogKind::Tool, "c1", 1),
+        failed(4),
+        step(5, LogKind::Tool, "c2", 1),
+        failed(6),
+        text(7, "다시 했어요", Some(1)),
+        end(8, 1),
+    ];
+    assert_eq!(fold_marks(&log, None), [mark(7, 2, FoldKind::Closing)]);
+    // The second error has no call left waiting, as the app counts the first as a result: it is a
+    // line of its own, and the text after it the answer.
+    let log = vec![
+        request(1, 1),
+        answer(2, R, "the result", Some(1)),
+        step(3, LogKind::Tool, "c1", 1),
+        failed(4),
+        failed(5),
+        text(6, "끝", Some(1)),
+    ];
+    assert_eq!(fold_marks(&log, None), [mark(6, 2, FoldKind::Closing)]);
+}
