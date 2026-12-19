@@ -442,8 +442,12 @@ mod tests {
     /// folder is left as it was. On Windows the same error is a plain swap failure.
     #[test]
     fn a_refused_bundle_step_is_mac_blocked_and_put_back() {
-        let eperm = || io::Error::from_raw_os_error(1);
-        assert_eq!(eperm().kind(), io::ErrorKind::PermissionDenied, "EPERM");
+        // What `rename(2)` and `ditto` give when refused: EPERM and EACCES are the same kind.
+        #[cfg(unix)]
+        for errno in [1, 13] {
+            assert_eq!(io::Error::from_raw_os_error(errno).kind(), io::ErrorKind::PermissionDenied, "{errno}");
+        }
+        let eperm = || io::Error::from(io::ErrorKind::PermissionDenied);
         for step in ["copy", "aside", "into place"] {
             let (root, p) = bundle(&format!("mac-eperm-{}", step.replace(' ', "-")));
             let dir = root.join("P");
