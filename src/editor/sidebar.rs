@@ -2322,10 +2322,10 @@ impl GraphEditor {
     }
 }
 
-/// The box a toolbar dropdown draws its items in. Clicking outside closes it.
 /// How old the account check may get while the overview shows before it is checked again.
 const QUOTA_STALE_SECS: i64 = 30 * 60;
 
+/// The box a toolbar dropdown draws its items in. Clicking outside closes it.
 pub(super) fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
