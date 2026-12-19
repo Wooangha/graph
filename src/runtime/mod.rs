@@ -72,6 +72,8 @@ mod reply_rule_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
+mod save_guard_tests;
+#[cfg(test)]
 mod save_tests;
 #[cfg(test)]
 mod tests;
