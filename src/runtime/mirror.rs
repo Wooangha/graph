@@ -950,6 +950,9 @@ struct MirrorNode {
     log: Vec<LogEntry>,
     reset: bool,
     next_seq: Option<u64>,
+    /// The backend's number of the turn running; an older backend doesn't say (0 then: the
+    /// newest turn in the log is taken for it, `running_turn_of` in the activity panel).
+    running_turn: u64,
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -999,6 +1002,7 @@ impl MirrorNode {
             log: decode(&n["log"]),
             reset: n["reset"].as_bool().unwrap_or(false),
             next_seq: n["next_seq"].as_u64(),
+            running_turn: n["running_turn"].as_u64().unwrap_or(0),
         })
     }
 
@@ -1026,6 +1030,7 @@ impl MirrorNode {
             || st.held_by_block != self.held_by_block
             || st.retry != self.retry
             || st.draft.as_ref().map(|d| &d.text) != self.draft.as_ref().map(|d| &d.text)
+            || st.turn_seq != self.running_turn
             || self.reset
             || !self.log.is_empty();
         let resent = self.log.iter().any(|e| e.kind == LogKind::UserIn && e.req_id.is_some());
@@ -1049,6 +1054,8 @@ impl MirrorNode {
         st.held_by_block = self.held_by_block;
         st.retry = self.retry;
         st.draft = self.draft;
+        // `running_turn()` reads it while the node runs.
+        st.turn_seq = self.running_turn;
         // The backend let go of its oldest entries: the same cut, from its side.
         if let Some(first) = self.first_seq {
             let cut = st.log.partition_point(|e| e.seq < first);
@@ -1839,5 +1846,105 @@ mod tests {
         assert_eq!(g.limits.max_nodes, 7);
         let notes = live.binding().take_notes();
         assert!(notes.iter().any(|n| n.contains("지우지 않았어요")), "{notes:?}");
+    }
+
+    use crate::runtime::fold_marks;
+
+    /// The turn the activity panel takes for the running one (`running_turn_in` in
+    /// `src/editor/activity.rs`): the node's number, or the newest turn in the log if that is
+    /// later.
+    fn shown_running_turn(st: &NodeState) -> Option<u64> {
+        let newest = st.log.iter().rev().find_map(|e| e.turn_id);
+        st.running_turn().map(|t| newest.map_or(t, |n| n.max(t)))
+    }
+
+    /// One answered turn `turn`: the request, the answer, a closing text, the turn's end.
+    fn answered_turn(st: &mut NodeState, turn: u64) {
+        let line = |kind, text: &str| LogEntry { kind, text: text.into(), turn_id: Some(turn), ..Default::default() };
+        let lines = [
+            LogEntry {
+                req_id: Some(5),
+                peer: Some("lead".into()),
+                turn_req: Some(5),
+                ..line(LogKind::RequestIn, "← lead (req 5): do it")
+            },
+            LogEntry {
+                req_id: Some(5), peer: Some("lead".into()), ..line(LogKind::ReplyOut, "→ lead (req 5): done")
+            },
+            line(LogKind::Assistant, "정리했어요"),
+            line(LogKind::System, "턴 종료 · 3s"),
+        ];
+        for (seq, mut e) in (st.log_next_seq()..).zip(lines) {
+            e.seq = seq;
+            st.log.push(e);
+        }
+        st.next_seq = st.log_next_seq();
+    }
+
+    #[test]
+    fn a_mirror_does_not_take_the_ended_turn_for_the_one_just_started() {
+        let live = Live::new("running-turn");
+        let [a, _] = live.ids;
+        let set = |status: Status, turn: u64, lines: bool| {
+            {
+                let mut s = live.backend.lock();
+                let st = s.nodes.get_mut(&a).unwrap();
+                st.status = status;
+                st.turn_seq = turn;
+                if lines {
+                    answered_turn(st, turn);
+                }
+            }
+            live.backend.bump();
+        };
+        // The mirror's log and the turn the panel takes for the running one.
+        let mirrored = |what: &str, done: &dyn Fn(&NodeState) -> bool| {
+            live.wait(what, |l| l.client.lock().nodes.get(&a).is_some_and(done));
+            let s = live.client.lock();
+            let st = &s.nodes[&a];
+            (st.log.clone(), shown_running_turn(st))
+        };
+        // Turn 1 runs and writes its lines; the backend says which turn runs.
+        set(Status::Running, 1, true);
+        let (log, running) = mirrored("turn 1's lines", &|st| st.status == Status::Running && st.log.len() == 4);
+        assert_eq!(running, Some(1));
+        assert!(fold_marks(&log, running).is_empty(), "the running turn isn't judged");
+        // Turn 1 ends; turn 2 starts and has no line yet.
+        set(Status::Idle, 1, false);
+        mirrored("turn 1 ends", &|st| st.status == Status::Idle);
+        set(Status::Running, 2, false);
+        let (log, running) = mirrored("turn 2 starts", &|st| st.status == Status::Running);
+        assert_eq!(log.len(), 4, "no line of turn 2 yet");
+        assert_eq!(running, Some(2), "turn 1 has ended");
+        let marks = fold_marks(&log, running);
+        assert!(marks.iter().any(|m| m.kind == crate::runtime::FoldKind::Closing), "turn 1 folds: {marks:?}");
+        // What the backend sends: the number while the node runs, nothing once it stops.
+        let gid = live.hub.active().unwrap().id.clone();
+        let call = || live.binding().client.call("POST", &format!("/api/g/{gid}/mirror"), Some(&json!({}))).unwrap();
+        let of = |v: &Value| v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == a).unwrap().clone();
+        assert_eq!(of(&call())["running_turn"], 2);
+        set(Status::Idle, 2, false);
+        assert!(of(&call()).get("running_turn").is_none());
+    }
+
+    #[test]
+    fn a_mirror_of_a_backend_that_does_not_say_the_running_turn_takes_the_newest_one() {
+        let mut st = NodeState::new("test".into());
+        let mut lines = NodeState::new("lines".into());
+        answered_turn(&mut lines, 7);
+        let log = serde_json::to_value(&lines.log).unwrap();
+        // An older backend: running, without `running_turn`. The newest turn in the log runs.
+        let old = json!({"id": 1, "status": "running", "reset": true, "log": log});
+        MirrorNode::decode(&old).unwrap().apply(&mut st, None);
+        assert_eq!(st.running_turn(), Some(0));
+        assert_eq!(shown_running_turn(&st), Some(7));
+        // A newer backend says it; going back to an older one (say, after an update) forgets it.
+        let new = json!({"id": 1, "status": "running", "running_turn": 8});
+        assert!(MirrorNode::decode(&new).unwrap().apply(&mut st, None), "a new turn is news");
+        assert_eq!(shown_running_turn(&st), Some(8));
+        MirrorNode::decode(&json!({"id": 1, "status": "running"})).unwrap().apply(&mut st, None);
+        assert_eq!(shown_running_turn(&st), Some(7));
+        MirrorNode::decode(&json!({"id": 1, "status": "idle"})).unwrap().apply(&mut st, None);
+        assert_eq!(shown_running_turn(&st), None);
     }
 }
