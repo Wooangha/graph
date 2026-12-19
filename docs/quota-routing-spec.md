@@ -289,6 +289,12 @@ Request 30 is still open; don't answer it until the work is done.
 - **저장 자리**(`src/model.rs`):
   - 그래프 설정은 `Limits`에 둔다. `long_block`: `"stand-in"` | `"wait"` | `"ask"`(기본 `ask`, 모르는 값도 `ask`로 읽는다). `standin_for_claude` / `standin_for_codex` / `standin_for_agy`: 기본은 차례로 Codex / Claude / Claude.
   - 에이전트 설정은 `AgentNode.standin`: `"graph"`(기본) | `"never"` | `{ "use": 실행 환경 }`. 모르는 값은 `"graph"`로 읽는다. 앞으로 새 값은 문자열로 더한다(옛 버전이 `graph`로 읽을 수 있게).
+  - **모르는 실행 환경 이름도 "모르는 값"이다.** 다음 버전이 실행 환경을 더하면 이 버전은 그 이름을 모른다. 그때도 그래프 파일 전체를 읽지 못하면 안 된다.
+    - `standin_for_claude` / `standin_for_codex` / `standin_for_agy`의 값이 모르는 이름이면 **그 칸만** 기본값(Codex / Claude / Claude)으로 읽는다.
+    - `AgentNode.standin`이 `{ "use": 모르는 이름 }`이면 `"graph"`로 읽는다.
+    - 모양이 틀린 값(숫자, 다른 모양의 객체 등)도 같다. 읽기 실패는 이 칸에서 멈추고 `Limits`나 노드 전체로 번지지 않는다.
+    - 이렇게 읽은 값은 그 버전이 다시 저장하면 기본값으로 바뀐다. 새 화면의 저장은 바꾼 칸만 보내므로(그래프 편집 규약 5.3절) 사용자가 그 칸을 건드리지 않는 한 남는다. 옛 **백엔드**가 파일을 다시 쓰면 사라질 수 있다 [추정: 받아들일 만한 손실].
+    - 지금 코드는 `Runtime`을 그대로 읽어서, 모르는 이름 하나에 그래프 전체를 읽지 못한다. dev가 고친다(필드마다 너그럽게 읽기). `AgentNode.runtime` 자체의 모르는 이름은 이 규약 밖이다.
   - `Limits`에 둔 까닭: 그래프 편집 규약의 `GraphDiff`가 `limits`를 칸별로 합치고, 옛 화면의 통째 저장에서 빠진 `limits` 칸은 바뀌지 않은 것으로 보므로(그래프 편집 규약 5.3절) 따로 손대지 않아도 지켜진다.
 - **이 설정은 사용자만 바꾼다.**
   - `edit_graph`의 `update_agent`가 바꾸지 못하는 칸이다(그래프 편집 규약 3.2절에 `runtime`이 없는 것과 같다). 바꾸려 하면 `standin doesn't apply to update_agent`로 거절한다.
@@ -359,7 +365,7 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 
 | 곳 | 글 |
 |---|---|
-| 수신함 항목 | 2.4절 |
+| 수신함 항목 | 2.4절. 대신 실행 중인 에이전트는 항목 아래 흐린 줄 `dev-core · 개발팀 ↪ Claude로 대신`(5.5절 `standing`) |
 | 활동 띠(대신 실행 중) | `↪ Codex 주간 한도로 Claude가 대신 일해요 · 12월 20일 02:24까지  [대신하기 그만]` |
 | 로그 | `↪ Claude로 대신 실행을 시작했어요 (Codex 주간 한도, 12월 20일 02:24까지)`, `↩ Codex 한도가 풀려서 돌아왔어요` |
 | 대신할 수 없음 | `Claude로 대신할 수 없어요: {까닭}`. 까닭: `설치되지 않았어요`, `로그인이 필요해요`, `실행 환경을 점검하고 있어요`(백엔드가 막 켜져 실행 환경 점검이 아직 끝나지 않음. 다음 기회에 다시 본다), `Claude도 한도에 걸렸어요`, `이 에이전트는 대신하지 않도록 설정돼 있어요`, `이 에이전트의 꺼진 권한을 Codex가 지키지 못해요` |
@@ -372,7 +378,20 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 | `POST /api/blocks/{runtime}/{scope}/standin` | 없음 | `{ ok, started, rest, note, blocks }`. `started`는 대신 실행을 시작한 에이전트 수, `rest`는 조건에 맞지 않아 기다리는 수, `note`는 `rest`가 있을 때 `{rest}개는 대신할 수 없어서 기다려요`, `blocks`는 새 막힘 상태. 그 막힘이 지금 없으면 404 |
 | `POST /api/g/{graph}/node/{id}/standin` | `{ "on": true \| false }` | 켜면 `{ ok, runtime }`(대신하는 실행 환경), 끄면 `{ ok }`. 할 수 없으면 409와 까닭 한 줄(5.4절). `on`이 참·거짓이 아니면 400 |
 
-- `/api/graphs`의 막힘 항목: `blocks[].held[]`에 에이전트마다 `long_block`(그래프 설정), `standin`(대신 실행 중인 상태), `standin_refusal`(대신할 수 없는 까닭)을 넣는다. `blocks[].waits_by_setting`은 걸린 에이전트가 모두 `기다리기` 설정이면 참이다. 화면은 이것으로 대신하기 버튼과 배지를 뺀다(5.1절).
+- `/api/graphs`의 막힘 항목(`blocks[]`, `Hub::blocks_status`):
+  - `held[]`: 이 막힘 때문에 **지금 기다리는** 에이전트다. 불러온 그래프마다, 실행 중이 아니고 한도 대기(`quota_retry_at_ms`)가 있으며, 지금 실행 설정(`run_cfg`, 대신 실행 중이면 대신하는 실행 환경)의 막힘이 이 막힘인 에이전트다(`held_agents`). 그래프 번호, 노드 번호 차례다.
+    - 칸: `graph`, `graph_name`, `node`, `name`, `long_block`(그 그래프의 설정), `standin`, `standin_refusal`.
+    - **`standin`은 "누르면 쓸 실행 환경"(제안)이다.** `[Claude로 대신하기]`를 누르면 이 에이전트를 돌릴 실행 환경 이름이고(`standin_offer`, 5.2절의 후보 차례에서 첫 번째로 되는 것), 대신할 수 없으면 `null`이다. 대신 실행 중인 상태가 아니다.
+    - `standin_refusal`: `standin`이 `null`일 때 까닭 한 줄(첫 후보의 까닭, 5.4절 글). `standin`이 있으면 `null`이다.
+    - **대신 실행 중인 에이전트는 `held`에 없다.** 대신하는 실행 환경으로 일하므로 이 막힘에 붙잡혀 있지 않다. 대신하는 실행 환경도 막히면 그 막힘의 `held`에 나온다.
+    - 화면은 `standin`을 원래 값 그대로 읽는다. 모르는 실행 환경 이름이면 그 에이전트만 제안이 없는 것으로 보고, 막힘 전체를 버리지 않는다(attention.rs `HeldAgent`).
+  - `waits_by_setting`: `held`가 비어 있지 않고 모두 `long_block == "wait"`이면 참이다. 화면은 이것으로 대신하기 버튼과 배지를 뺀다(5.1절). 이 칸이 있으면 화면은 백엔드가 대신 실행을 안다고 본다.
+  - `held`가 비면(모두 대신 실행 중이거나 풀림) 항목은 남지만 배지에 들지 않는다. 사용자가 할 일이 없다.
+  - **`standing[]`(더함, B팀이 구현)**: 이 막힘 때문에 **대신 실행 중인** 에이전트다. 불러온 모든 그래프에서, 노드 실행 상태의 `standin.block`이 이 막힘인 에이전트다. `held`와 같은 차례다.
+    - 모양: `{ "graph", "graph_name", "node", "name", "runtime", "since_ms" }`. `runtime`은 대신하는 실행 환경 이름(원래 값 그대로, 화면은 모르는 이름을 그 줄만 건너뛴다), `since_ms`는 대신 실행을 시작한 때다.
+    - 화면: 수신함의 한도 항목에 흐린 줄로 보인다. `dev-core · 개발팀 ↪ Claude로 대신`(`standing_line`). 지금 화면은 열어 둔 그래프의 것만 자기 실행 상태에서 만든다. `standing`이 있는 백엔드면 그것만 쓰고(다른 그래프와 다른 화면에서 시작한 것까지 보임), 없는 옛 백엔드면 지금처럼 열어 둔 그래프의 것만 보인다.
+    - 넣는 까닭: 다른 그래프에서 대신 일하는 에이전트를 보려고 그 그래프를 열 필요가 없게 한다. 막힘 항목이 "누가 멈췄고 누가 대신 일하는지"를 한곳에서 말한다(수신함은 모든 그래프를 모으는 곳, 질문 규약 0절).
+    - `/api/inbox`의 `blocks`(2.4절)에도 같은 칸을 넣는다.
 - 노드 상태에 `standin`(대신 실행 중이면 그 상태)과 `usage_by_runtime`(실행 환경별 턴·사용량)을 넣는다.
 
 ## 6. 미리 아끼기 (3단계)
@@ -524,6 +543,8 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 5. 자: 대신 실행도 막히면 다음 후보로 가거나 묻는다. 후보가 없으면 먼저 풀리는 쪽을 기다린다.
 6. 자: 턴, 그룹 턴, 예산, `usage_by_runtime`에 든다. `대신하기 그만`도 시험한다. 대신 실행 중에 실행 환경을 주지 않고 만든 자식은 대신하는 실행 환경을 쓴다.
 7. 자: `edit_graph`로 대신 실행 설정을 바꿀 수 없다. 옛 화면이 저장해도 설정이 남는다.
+7a. 자: `/api/graphs`의 `blocks[].held[]`. 기다리는 에이전트마다 `standin`이 누르면 쓸 실행 환경(5.2절 후보 차례의 첫 번째)이고, 대신할 수 없으면 `null`과 `standin_refusal` 한 줄이다. 대신 실행을 시작하면 그 에이전트는 `held`에서 빠지고 `standing`에 나온다(B팀 구현 뒤). 모두 대신 실행 중이면 `held`가 비고 배지에 들지 않는다. 대신하는 실행 환경도 막히면 그 막힘의 `held`에 나온다.
+7b. 자: 그래프 파일의 `standin_for_codex`가 모르는 실행 환경 이름이거나 `AgentNode.standin`이 `{ "use": 모르는 이름 }`이어도 그래프가 열린다. 그 칸만 기본값(`"graph"`)이다. 화면은 `held[].standin`이나 `standing[].runtime`의 모르는 이름에 항목 전체를 버리지 않는다.
 8. 손: 실제 Codex 에이전트를 Claude로 대신하게 해서 작업 폴더의 일을 이어서 하는지, 돌아온 Codex가 그 일을 아는지 본다.
 
 ### 3단계: 미리 아끼기
@@ -547,6 +568,8 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 - **옛 백엔드로 되돌리면:** 상태 알림이 답장처럼 보이고, 막힘 공유가 사라진다.
 
 ## 13. 확인 기록
+
+- head 요청 380(2026-12-19, main 0e0e39c): 5.5절 `held[].standin`의 뜻을 실제 백엔드에 맞췄다(대신 실행 중 상태가 아니라 누르면 쓸 실행 환경, 대신 실행 중인 에이전트는 `held`에서 빠짐). 다른 그래프에서 대신 일하는 에이전트를 보이려고 `blocks[].standing[]`을 더하기로 정했다(B팀 구현). 5.1절에 모르는 실행 환경 이름도 그 칸만 기본값으로 읽는다고 적었다(dev가 고침). `daemon.rs`(`blocks_status`), `outside.rs`(`held_agents`), `standin.rs`(`standin_offer`), `attention.rs`(`HeldAgent`, `LimitBlock`), `standin_ui.rs`(`standing_lines`, 배지 판정)를 읽고 맞췄다. 11장 시험 7a, 7b를 더했다.
 
 - 2단계 구현 결정(head 요청 373, 2026-12-19, main 2848d9d): 저장 자리와 기본값, 후보 차례, Codex 점검 조건, 대신 모델(5.1·5.2절), 돌아가기의 조건과 2,000자, `묻기`에서 대신 실행도 막힐 때 다시 묻기, 그만두기의 저장(5.3절), `실행 환경을 점검하고 있어요`(5.4절), API(5.5절). `model.rs`(`LongBlock`, `AgentStandin`, `Limits`), `standin.rs`(`Refusal`), `standin_engine.rs`(`standin_step`, `RETURN_CHARS`), `routes.rs`, `daemon.rs`, `graph_edit.rs`를 읽고 맞췄다. 시험은 돌리지 않았다.
 
