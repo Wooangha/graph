@@ -30,9 +30,16 @@ url = { version = "2.5", optional = true }
 # built for the app, so nothing new is downloaded.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
-# Stopping an agent ends its whole process tree (the CLI and everything it started).
+# Stopping an agent ends its whole process tree (the CLI and everything it started). The message box:
+# what a new app that started after its update's roll back says before it ends.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

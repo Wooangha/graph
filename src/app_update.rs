@@ -39,8 +39,8 @@ pub use remote::install_precheck;
 #[cfg_attr(not(feature = "gui"), allow(unused_imports))]
 pub use self::{
     after::{
-        STARTED_WAIT, after_update_pid, begin_after_update, on_startup, open_privacy_settings, relaunch_self,
-        set_after_update_pid, show_swap_in_finder, swap_and_launch,
+        LATE_AFTER_ROLL_BACK, STARTED_WAIT, after_update_pid, begin_after_update, on_startup, open_privacy_settings,
+        relaunch_self, set_after_update_pid, show_swap_in_finder, started_after_roll_back, swap_and_launch,
     },
     download::{Progress, Stage},
     error::{Reason, UpdateError},

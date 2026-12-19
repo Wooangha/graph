@@ -293,6 +293,7 @@ Request 30 is still open; don't answer it until the work is done.
     - `standin_for_claude` / `standin_for_codex` / `standin_for_agy`의 값이 모르는 이름이면 **그 칸만** 기본값(Codex / Claude / Claude)으로 읽는다.
     - `AgentNode.standin`이 `{ "use": 모르는 이름 }`이면 `"graph"`로 읽는다.
     - 모양이 틀린 값(숫자, 다른 모양의 객체 등)도 같다. 읽기 실패는 이 칸에서 멈추고 `Limits`나 노드 전체로 번지지 않는다.
+    - 그래프 상태 파일도 같은 규칙이다. 대신 실행 상태(`standin`, `standin_declined`)의 실행 환경이나 그 막힘(`block.runtime`)이 모르는 이름이면 그 에이전트의 대신 실행 상태만 없는 것으로 읽고, `usage_by_runtime`의 모르는 이름 키는 그 키만 뺀다. 그래프 상태의 나머지는 그대로 읽힌다. 백엔드에서 받는 노드 상태의 `standin`, `usage_by_runtime`도 같다.
     - 이렇게 읽은 값은 그 버전이 다시 저장하면 기본값으로 바뀐다. 새 화면의 저장은 바꾼 칸만 보내므로(그래프 편집 규약 5.3절) 사용자가 그 칸을 건드리지 않는 한 남는다. 옛 **백엔드**가 파일을 다시 쓰면 사라질 수 있다 [추정: 받아들일 만한 손실].
     - 지금 코드는 `Runtime`을 그대로 읽어서, 모르는 이름 하나에 그래프 전체를 읽지 못한다. dev가 고친다(필드마다 너그럽게 읽기). `AgentNode.runtime` 자체의 모르는 이름은 이 규약 밖이다.
   - `Limits`에 둔 까닭: 그래프 편집 규약의 `GraphDiff`가 `limits`를 칸별로 합치고, 옛 화면의 통째 저장에서 빠진 `limits` 칸은 바뀌지 않은 것으로 보므로(그래프 편집 규약 5.3절) 따로 손대지 않아도 지켜진다.

@@ -47,6 +47,7 @@ mod standin;
 pub use standin::{ReadySource, standin_offer};
 mod standin_engine;
 pub use standin::{RuntimeUsage, Standin, StandinBlock};
+pub(crate) use standin::{known_standins, known_usage_by_runtime};
 mod state;
 #[cfg(any(feature = "gui", test))]
 mod timeline;

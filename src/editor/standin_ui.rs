@@ -205,20 +205,12 @@ pub(super) fn standing_lines_of(b: &LimitBlock, open_graph: impl FnOnce() -> Vec
 /// The band's line once the backend started a stand-in run on a CLI this version doesn't know.
 pub(super) const STANDIN_STARTED: &str = "대신 실행을 시작했어요";
 
-/// What `POST …/node/{id}/standin {"on": true}` answered (5.5: `{ ok, runtime }`). `Ok(None)`: it
-/// started on a CLI this version knows, and the band tells which once the state comes. `Ok(Some)`:
-/// it started on a CLI this version doesn't know (or the answer names none), so the band can't
-/// tell; the line says it started. `Err` only when the answer says it didn't (`ok: false`); a
-/// refusal comes as a 409 before this.
-pub(super) fn standin_on_note(v: &Value) -> Result<Option<&'static str>, String> {
-    if v["ok"].as_bool() == Some(false) {
-        let why = v["error"].as_str().map(str::trim).filter(|w| !w.is_empty());
-        return Err(why.unwrap_or("대신 실행을 시작하지 못했어요").to_string());
-    }
-    match serde_json::from_value::<Runtime>(v["runtime"].clone()) {
-        Ok(_) => Ok(None),
-        Err(_) => Ok(Some(STANDIN_STARTED)),
-    }
+/// The band's line for what `standin_on` gave (5.5). `Ok(None)`: it started on a CLI this version
+/// knows, and the band tells which once the state comes. `Ok(Some)`: a backend started it on a CLI
+/// this version doesn't know (or named none), so the band can't tell; the line says it started.
+/// `Err`: why it didn't, as given.
+pub(super) fn standin_on_note(started: Result<Option<Runtime>, String>) -> Result<Option<&'static str>, String> {
+    started.map(|on| on.is_none().then_some(STANDIN_STARTED))
 }
 
 // ---- an agent (2.4, 5.3, 5.4) ----
@@ -684,18 +676,10 @@ impl GraphEditor {
     }
 }
 
-/// `[Claude로 대신하기]` of an agent's band: on a backend, its answer as [`standin_on_note`] reads
-/// it (a CLI this version doesn't know started all the same); here, the CLI it started on.
+/// `[Claude로 대신하기]` of an agent's band, its line as [`standin_on_note`] says it (a CLI this
+/// version doesn't know started all the same).
 fn start_standin(rt: &crate::runtime::AgentRuntime, id: u64) -> Result<Option<&'static str>, String> {
-    let Some(b) = rt.binding() else { return rt.standin_on(id).map(|_| None) };
-    let v = b.post_result(&format!("/node/{id}/standin"), serde_json::json!({ "on": true })).map_err(|e| {
-        // The backend's line (a 409's reason, 5.4), else what went wrong on the way.
-        match e.downcast_ref::<crate::remote::RemoteApiError>() {
-            Some(api) => api.message.clone(),
-            None => format!("{e:#}"),
-        }
-    })?;
-    standin_on_note(&v)
+    standin_on_note(rt.standin_on(id))
 }
 
 /// `docs/quota-routing-spec.md` 11장 2단계, the screen's share: 자 1 (the item per setting), 6
@@ -910,17 +894,12 @@ mod tests {
     /// (or none named) started all the same; only `ok: false` didn't.
     #[test]
     fn an_agents_stand_in_started_on_a_cli_this_version_doesnt_know_is_started() {
-        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": "ClaudeCli" })), Ok(None));
-        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": "Agy" })), Ok(None));
-        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": "FutureCli" })), Ok(Some(STANDIN_STARTED)));
-        assert_eq!(standin_on_note(&json!({ "ok": true })), Ok(Some(STANDIN_STARTED)));
-        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": null })), Ok(Some(STANDIN_STARTED)));
+        assert_eq!(standin_on_note(Ok(Some(Runtime::ClaudeCli))), Ok(None));
+        assert_eq!(standin_on_note(Ok(Some(Runtime::Agy))), Ok(None));
+        // What `standin_on` gives for `{ "ok": true, "runtime": "FutureCli" }`, or no `runtime`.
+        assert_eq!(standin_on_note(Ok(None)), Ok(Some(STANDIN_STARTED)));
         assert_eq!(STANDIN_STARTED, "대신 실행을 시작했어요");
-        assert_eq!(
-            standin_on_note(&json!({ "ok": false, "runtime": "ClaudeCli" })),
-            Err("대신 실행을 시작하지 못했어요".into())
-        );
-        assert_eq!(standin_on_note(&json!({ "ok": false, "error": LOGIN })), Err(LOGIN.into()));
+        assert_eq!(standin_on_note(Err(LOGIN.into())), Err(LOGIN.into()));
     }
 
     /// The band: blocked → `[Claude로 대신하기]` (or why not); standing in → what, until when.

@@ -164,7 +164,7 @@ fn ask_and_wait_start_nothing_and_the_button_stands_in_for_whom_it_may() {
     let job = t.turn(t.now);
     assert_eq!((job.node.id, job.node.runtime), (core, Runtime::ClaudeCli));
     // Pressed again: it already stands in.
-    assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
+    assert_eq!(t.rt.standin_on(core), Ok(Some(Runtime::ClaudeCli)));
 }
 
 /// A turn still running on its own CLI (the limit's probe) ends there first: what it ends with
@@ -182,7 +182,7 @@ fn the_button_waits_for_a_running_turn_to_end() {
     assert_eq!(t.rt.standin_block(key), (0, 0), "a running agent is not one the block holds");
     assert!(t.standin(core).is_none());
     t.rt.lock().nodes.get_mut(&core).unwrap().status = super::Status::Error;
-    assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
+    assert_eq!(t.rt.standin_on(core), Ok(Some(Runtime::ClaudeCli)));
 }
 
 // ---- 3. The handover, a session of its own, saved ----
@@ -346,7 +346,7 @@ fn claude_too(mode: LongBlock, own: AgentStandin, claude_secs: i64) -> T {
     t.send(core, "first");
     if mode != LongBlock::StandIn {
         assert!(t.ticks(t.now).is_empty());
-        assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
+        assert_eq!(t.rt.standin_on(core), Ok(Some(Runtime::ClaudeCli)));
     }
     let job = t.turn(t.now);
     assert_eq!(job.node.runtime, Runtime::ClaudeCli);
@@ -377,7 +377,7 @@ fn ask_mode_stops_the_run_and_waits_for_its_own_limit() {
     assert!(t.has_line(core, "↩ Claude도 한도에 걸렸어요. Codex 한도가 풀리면 이어서 해요"));
     assert!(t.rt.lock().nodes[&core].held_by_block, "held by its own CLI's block again");
     // The button again: Claude may not, Antigravity may.
-    assert_eq!(t.rt.standin_on(core), Ok(Runtime::Agy));
+    assert_eq!(t.rt.standin_on(core), Ok(Some(Runtime::Agy)));
 }
 
 #[test]
@@ -448,7 +448,7 @@ fn stopping_goes_back_to_waiting_and_doesnt_start_again_on_its_own() {
     assert!(t.standin(core).is_none());
     assert!(t.rt.lock().nodes[&core].held_by_block);
     // The user may start it again.
-    assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
+    assert_eq!(t.rt.standin_on(core), Ok(Some(Runtime::ClaudeCli)));
     assert_eq!(t.turn(t.now).node.runtime, Runtime::ClaudeCli);
 }
 
@@ -572,6 +572,45 @@ fn a_stop_for_a_wait_of_unknown_end_stays_past_its_backoff() {
     assert!(declined(&t, core).is_some());
 }
 
+/// 5.5: a backend's `{ ok, runtime }` for `[Claude로 대신하기]`. A CLI this version doesn't know (or
+/// none named) started all the same; only `ok: false` didn't.
+#[test]
+fn a_backends_stand_in_on_a_cli_this_version_doesnt_know_started() {
+    use super::standin_engine::standin_on_answer as answer;
+    assert_eq!(answer(&json!({ "ok": true, "runtime": "ClaudeCli" })), Ok(Some(Runtime::ClaudeCli)));
+    assert_eq!(answer(&json!({ "ok": true, "runtime": "Agy" })), Ok(Some(Runtime::Agy)));
+    assert_eq!(answer(&json!({ "ok": true, "runtime": "FutureCli" })), Ok(None));
+    assert_eq!(answer(&json!({ "ok": true })), Ok(None));
+    assert_eq!(answer(&json!({ "ok": true, "runtime": null })), Ok(None));
+    assert_eq!(answer(&json!({ "ok": false, "runtime": "ClaudeCli" })), Err("대신 실행을 시작하지 못했어요".into()));
+    assert_eq!(answer(&json!({ "ok": false, "error": " 로그인해 주세요 " })), Err("로그인해 주세요".into()));
+}
+
+/// A stop of a run for a wait of its own: the agent waits for that time again, a limit's reset only
+/// if the run's block knew it was one (a backoff's next try stays one).
+#[test]
+fn a_stopped_runs_own_wait_is_a_known_reset_only_if_its_block_knew_it() {
+    for known in [false, true] {
+        let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+        let core = t.ids[0];
+        t.block(Runtime::CodexCli, 3 * DAY);
+        t.send(core, "task");
+        let job = t.turn(t.now);
+        stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+        let at = (t.now + DAY) * 1000;
+        {
+            let mut s = t.rt.lock();
+            let block = &mut s.nodes.get_mut(&core).unwrap().standin.as_mut().unwrap().block;
+            (block.shared, block.known, block.window, block.reset_ms) = (false, known, QuotaWindow::Unknown, at);
+        }
+        t.lift(Runtime::CodexCli);
+        assert_eq!(t.rt.standin_off(core), Ok(()));
+        let s = t.rt.lock();
+        let n = &s.nodes[&core];
+        assert_eq!((n.quota_retry_at_ms, n.quota_known), (Some(at), known));
+    }
+}
+
 #[test]
 fn an_older_save_without_the_stop_or_the_runs_peers_opens() {
     let t = stopped();
@@ -592,6 +631,58 @@ fn an_older_save_without_the_stop_or_the_runs_peers_opens() {
     let again = reopened(&next, old);
     let st = again.standin(core).unwrap();
     assert_eq!((st.runtime, st.peers_seen), (Runtime::ClaudeCli, None));
+}
+
+/// Quota-routing spec 5.1 for the saved state: a CLI a later version added drops only what names
+/// it (that agent's stand-in state, that key of `usage_by_runtime`); the rest opens.
+#[test]
+fn a_saved_state_naming_a_cli_this_version_doesnt_know_opens_without_that_item() {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli), ("dev-api", Runtime::ClaudeCli)]);
+    let core = t.ids[0];
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "task");
+    let job = t.turn(t.now);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+    let usage = |t: &T| t.rt.lock().nodes[&core].usage_by_runtime.clone();
+    assert_eq!(usage(&t).get(&Runtime::ClaudeCli).map(|u| u.turns), Some(1));
+    let old = saved(&t);
+    let key = core.to_string();
+
+    // What this version knows reads back as saved, and is saved the same.
+    let same = reopened(&t, old.clone());
+    assert_eq!((same.standin(core), usage(&same)), (t.standin(core), usage(&t)));
+    let again = saved(&same);
+    assert_eq!((&again["standin"], &again["usage_by_runtime"]), (&old["standin"], &old["usage_by_runtime"]));
+
+    // A run on a CLI a later version added, or for a limit of one: as if it had none.
+    for at in [&["runtime"][..], &["block", "runtime"]] {
+        let mut later = old.clone();
+        let mut name = &mut later["standin"][&key];
+        for field in at {
+            name = &mut name[*field];
+        }
+        *name = json!("FutureCli");
+        let project: crate::model::Project = serde_json::from_str(&later.to_string()).expect("it opens");
+        assert!(project.standin.is_empty(), "{at:?}");
+        assert_eq!(project.graph.nodes.len(), 2);
+        let next = reopened(&t, later);
+        assert!(next.standin(core).is_none(), "{at:?}");
+        assert_eq!(usage(&next), usage(&t), "{at:?}");
+    }
+
+    // A CLI a later version added in `usage_by_runtime`: that key left out, the rest kept.
+    let mut later = old.clone();
+    later["usage_by_runtime"][&key]["FutureCli"] = json!({ "turns": 9 });
+    let next = reopened(&t, later);
+    assert_eq!((next.standin(core), usage(&next)), (t.standin(core), usage(&t)));
+
+    // A stop for a limit of a CLI a later version added: no stop.
+    let stop = stopped();
+    let stopped_one = stop.ids[0];
+    let mut later = saved(&stop);
+    assert!(declined(&reopened(&stop, later.clone()), stopped_one).is_some());
+    later["standin_declined"][stopped_one.to_string()]["runtime"] = json!("FutureCli");
+    assert!(declined(&reopened(&stop, later), stopped_one).is_none());
 }
 
 // ---- A turn of the run ends as the run's ----

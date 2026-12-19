@@ -480,7 +480,8 @@ impl NodeState {
             self.quota_retry_at_ms = Some(at);
             self.retry = Some(super::RetryState { kind: super::health::FailureKind::Quota, attempt: 1, at_ms: at });
             self.failure_kind = Some(super::health::FailureKind::Quota);
-            self.quota_known = true;
+            // A backoff's next try stays one: only a known reset is said as the limit's.
+            self.quota_known = st.block.known;
             self.quota_since_ms = Some(st.since_ms);
             self.status = Status::Error;
         }
@@ -507,14 +508,15 @@ pub(super) fn child_line(child: &str, on: Runtime, own: Runtime) -> String {
 
 // The API's routes call these (quota-routing spec 5.3).
 impl AgentRuntime {
-    /// The user's `[Claude로 대신하기]` (an agent's activity band). `Err`: the line screens show
-    /// (why nothing may stand in, or "한도로 기다리는 중이 아니에요").
-    pub fn standin_on(&self, id: u64) -> Result<Runtime, String> {
+    /// The user's `[Claude로 대신하기]` (an agent's activity band): the CLI it started on. `Ok(None)`:
+    /// a backend started it on a CLI this version doesn't know (or didn't say which). `Err`: the
+    /// line screens show (why nothing may stand in, or "한도로 기다리는 중이 아니에요").
+    pub fn standin_on(&self, id: u64) -> Result<Option<Runtime>, String> {
         if let Some(b) = &self.remote {
             let v = b
                 .post_result(&format!("/node/{id}/standin"), serde_json::json!({ "on": true }))
                 .map_err(remote_line)?;
-            return serde_json::from_value(v["runtime"].clone()).map_err(|_| "대신 실행을 시작하지 못했어요".into());
+            return standin_on_answer(&v);
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut s = self.lock();
@@ -524,7 +526,7 @@ impl AgentRuntime {
         let result = s.try_standin(id, now_ms);
         drop(s);
         self.bump();
-        result
+        result.map(Some)
     }
 
     /// `[대신하기 그만]`: from the next turn on, the agent runs on its own CLI again and waits for
@@ -571,6 +573,17 @@ impl AgentRuntime {
         self.bump();
         (started, left)
     }
+}
+
+/// What `POST …/node/{id}/standin {"on": true}` answered (5.5: `{ ok, runtime }`): the CLI it
+/// started on, `None` for one this version doesn't know or none named (it started all the same).
+/// `Err` only when the answer says it didn't (`ok: false`); a refusal comes as a 409 before this.
+pub(super) fn standin_on_answer(v: &serde_json::Value) -> Result<Option<Runtime>, String> {
+    if v["ok"].as_bool() == Some(false) {
+        let why = v["error"].as_str().map(str::trim).filter(|w| !w.is_empty());
+        return Err(why.unwrap_or("대신 실행을 시작하지 못했어요").to_string());
+    }
+    Ok(serde_json::from_value(v["runtime"].clone()).ok())
 }
 
 fn remote_line(e: anyhow::Error) -> String {

@@ -116,6 +116,12 @@ fn main() {
         }
         return;
     }
+    // A new app that started only after the old one rolled back runs from the `.bad-` name: it says
+    // so and ends before touching anything (docs/app-update-spec.md 4.5).
+    #[cfg(feature = "gui")]
+    if app_update::started_after_roll_back() {
+        ended_after_roll_back();
+    }
     #[cfg(all(feature = "gui", target_os = "macos"))]
     take_login_path();
     #[cfg(feature = "gui")]
@@ -134,14 +140,44 @@ fn main() {
 fn startup_failed(message: &str) -> ! {
     eprintln!("{message}");
     #[cfg(target_os = "macos")]
-    {
-        let show = "display dialog (item 1 of argv) with title \"Wovi\" buttons {\"OK\"} default button 1 \
-                    with icon stop giving up after 300";
-        // The message goes in as an argument, so nothing in it is read as a script.
-        let lines = ["-e", "on run argv", "-e", show, "-e", "end run"];
-        std::process::Command::new("/usr/bin/osascript").args(lines).arg(message).output().ok();
-    }
+    mac_dialog(message, "stop").output().ok();
     std::process::exit(1);
+}
+
+/// `osascript` showing `message` in a dialog with `icon` (`stop`, `note`).
+#[cfg(all(feature = "gui", target_os = "macos"))]
+fn mac_dialog(message: &str, icon: &str) -> std::process::Command {
+    let show = format!(
+        "display dialog (item 1 of argv) with title \"Wovi\" buttons {{\"OK\"}} default button 1 \
+         with icon {icon} giving up after 300"
+    );
+    // The message goes in as an argument, so nothing in it is read as a script.
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.args(["-e", "on run argv", "-e", &show, "-e", "end run"]).arg(message);
+    cmd
+}
+
+/// A new app that started only after the old one rolled back (docs/app-update-spec.md 4.5): says
+/// so and ends at once, before the store, the update's mark or the backend. macOS's dialog stays
+/// after this ends; Windows' message box waits for its OK.
+#[cfg(feature = "gui")]
+fn ended_after_roll_back() -> ! {
+    let message = app_update::LATE_AFTER_ROLL_BACK;
+    eprintln!("{message}");
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        mac_dialog(message, "note").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (text, title) = (wide(message), wide("Wovi"));
+        // SAFETY: both strings end with a NUL and outlive the call; no owner window.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+    }
+    std::process::exit(0);
 }
 
 /// macOS keeps an app's Quit and Hide in the menu bar, and Cmd+Q or the Dock can quit without the

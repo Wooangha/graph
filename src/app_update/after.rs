@@ -11,7 +11,7 @@ use super::download::{LockSeen, UpdateLock, lock_seen, updates_dir};
 use super::error::{Reason, UpdateError};
 use super::platform::{Os, Platform, tool, tool_command, update_target};
 use super::state::{Applied, Staged, UpdateCheck};
-use super::swap::{Layout, SwapPlan, execute, plan, remove_leftovers, undo};
+use super::swap::{Layout, SwapPlan, execute, plan, remove_leftovers, runs_rolled_back, undo};
 use crate::release::{self, APP_VERSION};
 
 /// How long the new app waits for the old one to end before it opens anyway.
@@ -29,6 +29,37 @@ pub fn set_after_update_pid(pid: u32) {
 /// The old app's pid when this app was started by an update (`--after-update <pid>`).
 pub fn after_update_pid() -> Option<u32> {
     AFTER_UPDATE.get().copied()
+}
+
+/// What a new app that started after its roll back says before it ends (5).
+pub const LATE_AFTER_ROLL_BACK: &str = "새 버전이 늦게 켜졌지만 이미 이전 버전으로 돌아왔어요. 새 버전은 닫을게요";
+
+/// 4.3, 4.5: this is a new app that started only after the old one rolled back, so it runs from
+/// the `.bad-{new}` name. `main` asks first thing and then ends, before touching anything.
+pub fn started_after_roll_back() -> bool {
+    let layout = match Platform::current().os {
+        Os::Mac => Layout::Bundle,
+        Os::Windows => Layout::File,
+        Os::Other => return false,
+    };
+    running_exe().is_some_and(|exe| runs_rolled_back(layout, &exe))
+}
+
+/// Where the running executable is now. macOS: the system's path of it (`proc_pidpath`), which
+/// follows the roll back's rename of its bundle; `current_exe` keeps the path it was started from.
+fn running_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer is as long as said, and the call writes no more than that.
+        let n = unsafe { libc::proc_pidpath(libc::getpid(), buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n > 0 {
+            buf.truncate(n as usize);
+            return Some(PathBuf::from(std::ffi::OsString::from_vec(buf)));
+        }
+    }
+    std::env::current_exe().ok()
 }
 
 fn now_ms() -> i64 {

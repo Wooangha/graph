@@ -272,6 +272,27 @@ pub fn is_leftover(entry: &str, target_name: &str, layout: Layout, is_dir: bool)
     }
 }
 
+/// Whether `exe` runs from where 4.5's roll back moves a new app that did not start in time: macOS
+/// `P/.{T}.bad-{x.y.z}` (`T` a `*.app`, `exe` in its `Contents/MacOS/`), Windows `{E}.bad-{x.y.z}`
+/// (`E` an `*.exe`), with a taken name's `-{pid}` too. Like [`is_leftover`], a name that only looks
+/// alike (`.Wovi.app.bad-mine`, `Wovi.app.bad-0.4.0` without the dot) is someone's own.
+pub fn runs_rolled_back(layout: Layout, exe: &Path) -> bool {
+    let name = |up: usize| exe.ancestors().nth(up).and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+    let bad = |entry: &str, is_app: &dyn Fn(&str) -> bool| {
+        entry.rsplit_once(".bad-").is_some_and(|(app, suffix)| is_update_suffix(suffix) && is_app(app))
+    };
+    match layout {
+        Layout::File => {
+            bad(name(0), &|e| e.len() > 4 && e.get(e.len() - 4..).is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")))
+        }
+        Layout::Bundle => {
+            name(1) == "MacOS"
+                && name(2) == "Contents"
+                && name(3).strip_prefix('.').is_some_and(|t| bad(t, &|t| t.len() > 4 && t.ends_with(".app")))
+        }
+    }
+}
+
 /// Removes the update's leftovers next to `target`. Returns what could not be removed (an `.old`
 /// still running or held by an antivirus): tried again at the next start.
 pub fn remove_leftovers(target: &Path, layout: Layout) -> Vec<PathBuf> {
@@ -570,5 +591,55 @@ mod tests {
         assert!(!is_leftover("ai-graph.exe.old-1.2.3.4", "ai-graph.exe", Layout::File, false));
         assert!(!is_leftover(".Wovi.app.new-0.4.0", "Wovi.app", Layout::Bundle, false), "not a folder");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 4.3, 4.5: a new app that starts after the roll back runs from the name [`plan`] gave it.
+    #[test]
+    fn a_new_app_started_after_its_roll_back_knows_it_from_its_path() {
+        let staged = Path::new("/store/updates/v0.4.0/x");
+        // The names the roll back gives, with a taken name's pid too.
+        let mac = plan(Layout::Bundle, Path::new("/Applications/Wovi.app"), staged, "0.3.1", "0.4.0", 77);
+        assert!(runs_rolled_back(Layout::Bundle, &mac.bad.join("Contents/MacOS/wovi")));
+        assert!(runs_rolled_back(
+            Layout::Bundle,
+            Path::new("/Users/me/Apps/.My Wovi.app.bad-10.20.30-77/Contents/MacOS/ai-graph")
+        ));
+        let win = plan(Layout::File, Path::new("C:/Wovi/ai-graph.exe"), staged, "0.3.1", "0.4.0", 77);
+        assert!(runs_rolled_back(Layout::File, &win.bad));
+        assert!(runs_rolled_back(Layout::File, Path::new("C:/Wovi/WOVI.EXE.bad-0.4.0-77")));
+
+        // Where it normally runs, and the other names an update makes.
+        for exe in [
+            "/Applications/Wovi.app/Contents/MacOS/wovi",
+            "/Applications/.Wovi.app.old-0.3.1/Contents/MacOS/wovi",
+            "/Applications/.Wovi.app.new-0.4.0/Contents/MacOS/wovi",
+            "/Users/me/src/graph/target/release/ai-graph",
+        ] {
+            assert!(!runs_rolled_back(Layout::Bundle, Path::new(exe)), "{exe}");
+        }
+        for exe in ["C:/Wovi/ai-graph.exe", "C:/Wovi/ai-graph.exe.old-0.3.1", "C:/Wovi/ai-graph.exe.new"] {
+            assert!(!runs_rolled_back(Layout::File, Path::new(exe)), "{exe}");
+        }
+        // Someone's own `.bad` names.
+        for exe in [
+            "/Applications/.Wovi.app.bad-mine/Contents/MacOS/wovi",
+            "/Applications/.Wovi.app.bad-0.4/Contents/MacOS/wovi",
+            "/Applications/Wovi.app.bad-0.4.0/Contents/MacOS/wovi",
+            "/Applications/.Wovi.bad-0.4.0/Contents/MacOS/wovi",
+            "/Applications/..app.bad-0.4.0/Contents/MacOS/wovi",
+            "/Applications/.Wovi.app.bad-0.4.0/Contents/Resources/wovi",
+            "/Applications/.Wovi.app.bad-0.4.0/wovi",
+        ] {
+            assert!(!runs_rolled_back(Layout::Bundle, Path::new(exe)), "{exe}");
+        }
+        for exe in [
+            "C:/Wovi/ai-graph.exe.bad-backup",
+            "C:/Wovi/ai-graph.exe.bad-0.4.0-x",
+            "C:/Wovi/ai-graph.bad-0.4.0",
+            "C:/Wovi/.exe.bad-0.4.0",
+            "C:/Wovi.exe.bad-0.4.0/ai-graph.exe",
+        ] {
+            assert!(!runs_rolled_back(Layout::File, Path::new(exe)), "{exe}");
+        }
     }
 }

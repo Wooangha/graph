@@ -1015,8 +1015,10 @@ impl MirrorNode {
             quota_known: n["quota_known"].as_bool().unwrap_or(false),
             quota_since_ms: n["quota_since_ms"].as_i64(),
             held_by_block: n["held_by_block"].as_bool().unwrap_or(false),
+            // A run on a CLI this version doesn't know reads as none; such a CLI's usage is left
+            // out, the rest kept (quota-routing spec 5.1).
             standin: decode(&n["standin"]),
-            usage_by_runtime: decode(&n["usage_by_runtime"]),
+            usage_by_runtime: super::standin::known_runtimes(decode(&n["usage_by_runtime"])),
             retry: decode(&n["retry"]),
             draft: decode(&n["draft"]),
             first_seq: n["first_seq"].as_u64(),
@@ -1191,6 +1193,32 @@ mod tests {
         let payload = json!({"id":1,"status":"idle","omitted_older":42,"log":[]});
         assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node, None));
         assert_eq!(node.omitted_older, 42);
+    }
+
+    /// Quota-routing spec 5.1: a CLI a later backend added reads as not there, the rest as sent.
+    #[test]
+    fn a_mirror_leaves_out_a_cli_this_version_doesnt_know() {
+        use crate::model::Runtime;
+        let run = |runtime: &str, block: &str| {
+            json!({"runtime": runtime, "model": "", "since_ms": 1,
+                   "block": {"runtime": block, "scope": "account", "reset_ms": 2}})
+        };
+        let usage = json!({"ClaudeCli": {"turns": 2}, "FutureCli": {"turns": 3}, "Agy": {"turns": 4}});
+        let mut node = NodeState::new("test".into());
+        let payload = json!({"id": 1, "standin": run("ClaudeCli", "CodexCli"), "usage_by_runtime": usage});
+        MirrorNode::decode(&payload).unwrap().apply(&mut node, None);
+        assert_eq!(
+            node.standin.as_ref().map(|st| (st.runtime, st.block.runtime)),
+            Some((Runtime::ClaudeCli, Runtime::CodexCli))
+        );
+        let mut turns: Vec<_> = node.usage_by_runtime.iter().map(|(rt, u)| (*rt, u.turns)).collect();
+        turns.sort_by_key(|(rt, _)| rt.label());
+        assert_eq!(turns, [(Runtime::Agy, 4), (Runtime::ClaudeCli, 2)]);
+        for (runtime, block) in [("FutureCli", "CodexCli"), ("ClaudeCli", "FutureCli")] {
+            let payload = json!({"id": 1, "standin": run(runtime, block)});
+            MirrorNode::decode(&payload).unwrap().apply(&mut node, None);
+            assert!(node.standin.is_none(), "{runtime} for {block}");
+        }
     }
 
     #[test]
