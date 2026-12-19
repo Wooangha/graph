@@ -24,6 +24,8 @@ mod graph_edit;
 mod graph_edits;
 #[allow(unused_imports)]
 pub use graph_edits::UndoError;
+#[cfg(feature = "gui")]
+pub(crate) use graph_edits::subject_particle;
 mod graph_merge;
 pub(crate) use graph_merge::{EditorChange, RESERVED_IDS, Received};
 pub mod cli_jobs;
@@ -38,7 +40,7 @@ pub use outside::{held_agents, limited_agents, waits_only_outside};
 mod pending;
 pub use pending::waiting_inbox;
 mod proc;
-pub(crate) use proc::pid_alive;
+pub(crate) use proc::{ProcessTree, pid_alive, tree_command};
 mod saving;
 mod scheduler;
 mod slots;

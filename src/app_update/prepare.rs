@@ -9,7 +9,9 @@ use super::error::{Reason, UpdateError};
 use super::platform::{Os, Platform};
 use super::release_info::{Check, Source, assess, fetch_release};
 use super::state::{Staged, UpdateCheck};
-use super::unpack::{check_bundle, check_content, check_listing, check_signature, extract_zip, list_zip, read_tree};
+use super::unpack::{
+    check_bundle, check_content, check_links, check_listing, check_signature, extract_zip, list_zip, read_tree,
+};
 use crate::release::APP_VERSION;
 
 /// Runs the new executable's `--version` and returns its first line.
@@ -58,10 +60,11 @@ pub fn prepare_update_with(p: &Prepare<'_>) -> Result<Staged, UpdateError> {
         other => return Err(UpdateError::new(Reason::BadRelease, format!("{other:?}, running {}", p.current))),
     };
     cancelled(p.cancel)?;
-    // Only one version is kept: other versions' folders and unfinished files go.
+    // Only one version is kept: other versions' folders and unfinished files go. The lock and
+    // another window's lock on its way in (`.lock-{pid}-{n}.tmp`) stay.
     let updates = updates_dir(p.store);
     if let Ok(items) = std::fs::read_dir(&updates) {
-        for item in items.flatten().filter(|i| i.file_name() != ".lock") {
+        for item in items.flatten().filter(|i| !i.file_name().to_string_lossy().starts_with(".lock")) {
             let path = item.path();
             if path.is_dir() {
                 std::fs::remove_dir_all(&path).ok()
@@ -107,6 +110,7 @@ fn stage(
     std::fs::remove_file(&zip).ok();
     cancelled(p.cancel)?;
     let entries = read_tree(&app_dir).map_err(|e| UpdateError::new(Reason::Unpack, e.to_string()))?;
+    check_links(&app_dir, &entries)?;
     let top = check_content(p.platform.os, &entries)?;
     let app = app_dir.join(&top);
     let exe = if p.platform.os == Os::Mac {
@@ -303,7 +307,7 @@ mod tests {
         std::fs::write(store.join("updates/x.zip.part"), "half").unwrap();
         let staged = run(&store, &feed.url, &AtomicBool::new(false)).unwrap();
         assert_eq!(staged, Staged { version: "9.0.0".into(), path: "updates/v9.0.0/app/wovi.exe".into() });
-        assert_eq!(std::fs::read_to_string(staged.full_path(&store)).unwrap(), "fake wovi 9.0.0");
+        assert_eq!(std::fs::read_to_string(staged.full_path(&store).unwrap()).unwrap(), "fake wovi 9.0.0");
         let saved = UpdateCheck::load(&store);
         assert_eq!(saved.staged.as_ref(), Some(&staged));
         assert_eq!(saved.asset.as_ref().map(|a| a.name.as_str()), Some(NAME));
@@ -367,6 +371,11 @@ mod tests {
 
     /// Serves the feed's JSON and then a zip that stops early (`cut`) or trickles until cancelled.
     fn raw_feed(size: usize, cut: bool) -> (String, std::thread::JoinHandle<()>) {
+        raw_feed_with(size, Some(size), cut)
+    }
+
+    /// [`raw_feed`] whose file says `length` in `Content-Length` (`None`: not at all).
+    fn raw_feed_with(size: usize, length: Option<usize>, cut: bool) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let json = serde_json::json!({
@@ -387,7 +396,8 @@ mod tests {
                     conn.write_all(reply.as_bytes()).ok();
                     continue;
                 }
-                conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").as_bytes()).ok();
+                let length = length.map_or(String::new(), |n| format!("Content-Length: {n}\r\n"));
+                conn.write_all(format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n").as_bytes()).ok();
                 conn.write_all(&vec![b'z'; 1000]).ok();
                 if cut {
                     return; // closed early
@@ -415,6 +425,24 @@ mod tests {
         server.join().ok();
         assert!(files_under(&store.join("updates")).is_empty());
         std::fs::remove_dir_all(&store).ok();
+    }
+
+    /// A file bigger than the release says: refused by curl when the server says so first
+    /// (`--max-filesize`), else stopped once the `.part` grows past it.
+    #[test]
+    fn a_download_bigger_than_the_release_is_stopped_and_leaves_nothing() {
+        for (name, length) in [("big-said", Some(5_000)), ("big-unsaid", None)] {
+            let (url, server) = raw_feed_with(500, length, false);
+            let store = temp_store(name);
+            let started = std::time::Instant::now();
+            let err = run(&store, &url, &AtomicBool::new(false)).unwrap_err();
+            assert_eq!(err.text(), "받은 파일이 릴리스와 달라요", "{name}: {err}");
+            assert!(started.elapsed() < Duration::from_secs(8), "{name}: stopped, not read to the end");
+            server.join().ok();
+            assert!(files_under(&store.join("updates")).is_empty(), "{name}");
+            assert!(!store.join("updates/.lock").exists(), "{name}: the lock is let go");
+            std::fs::remove_dir_all(&store).ok();
+        }
     }
 
     /// 8.16: cancelled while downloading.

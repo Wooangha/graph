@@ -32,12 +32,36 @@ pub(super) use crate::app_update::UpdateCheck;
 /// `이 PC용 파일이 아직 없음`: looked at once more after this long (2.1), then the daily round.
 const NOT_YET_RECHECK: Duration = Duration::from_secs(15 * 60);
 
-/// The card's place among the settings tab's cards (기본 모델, 한도와 예산, 알림, 앱 업데이트), for
-/// scrolling to it.
-pub(super) const CARD_INDEX: usize = 3;
+/// The first cards of the settings tab. The tab draws them in this order (`sidebar.rs`), and
+/// scrolling to 앱 업데이트 counts its place here, so a reorder can't scroll to the wrong card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsCard {
+    DefaultModel,
+    Limits,
+    Notify,
+    Update,
+}
+
+pub(super) const SETTINGS_CARDS: [SettingsCard; 4] =
+    [SettingsCard::DefaultModel, SettingsCard::Limits, SettingsCard::Notify, SettingsCard::Update];
+
+/// `card`'s place among the settings tab's cards, for scrolling to it.
+pub(super) fn card_index(card: SettingsCard) -> usize {
+    SETTINGS_CARDS.iter().position(|c| *c == card).expect("every settings card is drawn")
+}
 
 /// The toasts of the update share this key: each replaces the one before (2.4).
 const TOAST_KEY: &str = "update";
+
+/// Said when the window is closed or the app quit while the app is being swapped.
+pub(super) const CLOSE_WHILE_SWAPPING: &str = "바꾸는 중이에요. 잠시 뒤에 닫아 주세요";
+
+/// Whether the window may close (or the app quit) now. Not while swapping: from the swap to the
+/// new app's mark or the roll back the old app must live, or a new app that doesn't start would
+/// stay in place with nobody to put the old one back (4.5).
+pub(super) fn may_close(state: &UpdateState) -> bool {
+    !matches!(state, UpdateState::Swapping { .. })
+}
 
 pub(super) const BACKEND_LINE: &str =
     "이 PC 백엔드는 아직 이전 빌드예요. 에이전트 일이 끝난 뒤 앱을 다시 시작하면 바뀌어요.";
@@ -594,7 +618,8 @@ impl GraphEditor {
                 .await;
             this.update(cx, |this, cx| match got {
                 Ok(()) => {
-                    // `cx.quit()` alone skips the window's clean-up on Windows (4.5).
+                    // Still `Swapping`: `cx.quit()` ends the app without asking the window
+                    // (`may_close`). `cx.quit()` alone skips the window's clean-up on Windows (4.5).
                     this.save_and_stop_all();
                     cx.quit();
                 }
@@ -645,7 +670,18 @@ impl GraphEditor {
     /// Opens the settings tab at the card (`설정 열기`, and the remote card's `앱 업데이트`).
     pub(super) fn open_update_card(&mut self, cx: &mut Context<Self>) {
         self.open_overview_tab(OverviewTab::Settings, cx);
-        self.update.scroll.scroll_to_item(CARD_INDEX);
+        self.update.scroll.scroll_to_item(card_index(SettingsCard::Update));
+    }
+
+    /// Asked before the window closes or the app quits (`main.rs`, the menu's quit, stopping this
+    /// PC's backend): false while swapping ([`may_close`]), with a toast saying to wait.
+    pub fn may_close_now(&mut self, cx: &mut Context<Self>) -> bool {
+        if may_close(&self.update.state) {
+            return true;
+        }
+        self.notice_warn(CLOSE_WHILE_SWAPPING);
+        cx.notify();
+        false
     }
 
     /// Saves the screen's copy of `update.json`, except while a swap waits for the new app's mark.
@@ -985,6 +1021,43 @@ mod tests {
         assert!(matches!(state_from_saved(&with_file, None, None), UpdateState::Available { .. }));
         let mac = state_from_saved(&with_file, None, Some(&Blocker::MacSwapNotReady));
         assert!(matches!(mac, UpdateState::CantHere { blocker: Blocker::MacSwapNotReady, .. }));
+    }
+
+    /// Closing the window (or quitting) while swapping would leave a new app that doesn't start in
+    /// place with no roll back: refused then, allowed in every other state.
+    #[test]
+    fn the_window_does_not_close_while_swapping() {
+        assert!(!may_close(&UpdateState::Swapping { version: "0.4.0".into() }));
+        let staged = Staged { version: "0.4.0".into(), path: "updates/v0.4.0/app/wovi.exe".into() };
+        let progress = Arc::new(Progress::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        for state in [
+            UpdateState::Unchecked,
+            UpdateState::UpToDate { checked_ms: 1 },
+            UpdateState::Checking,
+            UpdateState::CheckFailed("x".into()),
+            UpdateState::Available { version: "0.4.0".into() },
+            UpdateState::NotYet { version: "0.4.0".into() },
+            UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::Unsupported },
+            // A download is cancelled by closing: nothing is half swapped.
+            UpdateState::Downloading { version: "0.4.0".into(), progress, cancel },
+            UpdateState::Ready { staged },
+            UpdateState::Failed { version: None, reason: "x".into() },
+        ] {
+            assert!(may_close(&state), "{state:?}");
+        }
+        assert_eq!(CLOSE_WHILE_SWAPPING, "바꾸는 중이에요. 잠시 뒤에 닫아 주세요");
+    }
+
+    /// The tab draws its first cards in `SETTINGS_CARDS`' order and `설정 열기` scrolls to the
+    /// update card's place in it.
+    #[test]
+    fn the_update_card_is_found_by_its_key() {
+        assert_eq!(card_index(SettingsCard::Update), 3);
+        assert_eq!(card_index(SettingsCard::DefaultModel), 0);
+        for card in SETTINGS_CARDS {
+            assert_eq!(SETTINGS_CARDS.iter().filter(|c| **c == card).count(), 1, "{card:?} once");
+        }
     }
 
     /// 8.14: the line only while the builds differ; the button only when the backend may be

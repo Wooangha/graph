@@ -1,7 +1,7 @@
 //! `<store>/update.json` (docs/app-update-spec.md 6): the daily check, the file it chose, a version
 //! ready to restart into, and the new app's "I started" mark.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,8 +21,22 @@ pub struct Staged {
 }
 
 impl Staged {
-    pub fn full_path(&self, store: &Path) -> PathBuf {
-        self.path.split('/').filter(|p| !p.is_empty()).fold(store.to_path_buf(), |path, part| path.join(part))
+    /// The app's path below `store`. `None` unless every part of `path` is a plain name (no `..`,
+    /// `.`, root, drive or `\\server` share, no `\` or `:` on any system): a changed `update.json`
+    /// can't point the swap at a file elsewhere. Such a `staged` counts as missing.
+    pub fn full_path(&self, store: &Path) -> Option<PathBuf> {
+        if self.path.is_empty() || self.path.contains(['\\', ':']) {
+            return None;
+        }
+        let mut path = store.to_path_buf();
+        for part in self.path.split('/') {
+            let mut components = Path::new(part).components();
+            match (components.next(), components.next()) {
+                (Some(Component::Normal(name)), None) => path.push(name),
+                _ => return None,
+            }
+        }
+        Some(path)
     }
 }
 
@@ -119,7 +133,9 @@ impl UpdateCheck {
 
     /// The version ready to restart into: newer than `current`, and its app still there.
     pub fn ready(&self, store: &Path, current: &str) -> Option<&Staged> {
-        self.staged.as_ref().filter(|s| release::is_newer(&s.version, current) && s.full_path(store).exists())
+        self.staged
+            .as_ref()
+            .filter(|s| release::is_newer(&s.version, current) && s.full_path(store).is_some_and(|p| p.exists()))
     }
 
     /// The start-up rule for `staged` (6): dropped unless it is [`Self::ready`]. True when dropped.
@@ -194,7 +210,7 @@ mod tests {
         let staged = |v: &str| Staged { version: v.into(), path: format!("updates/v{v}/app/wovi.exe") };
         let mut c = UpdateCheck { staged: Some(staged("1.2.4")), ..Default::default() };
         assert!(!c.drop_stale_staged(&root, "1.2.3"), "newer and there: kept");
-        assert_eq!(c.ready(&root, "1.2.3").unwrap().full_path(&root), root.join("updates/v1.2.4/app/wovi.exe"));
+        assert_eq!(c.ready(&root, "1.2.3").unwrap().full_path(&root), Some(root.join("updates/v1.2.4/app/wovi.exe")));
         c.save(&root).unwrap();
         assert_eq!(UpdateCheck::load(&root), c, "saved and read back");
         for current in ["1.2.4", "1.2.5"] {
@@ -204,6 +220,43 @@ mod tests {
         }
         let mut gone = UpdateCheck { staged: Some(staged("1.2.5")), ..Default::default() };
         assert!(gone.drop_stale_staged(&root, "1.2.3"), "the file is not there");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A `staged.path` that is not plain names below the store is treated as missing, on every
+    /// system, even when the file it would name is there.
+    #[test]
+    fn a_staged_path_outside_the_store_counts_as_missing() {
+        let root = temp_root("escape");
+        let store = root.join("store");
+        std::fs::create_dir_all(store.join("updates/v1.2.4/app")).unwrap();
+        std::fs::write(store.join("updates/v1.2.4/app/wovi.exe"), "new").unwrap();
+        std::fs::write(root.join("evil.exe"), "not ours").unwrap();
+        let staged = |path: &str| Staged { version: "1.2.4".into(), path: path.into() };
+        assert_eq!(
+            staged("updates/v1.2.4/app/wovi.exe").full_path(&store),
+            Some(store.join("updates").join("v1.2.4").join("app").join("wovi.exe"))
+        );
+        for bad in [
+            "../evil.exe",
+            "updates/../../evil.exe",
+            "updates/v1.2.4/app/..",
+            "./updates/v1.2.4/app/wovi.exe",
+            "/abs/wovi.exe",
+            "//srv/x",
+            "updates//v1.2.4/app/wovi.exe",
+            "C:\\x",
+            "C:x",
+            "C:/x",
+            "\\\\srv\\x",
+            "updates\\v1.2.4\\app\\wovi.exe",
+            "",
+        ] {
+            assert_eq!(staged(bad).full_path(&store), None, "{bad:?}");
+            let mut c = UpdateCheck { staged: Some(staged(bad)), ..Default::default() };
+            assert!(c.ready(&store, "1.2.3").is_none(), "{bad:?}");
+            assert!(c.drop_stale_staged(&store, "1.2.3"), "{bad:?}: dropped");
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }

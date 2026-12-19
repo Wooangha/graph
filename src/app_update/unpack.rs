@@ -140,6 +140,69 @@ pub fn link_escapes(link: &str, target: &Path) -> bool {
     target.to_string_lossy().contains('\\')
 }
 
+/// How many links one path may pass through before it counts as a loop (Linux allows 40).
+const MAX_LINK_HOPS: usize = 40;
+
+/// Whether the link at `link` (below `root`, with `/`) leads outside `root` when the system
+/// follows it: every link on the way is read from the disk, so chains (`d -> ..`, then
+/// `x -> d/..`) count, and `..` goes up from where the links led. A part that isn't there is
+/// followed by its text, so a dangling link pointing outside leaves too. An absolute target, a
+/// `\` in one, a loop or a link that can't be read count as leaving.
+pub fn link_leaves(root: &Path, link: &str) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else { return true };
+    // `Some(name)` or `None` for `..`, still to walk; `at` the real folders walked, below `root`.
+    let mut todo: std::collections::VecDeque<Option<std::ffi::OsString>> =
+        link.split('/').filter(|p| !p.is_empty()).map(|p| Some(p.into())).collect();
+    let mut at = root.clone();
+    let mut depth = 0usize;
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        let Some(name) = part else {
+            if depth == 0 {
+                return true;
+            }
+            at.pop();
+            depth -= 1;
+            continue;
+        };
+        let here = at.join(&name);
+        let is_link = std::fs::symlink_metadata(&here).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            // A folder, a file, or nothing there: its name as written.
+            at = here;
+            depth += 1;
+            continue;
+        }
+        hops += 1;
+        let Ok(target) = std::fs::read_link(&here) else { return true };
+        if hops > MAX_LINK_HOPS || target.to_string_lossy().contains('\\') {
+            return true;
+        }
+        let mut parts = Vec::new();
+        for c in target.components() {
+            match c {
+                Component::Normal(n) => parts.push(Some(n.to_os_string())),
+                Component::ParentDir => parts.push(None),
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => return true,
+            }
+        }
+        for p in parts.into_iter().rev() {
+            todo.push_front(p);
+        }
+    }
+    // What the system makes of it, where it can: inside too.
+    std::fs::canonicalize(root.join(link)).is_ok_and(|real| !real.starts_with(&root))
+}
+
+/// 11c on the disk: no link in the unpacked folder `root` leads outside it ([`link_leaves`]).
+pub fn check_links(root: &Path, entries: &[Entry]) -> Result<(), UpdateError> {
+    match entries.iter().find(|e| matches!(e.kind, EntryKind::Symlink(_)) && link_leaves(root, &e.path)) {
+        Some(link) => Err(UpdateError::new(Reason::Content, format!("{} leads outside", link.path))),
+        None => Ok(()),
+    }
+}
+
 /// The app inside the unpacked folder, from its listing: macOS one `*.app` folder and nothing
 /// else at the top; Windows one `wovi.exe` or `ai-graph.exe` and at most a `README.md`, no
 /// folders. No link may point outside. Returns the app's top-level name.
@@ -266,41 +329,53 @@ pub fn check_signature(bundle: &Path) -> Result<(), UpdateError> {
 /// How long `--version` may take.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Runs `exe --version` and returns its first line. Fails after `timeout`, killing it.
+/// Runs `exe --version` and returns its first line. Fails after `timeout`, killing it and all it
+/// started: its output is read under the same deadline, so a process it left behind holding the
+/// pipe can't make this wait.
 pub fn run_version(exe: &Path, timeout: Duration) -> Result<String, String> {
     let mut cmd = tool_command(exe);
     cmd.arg("--version").stdout(Stdio::piped()).stderr(Stdio::null());
+    crate::runtime::tree_command(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("starting {}: {e}", exe.display()))?;
     let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let mut child = crate::runtime::ProcessTree::new(child);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut out = String::new();
         if let Some(mut p) = stdout {
             std::io::Read::read_to_string(&mut p, &mut out).ok();
         }
-        out
+        tx.send(out).ok();
     });
     let deadline = Instant::now() + timeout;
-    loop {
+    let late = || format!("--version did not end in {} s", timeout.as_secs_f32());
+    let stop = |child: &mut crate::runtime::ProcessTree| {
+        child.kill().ok();
+        child.wait().ok();
+    };
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = reader.join().unwrap_or_default();
-                if !status.success() {
-                    return Err(format!("--version ended with {status}"));
-                }
-                return Ok(out.lines().next().unwrap_or_default().trim().to_string());
-            }
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                child.kill().ok();
-                child.wait().ok();
-                return Err(format!("--version did not end in {} s", timeout.as_secs()));
+                stop(&mut child);
+                return Err(late());
             }
             Err(e) => {
-                child.kill().ok();
+                stop(&mut child);
                 return Err(e.to_string());
             }
         }
+    };
+    // Its output: what it left running may still hold the pipe.
+    let Ok(out) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        stop(&mut child);
+        return Err(late());
+    };
+    if !status.success() {
+        return Err(format!("--version ended with {status}"));
     }
+    Ok(out.lines().next().unwrap_or_default().trim().to_string())
 }
 
 /// The real probe for [`super::prepare::Prepare::probe`].
@@ -382,6 +457,53 @@ mod tests {
         assert!(link_escapes("a/l", Path::new("../../c")));
         assert!(link_escapes("l", Path::new("../c")));
         assert!(link_escapes("a/l", Path::new("/a")));
+    }
+
+    /// Links read from the disk: a chain that ends outside, or a dangling link whose text points
+    /// outside, is refused though each link alone looks inside on paper.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_that_ends_outside_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("wovi-links-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let app = root.join("Wovi.app");
+        let ver = app.join("Contents/Frameworks/X.framework/Versions");
+        std::fs::create_dir_all(ver.join("A")).unwrap();
+        std::fs::write(ver.join("A/X"), "x").unwrap();
+        symlink("A", ver.join("Current")).unwrap();
+        symlink("Versions/Current/X", app.join("Contents/Frameworks/X.framework/X")).unwrap();
+        symlink("Contents/../Contents", app.join("ok")).unwrap();
+        symlink("../Wovi.app/Contents", app.join("up-and-back")).unwrap();
+        symlink("Contents/not-yet/../Info.plist", app.join("dangling-inside")).unwrap();
+        let tree = read_tree(&root).unwrap();
+        check_links(&root, &tree).unwrap();
+        for e in tree.iter().filter(|e| matches!(e.kind, EntryKind::Symlink(_))) {
+            assert!(!link_leaves(&root, &e.path), "{}", e.path);
+        }
+
+        // `d -> ..` is the folder above `Wovi.app` (still inside), and `x -> d/..` one more up.
+        symlink("..", app.join("d")).unwrap();
+        assert!(!link_leaves(&root, "Wovi.app/d"));
+        symlink("d/..", app.join("x")).unwrap();
+        assert!(!link_escapes("Wovi.app/x", Path::new("d/..")), "on paper it stays");
+        assert!(link_leaves(&root, "Wovi.app/x"));
+        // Through two links: `a -> b`, `b -> ../..`.
+        symlink("b", app.join("a")).unwrap();
+        symlink("../..", app.join("b")).unwrap();
+        assert!(link_leaves(&root, "Wovi.app/a"));
+        // Dangling, its text going outside; a loop; an absolute target.
+        symlink("../../nowhere/x", app.join("dangling")).unwrap();
+        assert!(link_leaves(&root, "Wovi.app/dangling"));
+        symlink("loop2", app.join("loop1")).unwrap();
+        symlink("loop1", app.join("loop2")).unwrap();
+        assert!(link_leaves(&root, "Wovi.app/loop1"));
+        symlink(app.join("Contents"), app.join("abs")).unwrap();
+        assert!(link_leaves(&root, "Wovi.app/abs"));
+        let tree = read_tree(&root).unwrap();
+        let err = check_links(&root, &tree).unwrap_err();
+        assert_eq!(err.text(), "받은 파일의 내용이 예상과 달라요");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[cfg(unix)]
@@ -467,6 +589,23 @@ mod tests {
         let started = Instant::now();
         assert!(run_version(&slow, Duration::from_millis(300)).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
+        // Ends at once but leaves a sleeping process holding its output: still the deadline, and
+        // that process is ended too.
+        let pid_file = root.join("grandchild.pid");
+        let body = format!("sleep 30 &\necho $! > '{}'\necho 1.2.3", pid_file.display());
+        let holder = script("holder", &body);
+        let started = Instant::now();
+        let err = run_version(&holder, Duration::from_millis(500)).unwrap_err();
+        assert!(err.contains("did not end"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let grandchild: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // Killed and waiting to be reaped (`Z` in Linux's `/proc`) counts as gone.
+        let zombie = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !crate::runtime::pid_alive(grandchild) || zombie(grandchild)
+        });
+        assert!(gone, "the sleeping grandchild {grandchild} was killed");
         assert!(run_version(&script("fails", "exit 3"), VERSION_TIMEOUT).is_err());
         assert!(run_version(&root.join("missing"), VERSION_TIMEOUT).is_err());
         std::fs::remove_dir_all(&root).ok();

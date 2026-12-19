@@ -29,6 +29,10 @@ pub struct GraphEdit {
     /// What it changed, in the words of the log.
     pub items: Vec<String>,
     pub undone: bool,
+    /// The agents it added, by id (a name may have been changed on a clash). `None` from an older
+    /// backend, whose list doesn't say: the editor then goes by the names in `items`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<Vec<u64>>,
     /// Only on the backend that made it: a mirror gets none.
     #[serde(skip)]
     pub diff: GraphDiff,
@@ -49,6 +53,7 @@ pub fn decode_edits(v: &Value) -> Vec<GraphEdit> {
                 summary: Vec::new(),
                 items: serde_json::from_value(e["summary"].clone()).unwrap_or_default(),
                 undone: e["undone"].as_bool().unwrap_or_default(),
+                added: e.get("added").and_then(|a| serde_json::from_value(a.clone()).ok()),
                 diff: GraphDiff::default(),
             })
         })
@@ -65,10 +70,23 @@ impl super::GraphHistory {
 
 /// What an editor shows of an edit: no instructions, no diff.
 pub fn edit_json(e: &GraphEdit) -> Value {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "id": e.id, "rev": e.rev, "by": e.by, "by_name": e.by_name, "ms": e.ms,
         "summary": e.items, "undone": e.undone,
-    })
+    });
+    if let Some(added) = &e.added {
+        v["added"] = serde_json::json!(added);
+    }
+    v
+}
+
+/// The agents a diff adds.
+fn added_ids(diff: &GraphDiff) -> Vec<u64> {
+    diff.node_changes()
+        .iter()
+        .filter(|(_, before, after)| before.is_none() && after.is_some())
+        .map(|(id, ..)| *id)
+        .collect()
 }
 
 /// The settings fields an edit may change, with their names in the log.
@@ -144,10 +162,11 @@ fn changed_agent_line(by: &str, before: &AgentNode, after: &AgentNode) -> Option
     if !changed.is_empty() {
         let labels: Vec<&str> = changed.iter().map(|(_, l)| *l).collect();
         let labels = labels.join("·");
-        parts.push(format!("{by}가 {labels}{} 바꿨어요", object_particle(&labels)));
+        parts.push(format!("{by}{} {labels}{} 바꿨어요", subject_particle(by), object_particle(&labels)));
     }
     if before.archived != after.archived {
-        parts.push(format!("{by}가 {}", if after.archived { "보관했어요" } else { "복원했어요" }));
+        let done = if after.archived { "보관했어요" } else { "복원했어요" };
+        parts.push(format!("{by}{} {done}", subject_particle(by)));
     }
     if parts.is_empty() {
         return None;
@@ -160,10 +179,21 @@ fn changed_agent_line(by: &str, before: &AgentNode, after: &AgentNode) -> Option
     Some((parts.join(" · "), details))
 }
 
+/// Whether `word` ends in a Hangul syllable with a final consonant (받침).
+fn ends_in_consonant(word: &str) -> bool {
+    let last = word.chars().last().map_or(0, u32::from);
+    (0xAC00..=0xD7A3).contains(&last) && !(last - 0xAC00).is_multiple_of(28)
+}
+
 /// 을 after a final consonant, 를 otherwise.
 fn object_particle(word: &str) -> &'static str {
-    let last = word.chars().last().map_or(0, u32::from);
-    if (0xAC00..=0xD7A3).contains(&last) && !(last - 0xAC00).is_multiple_of(28) { "을" } else { "를" }
+    if ends_in_consonant(word) { "을" } else { "를" }
+}
+
+/// The subject particle after `word`: 이 after a Hangul final consonant (`리뷰어팀이`), 가
+/// otherwise (`head가`, `검토자가`).
+pub(crate) fn subject_particle(word: &str) -> &'static str {
+    if ends_in_consonant(word) { "이" } else { "가" }
 }
 
 impl State {
@@ -207,8 +237,19 @@ impl State {
                 );
             }
         }
-        let edit =
-            GraphEdit { id: rev, rev, by: caller, by_name, ms, summary: summary.to_vec(), items, undone: false, diff };
+        let added = Some(added_ids(&diff));
+        let edit = GraphEdit {
+            id: rev,
+            rev,
+            by: caller,
+            by_name,
+            ms,
+            summary: summary.to_vec(),
+            items,
+            undone: false,
+            added,
+            diff,
+        };
         let edits = &mut self.graph_history.edits;
         edits.push_back(edit);
         while edits.len() > MAX_GRAPH_EDITS {

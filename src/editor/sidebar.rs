@@ -25,6 +25,7 @@ use super::theme::{
     SIDEBAR_DEFAULT_W, TEXT, alpha, fmt_tokens, folder_name, preview, status_color,
 };
 use super::title_bar;
+use super::update_check::{SETTINGS_CARDS, SettingsCard};
 use super::{
     DeleteSelected, Drag, GraphEditor, NewProject, OpenPalette, OpenProject, OverviewTab, SaveProject, ShowShortcuts,
     StopAll, Tab, ToggleNav, ToggleTerminal, ToolbarMenu,
@@ -753,10 +754,8 @@ impl GraphEditor {
         let scroll = div().id("overview").flex_1().min_h_0().overflow_y_scroll().p_4().flex().flex_col().gap_4();
         match tab {
             OverviewTab::Usage => scroll.child(self.render_usage_card()).child(quota_card),
-            // The cards' order: `update_check::CARD_INDEX` counts them to scroll to 앱 업데이트.
-            OverviewTab::Settings => scroll
-                .track_scroll(&self.update.scroll)
-                .child(
+            OverviewTab::Settings => {
+                let mut default_card = Some(
                     div().flex().flex_col().gap_2().child(section_label("기본 모델")).child(
                         card()
                             .gap_3()
@@ -771,51 +770,61 @@ impl GraphEditor {
                             )
                             .child(default_rows),
                     ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section_label("한도와 예산"))
-                        .child(card().gap_3().children(limit_rows).child(self.render_budget_rows(cx))),
-                )
-                .child(self.render_notify_card(cx))
-                .child(self.render_update_card(cx))
-                .child(self.render_backend_card(cx))
-                .children(self.render_confirm(Confirm::ShutdownBackend, cx))
-                .children(self.render_remote_backend_card(cx))
-                .child(self.render_local_remote_access_card(cx))
-                .child(health_card)
-                .child(templates_card)
-                .children(self.render_confirm(Confirm::ResetAllSessions, cx))
-                .child(
-                    div().flex().flex_col().gap_2().child(section_label("정리")).child(
+                );
+                let mut limits_card = Some(limit_rows);
+                // In `SETTINGS_CARDS`' order, which scrolling to 앱 업데이트 counts.
+                let first = SETTINGS_CARDS.map(|c| match c {
+                    SettingsCard::DefaultModel => default_card.take().map(IntoElement::into_any_element),
+                    SettingsCard::Limits => limits_card.take().map(|rows| {
                         div()
                             .flex()
+                            .flex_col()
                             .gap_2()
-                            .child(
-                                ghost("reset-all")
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .child("모든 세션 초기화")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.confirm = Some(Confirm::ResetAllSessions);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ghost("clear-reqs")
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .child("끝난 요청 정리")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.runtime.clear_completed_requests();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-                ),
+                            .child(section_label("한도와 예산"))
+                            .child(card().gap_3().children(rows).child(self.render_budget_rows(cx)))
+                            .into_any_element()
+                    }),
+                    SettingsCard::Notify => Some(self.render_notify_card(cx)),
+                    SettingsCard::Update => Some(self.render_update_card(cx)),
+                });
+                scroll
+                    .track_scroll(&self.update.scroll)
+                    .children(first.into_iter().flatten())
+                    .child(self.render_backend_card(cx))
+                    .children(self.render_confirm(Confirm::ShutdownBackend, cx))
+                    .children(self.render_remote_backend_card(cx))
+                    .child(self.render_local_remote_access_card(cx))
+                    .child(health_card)
+                    .child(templates_card)
+                    .children(self.render_confirm(Confirm::ResetAllSessions, cx))
+                    .child(
+                        div().flex().flex_col().gap_2().child(section_label("정리")).child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    ghost("reset-all")
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child("모든 세션 초기화")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.confirm = Some(Confirm::ResetAllSessions);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    ghost("clear-reqs")
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child("끝난 요청 정리")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.runtime.clear_completed_requests();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                    )
+            }
             _ => {
                 let empty = self.graph.nodes.is_empty();
                 let help_open = self.help_open || empty;

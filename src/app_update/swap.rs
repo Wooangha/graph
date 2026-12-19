@@ -140,15 +140,24 @@ pub fn execute_with(plan: &SwapPlan, rename: &mut Rename<'_>, retry: Retry) -> R
         return Err(swap_error(&e, "moving the running app aside"));
     }
     if let Err(e) = retried(rename, &plan.new, &plan.target, retry) {
-        let back = retried(rename, &plan.old, &plan.target, retry);
+        if let Err(back) = retried(rename, &plan.old, &plan.target, retry) {
+            // Neither app has the target's name now: `.new` stays (it may be all that runs), and
+            // the card says where the old one is.
+            return Err(stuck_error(&e, &back, &plan.old));
+        }
         remove_any(&plan.new).ok();
-        let note = match back {
-            Ok(()) => "putting the new app in place".to_string(),
-            Err(b) => format!("putting the new app in place; the old one stays at {}: {b}", plan.old.display()),
-        };
-        return Err(swap_error(&e, &note));
+        return Err(swap_error(&e, "putting the new app in place"));
     }
     Ok(())
+}
+
+/// Step 3 and putting the old app back both failed: `앱을 바꾸지 못했어요: {OS 오류} 이전 앱은
+/// {경로}에 있어요.`, never said as a full disk (the path must show).
+fn stuck_error(e: &io::Error, back: &io::Error, old: &Path) -> UpdateError {
+    UpdateError::new(
+        Reason::Swap(format!("{e} 이전 앱은 {}에 있어요.", old.display())),
+        format!("putting the new app in place: {e}; putting the old one back: {back}"),
+    )
 }
 
 /// 4.5's automatic roll back: the new app to `.bad`, the old one back to its name.
@@ -166,17 +175,34 @@ pub fn undo_with(plan: &SwapPlan, rename: &mut Rename<'_>, retry: Retry) -> Resu
     Ok(())
 }
 
+/// The suffix [`plan`] puts after `.old-`, `.new-` and `.bad-`: a version `x.y.z`, with `-{pid}`
+/// when that name was taken.
+fn is_update_suffix(s: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let (version, pid) = match s.split_once('-') {
+        Some((v, pid)) => (v, Some(pid)),
+        None => (s, None),
+    };
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| digits(p)) && pid.is_none_or(digits)
+}
+
 /// Whether `entry` (a name in the target's folder) is one of the names only an update makes
-/// (4.5 step 3): Windows `E.old-*`, `E.new`, `E.bad-*`; macOS `.T.old-*`, `.T.new-*`, `.T.bad-*`.
-pub fn is_leftover(entry: &str, target_name: &str, layout: Layout) -> bool {
+/// (4.5 step 3): Windows `E.new`, `E.old-{x.y.z}`, `E.bad-{x.y.z}`; macOS `.T.old-{x.y.z}`,
+/// `.T.new-{x.y.z}`, `.T.bad-{x.y.z}`, folders only (`is_dir`). A taken name's `-{pid}` too.
+/// Anything else that looks alike (`E.old-backup-mine`) is someone's own and stays.
+pub fn is_leftover(entry: &str, target_name: &str, layout: Layout, is_dir: bool) -> bool {
     match layout {
         Layout::File => entry.strip_prefix(target_name).is_some_and(|rest| {
             rest == ".new"
-                || rest.strip_prefix(".old-").or_else(|| rest.strip_prefix(".bad-")).is_some_and(|v| !v.is_empty())
+                || rest.strip_prefix(".old-").or_else(|| rest.strip_prefix(".bad-")).is_some_and(is_update_suffix)
         }),
-        Layout::Bundle => entry.strip_prefix('.').and_then(|e| e.strip_prefix(target_name)).is_some_and(|rest| {
-            [".old-", ".new-", ".bad-"].iter().any(|p| rest.strip_prefix(p).is_some_and(|v| !v.is_empty()))
-        }),
+        Layout::Bundle => {
+            is_dir
+                && entry.strip_prefix('.').and_then(|e| e.strip_prefix(target_name)).is_some_and(|rest| {
+                    [".old-", ".new-", ".bad-"].iter().any(|p| rest.strip_prefix(p).is_some_and(is_update_suffix))
+                })
+        }
     }
 }
 
@@ -190,7 +216,9 @@ pub fn remove_leftovers(target: &Path, layout: Layout) -> Vec<PathBuf> {
     let mut left = Vec::new();
     for item in items.flatten() {
         let entry = item.file_name().to_string_lossy().into_owned();
-        if is_leftover(&entry, name, layout) && remove_any(&item.path()).is_err() {
+        // Not following a link: a link named like a bundle is not one.
+        let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+        if is_leftover(&entry, name, layout, is_dir) && remove_any(&item.path()).is_err() {
             left.push(item.path());
         }
     }
@@ -278,6 +306,37 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Step 3 fails, and so does putting the old app back: the copy stays (nothing else may be
+    /// there to start) and the card says where the old app is.
+    #[test]
+    fn a_swap_that_cannot_go_back_keeps_the_copy_and_says_where_the_old_app_is() {
+        let (root, p) = windows("win-stuck");
+        let d = root.join("D");
+        let (new, old) = (p.new.clone(), p.old.clone());
+        let err = execute_with(
+            &p,
+            &mut |a, b| {
+                if a == new || a == old {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "held by an antivirus"));
+                }
+                std::fs::rename(a, b)
+            },
+            QUICK,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.text(),
+            format!("앱을 바꾸지 못했어요: held by an antivirus 이전 앱은 {}에 있어요.", p.old.display())
+        );
+        assert_eq!(names(&d), ["ai-graph.exe.new", "ai-graph.exe.old-0.3.1"], "the copy is not removed");
+        assert_eq!(std::fs::read_to_string(&p.new).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&p.old).unwrap(), "old");
+        // A full disk is still said with the path.
+        let full = io::Error::from(io::ErrorKind::StorageFull);
+        assert!(matches!(stuck_error(&full, &full, &p.old).reason, Reason::Swap(_)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// 8.7, the macOS shape (names of 4.3; the swap itself is not used on macOS yet).
     #[test]
     fn a_bundle_swap_uses_hidden_names_and_is_undone_when_the_last_rename_fails() {
@@ -330,13 +389,23 @@ mod tests {
             "ai-graph.exe.old-",
             "ai-graph.exe.newer",
             ".ai-graph.exe.old-1",
+            // Someone's own copies, named alike but not with a version.
+            "ai-graph.exe.old-backup-mine",
+            "ai-graph.exe.old-1",
+            "ai-graph.exe.old-0.3",
+            "ai-graph.exe.bad-0.4.0-x",
+            "ai-graph.exe.new-0.4.0",
+            // A file named like a bundle's leftover.
+            ".Wovi.app.old-0.2.0",
         ] {
             std::fs::write(root.join(f), "").unwrap();
         }
         for d in [
             ".Wovi.app.old-0.3.1/Contents",
+            ".Wovi.app.old-0.3.1-77",
             ".Wovi.app.new-0.4.0",
             ".Wovi.app.bad-0.4.0",
+            ".Wovi.app.old-mine",
             ".Other.app.old-1",
             "Wovi.app",
         ] {
@@ -348,16 +417,27 @@ mod tests {
             names(&root),
             [
                 ".Other.app.old-1",
+                ".Wovi.app.old-0.2.0",
+                ".Wovi.app.old-mine",
                 ".ai-graph.exe.old-1",
                 "Wovi.app",
                 "ai-graph.exe",
+                "ai-graph.exe.bad-0.4.0-x",
+                "ai-graph.exe.new-0.4.0",
                 "ai-graph.exe.newer",
                 "ai-graph.exe.old-",
+                "ai-graph.exe.old-0.3",
+                "ai-graph.exe.old-1",
+                "ai-graph.exe.old-backup-mine",
                 "notes.old",
                 "other.exe.old-1",
                 "x.old"
             ]
         );
+        assert!(is_leftover("ai-graph.exe.old-10.20.30-4567", "ai-graph.exe", Layout::File, false));
+        assert!(!is_leftover("ai-graph.exe.old-1.2.3-", "ai-graph.exe", Layout::File, false));
+        assert!(!is_leftover("ai-graph.exe.old-1.2.3.4", "ai-graph.exe", Layout::File, false));
+        assert!(!is_leftover(".Wovi.app.new-0.4.0", "Wovi.app", Layout::Bundle, false), "not a folder");
         std::fs::remove_dir_all(&root).ok();
     }
 }

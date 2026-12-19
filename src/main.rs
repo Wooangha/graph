@@ -149,7 +149,13 @@ fn startup_failed(message: &str) -> ! {
 #[cfg(all(feature = "gui", target_os = "macos"))]
 fn mac_app_menu(editor: Option<gpui::Entity<editor::GraphEditor>>, cx: &mut App) {
     use gpui::{Menu, MenuItem};
-    cx.on_action(|_: &editor::Quit, cx| cx.quit());
+    let quitting = editor.clone();
+    cx.on_action(move |_: &editor::Quit, cx| {
+        // Not while the app is being swapped (the update's roll back).
+        if quitting.as_ref().is_none_or(|e| e.update(cx, |e, cx| e.may_close_now(cx))) {
+            cx.quit();
+        }
+    });
     cx.on_action(|_: &editor::HideApp, cx| cx.hide());
     cx.set_menus(vec![Menu {
         name: "Wovi".into(),
@@ -253,8 +259,14 @@ fn run_desktop(args: &[String]) {
                         let entity = cx.entity();
                         let close_entity = entity.clone();
                         window.on_window_should_close(cx, move |_, cx| {
-                            close_entity.update(cx, |e, _| e.save_and_stop_all());
-                            true
+                            // Not while the app is being swapped (the update's roll back).
+                            close_entity.update(cx, |e, cx| {
+                                let close = e.may_close_now(cx);
+                                if close {
+                                    e.save_and_stop_all();
+                                }
+                                close
+                            })
                         });
                         window.focus(&view.focus_handle(cx), cx);
                         cx.activate(true);
