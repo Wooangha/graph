@@ -283,6 +283,38 @@ pub struct AgentNode {
     pub y: f32,
     /// CLI session to resume; kept across app restarts.
     pub session_id: Option<String>,
+    /// Which CLI may run this agent while its own is held back by a usage limit
+    /// (`docs/quota-routing-spec.md` 5.1). Only the user changes it: `edit_graph` can't.
+    pub standin: AgentStandin,
+}
+
+/// An agent's own choice of the CLI that stands in for its CLI (quota-routing spec 5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentStandin {
+    /// The graph's setting ([`Limits::standin_for`]), then the other CLIs.
+    #[default]
+    Graph,
+    /// Never: it waits (it relies on something only its CLI has).
+    Never,
+    /// Only this CLI.
+    Use(Runtime),
+}
+
+/// What a graph does when a usage limit holds its agents back for long (quota-routing spec 5.1).
+/// A short one is always waited out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LongBlock {
+    /// Another CLI stands in right away.
+    StandIn,
+    /// Waits: no stand-in button, and out of the badge.
+    Wait,
+    /// The inbox item offers to stand in; nothing starts without the user. A later mode reads as
+    /// this.
+    #[default]
+    #[serde(other)]
+    Ask,
 }
 
 impl Default for AgentNode {
@@ -313,6 +345,7 @@ impl Default for AgentNode {
             x: 0.0,
             y: 0.0,
             session_id: None,
+            standin: AgentStandin::Graph,
         }
     }
 }
@@ -461,6 +494,13 @@ pub struct Limits {
     /// `wait_all_replies`.
     #[serde(default)]
     pub max_wait_min: Option<u32>,
+    /// When a usage limit holds agents back for long: ask, stand in, or wait (quota-routing spec
+    /// 5.1). Here with the other limits so an older editor's save keeps it (graph-edit spec 5.3).
+    pub long_block: LongBlock,
+    /// The CLI that stands in for Claude, Codex and Antigravity while each is held back.
+    pub standin_for_claude: Runtime,
+    pub standin_for_codex: Runtime,
+    pub standin_for_agy: Runtime,
 }
 
 impl Default for Limits {
@@ -477,12 +517,27 @@ impl Default for Limits {
             max_tokens: 0,
             max_cost_usd: 0.0,
             max_wait_min: None,
+            long_block: LongBlock::Ask,
+            standin_for_claude: Runtime::CodexCli,
+            standin_for_codex: Runtime::ClaudeCli,
+            standin_for_agy: Runtime::ClaudeCli,
         }
     }
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl Limits {
+    /// The graph's choice of the CLI that stands in for `runtime`; `None` when it names `runtime`
+    /// itself.
+    pub fn standin_for(&self, runtime: Runtime) -> Option<Runtime> {
+        let to = match runtime {
+            Runtime::ClaudeCli => self.standin_for_claude,
+            Runtime::CodexCli => self.standin_for_codex,
+            Runtime::Agy => self.standin_for_agy,
+        };
+        (to != runtime).then_some(to)
+    }
+
     /// What `kind` goes back to when "no limit" is turned off without an earlier number.
     pub fn fallback(kind: LimitKind) -> u32 {
         match kind {

@@ -1923,6 +1923,7 @@ mod tests {
             blocks: Default::default(),
             defaults: Default::default(),
             trim_keep: Default::default(),
+            ready: Default::default(),
         };
         s.nodes.insert(id, NodeState::new("t".into()));
         let rt = AgentRuntime {

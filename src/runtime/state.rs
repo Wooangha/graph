@@ -52,6 +52,9 @@ pub struct State {
     pub defaults: std::sync::Arc<super::defaults::RuntimeDefaults>,
     /// What a mirror cut from the log whose older history the editor holds (log-history 5.1).
     pub trim_keep: super::trimmed::TrimKeep,
+    /// Where the stand-in rules read whether a CLI is installed and signed in
+    /// (`docs/quota-routing-spec.md` 5.2): the backend's CLI check, or a test's values.
+    pub ready: super::ReadySource,
 }
 
 impl State {
