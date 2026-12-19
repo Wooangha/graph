@@ -177,6 +177,11 @@ pub struct LogEntry {
     /// The turn (the node's `turn_seq`) this entry was written in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
+    /// The request the turn works on, on the lines that open and close it (reply-rules spec
+    /// 5.2): in a turn of replies the ids of the lines are the children's, so this tells which
+    /// request a `reply_message` of that turn answers as the turn's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_req: Option<ReqId>,
     /// What the turn used, on its closing summary line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
@@ -217,6 +222,7 @@ pub(super) struct LogMeta {
     pub call_id: Option<String>,
     pub note: Option<String>,
     pub turn_id: Option<u64>,
+    pub turn_req: Option<ReqId>,
     pub usage: Option<Usage>,
     pub details: Option<String>,
     pub graph_edit: Option<u64>,
@@ -627,6 +633,11 @@ impl NodeState {
         self.unsaved_log.retain(|e| !is_it(e));
     }
 
+    /// The turn running now, whose lines aren't judged yet ([`super::fold_marks`]).
+    pub fn running_turn(&self) -> Option<u64> {
+        (self.status == Status::Running).then_some(self.turn_seq)
+    }
+
     pub(crate) fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
         self.push_log_with(kind, text, LogMeta::default());
     }
@@ -647,7 +658,8 @@ impl NodeState {
             tool_name: meta.tool_name,
             call_id: meta.call_id,
             note: meta.note,
-            turn_id: meta.turn_id.or_else(|| (self.status == Status::Running).then_some(self.turn_seq)),
+            turn_id: meta.turn_id.or_else(|| self.running_turn()),
+            turn_req: meta.turn_req,
             usage: meta.usage,
             details: meta.details,
             graph_edit: meta.graph_edit,
