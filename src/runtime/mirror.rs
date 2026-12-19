@@ -507,11 +507,12 @@ impl AgentRuntime {
     }
 
     /// Waits until everything queued for the backend has been sent (tests check the backend
-    /// right after an action).
+    /// right after an action). A send that timed out on a busy machine is sent again; this waits
+    /// for that too.
     #[cfg(test)]
     pub fn wait_sent(&self) {
         let Some(b) = &self.remote else { return };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while (b.unsent() || b.sending.load(Ordering::Relaxed)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1065,6 +1066,15 @@ impl MirrorNode {
 mod tests {
     use super::*;
 
+    /// How long a test waits for something to happen, and how long its requests may take in all.
+    /// A real client gives up after 5 s; a test machine under load can take longer than that to
+    /// answer, which is no failure of the code tested.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn test_client(port: u16, token: String) -> RemoteClient {
+        RemoteClient::new(port, token).with_timeout(TEST_TIMEOUT)
+    }
+
     #[test]
     fn older_log_client_decodes_pages_and_recognizes_old_backends() {
         let entry = LogEntry { seq: 7, text: "entry".into(), ..Default::default() };
@@ -1324,7 +1334,7 @@ mod tests {
     #[test]
     fn edits_made_while_the_backend_is_gone_arrive_after_reconnecting() {
         use crate::model::Runtime;
-        use crate::remote::{RemoteClient, RemoteServer};
+        use crate::remote::RemoteServer;
 
         let dir = std::env::temp_dir().join(format!("aig-reconnect-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
@@ -1339,7 +1349,7 @@ mod tests {
         let backend_rt = hub.graph(&meta.id).unwrap().rt.clone();
         let first = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
         let token = first.token().to_string();
-        let old = AgentRuntime::attach(RemoteClient::new(first.port(), token.clone()), &meta.id).unwrap();
+        let old = AgentRuntime::attach(test_client(first.port(), token.clone()), &meta.id).unwrap();
 
         // The connection dies (the tunnel's server side goes away), then the user edits.
         first.stop();
@@ -1350,7 +1360,7 @@ mod tests {
         old.sync_editor(&mut edited, &mut rev);
         old.set_archived(node, true);
         let b = old.binding().unwrap().clone();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + TEST_TIMEOUT;
         // The sender tried, found nobody, and kept both for later.
         while (b.is_connected() || b.sending.load(Ordering::Relaxed)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -1361,7 +1371,7 @@ mod tests {
 
         // Reconnect: a new server (another port, as a new tunnel has), a new mirror, the handover.
         let again = RemoteServer::start("127.0.0.1:0", Some(token.clone()), hub.clone()).unwrap();
-        let new = AgentRuntime::attach(RemoteClient::new(again.port(), token), &meta.id).unwrap();
+        let new = AgentRuntime::attach(test_client(again.port(), token), &meta.id).unwrap();
         new.adopt_unsent(&old);
         old.shutdown();
         new.wait_sent();
@@ -1454,7 +1464,7 @@ mod tests {
             let backend = hub.graph(&meta.id).unwrap().rt.clone();
             let server = crate::remote::RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
             let client =
-                AgentRuntime::attach(RemoteClient::new(server.port(), server.token().to_string()), &meta.id).unwrap();
+                AgentRuntime::attach(test_client(server.port(), server.token().to_string()), &meta.id).unwrap();
             let editor = Mutex::new(client.editor_graph());
             Self { dir, hub, server, backend, client, ids: [a, b], editor }
         }
@@ -1493,7 +1503,7 @@ mod tests {
         }
 
         fn wait(&self, what: &str, done: impl Fn(&Live) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + TEST_TIMEOUT;
             while !done(self) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }

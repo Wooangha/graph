@@ -278,8 +278,10 @@ mod api {
     }
 
     impl Backend {
+        /// With a test's time limit: a real client gives up after 5 s, which a busy test machine
+        /// can take to answer without anything being wrong.
         fn client(&self) -> RemoteClient {
-            RemoteClient::new(self.server.port(), self.server.token().to_string())
+            RemoteClient::new(self.server.port(), self.server.token().to_string()).with_timeout(Duration::from_secs(60))
         }
 
         fn graphs(&self) -> Value {
@@ -302,7 +304,7 @@ mod api {
         }
 
         fn wait(&self, what: &str, done: impl Fn(&super::super::State) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !done(&self.rt.lock()) {
                 assert!(Instant::now() < deadline, "timed out waiting until {what}");
                 std::thread::sleep(Duration::from_millis(20));

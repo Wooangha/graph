@@ -1912,7 +1912,7 @@ fn hello() {
 
     #[test]
     fn random_inline_text_keeps_utf8_boundaries_without_panics() {
-        let start = std::time::Instant::now();
+        let start = ThreadTime::now();
         let pieces = [
             "한글",
             "서버",
@@ -1970,6 +1970,33 @@ fn hello() {
             }
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    /// The time this thread has run, where the system tells it: what a loop costs, not how busy
+    /// the machine is with other tests. Elsewhere the wall clock.
+    struct ThreadTime(std::time::Duration, std::time::Instant);
+
+    impl ThreadTime {
+        fn now() -> Self {
+            Self(Self::cpu().unwrap_or_default(), std::time::Instant::now())
+        }
+
+        fn elapsed(&self) -> std::time::Duration {
+            Self::cpu().map_or_else(|| self.1.elapsed(), |cpu| cpu.saturating_sub(self.0))
+        }
+
+        #[cfg(unix)]
+        fn cpu() -> Option<std::time::Duration> {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `t` is a valid timespec for the call to fill.
+            let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0;
+            ok.then(|| std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+        }
+
+        #[cfg(not(unix))]
+        fn cpu() -> Option<std::time::Duration> {
+            None
+        }
     }
 
     #[test]
