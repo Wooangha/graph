@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::download::{LockSeen, UpdateLock, lock_seen, updates_dir};
 use super::error::{Reason, UpdateError};
-use super::platform::{Os, Platform, update_target};
+use super::platform::{Os, Platform, tool, tool_command, update_target};
 use super::state::{Applied, Staged, UpdateCheck};
 use super::swap::{Layout, SwapPlan, execute, plan, remove_leftovers, undo};
 use crate::release::{self, APP_VERSION};
@@ -229,24 +229,96 @@ pub fn spawn_detached(exe: &Path, args: &[String]) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-/// `다시 시작` on Windows (4.4): swaps the running exe for the staged one and starts it. Then wait
-/// with [`Swapped::wait_started`]; seen: `save_and_stop_all()` and `cx.quit()`; not seen:
-/// [`Swapped::roll_back`]. Other systems get an error (macOS: 4.3 is not built yet).
+/// `다시 시작` (4.3 on macOS, 4.4 on Windows): swaps the running app for the staged one and starts
+/// it. Then wait with [`Swapped::wait_started`]; seen: `save_and_stop_all()` and `cx.quit()`; not
+/// seen: [`Swapped::roll_back`]. macOS refusing the swap is [`Reason::MacBlocked`]. Other systems
+/// get an error.
 pub fn swap_and_launch(store: &Path, staged: &Staged) -> Result<Swapped, UpdateError> {
     let platform = Platform::current();
-    if platform.os != Os::Windows {
-        return Err(UpdateError::new(
-            Reason::Swap("이 시스템에서는 아직 바꾸지 않아요".into()),
-            format!("{platform:?}"),
-        ));
-    }
+    let layout = match platform.os {
+        Os::Windows => Layout::File,
+        Os::Mac => Layout::Bundle,
+        Os::Other => {
+            return Err(UpdateError::new(
+                Reason::Swap("이 시스템에서는 바꾸지 않아요".into()),
+                format!("{platform:?}"),
+            ));
+        }
+    };
     let exe = std::env::current_exe().map_err(|e| UpdateError::new(Reason::Swap(e.to_string()), "current_exe"))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let exe = PathBuf::from(exe.display().to_string().trim_start_matches(r"\\?\"));
     let target = update_target(platform, &exe).unwrap_or(exe);
-    swap_and_launch_with(store, staged, Layout::File, &target, APP_VERSION, std::process::id(), &mut |exe, pid| {
-        launch_detached(exe, pid).map(Some)
-    })
+    swap_and_launch_with(
+        store,
+        staged,
+        layout,
+        &target,
+        APP_VERSION,
+        std::process::id(),
+        &mut |app, pid| match layout {
+            Layout::File => launch_detached(app, pid).map(Some),
+            Layout::Bundle => launch_bundle(app, pid).map(|()| None),
+        },
+    )
+}
+
+/// macOS (4.3 steps 5–6): drops the quarantine mark from the swapped-in bundle, then
+/// `/usr/bin/open -n {T} --args --after-update {pid}`. `open` hands the app to Launch Services and
+/// ends: there is no child to watch, only the new app's mark.
+pub fn launch_bundle(bundle: &Path, old_pid: u32) -> std::io::Result<()> {
+    let mut xattr = tool_command(tool("xattr"));
+    xattr.args(["-dr", "com.apple.quarantine"]).arg(bundle).stdout(Stdio::null()).stderr(Stdio::null());
+    xattr.status().ok();
+    run_open(&open_args(bundle, old_pid))
+}
+
+/// `open`'s arguments for starting the new bundle as a new instance, with the old app's pid.
+fn open_args(bundle: &Path, old_pid: u32) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["-n".into(), bundle.as_os_str().to_owned(), "--args".into()];
+    args.extend(["--after-update".into(), old_pid.to_string().into()]);
+    args
+}
+
+/// 4.3 "막힐 때", `허락하고 다시 시도`: System Settings at 개인정보 보호 및 보안, where 앱 관리 is.
+/// The pane's own address, without an anchor for the row: one macOS doesn't know would open
+/// nothing on some versions.
+pub const PRIVACY_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security";
+
+/// Opens [`PRIVACY_SETTINGS`].
+pub fn open_privacy_settings() -> std::io::Result<()> {
+    run_open(&[PRIVACY_SETTINGS.into()])
+}
+
+/// 4.3 "막힐 때", `Finder에서 바꾸기`: a Finder window with the staged new bundle selected, and one
+/// on the folder of the running app (`P`), for dragging it over.
+pub fn show_swap_in_finder(store: &Path, staged: &Staged) -> std::io::Result<()> {
+    let bundle = staged
+        .full_path(store)
+        .filter(|p| p.exists())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{:?} is gone", staged.path)))?;
+    let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let folder = update_target(Platform::current(), &exe)
+        .and_then(|t| t.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("/Applications"));
+    let (reveal, open) = finder_args(&bundle, &folder);
+    run_open(&reveal)?;
+    run_open(&open)
+}
+
+/// `open -R {new bundle}` and `open {P}`.
+fn finder_args(bundle: &Path, folder: &Path) -> ([std::ffi::OsString; 2], [std::ffi::OsString; 1]) {
+    (["-R".into(), bundle.as_os_str().to_owned()], [folder.as_os_str().to_owned()])
+}
+
+/// `/usr/bin/open {args}`, with its complaint in the error.
+fn run_open(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let out = tool_command(tool("open")).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!("open: {}", String::from_utf8_lossy(&out.stderr).trim())))
 }
 
 /// [`swap_and_launch`] over given paths; `launch` starts the swapped-in app.
@@ -474,6 +546,59 @@ mod tests {
         assert_eq!(names(&d), ["ai-graph.exe", "ai-graph.exe.bad-0.4.0"]);
         assert_eq!(UpdateCheck::load(&store).applied, None);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 4.3 over a temporary `P`: the running bundle is renamed aside, the new one takes its name,
+    /// `open -n` gives no child, so only the mark tells; no mark, the old bundle is put back.
+    #[test]
+    fn a_mac_bundle_swap_waits_for_the_mark_and_rolls_back_without_it() {
+        for marked in [false, true] {
+            let root = temp(&format!("mac-{marked}"));
+            let store = root.join("store");
+            let p = root.join("P");
+            std::fs::create_dir_all(p.join("Wovi.app/Contents/MacOS")).unwrap();
+            std::fs::write(p.join("Wovi.app/Contents/MacOS/wovi"), "0.3.1").unwrap();
+            std::fs::create_dir_all(store.join("updates/v0.4.0/app/Wovi.app/Contents/MacOS")).unwrap();
+            std::fs::write(store.join("updates/v0.4.0/app/Wovi.app/Contents/MacOS/wovi"), "0.4.0").unwrap();
+            let staged = Staged { version: "0.4.0".into(), path: "updates/v0.4.0/app/Wovi.app".into() };
+            UpdateCheck::change(&store, |s| s.staged = Some(staged.clone())).unwrap();
+            let target = p.join("Wovi.app");
+            let mut launched = Vec::new();
+            let mut swapped =
+                swap_and_launch_with(&store, &staged, Layout::Bundle, &target, "0.3.1", 42, &mut |app, pid| {
+                    launched.push(open_args(app, pid));
+                    Ok(None)
+                })
+                .unwrap();
+            let args: Vec<std::ffi::OsString> =
+                vec!["-n".into(), target.clone().into(), "--args".into(), "--after-update".into(), "42".into()];
+            assert_eq!(launched, [args], "open -n T --args --after-update {{pid}}");
+            assert_eq!(names(&p), [".Wovi.app.old-0.3.1", "Wovi.app"]);
+            assert_eq!(std::fs::read_to_string(target.join("Contents/MacOS/wovi")).unwrap(), "0.4.0");
+            if marked {
+                mark_started(&store, "0.4.0", swapped.launched_ms + 5).unwrap();
+                assert!(swapped.wait_started(&store, Duration::from_secs(2)));
+                drop(swapped);
+                let note = on_startup_with(&store, Some((&target, Layout::Bundle)), "0.4.0", true);
+                assert_eq!(note.updated_to.as_deref(), Some("0.4.0"));
+                assert_eq!(names(&p), ["Wovi.app"], "the .old bundle is removed by the new app");
+            } else {
+                assert!(!swapped.wait_started(&store, Duration::from_millis(300)), "no child: waits for the mark");
+                let err = swapped.roll_back(&store);
+                assert_eq!(err.reason, Reason::NotStarted);
+                assert_eq!(names(&p), [".Wovi.app.bad-0.4.0", "Wovi.app"]);
+                assert_eq!(std::fs::read_to_string(target.join("Contents/MacOS/wovi")).unwrap(), "0.3.1");
+            }
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    #[test]
+    fn finder_shows_the_new_bundle_and_the_apps_folder() {
+        let (reveal, open) = finder_args(Path::new("/s/updates/v0.4.0/app/Wovi.app"), Path::new("/Applications"));
+        assert_eq!(reveal, ["-R", "/s/updates/v0.4.0/app/Wovi.app"].map(std::ffi::OsString::from));
+        assert_eq!(open, ["/Applications"].map(std::ffi::OsString::from));
+        assert!(PRIVACY_SETTINGS.starts_with("x-apple.systempreferences:com.apple.preference.security"));
     }
 
     /// 8.11: the start-up cleanup without `--after-update`, and only when nothing is staged.

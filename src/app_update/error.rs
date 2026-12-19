@@ -23,6 +23,9 @@ pub enum Reason {
     DiskFull,
     /// Renaming the app failed; holds the OS error.
     Swap(String),
+    /// macOS refused to replace the bundle (`EPERM`, `EACCES`: App Management, 4.3 "막힐 때"). The
+    /// card asks to allow it or to replace the app in Finder instead of showing a failure.
+    MacBlocked,
     /// The new app did not show it started, and the old one was put back.
     NotStarted,
     /// Another Wovi window holds the update lock.
@@ -46,6 +49,7 @@ impl Reason {
             Reason::Content => "받은 파일의 내용이 예상과 달라요".into(),
             Reason::DiskFull => "저장 공간이 부족해요".into(),
             Reason::Swap(os) => format!("앱을 바꾸지 못했어요: {os}"),
+            Reason::MacBlocked => "macOS가 앱 교체를 막았어요".into(),
             Reason::NotStarted => "새 버전이 켜지지 않아 이전 버전으로 돌아왔어요".into(),
             Reason::Busy => "다른 Wovi 창이 업데이트하는 중이에요".into(),
             Reason::BadRelease => "릴리스 정보가 예상과 달라요".into(),
@@ -122,6 +126,7 @@ mod tests {
                 Reason::Swap("Access is denied. (os error 5)".into()),
                 "앱을 바꾸지 못했어요: Access is denied. (os error 5)",
             ),
+            (Reason::MacBlocked, "macOS가 앱 교체를 막았어요"),
             (Reason::NotStarted, "새 버전이 켜지지 않아 이전 버전으로 돌아왔어요"),
             (Reason::Busy, "다른 Wovi 창이 업데이트하는 중이에요"),
             (Reason::BadRelease, "릴리스 정보가 예상과 달라요"),

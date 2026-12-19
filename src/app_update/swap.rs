@@ -1,4 +1,4 @@
-//! Putting the new app in the old one's place (docs/app-update-spec.md 4.4, and the names of 4.3),
+//! Putting the new app in the old one's place (docs/app-update-spec.md 4.3, 4.4),
 //! over plain paths so the tests run it in a temporary folder.
 
 use std::io;
@@ -59,7 +59,7 @@ pub fn plan(layout: Layout, target: &Path, staged: &Path, current: &str, new: &s
 }
 
 /// How often a rename is tried: an antivirus may hold a just-downloaded exe for a moment (4.4).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retry {
     pub tries: u32,
     pub delay: Duration,
@@ -69,6 +69,17 @@ impl Default for Retry {
     /// The first try and five more, 200 ms apart.
     fn default() -> Self {
         Self { tries: 6, delay: Duration::from_millis(200) }
+    }
+}
+
+impl Retry {
+    /// Windows tries again (an antivirus); macOS once: what refuses there is App Management, which
+    /// doesn't let go by itself (4.3).
+    pub fn for_layout(layout: Layout) -> Self {
+        match layout {
+            Layout::File => Self::default(),
+            Layout::Bundle => Self { tries: 1, delay: Duration::ZERO },
+        }
     }
 }
 
@@ -118,26 +129,81 @@ pub fn copy_any(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::copy(from, to).map(drop)
 }
 
+/// A copy, so the tests can make it fail.
+pub type CopyStep<'a> = dyn FnMut(&Path, &Path) -> io::Result<()> + 'a;
+
+/// Step 1's copy: on macOS a bundle goes with `ditto`, as the Mac gate did it (4.3); elsewhere,
+/// and a Windows exe, [`copy_any`].
+pub fn copy_new(layout: Layout, from: &Path, to: &Path) -> io::Result<()> {
+    if layout == Layout::Bundle && cfg!(target_os = "macos") {
+        return ditto(from, to);
+    }
+    copy_any(from, to)
+}
+
+/// `/usr/bin/ditto {from} {to}`. Refused by the system: a permission error, so it is said as
+/// [`Reason::MacBlocked`].
+fn ditto(from: &Path, to: &Path) -> io::Result<()> {
+    let mut cmd = super::platform::tool_command(super::platform::tool("ditto"));
+    cmd.arg(from).arg(to).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let out = cmd.output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(io::Error::new(denied_or_other(&text), format!("ditto: {text}")))
+}
+
+/// How a tool's error text is taken: `Operation not permitted` (EPERM) and `Permission denied`
+/// (EACCES) as a refusal.
+fn denied_or_other(text: &str) -> io::ErrorKind {
+    if text.contains("Operation not permitted") || text.contains("Permission denied") {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::Other
+    }
+}
+
 /// `앱을 바꾸지 못했어요: {OS 오류}`, or a full disk as such.
 fn swap_error(e: &io::Error, what: &str) -> UpdateError {
     UpdateError::io(Reason::Swap(e.to_string()), what, e)
 }
 
-/// 4.4 steps 1–4: copy the new app next to the target, move the target to `.old`, the copy into
-/// its place. When a rename fails after the retries, everything is put back and the copy removed.
+/// A step that failed: on macOS a refusal (`EPERM`, `EACCES`) is App Management's, which the card
+/// offers ways around (4.3 "막힐 때"); else [`swap_error`].
+fn step_error(layout: Layout, e: &io::Error, what: &str) -> UpdateError {
+    if layout == Layout::Bundle && e.kind() == io::ErrorKind::PermissionDenied {
+        return UpdateError::new(Reason::MacBlocked, format!("{what}: {e}"));
+    }
+    swap_error(e, what)
+}
+
+/// 4.3 steps 1–4 and 4.4 steps 1–4: copy the new app next to the target, move the target to
+/// `.old`, the copy into its place. When a step fails, everything is put back and the copy removed.
 pub fn execute(plan: &SwapPlan) -> Result<(), UpdateError> {
-    execute_with(plan, &mut |from, to| std::fs::rename(from, to), Retry::default())
+    execute_with(plan, &mut |from, to| std::fs::rename(from, to), Retry::for_layout(plan.layout))
 }
 
 pub fn execute_with(plan: &SwapPlan, rename: &mut Rename<'_>, retry: Retry) -> Result<(), UpdateError> {
-    remove_any(&plan.new).map_err(|e| swap_error(&e, "removing an earlier copy"))?;
-    if let Err(e) = copy_any(&plan.staged, &plan.new) {
+    let layout = plan.layout;
+    execute_steps(plan, &mut |from, to| copy_new(layout, from, to), rename, retry)
+}
+
+pub fn execute_steps(
+    plan: &SwapPlan,
+    copy: &mut CopyStep<'_>,
+    rename: &mut Rename<'_>,
+    retry: Retry,
+) -> Result<(), UpdateError> {
+    let layout = plan.layout;
+    remove_any(&plan.new).map_err(|e| step_error(layout, &e, "removing an earlier copy"))?;
+    if let Err(e) = copy(&plan.staged, &plan.new) {
         remove_any(&plan.new).ok();
-        return Err(swap_error(&e, "copying the new app"));
+        return Err(step_error(layout, &e, "copying the new app"));
     }
     if let Err(e) = retried(rename, &plan.target, &plan.old, retry) {
         remove_any(&plan.new).ok();
-        return Err(swap_error(&e, "moving the running app aside"));
+        return Err(step_error(layout, &e, "moving the running app aside"));
     }
     if let Err(e) = retried(rename, &plan.new, &plan.target, retry) {
         if let Err(back) = retried(rename, &plan.old, &plan.target, retry) {
@@ -146,7 +212,7 @@ pub fn execute_with(plan: &SwapPlan, rename: &mut Rename<'_>, retry: Retry) -> R
             return Err(stuck_error(&e, &back, &plan.old));
         }
         remove_any(&plan.new).ok();
-        return Err(swap_error(&e, "putting the new app in place"));
+        return Err(step_error(layout, &e, "putting the new app in place"));
     }
     Ok(())
 }
@@ -162,7 +228,7 @@ fn stuck_error(e: &io::Error, back: &io::Error, old: &Path) -> UpdateError {
 
 /// 4.5's automatic roll back: the new app to `.bad`, the old one back to its name.
 pub fn undo(plan: &SwapPlan) -> Result<(), UpdateError> {
-    undo_with(plan, &mut |from, to| std::fs::rename(from, to), Retry::default())
+    undo_with(plan, &mut |from, to| std::fs::rename(from, to), Retry::for_layout(plan.layout))
 }
 
 pub fn undo_with(plan: &SwapPlan, rename: &mut Rename<'_>, retry: Retry) -> Result<(), UpdateError> {
@@ -337,28 +403,89 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// 8.7, the macOS shape (names of 4.3; the swap itself is not used on macOS yet).
+    /// 8.7, the macOS shape (4.3): the real copy (`ditto` on macOS, so CI's macOS job runs it),
+    /// hidden names, a running bundle renamed aside, and undone when the last rename fails.
     #[test]
     fn a_bundle_swap_uses_hidden_names_and_is_undone_when_the_last_rename_fails() {
         let (root, p) = bundle("mac");
         let dir = root.join("P");
         assert_eq!(p.new, dir.join(".Wovi.app.new-0.4.0"));
         assert_eq!(p.old, dir.join(".Wovi.app.old-0.3.1"));
-        execute_with(&p, &mut |a, b| std::fs::rename(a, b), QUICK).unwrap();
+        execute(&p).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("Wovi.app/Contents/v")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(p.old.join("Contents/v")).unwrap(), "old");
         assert_eq!(names(&dir), [".Wovi.app.old-0.3.1", "Wovi.app"]);
+        assert!(remove_leftovers(&p.target, Layout::Bundle).is_empty(), "4.5: .old goes on the next start");
+        assert_eq!(names(&dir), ["Wovi.app"]);
         std::fs::remove_dir_all(&root).ok();
 
         let (root, p) = bundle("mac-fail");
         let dir = root.join("P");
         let new = p.new.clone();
+        let mut tries = 0;
         let mut failing = |a: &Path, b: &Path| {
-            if a == new { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { std::fs::rename(a, b) }
+            if a == new {
+                tries += 1;
+                return Err(io::Error::other("busy"));
+            }
+            std::fs::rename(a, b)
         };
-        execute_with(&p, &mut failing, QUICK).unwrap_err();
+        let err = execute_with(&p, &mut failing, Retry::for_layout(Layout::Bundle)).unwrap_err();
+        assert_eq!(tries, 1, "macOS tries once");
+        assert!(matches!(&err.reason, Reason::Swap(os) if os.contains("busy")), "not a refusal: {err:?}");
         assert_eq!(names(&dir), ["Wovi.app"]);
         assert_eq!(std::fs::read_to_string(dir.join("Wovi.app/Contents/v")).unwrap(), "old");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 4.3 "막힐 때": App Management refusing any step (`EPERM` here) is `MacBlocked`, and the
+    /// folder is left as it was. On Windows the same error is a plain swap failure.
+    #[test]
+    fn a_refused_bundle_step_is_mac_blocked_and_put_back() {
+        let eperm = || io::Error::from_raw_os_error(1);
+        assert_eq!(eperm().kind(), io::ErrorKind::PermissionDenied, "EPERM");
+        for step in ["copy", "aside", "into place"] {
+            let (root, p) = bundle(&format!("mac-eperm-{}", step.replace(' ', "-")));
+            let dir = root.join("P");
+            let (target, new) = (p.target.clone(), p.new.clone());
+            let mut copy = |a: &Path, b: &Path| {
+                if step == "copy" {
+                    // ditto made part of the copy before it was refused.
+                    std::fs::create_dir_all(b).unwrap();
+                    return Err(eperm());
+                }
+                copy_any(a, b)
+            };
+            let mut rename = |a: &Path, b: &Path| {
+                if (step == "aside" && a == target) || (step == "into place" && a == new) {
+                    return Err(eperm());
+                }
+                std::fs::rename(a, b)
+            };
+            let err = execute_steps(&p, &mut copy, &mut rename, Retry::for_layout(Layout::Bundle)).unwrap_err();
+            assert_eq!(err.reason, Reason::MacBlocked, "{step}: {err:?}");
+            assert_eq!(err.text(), "macOS가 앱 교체를 막았어요");
+            assert_eq!(names(&dir), ["Wovi.app"], "{step}: back as it was, no .new left");
+            assert_eq!(std::fs::read_to_string(dir.join("Wovi.app/Contents/v")).unwrap(), "old", "{step}");
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        let (root, p) = windows("win-eperm");
+        let target = p.target.clone();
+        let mut rename = |a: &Path, b: &Path| if a == target { Err(eperm()) } else { std::fs::rename(a, b) };
+        let err = execute_steps(&p, &mut |a, b| copy_any(a, b), &mut rename, QUICK).unwrap_err();
+        assert!(matches!(err.reason, Reason::Swap(_)), "{err:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn macos_tries_once_and_reads_a_tools_refusal() {
+        assert_eq!(Retry::for_layout(Layout::File), Retry::default());
+        assert_eq!(Retry::for_layout(Layout::Bundle), Retry { tries: 1, delay: Duration::ZERO });
+        let denied = "ditto: /Applications/.Wovi.app.new-0.4.0: Operation not permitted";
+        assert_eq!(denied_or_other(denied), io::ErrorKind::PermissionDenied);
+        assert_eq!(denied_or_other("ditto: x: Permission denied"), io::ErrorKind::PermissionDenied);
+        assert_eq!(denied_or_other("ditto: No space left on device"), io::ErrorKind::Other);
     }
 
     #[test]

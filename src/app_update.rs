@@ -9,10 +9,12 @@
 //! 4. `업데이트`: [`prepare_update`] off the UI thread, with an `Arc<`[`Progress`]`>` the card reads
 //!    and an `Arc<AtomicBool>` `취소` sets. It returns the [`Staged`] version (also saved in
 //!    `update.json`): `준비됨`.
-//! 5. `다시 시작` (Windows): [`swap_and_launch`], then `Swapped::wait_started` with
+//! 5. `다시 시작` (macOS 4.3, Windows 4.4): [`swap_and_launch`], then `Swapped::wait_started` with
 //!    [`STARTED_WAIT`] off the UI thread. Seen: `save_and_stop_all()` then `cx.quit()`. Not seen:
 //!    `Swapped::roll_back`, whose error is the card's `실패` reason. Don't save the screen's copy of
 //!    [`UpdateCheck`] in between: the new app writes its mark in the same file. Reload it after.
+//!    macOS refusing the swap is `Reason::MacBlocked` (4.3 "막힐 때"): [`open_privacy_settings`]
+//!    then `다시 시작` again, or [`show_swap_in_finder`] and quit.
 //!
 //! 6. The 2.3 line's `앱 다시 시작`: [`relaunch_self`] (no swap), then the same quit.
 //!
@@ -37,11 +39,11 @@ pub use remote::install_precheck;
 #[cfg_attr(not(feature = "gui"), allow(unused_imports))]
 pub use self::{
     after::{
-        STARTED_WAIT, after_update_pid, begin_after_update, on_startup, relaunch_self, set_after_update_pid,
-        swap_and_launch,
+        STARTED_WAIT, after_update_pid, begin_after_update, on_startup, open_privacy_settings, relaunch_self,
+        set_after_update_pid, show_swap_in_finder, swap_and_launch,
     },
     download::{Progress, Stage},
-    error::UpdateError,
+    error::{Reason, UpdateError},
     platform::{Blocker, Platform, update_blocker_now},
     prepare::prepare_update,
     release_info::{Check, Source, assess, fetch_release},

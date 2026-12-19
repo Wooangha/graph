@@ -1,9 +1,9 @@
 //! The 앱 업데이트 card in 개요 → 설정 (docs/app-update-spec.md 2): asks GitHub at most once a day
 //! (and whenever `지금 확인` is pressed) whether a newer version is out, says so once per version,
-//! downloads and checks it when asked, and restarts into it (Windows). The work itself is
-//! `crate::app_update`; this is the screen. On macOS the card says where to get the new version,
-//! as before (the in-app swap, 4.3, waits for its gate). Linux and apps built from source get the
-//! notice and `릴리스 보기`.
+//! downloads and checks it when asked, and restarts into it (macOS 4.3, Windows 4.4). The work
+//! itself is `crate::app_update`; this is the screen. When macOS refuses the swap the card offers
+//! to allow it or to replace the app in Finder (4.3 "막힐 때"). Linux and apps built from source
+//! get the notice and `릴리스 보기`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use gpui::{
     relative, rgb,
 };
 
-use crate::app_update::{self, Blocker, Check, Platform, Progress, Source, Stage, Staged, UpdateError};
+use crate::app_update::{self, Blocker, Check, Platform, Progress, Reason, Source, Stage, Staged, UpdateError};
 use crate::machines::MachineId;
 use crate::release::{self, APP_VERSION};
 
@@ -67,8 +67,7 @@ pub(super) const BACKEND_LINE: &str =
     "이 PC 백엔드는 아직 이전 빌드예요. 에이전트 일이 끝난 뒤 앱을 다시 시작하면 바뀌어요.";
 pub(super) const BACKEND_BUSY: &str = "에이전트가 일하는 중이에요";
 
-/// The card's state (2.1). `macOS가 막음` is not here: the macOS swap (4.3) is not built yet, and
-/// macOS shows `여기서 바꿀 수 없음` with the release link instead.
+/// The card's state (2.1).
 #[derive(Clone, Debug)]
 pub(super) enum UpdateState {
     /// `아직 확인 안 함`: never asked (the automatic check is off, or not done yet).
@@ -93,7 +92,25 @@ pub(super) enum UpdateState {
     Swapping { version: String },
     /// `실패` (table 5's reason).
     Failed { version: Option<String>, reason: String },
+    /// `macOS가 막음` (4.3 "막힐 때"): the swap was refused and put back; `staged` is still ready.
+    MacBlocked { staged: Staged, step: MacStep },
 }
+
+/// Where the user is in 4.3 "막힐 때".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MacStep {
+    /// Just refused: `허락하고 다시 시도` or `Finder에서 바꾸기`.
+    Blocked,
+    /// System Settings was opened: allow 앱 관리, come back, `다시 시도`.
+    Allowing,
+    /// Finder shows the new app: quit, drag it over.
+    Finder,
+}
+
+/// 4.3 "막힐 때"'s explanation lines.
+pub(super) const MAC_ALLOW_NOTE: &str = "앱 관리에서 Wovi를 켜고 돌아와 다시 시도를 눌러 주세요.";
+pub(super) const MAC_FINDER_NOTE: &str =
+    "새 Wovi.app을 응용 프로그램 폴더로 끌어다 놓고 '대치'를 눌러 주세요. 그 전에 Wovi를 꺼요.";
 
 impl UpdateState {
     /// The new version the line is about, if any.
@@ -104,7 +121,7 @@ impl UpdateState {
             | UpdateState::CantHere { version, .. }
             | UpdateState::Downloading { version, .. }
             | UpdateState::Swapping { version } => Some(version),
-            UpdateState::Ready { staged } => Some(&staged.version),
+            UpdateState::Ready { staged } | UpdateState::MacBlocked { staged, .. } => Some(&staged.version),
             UpdateState::Failed { version, .. } => version.as_deref(),
             UpdateState::Unchecked
             | UpdateState::UpToDate { .. }
@@ -134,19 +151,30 @@ pub(super) enum UpdateButton {
     Restart,
     /// `다시 시도` after a failed update.
     RetryUpdate,
+    /// `허락하고 다시 시도` (4.3 "막힐 때"): opens System Settings.
+    AllowMac,
+    /// `다시 시도` once back from System Settings: 4.3 from the start.
+    RetryAllowed,
+    /// `Finder에서 바꾸기`.
+    FinderSwap,
+    /// `Wovi 끄기`, after `Finder에서 바꾸기`.
+    QuitForFinder,
 }
 
 impl UpdateButton {
     pub(super) fn label(self) -> &'static str {
         match self {
             UpdateButton::CheckNow => "지금 확인",
-            UpdateButton::RetryCheck | UpdateButton::RetryUpdate => "다시 시도",
+            UpdateButton::RetryCheck | UpdateButton::RetryUpdate | UpdateButton::RetryAllowed => "다시 시도",
             UpdateButton::Update => "업데이트",
             UpdateButton::Changes => "바뀐 점 보기",
             UpdateButton::CheckAgain => "다시 확인",
             UpdateButton::ReleasePage => "릴리스 보기",
             UpdateButton::Cancel => "취소",
             UpdateButton::Restart => "다시 시작",
+            UpdateButton::AllowMac => "허락하고 다시 시도",
+            UpdateButton::FinderSwap => "Finder에서 바꾸기",
+            UpdateButton::QuitForFinder => "Wovi 끄기",
         }
     }
 
@@ -161,12 +189,25 @@ impl UpdateButton {
             UpdateButton::Cancel => "update-cancel",
             UpdateButton::Restart => "update-restart",
             UpdateButton::RetryUpdate => "update-retry",
+            UpdateButton::AllowMac => "update-mac-allow",
+            UpdateButton::RetryAllowed => "update-mac-retry",
+            UpdateButton::FinderSwap => "update-mac-finder",
+            UpdateButton::QuitForFinder => "update-mac-quit",
         }
     }
 
     /// The main action (`ACCENT`).
     pub(super) fn primary(self) -> bool {
-        matches!(self, UpdateButton::Update | UpdateButton::Restart)
+        // `허락하고 다시 시도` first: the Mac gate (9) renamed the running bundle with no prompt, so
+        // allowing is the likelier way through.
+        matches!(
+            self,
+            UpdateButton::Update
+                | UpdateButton::Restart
+                | UpdateButton::AllowMac
+                | UpdateButton::RetryAllowed
+                | UpdateButton::QuitForFinder
+        )
     }
 }
 
@@ -179,6 +220,8 @@ pub(super) struct StatusLine {
     /// How far the download is (0..=1), for the thin bar under the line.
     pub progress: Option<f32>,
     pub buttons: Vec<UpdateButton>,
+    /// An explanation under the line (4.3 "막힐 때").
+    pub note: Option<&'static str>,
     /// ` · 시험용 피드` (`AMBER`) after the text (3.1).
     pub feed: bool,
 }
@@ -202,6 +245,7 @@ pub(super) fn status_line(state: &UpdateState, current: &str, feed: bool) -> Sta
         tooltip: None,
         progress: None,
         buttons,
+        note: None,
         feed: false,
     };
     let mut out = match state {
@@ -246,6 +290,14 @@ pub(super) fn status_line(state: &UpdateState, current: &str, feed: bool) -> Sta
         UpdateState::Swapping { .. } => line("바꾸는 중…".into(), MUTED, vec![]),
         UpdateState::Failed { reason, .. } => {
             line(format!("업데이트하지 못했어요: {reason}"), RED, vec![B::RetryUpdate, B::ReleasePage])
+        }
+        UpdateState::MacBlocked { step, .. } => {
+            let (note, buttons) = match step {
+                MacStep::Blocked => (None, vec![B::AllowMac, B::FinderSwap]),
+                MacStep::Allowing => (Some(MAC_ALLOW_NOTE), vec![B::RetryAllowed, B::FinderSwap]),
+                MacStep::Finder => (Some(MAC_FINDER_NOTE), vec![B::QuitForFinder]),
+            };
+            StatusLine { note, ..line(Reason::MacBlocked.text(), AMBER, buttons) }
         }
     };
     // Only what came from the feed is marked: not before anything was read.
@@ -586,6 +638,46 @@ impl GraphEditor {
         );
     }
 
+    /// 4.3 "막힐 때": the swap was put back, the version stays ready. A warning toast (it is not
+    /// a failure: there are two ways on) that leads to the card.
+    fn mac_blocked(&mut self, staged: Staged, e: UpdateError) {
+        eprintln!("업데이트: {e}");
+        self.update.state = UpdateState::MacBlocked { staged, step: MacStep::Blocked };
+        self.notice_spec(
+            ToastSpec::new(Severity::Warn, e.text())
+                .with_key(TOAST_KEY)
+                .with_details(e.details)
+                .with_action("설정 열기", ToastAction::OpenUpdateCard),
+        );
+    }
+
+    /// The buttons of `macOS가 막음`.
+    fn press_mac_button(&mut self, button: UpdateButton, cx: &mut Context<Self>) {
+        let UpdateState::MacBlocked { staged, .. } = &self.update.state else { return };
+        let staged = staged.clone();
+        let next = match button {
+            UpdateButton::AllowMac => match app_update::open_privacy_settings() {
+                Ok(()) => MacStep::Allowing,
+                Err(e) => return self.notice_error(format!("시스템 설정을 열지 못했어요: {e}")),
+            },
+            UpdateButton::FinderSwap => match app_update::show_swap_in_finder(&self.store_root, &staged) {
+                Ok(()) => MacStep::Finder,
+                Err(e) => return self.notice_error(format!("Finder를 열지 못했어요: {e}")),
+            },
+            UpdateButton::RetryAllowed => {
+                self.update.state = UpdateState::Ready { staged };
+                return self.restart_to_update(cx);
+            }
+            UpdateButton::QuitForFinder => {
+                // As at the end of 4.5: `cx.quit()` alone skips the window's clean-up.
+                self.save_and_stop_all();
+                return cx.quit();
+            }
+            _ => return,
+        };
+        self.update.state = UpdateState::MacBlocked { staged, step: next };
+    }
+
     /// `취소` while downloading.
     fn cancel_update(&mut self) {
         if let UpdateState::Downloading { cancel, .. } = &self.update.state {
@@ -604,6 +696,7 @@ impl GraphEditor {
         // doesn't save its copy (`save_update_check`) and reads the file again after.
         self.update.state = UpdateState::Swapping { version: version.clone() };
         let store = self.store_root.clone();
+        let staged_again = staged.clone();
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
@@ -626,7 +719,11 @@ impl GraphEditor {
                 Err(e) => {
                     let enabled = this.update_check.enabled;
                     this.update_check = UpdateCheck { enabled, ..UpdateCheck::load(&this.store_root) };
-                    this.update_failed(Some(version), e);
+                    if e.reason == Reason::MacBlocked {
+                        this.mac_blocked(staged_again, e);
+                    } else {
+                        this.update_failed(Some(version), e);
+                    }
                     this.save_update_check().ok();
                     cx.notify();
                 }
@@ -707,6 +804,10 @@ impl GraphEditor {
             UpdateButton::Cancel => self.cancel_update(),
             UpdateButton::Restart => self.restart_to_update(cx),
             UpdateButton::RetryUpdate => self.retry_update(cx),
+            UpdateButton::AllowMac
+            | UpdateButton::RetryAllowed
+            | UpdateButton::FinderSwap
+            | UpdateButton::QuitForFinder => self.press_mac_button(button, cx),
         }
     }
 
@@ -785,6 +886,9 @@ impl GraphEditor {
                         d.child(div().flex_none().flex().gap_2().children(buttons))
                     }),
                 )
+                .children(line.note.map(|note| {
+                    div().id("update-note").text_xs().line_height(relative(1.45)).text_color(rgb(MUTED)).child(note)
+                }))
                 .children(line.progress.map(|frac| {
                     div()
                         .w_full()
@@ -869,8 +973,7 @@ mod tests {
         line.buttons.iter().map(|b| b.label()).collect()
     }
 
-    /// 8.9: each state of table 2.1 (all but `macOS가 막음`, which this build never shows) says
-    /// its text and offers its buttons.
+    /// 8.9: each state of table 2.1 says its text and offers its buttons.
     #[test]
     fn each_state_has_its_line_and_buttons() {
         let cur = "0.3.1";
@@ -936,6 +1039,12 @@ mod tests {
                 RED,
                 vec!["다시 시도", "릴리스 보기"],
             ),
+            (
+                UpdateState::MacBlocked { staged: mac_staged(), step: MacStep::Blocked },
+                "macOS가 앱 교체를 막았어요",
+                AMBER,
+                vec!["허락하고 다시 시도", "Finder에서 바꾸기"],
+            ),
         ];
         for (state, text, color, want) in rows {
             let line = status_line(&state, cur, false);
@@ -950,6 +1059,55 @@ mod tests {
             [UpdateButton::Update, UpdateButton::Restart].into_iter().filter(|b| b.primary()).collect();
         assert_eq!(primary.len(), 2);
         assert!(!UpdateButton::Changes.primary() && !UpdateButton::Cancel.primary());
+    }
+
+    fn mac_staged() -> Staged {
+        Staged { version: "0.4.0".into(), path: "updates/v0.4.0/app/Wovi.app".into() }
+    }
+
+    /// 4.3 "막힐 때": allow first (the gate saw no prompt), the explanation line once a way is
+    /// taken, `Wovi 끄기` after Finder. The version stays ready, and nothing is half swapped.
+    #[test]
+    fn a_refused_mac_swap_offers_allowing_or_finder() {
+        let at = |step| UpdateState::MacBlocked { staged: mac_staged(), step };
+        let blocked = status_line(&at(MacStep::Blocked), "0.3.1", false);
+        assert_eq!(blocked.note, None);
+        assert_eq!(blocked.buttons, [UpdateButton::AllowMac, UpdateButton::FinderSwap]);
+        assert!(UpdateButton::AllowMac.primary() && !UpdateButton::FinderSwap.primary());
+        let allowing = status_line(&at(MacStep::Allowing), "0.3.1", false);
+        assert_eq!(allowing.note, Some("앱 관리에서 Wovi를 켜고 돌아와 다시 시도를 눌러 주세요."));
+        assert_eq!(buttons(&allowing), ["다시 시도", "Finder에서 바꾸기"]);
+        assert!(UpdateButton::RetryAllowed.primary());
+        let finder = status_line(&at(MacStep::Finder), "0.3.1", false);
+        assert_eq!(
+            finder.note,
+            Some("새 Wovi.app을 응용 프로그램 폴더로 끌어다 놓고 '대치'를 눌러 주세요. 그 전에 Wovi를 꺼요.")
+        );
+        assert_eq!(buttons(&finder), ["Wovi 끄기"]);
+        for step in [MacStep::Blocked, MacStep::Allowing, MacStep::Finder] {
+            let state = at(step);
+            assert_eq!(status_line(&state, "0.3.1", false).color, AMBER);
+            assert_eq!(state.version(), Some("0.4.0"));
+            assert!(!state.busy() && may_close(&state), "{step:?}");
+        }
+        // Every button has its own id (the focus handles are kept by it).
+        let all = [
+            UpdateButton::CheckNow,
+            UpdateButton::RetryCheck,
+            UpdateButton::Update,
+            UpdateButton::Changes,
+            UpdateButton::CheckAgain,
+            UpdateButton::ReleasePage,
+            UpdateButton::Cancel,
+            UpdateButton::Restart,
+            UpdateButton::RetryUpdate,
+            UpdateButton::AllowMac,
+            UpdateButton::RetryAllowed,
+            UpdateButton::FinderSwap,
+            UpdateButton::QuitForFinder,
+        ];
+        let ids: std::collections::HashSet<_> = all.iter().map(|b| b.id()).collect();
+        assert_eq!(ids.len(), all.len());
     }
 
     /// The download's bar, the size not known yet, and `취소` that can't be pressed twice.
@@ -981,14 +1139,14 @@ mod tests {
         assert!(!status_line(&UpdateState::Checking, "0.3.1", true).feed);
     }
 
-    /// macOS (until 4.3 is built): the release link and the core's sentence, nothing else.
+    /// macOS where it can't swap (2.2): the release link and the core's sentence, nothing else.
     #[test]
     fn macos_shows_the_release_link() {
-        let state = UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::MacSwapNotReady };
+        let state = UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::Translocated };
         let line = status_line(&state, "0.3.1", false);
         assert_eq!(
             line.text,
-            "v0.4.0 버전이 나왔어요. macOS에서는 아직 앱 안에서 바꾸지 않아요. 릴리스에서 받아 주세요."
+            "v0.4.0 버전이 나왔어요. 앱을 응용 프로그램 폴더로 옮긴 뒤 다시 열면 여기서 업데이트할 수 있어요."
         );
         assert_eq!(buttons(&line), ["릴리스 보기"]);
         let built = UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::BuiltFromSource };
@@ -1019,8 +1177,10 @@ mod tests {
         .unwrap();
         let with_file = UpdateCheck { asset: Some(asset), ..newer.clone() };
         assert!(matches!(state_from_saved(&with_file, None, None), UpdateState::Available { .. }));
-        let mac = state_from_saved(&with_file, None, Some(&Blocker::MacSwapNotReady));
-        assert!(matches!(mac, UpdateState::CantHere { blocker: Blocker::MacSwapNotReady, .. }));
+        let mac = state_from_saved(&with_file, None, Some(&Blocker::Translocated));
+        assert!(matches!(mac, UpdateState::CantHere { blocker: Blocker::Translocated, .. }));
+        // A refused macOS swap is not saved: after a restart the version is `준비됨` again.
+        assert!(matches!(state_from_saved(&with_file, Some(&mac_staged()), None), UpdateState::Ready { .. }));
     }
 
     /// Closing the window (or quitting) while swapping would leave a new app that doesn't start in

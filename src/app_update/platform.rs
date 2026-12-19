@@ -79,9 +79,6 @@ pub enum Blocker {
     Translocated,
     /// The app's folder can't be written: `P` on macOS, `D` on Windows.
     NotWritable(PathBuf),
-    /// macOS: replacing the bundle (4.3) waits for the Mac gate (8.18). Until then the card works as
-    /// before this feature, with `릴리스 보기`.
-    MacSwapNotReady,
 }
 
 impl Blocker {
@@ -91,7 +88,6 @@ impl Blocker {
             Blocker::BuiltFromSource => "직접 빌드한 앱이라 여기서 업데이트하지 않아요.".into(),
             Blocker::Translocated => "앱을 응용 프로그램 폴더로 옮긴 뒤 다시 열면 여기서 업데이트할 수 있어요.".into(),
             Blocker::NotWritable(dir) => format!("앱이 있는 폴더에 쓸 권한이 없어요: {}", dir.display()),
-            Blocker::MacSwapNotReady => "macOS에서는 아직 앱 안에서 바꾸지 않아요. 릴리스에서 받아 주세요.".into(),
         }
     }
 }
@@ -141,10 +137,7 @@ pub fn update_blocker(platform: Platform, exe: &Path, dir_writable: bool) -> Opt
         return Some(Blocker::Translocated);
     }
     let dir = update_dir(platform, exe)?;
-    if !dir_writable {
-        return Some(Blocker::NotWritable(dir));
-    }
-    (platform.os == Os::Mac).then_some(Blocker::MacSwapNotReady)
+    (!dir_writable).then_some(Blocker::NotWritable(dir))
 }
 
 /// [`update_blocker`] for this running app. Touches the disk (a test file in the app's folder):
@@ -156,7 +149,7 @@ pub fn update_blocker_now() -> Option<Blocker> {
     // The folder is only tried when the earlier rows pass, so no test file lands in a cargo
     // `target` folder or a translocated copy.
     match update_blocker(platform, &exe, true) {
-        None | Some(Blocker::MacSwapNotReady) => {
+        None => {
             let writable = update_dir(platform, &exe).is_some_and(|dir| dir_writable(&dir));
             update_blocker(platform, &exe, writable)
         }
@@ -229,7 +222,7 @@ mod tests {
         let no_write = update_blocker(MAC_ARM, app, false);
         assert_eq!(no_write, Some(Blocker::NotWritable(PathBuf::from("/Applications"))));
         assert_eq!(no_write.unwrap().text(), "앱이 있는 폴더에 쓸 권한이 없어요: /Applications");
-        assert_eq!(update_blocker(MAC_ARM, app, true), Some(Blocker::MacSwapNotReady), "until 4.3 is built");
+        assert_eq!(update_blocker(MAC_ARM, app, true), None, "4.3 replaces it");
         let cargo = Path::new("/Users/me/graph/target/release/ai-graph");
         assert_eq!(update_blocker(MAC_ARM, cargo, true), Some(Blocker::BuiltFromSource));
 
