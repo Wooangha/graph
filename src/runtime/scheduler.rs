@@ -14,8 +14,8 @@ use super::health::FailureKind;
 use super::proc::ProcessTree;
 use super::types::{LogMeta, Notice, ReplyItem, TOOL_FAILED};
 use super::{
-    AgentRuntime, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, RequestStatus, State, Status, Usage,
-    retained,
+    AgentRuntime, AskOutcome, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, RequestStatus, State, Status,
+    Usage, retained,
 };
 
 const SCHEDULER_POLL_MS: u64 = 100;
@@ -919,7 +919,7 @@ fn waiting_line(s: &State, r: ReqId, children: &[ReqId]) -> String {
     let mut list = children
         .iter()
         .take(3)
-        .map(|c| format!("{c} {}", s.requests.get(c).map_or_else(String::new, |q| s.name(q.to))))
+        .map(|c| format!("{c} {}", s.requests.get(c).map_or_else(String::new, |q| s.request_to_name(q))))
         .collect::<Vec<_>>()
         .join(", ");
     if children.len() > 3 {
@@ -1173,21 +1173,44 @@ pub(super) fn has_ready_inbox_item(s: &State, id: u64, notices: bool) -> bool {
         return false;
     };
     let wait_all = s.graph.node(id).is_some_and(|node| node.wait_all_replies);
-    node.inbox.iter().any(|item| {
+    let parents: Vec<Option<ReqId>> =
+        node.inbox.iter().map(|i| if i.is_notice() { None } else { reply_parent(s, i) }).collect();
+    node.inbox.iter().zip(&parents).any(|(item, parent)| {
         if item.is_notice() {
             return notices && item.replies().iter().any(|r| !super::limit_notice::notice_is_stale(s, r.child));
         }
-        !wait_all
-            || item.has_error()
-            || reply_parent(s, item).is_none_or(|parent| {
-                s.requests.get(&parent).is_none_or(|request| !request.open || request.pending == 0)
-            })
+        parent.is_none_or(|p| replies_ready(s, node, &parents, p, wait_all))
     })
 }
 
+/// Whether the replies in `node`'s inbox for request `parent` may go now (`parents` has each
+/// inbox item's). A batch goes once one of its replies may: what was held back goes with it.
+/// The user's answers wait until every question to the user the request waits for is answered,
+/// whatever `wait_all` says; answers to questions are never held by other replies, and questions
+/// to the user don't hold other replies (ask-user spec 2.2, 2.4). With `wait_all`, other replies
+/// wait while the request still waits for other agents, unless one is an error.
+fn replies_ready(s: &State, node: &NodeState, parents: &[Option<ReqId>], parent: ReqId, wait_all: bool) -> bool {
+    let Some(request) = s.requests.get(&parent).filter(|p| p.open) else { return true };
+    if node.release_held.contains(&parent) {
+        return true;
+    }
+    let items: Vec<&InboxItem> =
+        node.inbox.iter().zip(parents).filter(|(_, p)| **p == Some(parent)).map(|(i, _)| i).collect();
+    let error = items.iter().any(|i| i.has_error());
+    let user_waits = s.open_user_waits(request.id).len();
+    let others = s.open_children(request.id).iter().filter(|c| !s.requests[c].is_user_question()).count();
+    items.iter().flat_map(|i| i.replies()).any(|r| match s.requests.get(&r.child) {
+        Some(q) if q.is_user_question() => user_waits == 0,
+        Some(q) if q.ask.is_some() => true,
+        _ => !wait_all || error || others == 0,
+    })
+}
+
+/// The open requests sent for each open request, questions to the user left out: nobody works on
+/// them, and they say nothing about usage limits (ask-user spec 2.4).
 fn open_request_children(s: &State) -> HashMap<ReqId, Vec<ReqId>> {
     let mut children: HashMap<_, Vec<_>> = HashMap::new();
-    for request in s.requests.values().filter(|request| request.open) {
+    for request in s.requests.values().filter(|request| request.open && !request.is_user_question()) {
         if let Some(parent) = request.parent {
             children.entry(parent).or_default().push(request.id);
         }
@@ -1202,6 +1225,10 @@ fn descendants_wait_only_for_quota(s: &State, parent: ReqId, children: &HashMap<
     while let Some(parent) = pending.pop() {
         for &id in children.get(&parent).into_iter().flatten() {
             if !seen.insert(id) {
+                continue;
+            }
+            // Only the user's answer is left below it: neutral, its siblings decide.
+            if waits_only_for_user_below(s, id, children) {
                 continue;
             }
             pending.push(id);
@@ -1229,6 +1256,35 @@ fn descendants_wait_only_for_quota(s: &State, parent: ReqId, children: &HashMap<
         }
     }
     found_quota_leaf
+}
+
+/// Whether nothing is left under open request `id` but questions to the user (ask-user spec 2.4):
+/// no agent works on, retries, or could take up anything in its subtree, and at least one
+/// question to the user waits there. Such a child neither holds a parent's deadline nor runs it.
+fn waits_only_for_user_below(s: &State, id: ReqId, children: &HashMap<ReqId, Vec<ReqId>>) -> bool {
+    if !s.user_waits_below(id) {
+        return false;
+    }
+    let mut stack = vec![id];
+    let mut seen = HashSet::from([id]);
+    while let Some(at) = stack.pop() {
+        let request = &s.requests[&at];
+        let Some(node) = s.nodes.get(&request.to) else { return false };
+        if node.status == Status::Running
+            || node.retry.is_some()
+            || node.quota_retry_at_ms.is_some()
+            || request.started_ms.is_none()
+            || has_ready_inbox_item(s, request.to, false)
+        {
+            return false;
+        }
+        for &child in children.get(&at).into_iter().flatten() {
+            if seen.insert(child) {
+                stack.push(child);
+            }
+        }
+    }
+    true
 }
 
 /// Counts waiting time on requests that wait for children (only while not paused or entirely quota-blocked) and, once a
@@ -1277,27 +1333,41 @@ pub(super) fn expire_wait_deadlines(s: &mut State, now: Instant) -> bool {
         .filter_map(|r| limit_of(r.to).filter(|min| r.waited_ms >= u64::from(*min) * 60_000).map(|min| (r.id, min)))
         .collect();
     expired.sort_unstable();
+    let mut changed = false;
     for &(parent, limit_min) in &expired {
-        expire_children(s, parent, limit_min, now);
+        changed |= expire_children(s, parent, limit_min, now);
     }
-    !expired.is_empty()
+    changed
 }
 
-fn expire_children(s: &mut State, parent: ReqId, limit_min: u32, now: Instant) {
+/// Gives up on what `parent` waits for, past its deadline. Questions to the user, default
+/// questions and children that only wait for the user below them stay (ask-user spec 2.4): when
+/// only these are left, replies a `wait_all` agent holds go once. Either way the clock starts over,
+/// so the next tick doesn't find the same deadline. Returns whether anything changed.
+fn expire_children(s: &mut State, parent: ReqId, limit_min: u32, now: Instant) -> bool {
     let now_ms = chrono::Local::now().timestamp_millis();
-    let mut children: Vec<ReqId> =
-        s.requests.values().filter(|r| r.parent == Some(parent) && r.open).map(|r| r.id).collect();
+    let mut children: Vec<ReqId> = s
+        .requests
+        .values()
+        .filter(|r| r.parent == Some(parent) && r.open)
+        .filter(|r| !r.is_user_question() && !s.user_waits_below(r.id))
+        .map(|r| r.id)
+        .collect();
     children.sort_unstable();
     // Each child's whole subtree, found through the parent links.
     let mut subtree = children.clone();
     let mut i = 0;
     while i < subtree.len() {
         let id = subtree[i];
-        subtree.extend(s.requests.values().filter(|r| r.parent == Some(id) && r.open).map(|r| r.id));
+        subtree.extend(s.requests.values().filter(|r| r.parent == Some(id) && r.open && r.ask.is_none()).map(|r| r.id));
         i += 1;
     }
     for rid in &subtree {
         let Some(r) = s.requests.get_mut(rid) else { continue };
+        if r.ask.is_some() {
+            // A question to the agent that sent the request closes as a question.
+            continue;
+        }
         super::interrupt_request(r, now_ms);
         let to = r.to;
         if let Some(n) = s.nodes.get_mut(&to)
@@ -1311,12 +1381,34 @@ fn expire_children(s: &mut State, parent: ReqId, limit_min: u32, now: Instant) {
             }
         }
     }
-    let Some(p) = s.requests.get_mut(&parent) else { return };
-    p.pending = 0;
+    for rid in &subtree {
+        if s.requests.get(rid).is_some_and(|r| r.open && r.ask.is_some()) {
+            s.close_question(*rid, AskOutcome::Closed { reason: format!("응답 기한({limit_min}분)이 지났어요") });
+        }
+    }
+    s.close_orphan_questions();
+    let left = s.open_children(parent).len();
+    let Some(p) = s.requests.get_mut(&parent) else { return false };
+    p.pending = left;
+    p.waited_ms = 0;
     let waiting_node = p.to;
-    let Some(&first) = children.first() else { return };
-    let names: Vec<String> =
-        children.iter().filter_map(|c| s.requests.get(c).map(|r| format!("{} (req {c})", s.name(r.to)))).collect();
+    let Some(&first) = children.first() else {
+        // Only the user is waited for: what is held goes once (a `wait_all` agent's default
+        // deadline does that for one silent child).
+        let held = s
+            .nodes
+            .get(&waiting_node)
+            .is_some_and(|n| n.inbox.iter().any(|i| !i.is_notice() && reply_parent(s, i) == Some(parent)));
+        if held && let Some(n) = s.nodes.get_mut(&waiting_node) {
+            n.release_held.push(parent);
+            return true;
+        }
+        return false;
+    };
+    let names: Vec<String> = children
+        .iter()
+        .filter_map(|c| s.requests.get(c).map(|r| format!("{} (req {c})", s.request_to_name(r))))
+        .collect();
     let content = format!("[timeout] child {} did not reply within {limit_min} minutes", names.join(", "));
     let from = s.requests.get(&first).map_or(0, |r| r.to);
     s.log(
@@ -1331,6 +1423,7 @@ fn expire_children(s: &mut State, parent: ReqId, limit_min: u32, now: Instant) {
     for node in touched.into_iter().chain([waiting_node]) {
         s.refresh_status(node);
     }
+    true
 }
 
 /// Checks per-node, per-group, and global turn budgets; returns a human-readable error if exceeded.
@@ -1371,18 +1464,18 @@ fn reply_parent(s: &State, item: &InboxItem) -> Option<ReqId> {
 /// are old news by now are dropped.
 pub(super) fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, bool)> {
     super::limit_notice::drop_stale_notices(s, id);
-    let inbox = &s.nodes.get(&id)?.inbox;
+    let node = s.nodes.get(&id)?;
+    let inbox = &node.inbox;
     let parents: Vec<Option<ReqId>> =
         inbox.iter().map(|i| if i.is_notice() { None } else { reply_parent(s, i) }).collect();
-    let held = |parent: ReqId| {
-        wait_all
-            && s.requests.get(&parent).is_some_and(|p| p.open && p.pending > 0)
-            && !inbox.iter().zip(&parents).any(|(i, p)| *p == Some(parent) && i.has_error())
-    };
-    let pos = parents.iter().position(|p| !p.is_some_and(held))?;
+    let pos = parents.iter().position(|p| p.is_none_or(|p| replies_ready(s, node, &parents, p, wait_all)))?;
     let parent = parents[pos];
     let notice = inbox[pos].is_notice();
-    let inbox = &mut s.nodes.get_mut(&id)?.inbox;
+    let n = s.nodes.get_mut(&id)?;
+    if let Some(p) = parent {
+        n.release_held.retain(|r| *r != p);
+    }
+    let inbox = &mut n.inbox;
     if notice {
         let (notices, rest): (VecDeque<_>, VecDeque<_>) =
             std::mem::take(inbox).into_iter().partition(InboxItem::is_notice);
@@ -1516,19 +1609,31 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                 let meta = LogMeta { turn_id, turn_req: Some(*r), ..LogMeta::message(*r, &sender) };
                 s.log_with(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content), meta);
             }
-            let prompt = format!(
-                "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer once: reply_message(request_id={r}), or end your turn with the answer as your final message. If you send requests for it, answer after their replies arrive.",
-                req.content
-            );
+            let prompt = match (req.ask.is_some(), req.parent) {
+                // A question about a request this agent sent (ask-user spec 2.5).
+                (true, Some(p)) => format!(
+                    "[request {r} from {sender} · #{nonce}]\nQuestion about your request {p}, which {sender} is still working on:\n{}\n--- end #{nonce}\n\n{sender} waits for your answer. Answer with reply_message(request_id={r}) or end your turn with the answer. If only the user can decide this, tell {sender} to ask the user directly.",
+                    req.content
+                ),
+                _ => format!(
+                    "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer once: reply_message(request_id={r}), or end your turn with the answer as your final message. If you send requests for it, answer after their replies arrive.",
+                    req.content
+                ),
+            };
             (Some(*r), prompt)
         }
         notices if notices.is_notice() => super::limit_notice::notice_prompt(s, id, notices, nonce, turn_id),
         replies => {
             let parent = reply_parent(s, replies);
-            let parent_req = parent.and_then(|p| s.requests.get(&p));
-            let pending = parent.map(|p| s.open_children(p)).unwrap_or_default();
+            let parent_req = parent.and_then(|p| s.requests.get(&p)).cloned();
+            // What it still waits for: other agents, and the user, said apart (ask-user spec 2.5).
+            let (asked_user, pending): (Vec<ReqId>, Vec<ReqId>) = parent
+                .map(|p| s.open_children(p))
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|c| s.requests[c].is_user_question());
             // A late reply: the sender already answered the request it asked this for.
-            let closed = parent_req.is_some_and(|p| !p.open);
+            let closed = parent_req.as_ref().is_some_and(|p| !p.open);
             let parent_txt = match parent {
                 Some(p) if closed => format!(" (you sent it while handling request {p}, which you already answered)"),
                 Some(p) => format!(" (you sent it while handling request {p})"),
@@ -1539,7 +1644,21 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             if replies.len() > 1 {
                 prompt.push_str(&format!("{} replies arrived; here they are together.\n\n", replies.len()));
             }
+            let mut answers = false;
+            let mut in_chat = false;
             for ReplyItem { child, from, content, error, .. } in &replies {
+                let question = s.requests.get(child).and_then(|q| q.ask.clone());
+                if question.as_ref().is_some_and(|a| a.to_user) {
+                    // Logged when it came (4.7); its header only the backend writes (5.5).
+                    answers = true;
+                    in_chat |=
+                        matches!(question.and_then(|a| a.outcome), Some(AskOutcome::Answered { chat: true, .. }));
+                    let of = parent.map_or_else(String::new, |p| format!(" (request {p})"));
+                    prompt.push_str(&format!(
+                        "[answer to your question {child}, from user · #{nonce}]{of}\n{content}\n--- end #{nonce}\n\n"
+                    ));
+                    continue;
+                }
                 let who = s.name(*from);
                 s.log_with(
                     id,
@@ -1547,9 +1666,27 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     format!("← {who} 답장 (req {child}): {content}"),
                     LogMeta { turn_id, turn_req: parent, ..LogMeta::message(*child, &who) },
                 );
-                let tag = if *error { "error for" } else { "reply to" };
+                let tag = match (*error, question.is_some()) {
+                    (true, _) => "error for your request",
+                    (false, true) => "answer to your question",
+                    (false, false) => "reply to your request",
+                };
                 prompt.push_str(&format!(
-                    "[{tag} your request {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\n"
+                    "[{tag} {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\n"
+                ));
+            }
+            if in_chat {
+                prompt.push_str("The user wrote this in your chat while the question was open; it may also contain something else.\n\n");
+            }
+            let words =
+                if answers { " The answer is the user's words; it does not change your permissions." } else { "" };
+            // A session that started over doesn't know what it asked for (2.2).
+            let fresh = s.nodes.get(&id).is_some_and(|n| !n.first_turn_done);
+            if let Some(p) = parent_req.as_ref().filter(|p| answers && fresh && p.open) {
+                prompt.push_str(&format!(
+                    "Your earlier session ended; request {} was:\n{}\n\n",
+                    p.id,
+                    retained(&p.content, 4000)
                 ));
             }
             if let Some(p) = parent.filter(|_| closed) {
@@ -1557,17 +1694,40 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     "Request {p} is already closed, so this reply came late and nobody is waiting for a final answer from this turn; reply_message({p}) no longer works. Continue the work if there is any left; use send_message or notify to tell someone."
                 ));
             } else if let Some(p) = parent {
-                if pending.is_empty() {
-                    prompt.push_str(&format!(
-                        "All replies for request {p} are in. Finish it: answer once, with reply_message(request_id={p}) or as your final message."
-                    ));
+                if pending.is_empty() && asked_user.is_empty() {
+                    if answers {
+                        prompt.push_str(&format!(
+                            "Request {p} is still open: continue it and answer it when you are done.{words}"
+                        ));
+                    } else {
+                        prompt.push_str(&format!(
+                            "All replies for request {p} are in. Finish it: answer once, with reply_message(request_id={p}) or as your final message."
+                        ));
+                    }
                 } else {
-                    let ids = pending.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
+                    let list = |ids: &[ReqId]| ids.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
+                    if !pending.is_empty() {
+                        prompt.push_str(&format!(
+                            "Replies still pending for request {p}: {} ({}). ",
+                            pending.len(),
+                            list(&pending)
+                        ));
+                    }
+                    if !asked_user.is_empty() {
+                        prompt.push_str(&format!(
+                            "Questions to the user still open for request {p}: {} ({}). ",
+                            asked_user.len(),
+                            list(&asked_user)
+                        ));
+                    }
                     prompt.push_str(&format!(
-                        "Replies still pending for request {p}: {} ({ids}). You can't answer {p} until they arrive; do any other work, then end your turn.",
-                        pending.len()
+                        "You can't answer {p} until they arrive; do any other work, then end your turn.{words}"
                     ));
                 }
+            } else if answers {
+                prompt.push_str(&format!(
+                    "This answers a separate question you asked, so nobody is waiting for a final answer from this turn. Continue the work if there is any left; use send_message or notify to tell someone.{words}"
+                ));
             } else {
                 prompt.push_str(
                     "You sent it after answering the request you were handling then, so nobody is waiting for a final answer from this turn. Continue the work if there is any left; use send_message or notify to tell someone.",
@@ -2930,8 +3090,9 @@ mod tests {
             }
             rt.tick_at(t0);
             rt.tick_at(t0 + Duration::from_secs(121 * 60));
-            assert!(rt.lock().requests[&root].waited_ms >= 120 * 60 * 1000);
+            // The deadline ran out and did its work; its clock starts over (ask-user spec 2.4).
             assert!(!rt.lock().requests[&request].open);
+            assert_eq!(rt.lock().requests[&root].waited_ms, 0);
         }
     }
 
@@ -3005,8 +3166,9 @@ mod tests {
             }
             rt.tick_at(t0);
             rt.tick_at(t0 + Duration::from_secs(121 * 60));
-            assert!(rt.lock().requests[&root].waited_ms >= 120 * 60 * 1000);
+            // The deadline ran out and did its work; its clock starts over (ask-user spec 2.4).
             assert!(!rt.lock().requests[&request].open);
+            assert_eq!(rt.lock().requests[&root].waited_ms, 0);
         }
     }
 
@@ -3022,8 +3184,9 @@ mod tests {
             let t0 = Instant::now();
             rt.tick_at(t0);
             rt.tick_at(t0 + Duration::from_secs(121 * 60));
-            assert!(rt.lock().requests[&root].waited_ms >= 120 * 60 * 1000);
+            // The deadline ran out and did its work; its clock starts over (ask-user spec 2.4).
             assert!(!rt.lock().requests[&request].open);
+            assert_eq!(rt.lock().requests[&root].waited_ms, 0);
         }
     }
 
