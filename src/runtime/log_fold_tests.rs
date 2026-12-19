@@ -222,3 +222,23 @@ fn a_failed_call_logged_as_an_error_is_a_step() {
     ];
     assert_eq!(fold_marks(&log, None), [mark(6, 2, FoldKind::Closing)]);
 }
+
+#[test]
+fn a_result_goes_back_to_its_call_only_as_the_app_pairs_it() {
+    // A second result of a call that already has one stays a step where it came, as the app
+    // draws it: the text before it is narration, not part of the closing text.
+    let log = vec![
+        request(1, 1),
+        step(2, LogKind::Tool, "c1", 1),
+        answer(3, R, "the result", Some(1)),
+        step(4, LogKind::ToolResult, "c1", 1),
+        text(5, "checking", Some(1)),
+        step(6, LogKind::ToolResult, "c1", 1),
+        text(7, "정리했어요", Some(1)),
+        end(8, 1),
+    ];
+    assert_eq!(fold_marks(&log, None), [mark(7, 3, FoldKind::Closing)]);
+    let pieces = log_pieces(&log);
+    assert!(pieces.contains(&Piece::Steps(vec![1, 3])), "the first result is put back: {pieces:?}");
+    assert!(pieces.contains(&Piece::Steps(vec![4, 5])), "the second is a step: {pieces:?}");
+}

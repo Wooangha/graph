@@ -1161,6 +1161,31 @@ pub fn render_markdown_with_options(
     options: InlineOptions,
     cx: &mut Context<GraphEditor>,
 ) -> AnyElement {
+    render_markdown_in(id_prefix, text, copied_key, cache, options, TEXT, cx)
+}
+
+/// The same, with the text in the muted color instead of full contrast (a closing text, 5.2 of
+/// `docs/reply-rules-spec.md`).
+pub fn render_markdown_muted(
+    id_prefix: &str,
+    text: &str,
+    copied_key: Option<&str>,
+    cache: &MarkdownTextCache,
+    cx: &mut Context<GraphEditor>,
+) -> AnyElement {
+    render_markdown_in(id_prefix, text, copied_key, cache, InlineOptions::default(), MUTED, cx)
+}
+
+/// Draws `text`'s blocks; `body`: the color of their text.
+fn render_markdown_in(
+    id_prefix: &str,
+    text: &str,
+    copied_key: Option<&str>,
+    cache: &MarkdownTextCache,
+    options: InlineOptions,
+    body: u32,
+    cx: &mut Context<GraphEditor>,
+) -> AnyElement {
     let blocks = cache.blocks(id_prefix, text, options);
     if blocks.is_empty() {
         return div()
@@ -1185,8 +1210,8 @@ pub fn render_markdown_with_options(
                         .border_color(alpha(BORDER, 0xaa))
                         .text_base()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT)),
-                    2 => h.pt_1p5().text_size(px(FS_TITLE)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)),
+                        .text_color(rgb(body)),
+                    2 => h.pt_1p5().text_size(px(FS_TITLE)).font_weight(FontWeight::BOLD).text_color(rgb(body)),
                     3 => h.pt_1().text_size(px(FS_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ACCENT_SOFT)),
                     _ => h.pt_0p5().text_size(px(FS_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)),
                 };
@@ -1197,7 +1222,7 @@ pub fn render_markdown_with_options(
                 .min_w_0()
                 .text_size(px(FS_BODY))
                 .line_height(relative(1.6))
-                .text_color(rgb(TEXT))
+                .text_color(rgb(body))
                 .child(rich_text_element(&key, rt, Piece::Block, cache, cx))
                 .into_any_element(),
             MdBlock::CodeBlock { lang, code } => {
@@ -1250,7 +1275,7 @@ pub fn render_markdown_with_options(
                             .font_family(MONO)
                             .text_size(px(FS_BODY_SM))
                             .line_height(relative(1.5))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(body))
                             .child(cache.plain(&key, code, cx)),
                     )
                     .into_any_element()
@@ -1322,7 +1347,7 @@ pub fn render_markdown_with_options(
                             .min_w_0()
                             .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(body))
                             .child(rich_text_element(&key, text, piece, cache, cx)),
                     )
                     .into_any_element()
@@ -1353,7 +1378,7 @@ pub fn render_markdown_with_options(
                             .min_w_0()
                             .text_size(px(FS_BODY))
                             .line_height(relative(1.55))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(body))
                             .child(rich_text_element(&key, text, piece, cache, cx)),
                     )
                     .into_any_element()
@@ -1385,7 +1410,7 @@ pub fn render_markdown_with_options(
                                 .py_1p5()
                                 .text_size(px(FS_BODY_SM))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(body))
                                 .child(rich_text_element(&format!("{key}-header-{col}"), h, Piece::Cell(0), cache, cx))
                         }),
                     );

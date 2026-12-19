@@ -2611,8 +2611,9 @@ fn popup_rows(options: &[DropOption], disabled_reason: Option<&str>) -> Vec<Popu
     }
 }
 
-/// Keys that open (or close) a dropdown that has the focus, as a click does.
-fn dropdown_key_toggles(keystroke: &gpui::Keystroke) -> bool {
+/// Keys that open (or close) a dropdown that has the focus, as a click does (also the log's
+/// `마무리 글 보기` button).
+pub(super) fn dropdown_key_toggles(keystroke: &gpui::Keystroke) -> bool {
     matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified()
 }
 

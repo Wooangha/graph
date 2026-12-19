@@ -373,6 +373,8 @@ pub struct GraphEditor {
     defaults_view: Option<defaults_ui::SettingsView>,
     /// An edit added an agent or changed a working folder: ask again at the next redraw.
     defaults_edit_pending: bool,
+    /// An event that couldn't ask yet (3.7): the backend (`backend_key`) to ask once it may.
+    defaults_ask_kept: Option<String>,
     /// Per dropdown: its keyboard focus and whether its text was cut short at the last paint.
     dropdowns: std::cell::RefCell<HashMap<String, sidebar::DropHandles>>,
     /// Where the focus goes back to when a dropdown closes.
@@ -642,6 +644,7 @@ impl GraphEditor {
             defaults_asked: None,
             defaults_view: None,
             defaults_edit_pending: false,
+            defaults_ask_kept: None,
             dropdowns: Default::default(),
             dropdown_focus: Default::default(),
             dropdown_focus_lost: None,
@@ -733,6 +736,9 @@ impl GraphEditor {
         self.poll_models(cx);
         if ticks == 1 || (ticks.is_multiple_of(25) && self.health_due(std::time::Instant::now())) {
             self.refresh_health(cx);
+        }
+        if ticks.is_multiple_of(12) {
+            self.ask_kept_defaults(cx);
         }
 
         // A little after the start, then about once a minute (it asks GitHub at most once a day).

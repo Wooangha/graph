@@ -274,6 +274,15 @@ pub fn defaults_recheck_due(loading: bool, retry_at: Option<Instant>, last_ask: 
         && last_ask.is_none_or(|t| now.saturating_duration_since(t) >= DEFAULTS_RECHECK_GAP)
 }
 
+/// Whether to ask now (3.7), for an `event` or the one kept from before (`kept`), when the ask is
+/// `due` ([`defaults_recheck_due`]). An event that can't ask yet isn't lost: one ask is kept, and
+/// made once it is due, however many events came meanwhile.
+pub fn defaults_ask_now(kept: &mut bool, event: bool, due: bool) -> bool {
+    let want = event || *kept;
+    *kept = want && !due;
+    want && due
+}
+
 /// What an edit sent to the backend changed that the defaults depend on (3.7): an agent added,
 /// an agent's runtime, an agent's or the project's working folder.
 pub fn edit_asks_defaults(before: &Graph, after: &Graph) -> bool {
@@ -329,19 +338,37 @@ impl GraphEditor {
         }
     }
 
-    /// Asks the backend for health again after an event (3.7), if [`defaults_recheck_due`].
+    /// Asks the backend for health again after an event (3.7), if [`defaults_recheck_due`]; else
+    /// keeps the ask for when it is.
     pub(super) fn recheck_defaults(&mut self, cx: &mut Context<Self>) {
+        self.ask_defaults(true, cx);
+    }
+
+    /// Makes the ask an event kept (3.7) once it is due. Called at every redraw and about once a
+    /// second, so it goes out without one.
+    pub(super) fn ask_kept_defaults(&mut self, cx: &mut Context<Self>) {
+        if self.defaults_ask_kept.is_some() {
+            self.ask_defaults(false, cx);
+        }
+    }
+
+    fn ask_defaults(&mut self, event: bool, cx: &mut Context<Self>) {
         if self.backend().is_none() {
+            self.defaults_ask_kept = None;
             return;
         }
         let now = Instant::now();
         let key = self.backend_key();
         let last = self.defaults_asked.as_ref().filter(|(k, _)| *k == key).map(|(_, at)| *at);
-        if !defaults_recheck_due(self.health_loading, self.health_retry_at, last, now) {
-            return;
+        let due = defaults_recheck_due(self.health_loading, self.health_retry_at, last, now);
+        // An ask kept for another backend doesn't go to this one (`reset_health` drops it too).
+        let mut kept = self.defaults_ask_kept.as_ref() == Some(&key);
+        let ask = defaults_ask_now(&mut kept, event, due);
+        self.defaults_ask_kept = kept.then(|| key.clone());
+        if ask {
+            self.defaults_asked = Some((key, now));
+            self.ask_health(cx, Backend::health);
         }
-        self.defaults_asked = Some((key, now));
-        self.ask_health(cx, Backend::health);
     }
 
     /// Called every frame: the window came back to the front, settings were opened, or an edit
@@ -353,6 +380,8 @@ impl GraphEditor {
         let edited = std::mem::take(&mut self.defaults_edit_pending);
         if came_back || opened || edited {
             self.recheck_defaults(cx);
+        } else {
+            self.ask_kept_defaults(cx);
         }
     }
 }
@@ -551,14 +580,15 @@ mod tests {
         assert!(defaults_recheck_due(false, retry_at, last_ask, now + s(1)));
     }
 
-    /// The backend is down: each ask fails and is retried only after `HEALTH_BACKOFF`.
+    /// The backend is down: each ask fails and is retried only after `HEALTH_BACKOFF`. Blocked
+    /// events are kept, but as one ask.
     #[test]
     fn rd_t23_sixty_events_with_the_backend_down_ask_at_most_three_times() {
         let start = Instant::now();
-        let (mut retry_at, mut last_ask, mut asks) = (None, None, 0);
+        let (mut retry_at, mut last_ask, mut asks, mut kept) = (None, None, 0, false);
         for i in 0..60 {
             let now = start + Duration::from_secs(i);
-            if defaults_recheck_due(false, retry_at, last_ask, now) {
+            if defaults_ask_now(&mut kept, true, defaults_recheck_due(false, retry_at, last_ask, now)) {
                 asks += 1;
                 last_ask = Some(now);
                 // The answer: a failure, then the wait before the next try.
@@ -567,6 +597,36 @@ mod tests {
         }
         assert!(asks <= 3, "{asks} asks");
         assert!(asks >= 1);
+    }
+
+    /// 3.7 (head's decision): an event the 10 seconds, a running check or the wait after a failure
+    /// hold back isn't dropped. One ask is kept and made when it is due, however many events.
+    #[test]
+    fn rd_t23b_a_held_back_event_asks_once_when_the_window_ends() {
+        let start = Instant::now();
+        let at = |t: u64| start + Duration::from_secs(t);
+        // Ticks every second; `events`: the seconds with an event; `loading`: seconds a check runs.
+        let asks_for = |events: &[u64], loading: &[u64]| {
+            let (mut kept, mut last_ask, mut asks) = (false, None, Vec::new());
+            for t in 0..40 {
+                let due = defaults_recheck_due(loading.contains(&t), None, last_ask, at(t));
+                if defaults_ask_now(&mut kept, events.contains(&t), due) {
+                    asks.push(t);
+                    last_ask = Some(at(t));
+                }
+            }
+            asks
+        };
+        assert_eq!(asks_for(&[0], &[]), [0], "nothing held back, nothing more");
+        assert_eq!(asks_for(&[0, 3], &[]), [0, 10], "the event at 3 s asks when the 10 s are over");
+        let many: Vec<u64> = (0..10).collect();
+        assert_eq!(asks_for(&many, &[]), [0, 10], "ten held back events: still one ask");
+        assert_eq!(asks_for(&[0, 12], &[12, 13, 14]), [0, 15], "after the running check");
+        // Without events nothing is kept, and a kept ask is made once.
+        let mut kept = true;
+        assert!(!defaults_ask_now(&mut kept, false, false) && kept, "still held back");
+        assert!(defaults_ask_now(&mut kept, false, true) && !kept);
+        assert!(!defaults_ask_now(&mut kept, false, true), "made once");
     }
 
     #[test]

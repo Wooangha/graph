@@ -78,9 +78,10 @@ mod tests;
 #[cfg(test)]
 mod unlimited_tests;
 
-// The app's activity log will fold with these too (reply-rules spec 5.2, stage 3).
-#[allow(unused_imports)]
-pub use log_fold::{FoldKind, FoldMark, fold_marks, normalize_body, reply_body};
+// The app's activity log reads and folds the log with these too (reply-rules spec 5.2).
+pub use log_fold::{FoldKind, FoldMark, fold_marks};
+#[cfg_attr(not(feature = "gui"), allow(unused_imports))]
+pub use log_fold::{Piece, Step, fold_marks_in, log_pieces, pair_steps, reply_body};
 pub use mirror::OlderPage;
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;

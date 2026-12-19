@@ -10,19 +10,22 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    ScrollEvent, ScrollHandle, SharedString, Subscription, Window, anchored, deferred, div, list, point, prelude::*,
-    px, relative, rgb,
+    AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
+    MouseDownEvent, ScrollEvent, ScrollHandle, SharedString, Subscription, Window, anchored, deferred, div, list,
+    point, prelude::*, px, relative, rgb,
 };
 
-use crate::runtime::{InboxItem, LogEntry, LogKind, Party, Request, RequestStatus, Status, TOOL_FAILED};
+use crate::runtime::{
+    FoldKind, InboxItem, LogEntry, LogKind, NodeState, Party, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED,
+    fold_marks, fold_marks_in, log_pieces, pair_steps, reply_body,
+};
 use crate::text_input::select::selection_layer;
 use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use self::history::{OlderHistory, OlderRow, OlderState, history_counts, joined_entries, older_row};
 use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
-use super::markdown::{InlineOptions, render_markdown, render_markdown_with_options};
+use super::markdown::{InlineOptions, render_markdown, render_markdown_muted, render_markdown_with_options};
 use super::message_menu::{MessageTarget, Rewrite};
 use super::palette::pretty_key;
 use super::theme::{
@@ -118,6 +121,9 @@ pub enum ActivityItem {
     Message(LogEntry),
     /// A `ReplyOut` whose body duplicates the immediately preceding `Assistant` response.
     ReplyDelivered { entry: LogEntry, target: Option<String>, req_id: Option<u64> },
+    /// A `ReplyOut` card with the text its turn ended with after it (reply-rules spec 5.2): drawn
+    /// under the card, closed until opened.
+    ReplyWithClosing { entry: LogEntry, closing: Vec<LogEntry> },
     /// The work of a turn folded into one summary line: `Thinking` / `Tool` / `ToolResult`
     /// entries plus the `Assistant` narration between them. The turn's last `Assistant` entry is
     /// not in here; it is the answer and shows as a `Message`.
@@ -141,65 +147,6 @@ pub struct TurnSummary {
 fn file_name_of(path: &str) -> &str {
     let path = path.trim().trim_end_matches(['/', '\\']);
     path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// One row of an unfolded turn: a step, and for a tool call what it returned.
-#[derive(Clone, Copy, Debug)]
-struct Step<'a> {
-    entry: &'a LogEntry,
-    result: Option<&'a LogEntry>,
-}
-
-/// Puts every tool result on the row of its call. Entries carry the call's id; older logs do not,
-/// and there a result is only matched when a single call can be meant. With several calls open at
-/// once the results stay on their own rows rather than show up under the wrong call.
-fn pair_steps(steps: &[LogEntry]) -> Vec<Step<'_>> {
-    let mut out: Vec<Step> = Vec::with_capacity(steps.len());
-    let mut open: Vec<usize> = Vec::new();
-    // Results still to come for calls that could not be told apart.
-    let mut unclear = 0usize;
-    for e in steps {
-        if e.kind == LogKind::ToolResult {
-            let call = match &e.call_id {
-                Some(id) => open.iter().rposition(|&i| out[i].entry.call_id.as_ref() == Some(id)),
-                None if unclear > 0 => {
-                    unclear -= 1;
-                    None
-                }
-                None if open.len() > 1 => {
-                    unclear = open.len() - 1;
-                    open.clear();
-                    None
-                }
-                None => (open.len() == 1).then_some(0),
-            };
-            if let Some(i) = call {
-                out[open.remove(i)].result = Some(e);
-                continue;
-            }
-            // Nothing to show, and no call to show it on.
-            if e.text.trim().is_empty() {
-                continue;
-            }
-        } else if e.kind == LogKind::Tool {
-            open.push(out.len());
-        }
-        out.push(Step { entry: e, result: None });
-    }
-    out
-}
-
-/// Whether the `Error` entry `log[i]` is a failed tool call from a log written when those were
-/// not `ToolResult`s yet: a call is waiting for its result and the agent carried on afterwards.
-fn is_tool_failure(log: &[LogEntry], i: usize, run: &[LogEntry]) -> bool {
-    let count = |kind| run.iter().filter(|e| e.kind == kind).count();
-    log[i].peer.is_none()
-        && !log[i].text.starts_with('■')
-        && count(LogKind::Tool) > count(LogKind::ToolResult)
-        && log[i + 1..]
-            .iter()
-            .find(|e| e.kind != LogKind::Error)
-            .is_some_and(|e| is_work_kind(e.kind) || e.kind == LogKind::Assistant)
 }
 
 /// Counts the steps of a turn by what they did. Tool lines come from the runtime's `tool_brief`
@@ -418,7 +365,7 @@ pub enum KindFilter {
 pub fn passes_kind(item: &ActivityItem, filter: KindFilter) -> bool {
     let kind = match item {
         ActivityItem::Message(e) => e.kind,
-        ActivityItem::ReplyDelivered { .. } => LogKind::ReplyOut,
+        ActivityItem::ReplyDelivered { .. } | ActivityItem::ReplyWithClosing { .. } => LogKind::ReplyOut,
         ActivityItem::Turn { steps, .. } => {
             let failed = || steps.iter().any(|e| e.kind == LogKind::ToolResult && e.text.starts_with(TOOL_FAILED));
             return filter == KindFilter::Any || (filter == KindFilter::Errors && failed());
@@ -439,14 +386,64 @@ pub fn item_contains(item: &ActivityItem, query_lower: &str) -> bool {
     match item {
         ActivityItem::Message(e) => has(&e.text),
         ActivityItem::ReplyDelivered { entry, .. } => has(&entry.text),
+        ActivityItem::ReplyWithClosing { entry, closing } => has(&entry.text) || closing_has(closing, query_lower),
         ActivityItem::Turn { steps, .. } => steps.iter().any(|e| has(&e.text)),
+    }
+}
+
+/// Whether a closing text has the search (`query_lower`, lowercase; empty: no search).
+fn closing_has(closing: &[LogEntry], query_lower: &str) -> bool {
+    !query_lower.is_empty() && closing.iter().any(|e| e.text.to_lowercase().contains(query_lower))
+}
+
+/// Whether the closing text under sent answer `reply` is drawn open (5.2): opened by hand, or the
+/// search is in it. The search doesn't open it for good: once closed, it is as it was.
+pub fn closing_open(opened: &HashSet<u64>, reply: u64, closing: &[LogEntry], query_lower: &str) -> bool {
+    opened.contains(&reply) || closing_has(closing, query_lower)
+}
+
+/// Opens what is closed and closes what is open.
+fn toggle(set: &mut HashSet<u64>, id: u64) {
+    if !set.remove(&id) {
+        set.insert(id);
+    }
+}
+
+/// What is open in the feed, which a card's height depends on.
+struct Opened<'a> {
+    items: &'a HashSet<u64>,
+    groups: &'a HashSet<u64>,
+    expand_all: bool,
+    live_turn: Option<u64>,
+    /// The search, lowercase (empty: none).
+    query: &'a str,
+}
+
+/// What a card's height depends on, besides which card it is: its last line, and what is open.
+fn card_sig(item: &ActivityItem, opened: &Opened) -> (u64, u8) {
+    let first = item_first(item).seq;
+    match item {
+        ActivityItem::Turn { group_id, .. } => {
+            let flags = u8::from(opened.groups.contains(group_id))
+                | (u8::from(opened.expand_all) << 1)
+                | (u8::from(opened.live_turn == Some(*group_id)) << 2);
+            (item_last_seq(item), flags)
+        }
+        // The closing text is part of the card: which one, and whether it is open.
+        ActivityItem::ReplyWithClosing { closing, .. } => {
+            let open = closing_open(opened.items, first, closing, opened.query);
+            (closing.last().map_or(first, |e| e.seq), u8::from(opened.items.contains(&first)) | (u8::from(open) << 1))
+        }
+        _ => (item_last_seq(item), u8::from(opened.items.contains(&first))),
     }
 }
 
 /// The request a card belongs to, if any: also an error or a late reply, when the entry says so.
 pub fn item_req_id(item: &ActivityItem) -> Option<u64> {
     match item {
-        ActivityItem::Message(e) => e.req_id.or_else(|| routed_message(e)?.req_id),
+        ActivityItem::Message(e) | ActivityItem::ReplyWithClosing { entry: e, .. } => {
+            e.req_id.or_else(|| routed_message(e)?.req_id)
+        }
         ActivityItem::ReplyDelivered { req_id, .. } => *req_id,
         _ => None,
     }
@@ -456,16 +453,17 @@ pub fn item_req_id(item: &ActivityItem) -> Option<u64> {
 fn item_first(item: &ActivityItem) -> &LogEntry {
     match item {
         ActivityItem::Message(e) => e,
-        ActivityItem::ReplyDelivered { entry, .. } => entry,
+        ActivityItem::ReplyDelivered { entry, .. } | ActivityItem::ReplyWithClosing { entry, .. } => entry,
         ActivityItem::Turn { steps, .. } => &steps[0],
     }
 }
 
-/// The last log position a card covers.
+/// The last log position a card covers. A closing text under an answer doesn't count: the card is
+/// new once, when the answer came.
 fn item_last_seq(item: &ActivityItem) -> u64 {
     match item {
         ActivityItem::Message(e) => e.seq,
-        ActivityItem::ReplyDelivered { entry, .. } => entry.seq,
+        ActivityItem::ReplyDelivered { entry, .. } | ActivityItem::ReplyWithClosing { entry, .. } => entry.seq,
         ActivityItem::Turn { steps, .. } => steps.last().map_or(0, |e| e.seq),
     }
 }
@@ -639,6 +637,8 @@ pub struct ActivityUi {
     list: FeedList,
     /// Where the output box of each opened step is scrolled to, by the step's seq.
     step_scrolls: RefCell<HashMap<u64, ScrollHandle>>,
+    /// The keyboard focus of each `마무리 글 보기` button, by the seq of its answer card.
+    closing_focus: RefCell<HashMap<u64, FocusHandle>>,
     rows: FeedRows,
     older: OlderHistory,
     /// The mirror told to keep what it cuts from the log whose history is loaded (5.1).
@@ -671,6 +671,7 @@ impl ActivityUi {
             prepared: None,
             list: FeedList::new(),
             step_scrolls: RefCell::default(),
+            closing_focus: RefCell::default(),
             rows: FeedRows::default(),
             older: OlderHistory::default(),
             older_mirror: None,
@@ -725,6 +726,8 @@ struct FeedRows {
     current: Option<usize>,
     /// The request whose cards are highlighted.
     focus_rid: Option<u64>,
+    /// The search, lowercase (empty: none): it opens the closing texts it is in.
+    query: String,
 }
 
 /// One line of the "처리 중 / 대기" panel above the composer.
@@ -873,8 +876,18 @@ fn whole_log(full: Option<(Vec<LogEntry>, u64)>, retained: Vec<LogEntry>, droppe
     }
 }
 
-/// A node's log as Markdown, oldest first. `dropped` entries fell off the retained log.
-pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped: u64) -> String {
+/// A node's log as Markdown, oldest first. `dropped` entries fell off the retained log. Nothing
+/// folds here, but a text a turn ended with after its answer (5.2) is headed as such, not as the
+/// agent's message (`running_turn`: not judged yet).
+pub fn export_markdown(
+    name: &str,
+    exported_at: &str,
+    log: &[LogEntry],
+    dropped: u64,
+    running_turn: Option<u64>,
+) -> String {
+    let closing: HashSet<u64> =
+        fold_marks(log, running_turn).into_iter().filter(|m| m.kind != FoldKind::Delivered).map(|m| m.seq).collect();
     let mut out = format!("# {name} 활동 로그\n\n- 내보낸 시각: {exported_at}\n- 항목 수: {}\n", log.len());
     if dropped > 0 {
         out.push_str(&format!("- 한도를 넘어 앞부분 {dropped}개는 포함되지 않았어요\n"));
@@ -884,6 +897,7 @@ pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped:
     for e in log.iter().filter(|e| e.kind != LogKind::ToolResult || !e.text.trim().is_empty()) {
         let (label, code) = match e.kind {
             LogKind::UserIn => ("나", false),
+            LogKind::Assistant if closing.contains(&e.seq) => ("마무리 글", false),
             LogKind::Assistant => (name, false),
             LogKind::RequestIn => ("요청 받음", false),
             LogKind::ReplyIn => ("답장 받음", false),
@@ -909,7 +923,8 @@ pub fn export_markdown(name: &str, exported_at: &str, log: &[LogEntry], dropped:
 }
 
 /// What identifies the cards of a shown log: the same entries under the same filter give the
-/// same cards, so they are only rebuilt when the log grows, is trimmed or cleared.
+/// same cards, so they are only rebuilt when the log grows, is trimmed or cleared, or the turn
+/// running ends (its lines fold then, with no new line).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrepKey {
     machine: crate::machines::MachineId,
@@ -921,6 +936,7 @@ pub struct PrepKey {
     last: Option<u64>,
     older_len: usize,
     older_first: Option<u64>,
+    running_turn: Option<u64>,
 }
 
 /// Cards made from a log, and their counts.
@@ -1108,158 +1124,141 @@ struct RunInfo {
     idle_ms: u64,
 }
 
-fn is_work_kind(kind: LogKind) -> bool {
-    matches!(kind, LogKind::Thinking | LogKind::Tool | LogKind::ToolResult)
-}
-
 fn is_turn_summary_system(e: &LogEntry) -> bool {
     e.kind == LogKind::System && (e.usage.is_some() || e.text.starts_with("턴 종료 ·"))
 }
 
-fn normalize_body(s: &str) -> String {
-    s.replace("\r\n", "\n").trim().to_string()
-}
-
-/// A message that came in, or a card of one that was sent, cuts the run of steps where it stands.
-/// A call that was still going then gets its result afterwards: puts `result` on it, in the turn
-/// above the cut. False when its call is not up there.
-fn join_earlier_call(result: &LogEntry, run: &[LogEntry], items: &mut [ActivityItem]) -> bool {
-    let turns = items.iter_mut().rev().filter_map(|i| match i {
-        ActivityItem::Turn { steps, .. } => Some(steps),
-        _ => None,
-    });
-    let steps = if result.call_id.is_some() {
-        let is_call = |e: &LogEntry| e.kind == LogKind::Tool && e.call_id == result.call_id;
-        if run.iter().any(is_call) {
-            return false;
-        }
-        // Calls running side by side may be a few cuts back, not more.
-        turns.take(20).find(|steps| steps.iter().any(is_call))
-    } else {
-        // Older logs don't name the call: only the step right before the cut can be meant.
-        turns.take(1).next().filter(|_| run.is_empty())
-    };
-    let Some(steps) = steps else { return false };
-    steps.push(result.clone());
-    let joined = pair_steps(steps).iter().all(|s| s.entry.seq != result.seq);
-    if !joined {
-        steps.pop();
-    }
-    joined
-}
-
 /// Whether `message` came in while `turn` was running: it waits, and the turn goes on after it.
+/// Judged by the turn's steps before it (a result can join the turn later).
 fn came_during(message: &LogEntry, turn: &ActivityItem) -> bool {
     let ActivityItem::Turn { steps, .. } = turn else { return false };
-    message.turn_id.is_some() && steps.last().is_some_and(|s| s.turn_id == message.turn_id)
+    let before = steps.iter().rev().find(|s| s.seq < message.seq);
+    message.turn_id.is_some() && before.is_some_and(|s| s.turn_id == message.turn_id)
 }
 
-/// Transforms raw runtime log entries into UI-ready items without mutating runtime data:
-/// - Visually merges duplicate `ReplyOut` entries that repeat the latest `Assistant` body
-///   into a compact `ReplyDelivered` badge.
-/// - Filters or groups `Thinking` / `Tool` / `ToolResult` entries according to `filter`.
-pub fn prepare_activity_items(log: &[LogEntry], filter: ActivityFilter) -> (Vec<ActivityItem>, ActivityStats) {
-    /// Closes the run of work + narration collected so far: everything up to the last work entry
-    /// folds into a `Turn`; `Assistant` entries after it are the answer and stay messages.
-    fn flush(
-        run: &mut Vec<LogEntry>,
-        items: &mut Vec<ActivityItem>,
-        filter: ActivityFilter,
-        turn_at: &mut Option<usize>,
-        last_assistant: &mut Option<String>,
-    ) {
-        let answers = match run.iter().rposition(|e| is_work_kind(e.kind)) {
-            Some(last_work) => {
-                let answers = run.split_off(last_work + 1);
-                let steps = std::mem::take(run);
-                if filter == ActivityFilter::All {
-                    *turn_at = Some(items.len());
-                    items.push(ActivityItem::Turn { group_id: steps[0].seq, steps, end_note: None });
-                }
-                answers
-            }
-            None => std::mem::take(run),
-        };
-        for e in answers {
-            *last_assistant = Some(normalize_body(&e.text));
-            items.push(ActivityItem::Message(e));
-        }
+/// A line among a turn's steps as the turn shows it: a failed call an older log wrote as an error
+/// is a failed result.
+fn shown_step(e: &LogEntry) -> LogEntry {
+    match e.kind {
+        LogKind::Error => LogEntry { kind: LogKind::ToolResult, text: format!("{TOOL_FAILED}{}", e.text), ..e.clone() },
+        _ => e.clone(),
     }
+}
 
+/// Puts `text` under the sent answer card `item` as (part of) its closing text.
+fn attach_closing(item: &mut ActivityItem, text: LogEntry) {
+    match item {
+        ActivityItem::Message(entry) => {
+            let entry = std::mem::take(entry);
+            *item = ActivityItem::ReplyWithClosing { entry, closing: vec![text] };
+        }
+        ActivityItem::ReplyWithClosing { closing, .. } => closing.push(text),
+        _ => {}
+    }
+}
+
+/// Transforms raw runtime log entries into UI-ready items without mutating runtime data. The log
+/// is read as the web console reads it ([`log_pieces`]) and folds as it does ([`fold_marks_in`]),
+/// whatever `filter` then leaves out:
+/// - steps (`Thinking` / `Tool` / `ToolResult`) fold into a `Turn` (left out under `ChatOnly`);
+/// - a `ReplyOut` that repeats the text before it is a compact `ReplyDelivered` badge;
+/// - the text a turn ended with after answering its request goes under that answer's card, and
+///   is left out when it says what the answer says. Not for `running_turn`: it may go on.
+pub fn prepare_activity_items(
+    log: &[LogEntry],
+    filter: ActivityFilter,
+    running_turn: Option<u64>,
+) -> (Vec<ActivityItem>, ActivityStats) {
+    let pieces = log_pieces(log);
+    let folds: HashMap<u64, (u64, FoldKind)> =
+        fold_marks_in(log, &pieces, running_turn).into_iter().map(|m| (m.seq, (m.into, m.kind))).collect();
     let mut items = Vec::new();
     let mut stats = ActivityStats::default();
-    let mut last_assistant: Option<String> = None;
-    let mut run: Vec<LogEntry> = Vec::new();
     // The newest folded turn since the last incoming message: where a turn-end note goes.
     let mut turn_at: Option<usize> = None;
+    // Where each sent answer's card is: closing texts go under it.
+    let mut card_of: HashMap<u64, usize> = HashMap::new();
 
-    for (i, entry) in log.iter().enumerate() {
-        if entry.kind == LogKind::Error && is_tool_failure(log, i, &run) {
-            stats.work_count += 1;
-            let text = format!("{TOOL_FAILED}{}", entry.text);
-            run.push(LogEntry { kind: LogKind::ToolResult, text, ..entry.clone() });
-            continue;
-        }
-        if is_work_kind(entry.kind) {
-            stats.work_count += 1;
-            if entry.kind == LogKind::ToolResult && join_earlier_call(entry, &run, &mut items) {
-                continue;
-            }
-            run.push(entry.clone());
-            continue;
-        }
-        if entry.kind == LogKind::Assistant {
-            stats.chat_count += 1;
-            run.push(entry.clone());
-            continue;
-        }
-        flush(&mut run, &mut items, filter, &mut turn_at, &mut last_assistant);
-
-        match entry.kind {
-            LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn => {
-                last_assistant = None;
-                turn_at = turn_at.filter(|&i| items.get(i).is_some_and(|turn| came_during(entry, turn)));
-                stats.chat_count += 1;
-                items.push(ActivityItem::Message(entry.clone()));
-            }
-            LogKind::ReplyOut => {
-                let routed = routed_message(entry);
-                let body = normalize_body(routed.as_ref().map(|r| r.body).unwrap_or(&entry.text));
-                let is_dup = last_assistant.as_deref().is_some_and(|prev| !prev.is_empty() && prev == body);
-                last_assistant = None;
-                if is_dup {
-                    items.push(ActivityItem::ReplyDelivered {
-                        entry: entry.clone(),
-                        target: routed.as_ref().map(|r| r.peer.to_string()),
-                        req_id: routed.as_ref().and_then(|r| r.req_id),
-                    });
-                } else {
-                    stats.chat_count += 1;
-                    items.push(ActivityItem::Message(entry.clone()));
+    for piece in &pieces {
+        match piece {
+            Piece::Steps(steps) => {
+                let narration = steps.iter().filter(|&&i| log[i].kind == LogKind::Assistant).count();
+                stats.chat_count += narration;
+                stats.work_count += steps.len() - narration;
+                if filter == ActivityFilter::All {
+                    turn_at = Some(items.len());
+                    let steps: Vec<LogEntry> = steps.iter().map(|&i| shown_step(&log[i])).collect();
+                    items.push(ActivityItem::Turn { group_id: steps[0].seq, steps, end_note: None });
                 }
             }
-            LogKind::SendOut | LogKind::Error => {
-                stats.chat_count += 1;
-                items.push(ActivityItem::Message(entry.clone()));
-            }
-            LogKind::System => {
-                if is_turn_summary_system(entry) {
-                    if filter == ActivityFilter::ChatOnly {
-                        continue;
-                    }
-                    if let Some(ActivityItem::Turn { end_note, .. }) = turn_at.and_then(|i| items.get_mut(i)) {
-                        *end_note = Some(entry.text.trim_start_matches("턴 종료 ·").trim().to_string());
-                        continue;
+            Piece::Texts(texts) => {
+                for e in texts.iter().map(|&i| &log[i]) {
+                    let under = folds.get(&e.seq).filter(|(_, kind)| *kind != FoldKind::Delivered);
+                    match under.and_then(|(into, kind)| Some((*card_of.get(into)?, *kind))) {
+                        // Not a message of its own: not counted either.
+                        Some((at, FoldKind::Closing)) => attach_closing(&mut items[at], e.clone()),
+                        Some(_) => {}
+                        None => {
+                            stats.chat_count += 1;
+                            items.push(ActivityItem::Message(e.clone()));
+                        }
                     }
                 }
-                items.push(ActivityItem::Message(entry.clone()));
             }
-            LogKind::Assistant | LogKind::Thinking | LogKind::Tool | LogKind::ToolResult => unreachable!(),
+            Piece::Line(i) => {
+                let entry = &log[*i];
+                match entry.kind {
+                    LogKind::UserIn | LogKind::RequestIn | LogKind::ReplyIn => {
+                        turn_at = turn_at.filter(|&i| items.get(i).is_some_and(|turn| came_during(entry, turn)));
+                        stats.chat_count += 1;
+                        items.push(ActivityItem::Message(entry.clone()));
+                    }
+                    LogKind::ReplyOut if folds.get(&entry.seq).is_some_and(|(_, k)| *k == FoldKind::Delivered) => {
+                        let routed = routed_message(entry);
+                        items.push(ActivityItem::ReplyDelivered {
+                            entry: entry.clone(),
+                            target: routed.as_ref().map(|r| r.peer.to_string()),
+                            req_id: routed.as_ref().and_then(|r| r.req_id),
+                        });
+                    }
+                    LogKind::ReplyOut => {
+                        stats.chat_count += 1;
+                        card_of.insert(entry.seq, items.len());
+                        items.push(ActivityItem::Message(entry.clone()));
+                    }
+                    LogKind::SendOut | LogKind::Error => {
+                        stats.chat_count += 1;
+                        items.push(ActivityItem::Message(entry.clone()));
+                    }
+                    LogKind::System if is_turn_summary_system(entry) => {
+                        if filter == ActivityFilter::ChatOnly {
+                            continue;
+                        }
+                        if let Some(ActivityItem::Turn { end_note, .. }) = turn_at.and_then(|i| items.get_mut(i)) {
+                            *end_note = Some(entry.text.trim_start_matches("턴 종료 ·").trim().to_string());
+                            continue;
+                        }
+                        items.push(ActivityItem::Message(entry.clone()));
+                    }
+                    // Other lines (`log_pieces` puts steps and texts elsewhere).
+                    _ => items.push(ActivityItem::Message(entry.clone())),
+                }
+            }
         }
     }
-    flush(&mut run, &mut items, filter, &mut turn_at, &mut last_assistant);
-
     (items, stats)
+}
+
+/// The turn `st` is running, whose lines don't fold yet (5.2). A machine's mirror doesn't have the
+/// turn's number, only its lines: there it is the newest turn in the log.
+fn running_turn_of(st: &NodeState) -> Option<u64> {
+    running_turn_in(st.running_turn(), &st.log)
+}
+
+/// [`running_turn_of`]: `running`, the node's own number while it runs.
+fn running_turn_in(running: Option<u64>, log: &[LogEntry]) -> Option<u64> {
+    let newest = log.iter().rev().find_map(|e| e.turn_id);
+    running.map(|t| newest.map_or(t, |n| n.max(t)))
 }
 
 /// The newest folded turn when nothing but messages that wait for its end has come in after it,
@@ -1377,6 +1376,7 @@ impl GraphEditor {
                         idle_ms: st.idle_ms(),
                     });
                     let log = &joined[skip..];
+                    let running_turn = running_turn_of(st);
                     let prep_key = PrepKey {
                         machine: self.active_machine.clone(),
                         graph: self.active_graph_id.clone(),
@@ -1387,10 +1387,12 @@ impl GraphEditor {
                         last: log.last().map(|e| e.seq),
                         older_len: older.len(),
                         older_first: older.first().map(|e| e.seq),
+                        running_turn,
                     };
                     // Only a changed log (or filter) is turned into cards again.
                     let fresh = (self.act.prepared.as_ref().map(|p| &p.key) != Some(&prep_key)).then(|| {
-                        prepare_activity_items(&log.iter().map(|e| (**e).clone()).collect::<Vec<_>>(), filter)
+                        let log: Vec<LogEntry> = log.iter().map(|e| (**e).clone()).collect();
+                        prepare_activity_items(&log, filter, running_turn)
                     });
                     NodeSnap {
                         working_tool: run.is_some().then(|| last_tool_line(&st.log).unwrap_or_default()),
@@ -1736,9 +1738,9 @@ impl GraphEditor {
         let Some(name) = self.graph.node(node).map(|n| n.name.clone()) else { return };
         // Keep this node's retained log as a fallback: the dialog can stay open while another
         // graph or node is shown.
-        let (log, dropped) = {
+        let (log, dropped, running) = {
             let s = self.runtime.lock();
-            s.nodes.get(&node).map(|st| (st.log.clone(), st.dropped_entries)).unwrap_or_default()
+            s.nodes.get(&node).map(|st| (st.log.clone(), st.dropped_entries, running_turn_of(st))).unwrap_or_default()
         };
         let exported_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let rt = self.runtime.clone();
@@ -1756,7 +1758,7 @@ impl GraphEditor {
                 // there is.
                 let partial = full.is_err() && dropped > 0;
                 let (log, dropped) = whole_log(full.ok(), log, dropped);
-                match std::fs::write(&path, export_markdown(&name, &exported_at, &log, dropped)) {
+                match std::fs::write(&path, export_markdown(&name, &exported_at, &log, dropped, running)) {
                     Ok(()) if partial => {
                         this.notice(format!("전체 로그를 읽지 못해 최근 항목만 내보냈어요: {}", path.display()))
                     }
@@ -1809,7 +1811,8 @@ impl GraphEditor {
                         e
                     })
                     .collect();
-                let (items, st_stats) = prepare_activity_items(&log, filter);
+                // Each member's log folds as its own log does (5.2).
+                let (items, st_stats) = prepare_activity_items(&log, filter, running_turn_of(st));
                 stats.chat_count += st_stats.chat_count;
                 stats.work_count += st_stats.work_count;
                 for item in items {
@@ -1896,6 +1899,7 @@ impl GraphEditor {
         let same_log = self.log_follow.is_showing(&p.key);
         if !same_log {
             self.act.step_scrolls.borrow_mut().clear();
+            self.act.closing_focus.borrow_mut().clear();
         }
         let mut action =
             self.log_follow
@@ -1954,7 +1958,7 @@ impl GraphEditor {
         rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(Box::new(entry), meta)));
         rows.extend(p.retry.map(|(rid, status)| FeedRow::Retry(rid, status)));
 
-        let keys: Vec<RowKey> = rows.iter().map(|r| self.row_key(r, p.live_turn)).collect();
+        let keys: Vec<RowKey> = rows.iter().map(|r| self.row_key(r, p.live_turn, &query)).collect();
         self.log_views.group.set_rows(keys.iter().map(|k| k.id.num()));
         self.act.list.sync(keys, same_log);
         match (jump_to, action) {
@@ -1974,6 +1978,7 @@ impl GraphEditor {
             running: p.running,
             current: current_item.map(|i| i + lead),
             focus_rid,
+            query,
         };
         let new_count = self.log_follow.new_count;
 
@@ -2092,22 +2097,20 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    /// A row's identity and what its height depends on.
-    fn row_key(&self, row: &FeedRow, live_turn: Option<u64>) -> RowKey {
+    /// A row's identity and what its height depends on (`query`: the search, lowercase).
+    fn row_key(&self, row: &FeedRow, live_turn: Option<u64>, query: &str) -> RowKey {
         let (id, sig) = match row {
             FeedRow::Older(row) => (RowId::Older, (row.text.len() as u64, u8::from(row.failed))),
             FeedRow::Empty { .. } => (RowId::Empty, (0, 0)),
             FeedRow::Card(f) => {
-                let first = item_first(&f.item).seq;
-                let flags = match &*f.item {
-                    ActivityItem::Turn { group_id, .. } => {
-                        u8::from(self.expanded_tool_groups.contains(group_id))
-                            | (u8::from(self.expand_all_tools) << 1)
-                            | (u8::from(live_turn == Some(*group_id)) << 2)
-                    }
-                    _ => u8::from(self.expanded_log_items.contains(&first)),
+                let opened = Opened {
+                    items: &self.expanded_log_items,
+                    groups: &self.expanded_tool_groups,
+                    expand_all: self.expand_all_tools,
+                    live_turn,
+                    query,
                 };
-                (RowId::Card(first), (item_last_seq(&f.item), flags))
+                (RowId::Card(item_first(&f.item).seq), card_sig(&f.item, &opened))
             }
             FeedRow::Draft(entry, _) => (RowId::Draft, (entry.text.len() as u64, 0)),
             FeedRow::Retry(rid, _) => (RowId::Retry(*rid), (0, 0)),
@@ -2121,7 +2124,7 @@ impl GraphEditor {
         let this = &*self;
         let feed = &this.act.rows;
         let Some(row) = feed.rows.get(ix) else { return div().into_any_element() };
-        this.log_views.group.enter_row(this.row_key(row, feed.live_turn).id.num());
+        this.log_views.group.enter_row(this.row_key(row, feed.live_turn, &feed.query).id.num());
         let el = match row {
             FeedRow::Older(row) => this.render_older_row(row, &feed.key, cx),
             FeedRow::Empty { title, hint } => div()
@@ -2358,7 +2361,8 @@ impl GraphEditor {
                     }
                 }
             }
-            ActivityItem::Message(_) => {}
+            // A closing text the search is in shows open while searching, and closes after.
+            ActivityItem::Message(_) | ActivityItem::ReplyWithClosing { .. } => {}
         }
     }
 
@@ -2636,7 +2640,10 @@ impl GraphEditor {
             ActivityItem::Turn { group_id, steps, end_note } => {
                 self.render_turn(*group_id, steps, end_note.as_deref(), live_turn == Some(*group_id), cx)
             }
-            ActivityItem::Message(entry) => self.render_message_card(entry, node_meta, cx),
+            ActivityItem::Message(entry) => self.render_message_card(entry, None, node_meta, cx),
+            ActivityItem::ReplyWithClosing { entry, closing } => {
+                self.render_message_card(entry, Some(closing), node_meta, cx)
+            }
         }
     }
 
@@ -2656,7 +2663,7 @@ impl GraphEditor {
 
         let copy_key = format!("log-{seq}");
         let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
-        let body = routed_message(entry).map(|r| r.body.to_string()).unwrap_or_else(|| entry.text.clone());
+        let body = reply_body(entry).to_string();
         let copy_payload = body.clone();
         let key_clone = copy_key.clone();
 
@@ -3047,9 +3054,11 @@ impl GraphEditor {
             .into_any_element()
     }
 
+    /// `closing`: the text the turn ended with after this answer (5.2), drawn closed under it.
     fn render_message_card(
         &self,
         entry: &LogEntry,
+        closing: Option<&[LogEntry]>,
         node_meta: Option<&(String, u32)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3219,6 +3228,7 @@ impl GraphEditor {
                             .child(copy(copy_payload, cx)),
                     )
                     .child(body_el)
+                    .when_some(closing, |d, texts| d.child(self.render_closing(seq, texts, cx)))
                     .when(short.is_some(), |d| {
                         d.child(
                             div()
@@ -3264,11 +3274,77 @@ impl GraphEditor {
             }
         }
     }
+
+    /// The faint `마무리 글 보기 ▸` line under sent answer `reply` (5.2), and the text when open:
+    /// muted, body size, Markdown as messages. The line is a button that takes the focus; Enter
+    /// and Space open and close it as a click does.
+    fn render_closing(&self, reply: u64, texts: &[LogEntry], cx: &mut Context<Self>) -> AnyElement {
+        let open = closing_open(&self.expanded_log_items, reply, texts, &self.act.rows.query);
+        let focus = self
+            .act
+            .closing_focus
+            .borrow_mut()
+            .entry(reply)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let button = div()
+            .id(("closing-toggle", reply))
+            .track_focus(&focus)
+            .flex_none()
+            .px_1()
+            .rounded_md()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|s| s.border_color(alpha(ACCENT, 0x99)))
+            .whitespace_nowrap()
+            .text_size(px(FS_META))
+            .text_color(rgb(FAINT))
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(MUTED)))
+            .child(if open { "마무리 글 접기 ▾" } else { "마무리 글 보기 ▸" })
+            .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+                if super::sidebar::dropdown_key_toggles(&e.keystroke) {
+                    toggle(&mut this.expanded_log_items, reply);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                toggle(&mut this.expanded_log_items, reply);
+                cx.notify();
+            }));
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1p5()
+            .child(button)
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .text_size(px(FS_BODY))
+                        .text_color(rgb(MUTED))
+                        .children(texts.iter().map(|e| {
+                            let key = format!("msg-{}", e.seq);
+                            render_markdown_muted(&key, &e.text, self.copied_key.as_deref(), &self.log_views, cx)
+                        })),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::FoldMark;
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq, ..Default::default() }
@@ -3279,10 +3355,10 @@ mod tests {
         let old = vec![mk(1, LogKind::Error, "ancient failure"), mk(2, LogKind::UserIn, "older question")];
         let memory = vec![mk(10, LogKind::Assistant, "recent answer")];
         let joined = history::join_older(&old, &memory);
-        let (items, _) = prepare_activity_items(&joined, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&joined, ActivityFilter::All, None);
         assert!(items.iter().any(|item| item_contains(item, "ancient")));
         assert_eq!(items.iter().filter(|item| passes_kind(item, KindFilter::Errors)).count(), 1);
-        let (chat, _) = prepare_activity_items(&joined, ActivityFilter::ChatOnly);
+        let (chat, _) = prepare_activity_items(&joined, ActivityFilter::ChatOnly, None);
         assert!(chat.iter().any(|item| item_contains(item, "older question")));
         assert!(chat.iter().any(|item| item_contains(item, "recent answer")));
     }
@@ -3378,7 +3454,7 @@ mod tests {
             mk(3, LogKind::System, "턴 종료 · 입력 100 / 출력 50 토큰"),
             mk(4, LogKind::ReplyOut, "→ user (req 9): ### 답변\n완료했어요."),
         ];
-        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(items.len(), 4);
         assert_eq!(stats.chat_count, 2); // UserIn + Assistant (duplicate ReplyOut does not double-count)
         assert!(matches!(
@@ -3393,7 +3469,7 @@ mod tests {
             mk(1, LogKind::Assistant, "중간 설명 텍스트"),
             mk(2, LogKind::ReplyOut, "→ lead (req 5): 최종 요약 결과"),
         ];
-        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(items.len(), 2);
         assert_eq!(stats.chat_count, 2);
         assert!(matches!(&items[1], ActivityItem::Message(e) if e.kind == LogKind::ReplyOut));
@@ -3414,7 +3490,7 @@ mod tests {
             mk(10, LogKind::System, "턴 종료 · 입력 20 / 출력 10 토큰"),
         ];
 
-        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(stats.work_count, 4);
         assert_eq!(items.len(), 4, "user, turn, answer, delivered badge: {items:?}");
         match &items[1] {
@@ -3430,7 +3506,7 @@ mod tests {
         assert!(matches!(&items[3], ActivityItem::ReplyDelivered { req_id: Some(3), .. }));
 
         // "대화만" drops the folded work (narration included) and the turn-end line.
-        let (chat, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly);
+        let (chat, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly, None);
         let seqs: Vec<u64> = chat.iter().map(|i| item_first(i).seq).collect();
         assert_eq!(seqs, vec![1, 8, 9]);
     }
@@ -3469,7 +3545,7 @@ mod tests {
             mk(3, LogKind::ToolResult, "sent"),
             mk(4, LogKind::ToolResult, "stray"),
         ];
-        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(items.len(), 3, "turn, card, stray result: {items:?}");
         let ActivityItem::Turn { steps, .. } = &items[0] else { panic!("expected a turn: {items:?}") };
         assert_eq!(pair_steps(steps)[0].result.map(|r| r.seq), Some(3));
@@ -3505,7 +3581,7 @@ mod tests {
             }
             _ => panic!("expected a turn: {item:?}"),
         };
-        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(items.len(), 2, "turn, message: {items:?}");
         assert_eq!(turn(&items[0]), [(1, None), (2, Some(4))]);
         assert_eq!(live_turn_id(items.iter()), Some(1), "still the running turn");
@@ -3518,13 +3594,13 @@ mod tests {
             during(8, LogKind::ToolResult, "a"),
             during(9, LogKind::ToolResult, "c"),
         ]);
-        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(turn(&items[0]), [(1, Some(8)), (2, Some(4))]);
         assert_eq!(turn(&items[4]), [(7, Some(9))]);
 
         // A message that starts the next turn: the turn above it is over.
         log.push(mk(10, LogKind::UserIn, "next"));
-        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(live_turn_id(items.iter()), None);
     }
 
@@ -3537,7 +3613,7 @@ mod tests {
             mk(4, LogKind::Tool, "$ sleep 99"),
             mk(5, LogKind::Error, "응답이 없어 중단했어요"),
         ];
-        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(items.len(), 3, "user, turn, error: {items:?}");
         let ActivityItem::Turn { steps, .. } = &items[1] else { panic!("expected a turn: {items:?}") };
         assert_eq!(summarize_turn(steps).failed, 1);
@@ -3553,7 +3629,7 @@ mod tests {
             mk(2, LogKind::Assistant, "안녕하세요"),
             mk(3, LogKind::System, "턴 종료 · 비용 $0.0100"),
         ];
-        let (items, _) = prepare_activity_items(&log, ActivityFilter::All);
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|i| matches!(i, ActivityItem::Message(_))));
     }
@@ -3563,6 +3639,7 @@ mod tests {
         let items = prepare_activity_items(
             &[mk(1, LogKind::UserIn, "go"), mk(2, LogKind::Tool, "$ ls"), mk(3, LogKind::Assistant, "보는 중")],
             ActivityFilter::All,
+            None,
         )
         .0;
         assert_eq!(live_turn_id(items.iter()), Some(2));
@@ -3570,6 +3647,7 @@ mod tests {
         let items = prepare_activity_items(
             &[mk(1, LogKind::Tool, "$ ls"), mk(2, LogKind::UserIn, "다음")],
             ActivityFilter::All,
+            None,
         )
         .0;
         assert_eq!(live_turn_id(items.iter()), None);
@@ -3656,8 +3734,8 @@ mod tests {
             mk(3, LogKind::System, "턴 종료 · 입력 1 / 출력 1 토큰"),
             mk(4, LogKind::Assistant, "b"),
         ];
-        let all = prepare_activity_items(&log, ActivityFilter::All).0;
-        let chat = prepare_activity_items(&log, ActivityFilter::ChatOnly).0;
+        let all = prepare_activity_items(&log, ActivityFilter::All, None).0;
+        let chat = prepare_activity_items(&log, ActivityFilter::ChatOnly, None).0;
         assert_eq!(count_cards_since(all.iter(), 2), 2); // the turn (with its end note) and the answer
         assert_eq!(count_cards_since(chat.iter(), 2), 1);
         assert_eq!(count_cards_since(all.iter(), 5), 0);
@@ -3688,7 +3766,7 @@ mod tests {
             mk(5, LogKind::ToolResult, "t2"),
             mk(6, LogKind::SendOut, "→ helper (req 8): 조사해 줘"),
         ];
-        prepare_activity_items(&log, ActivityFilter::All).0
+        prepare_activity_items(&log, ActivityFilter::All, None).0
     }
 
     #[test]
@@ -3834,7 +3912,7 @@ mod tests {
         // Entry 5 came after the export was started and stays in the whole log.
         let (log, lost) = whole_log(Some((all.clone(), 0)), all[3..5].to_vec(), 3);
         assert_eq!((log.len(), lost), (6, 0));
-        let md = export_markdown("lead", "t", &log, lost);
+        let md = export_markdown("lead", "t", &log, lost, None);
         assert!(md.contains("항목 0") && md.contains("항목 4") && md.contains("항목 5"));
         assert!(!md.contains("포함되지 않았어요"));
         // An older backend has no file to read.
@@ -3858,7 +3936,7 @@ mod tests {
         let (log, lost) = whole_log(Some((full, 0)), retained, 3);
         assert_eq!(lost, 0);
         assert_eq!(log.iter().filter(|e| e.kind == LogKind::UserIn && e.req_id == Some(42)).count(), 1);
-        let md = export_markdown("lead", "t", &log, lost);
+        let md = export_markdown("lead", "t", &log, lost, None);
         assert_eq!(md.matches("내보내는 동안 시작한 요청").count(), 1);
         assert!(md.contains("## 12:01:00 · 나"));
         assert!(md.find("previous-work").unwrap() < md.find("내보내는 동안 시작한 요청").unwrap());
@@ -3887,13 +3965,13 @@ mod tests {
             mk(2, LogKind::Tool, "$ echo ```hi```"),
             mk(3, LogKind::Assistant, "답변"),
         ];
-        let md = export_markdown("lead", "2026-01-01 00:00:00", &log, 12);
+        let md = export_markdown("lead", "2026-01-01 00:00:00", &log, 12, None);
         let (q, t, a) = (md.find("질문").unwrap(), md.find("echo").unwrap(), md.find("답변").unwrap());
         assert!(q < t && t < a);
         assert!(md.starts_with("# lead 활동 로그"));
         assert!(md.contains("12개는 포함되지 않았어요"));
         assert!(md.contains("````\n$ echo ```hi```\n````")); // fence longer than the backticks inside
-        assert!(!export_markdown("lead", "t", &log, 0).contains("포함되지 않았어요"));
+        assert!(!export_markdown("lead", "t", &log, 0, None).contains("포함되지 않았어요"));
     }
 
     #[test]
@@ -3913,5 +3991,290 @@ mod tests {
         // Legacy entries (ms 0) sort before timed ones and among themselves by label.
         assert!(item_time_key(&at(0, "23:00:00")) < item_time_key(&at(50, "00:00:01")));
         assert!(item_time_key(&at(0, "10:00:00")) < item_time_key(&at(0, "10:00:05")));
+    }
+
+    // Reply-rules spec 5.2, stage 3: the activity log folds by `fold_marks`.
+
+    const R: u64 = 5;
+
+    fn in_turn(seq: u64, kind: LogKind, text: &str, turn: Option<u64>) -> LogEntry {
+        LogEntry { turn_id: turn, ..mk(seq, kind, text) }
+    }
+
+    fn request_line(seq: u64, turn: u64) -> LogEntry {
+        LogEntry {
+            req_id: Some(R),
+            peer: Some("lead".into()),
+            turn_req: Some(R),
+            ..in_turn(seq, LogKind::RequestIn, "← lead (req 5): do it", Some(turn))
+        }
+    }
+
+    fn answer_line(seq: u64, req: u64, body: &str, turn: Option<u64>) -> LogEntry {
+        let text = format!("→ lead (req {req}): {body}");
+        LogEntry { req_id: Some(req), peer: Some("lead".into()), ..in_turn(seq, LogKind::ReplyOut, &text, turn) }
+    }
+
+    fn call(seq: u64, kind: LogKind, id: &str, turn: u64) -> LogEntry {
+        LogEntry { call_id: Some(id.into()), ..in_turn(seq, kind, "↩ reply_message", Some(turn)) }
+    }
+
+    /// Request R's turn answers it with `reply_message`, then ends with `last`.
+    fn answered_then(last: &str) -> Vec<LogEntry> {
+        vec![
+            request_line(1, 1),
+            call(2, LogKind::Tool, "c1", 1),
+            answer_line(3, R, "the result", Some(1)),
+            call(4, LogKind::ToolResult, "c1", 1),
+            in_turn(5, LogKind::Assistant, last, Some(1)),
+            in_turn(6, LogKind::System, "턴 종료 · 3s", Some(1)),
+        ]
+    }
+
+    /// The folds the cards show, as `fold_marks` names them.
+    fn shown_folds(items: &[ActivityItem], log: &[LogEntry]) -> Vec<FoldMark> {
+        let mut marks = Vec::new();
+        for item in items {
+            match item {
+                ActivityItem::ReplyWithClosing { entry, closing } => marks.extend(closing.iter().map(|e| FoldMark {
+                    seq: e.seq,
+                    into: entry.seq,
+                    kind: FoldKind::Closing,
+                })),
+                ActivityItem::ReplyDelivered { entry, .. } => {
+                    let text = log.iter().rev().find(|e| e.seq < entry.seq && e.kind == LogKind::Assistant).unwrap();
+                    marks.push(FoldMark { seq: entry.seq, into: text.seq, kind: FoldKind::Delivered });
+                }
+                _ => {}
+            }
+        }
+        // A text that repeats its answer is no card at all.
+        let shown: HashSet<u64> = items
+            .iter()
+            .flat_map(|i| match i {
+                ActivityItem::Turn { steps, .. } => steps.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                ActivityItem::ReplyWithClosing { entry, closing } => {
+                    std::iter::once(entry.seq).chain(closing.iter().map(|e| e.seq)).collect()
+                }
+                other => vec![item_first(other).seq],
+            })
+            .collect();
+        for e in log.iter().filter(|e| e.kind == LogKind::Assistant && !shown.contains(&e.seq)) {
+            let into = log.iter().rev().find(|r| r.seq < e.seq && r.kind == LogKind::ReplyOut).unwrap();
+            marks.push(FoldMark { seq: e.seq, into: into.seq, kind: FoldKind::SameAsReply });
+        }
+        marks.sort_by_key(|m| m.seq);
+        marks
+    }
+
+    #[test]
+    fn rr_t19_a_text_after_the_answer_goes_under_its_card_and_is_not_counted() {
+        let log = answered_then("정리했어요");
+        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All, None);
+        assert_eq!(items.len(), 3, "request, turn, answer: {items:?}");
+        let ActivityItem::ReplyWithClosing { entry, closing } = &items[2] else { panic!("{items:?}") };
+        assert_eq!((entry.seq, closing.iter().map(|e| e.seq).collect::<Vec<_>>()), (3, vec![5]));
+        assert_eq!(stats.chat_count, 2, "the request and the answer");
+        assert!(matches!(&items[1], ActivityItem::Turn { end_note: Some(_), .. }));
+        assert_eq!(shown_folds(&items, &log), fold_marks(&log, None));
+        // Drawn as an answer card, found by its request.
+        assert!(passes_kind(&items[2], KindFilter::Peers));
+        assert_eq!(item_req_id(&items[2]), Some(R));
+    }
+
+    #[test]
+    fn rr_t20_a_text_that_says_what_the_answer_said_is_not_shown() {
+        let log = answered_then("  the result\r\n");
+        let (items, stats) = prepare_activity_items(&log, ActivityFilter::All, None);
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(matches!(&items[2], ActivityItem::Message(e) if e.seq == 3));
+        assert!(!items.iter().any(|i| item_first(i).seq == 5));
+        assert_eq!(stats.chat_count, 2);
+        assert_eq!(shown_folds(&items, &log), fold_marks(&log, None));
+    }
+
+    #[test]
+    fn rr_t25_the_running_turn_folds_when_it_ends_without_a_new_line() {
+        let log = answered_then("정리했어요");
+        let (running, _) = prepare_activity_items(&log, ActivityFilter::All, Some(1));
+        assert!(matches!(running.last(), Some(ActivityItem::Message(e)) if e.seq == 5), "{running:?}");
+        let (ended, _) = prepare_activity_items(&log, ActivityFilter::All, None);
+        assert!(matches!(ended.last(), Some(ActivityItem::ReplyWithClosing { .. })));
+        // The cards are made again when only the running turn changes.
+        let key = |running_turn| PrepKey {
+            machine: crate::machines::MachineId::Local,
+            graph: "g".into(),
+            node: 1,
+            filter: ActivityFilter::All,
+            len: log.len(),
+            first: Some(1),
+            last: Some(6),
+            older_len: 0,
+            older_first: None,
+            running_turn,
+        };
+        assert_ne!(key(Some(1)), key(None));
+        // A machine's mirror doesn't know the turn's number: its newest turn in the log runs.
+        assert_eq!(running_turn_in(Some(0), &log), Some(1));
+        assert_eq!(running_turn_in(Some(7), &log), Some(7), "this PC's number, before its first line");
+        assert_eq!(running_turn_in(None, &log), None);
+    }
+
+    #[test]
+    fn rr_t27_a_search_in_a_closing_text_opens_it_until_the_search_closes() {
+        let log = answered_then("숨은 단어가 여기 있어요");
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
+        let card = &items[2];
+        let ActivityItem::ReplyWithClosing { entry, closing } = card else { panic!("{items:?}") };
+        assert!(item_contains(card, "숨은"), "the card is a search result");
+        let none = HashSet::new();
+        let opened = |query| Opened { items: &none, groups: &none, expand_all: false, live_turn: None, query };
+        assert!(closing_open(&none, entry.seq, closing, "숨은"), "drawn open while searching");
+        assert!(!closing_open(&none, entry.seq, closing, ""), "closed again after");
+        assert!(!closing_open(&none, entry.seq, closing, "the result"), "only a hit in the closing text");
+        let (searching, closed) = (card_sig(card, &opened("숨은")), card_sig(card, &opened("")));
+        assert_ne!(searching, closed, "the row is measured again");
+        assert_eq!(closed.0, 5, "the closing text is part of the row");
+    }
+
+    #[test]
+    fn rr_t28_a_card_with_a_closing_text_counts_once() {
+        let log = answered_then("정리했어요");
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
+        assert_eq!(item_last_seq(&items[2]), 3);
+        // From the answer on: the turn its call's result joined (4), and the answer card once.
+        assert_eq!(count_cards_since(items.iter(), 3), 2);
+        assert_eq!(count_cards_since(items.iter(), 5), 0, "the closing text is no new card");
+    }
+
+    #[test]
+    fn rr_t29_the_export_heads_a_closing_text_as_such() {
+        let log = answered_then("정리했어요");
+        let md = export_markdown("lead", "t", &log, 0, None);
+        assert!(md.contains("## 12:00:00 · 마무리 글\n\n정리했어요"), "{md}");
+        assert!(md.find("the result").unwrap() < md.find("정리했어요").unwrap(), "in order, not folded");
+        // Not judged while its turn runs; other texts keep the agent's name.
+        assert!(export_markdown("lead", "t", &log, 0, Some(1)).contains("· lead\n\n정리했어요"));
+        let plain = vec![mk(1, LogKind::UserIn, "q"), mk(2, LogKind::Assistant, "a")];
+        assert!(export_markdown("lead", "t", &plain, 0, None).contains("· lead\n\na"));
+    }
+
+    #[test]
+    fn rr_t31_the_closing_button_opens_with_enter_or_space_and_expand_all_leaves_it() {
+        use super::super::sidebar::dropdown_key_toggles;
+        for key in ["enter", "space"] {
+            assert!(dropdown_key_toggles(&gpui::Keystroke::parse(key).unwrap()), "{key}");
+        }
+        assert!(!dropdown_key_toggles(&gpui::Keystroke::parse("shift-enter").unwrap()));
+        let log = answered_then("정리했어요");
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
+        let ActivityItem::ReplyWithClosing { entry, closing } = &items[2] else { panic!("{items:?}") };
+        let mut opened = HashSet::new();
+        toggle(&mut opened, entry.seq);
+        assert!(closing_open(&opened, entry.seq, closing, ""));
+        toggle(&mut opened, entry.seq);
+        assert!(!closing_open(&opened, entry.seq, closing, ""));
+        // "모두 펼치기" opens the work, not closing texts (and clears what was opened by hand).
+        let none = HashSet::new();
+        let all = Opened { items: &none, groups: &none, expand_all: true, live_turn: None, query: "" };
+        assert_eq!(card_sig(&items[2], &all).1 & 2, 0);
+        // "대화만 보기" keeps it folded.
+        let (chat, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly, None);
+        assert!(matches!(chat.last(), Some(ActivityItem::ReplyWithClosing { .. })), "{chat:?}");
+    }
+
+    #[test]
+    fn rr_delivered_merges_only_within_one_turn_when_both_lines_know_theirs() {
+        let delivered = |text_turn, answer_turn| {
+            let log = vec![
+                mk(1, LogKind::UserIn, "q"),
+                in_turn(2, LogKind::Assistant, "done", text_turn),
+                answer_line(3, 9, "done", answer_turn),
+            ];
+            let items = prepare_activity_items(&log, ActivityFilter::All, None).0;
+            matches!(items.last(), Some(ActivityItem::ReplyDelivered { .. }))
+        };
+        assert!(delivered(Some(1), Some(1)));
+        assert!(!delivered(Some(1), Some(2)), "two turns");
+        assert!(delivered(Some(1), None), "an older backend's automatic answer");
+        assert!(delivered(None, None), "as before turn ids");
+    }
+
+    #[test]
+    fn rr_the_judgment_does_not_depend_on_the_filter() {
+        // A result that comes after the answer's card goes back to its call: both texts are the
+        // closing text, under either filter (and as the web console has it).
+        let log = vec![
+            request_line(1, 1),
+            call(2, LogKind::Tool, "c1", 1),
+            answer_line(3, R, "the result", Some(1)),
+            in_turn(4, LogKind::Assistant, "one", Some(1)),
+            call(5, LogKind::ToolResult, "c1", 1),
+            in_turn(6, LogKind::Assistant, "two", Some(1)),
+        ];
+        let closing = |filter| {
+            let (items, _) = prepare_activity_items(&log, filter, None);
+            assert_eq!(shown_folds(&items, &log), fold_marks(&log, None), "{filter:?}");
+            items.iter().find_map(|i| match i {
+                ActivityItem::ReplyWithClosing { closing, .. } => Some(closing.iter().map(|e| e.seq).collect()),
+                _ => None,
+            })
+        };
+        assert_eq!(closing(ActivityFilter::All), Some(vec![4, 6]));
+        assert_eq!(closing(ActivityFilter::ChatOnly), Some(vec![4, 6]));
+    }
+
+    #[test]
+    fn rr_the_group_feed_folds_each_member_by_the_same_rule() {
+        let node = 3;
+        let member: Vec<LogEntry> = answered_then("정리했어요")
+            .into_iter()
+            .map(|mut e| {
+                e.seq = team_seq(node, e.seq);
+                e
+            })
+            .collect();
+        let (items, stats) = prepare_activity_items(&member, ActivityFilter::ChatOnly, None);
+        let ActivityItem::ReplyWithClosing { entry, closing } = items.last().unwrap() else { panic!("{items:?}") };
+        assert_eq!((entry.seq, closing[0].seq), (team_seq(node, 3), team_seq(node, 5)));
+        assert_eq!(stats.chat_count, 2);
+        assert_eq!(shown_folds(&items, &member), fold_marks(&member, None));
+    }
+
+    #[test]
+    fn rr_the_app_and_fold_marks_agree() {
+        let text = |seq, body: &str, turn| in_turn(seq, LogKind::Assistant, body, turn);
+        let end = |seq, turn| in_turn(seq, LogKind::System, "턴 종료 · 3s", Some(turn));
+        let logs = vec![
+            // 21: the last text sent as the answer when the turn ended.
+            vec![request_line(1, 1), text(2, "done", Some(1)), end(3, 1), answer_line(4, R, "done", Some(1))],
+            // 22: another request answered; R still waits.
+            vec![request_line(1, 1), answer_line(2, 7, "for Q", Some(1)), text(3, "still on R", Some(1)), end(4, 1)],
+            // 23: the text is sent again later in the turn.
+            vec![
+                request_line(1, 1),
+                answer_line(2, R, "the result", Some(1)),
+                text(3, "more", Some(1)),
+                end(4, 1),
+                answer_line(5, 8, "more", Some(1)),
+            ],
+            // 26: two answers, two texts.
+            vec![
+                request_line(1, 1),
+                answer_line(2, 7, "for Q", Some(1)),
+                answer_line(3, R, "for R", Some(1)),
+                text(4, "one", Some(1)),
+                text(5, "two", Some(1)),
+                end(6, 1),
+            ],
+            // 24: older lines.
+            vec![request_line(1, 1), answer_line(2, R, "x", None), text(3, "y", None)],
+        ];
+        for log in logs {
+            for filter in [ActivityFilter::All, ActivityFilter::ChatOnly] {
+                let (items, _) = prepare_activity_items(&log, filter, None);
+                assert_eq!(shown_folds(&items, &log), fold_marks(&log, None), "{log:?}");
+            }
+        }
     }
 }

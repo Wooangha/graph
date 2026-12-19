@@ -179,11 +179,13 @@ impl GraphEditor {
     }
 
     /// Forgets the health of the previous backend and asks the new one (after switching backend).
-    /// Its CLI defaults go with it, and events may ask the new one at once.
+    /// Its CLI defaults go with it, and events may ask the new one at once; an ask kept for the
+    /// previous one is dropped.
     pub(super) fn reset_health(&mut self, cx: &mut Context<Self>) {
         self.health = None;
         self.health_runtimes = Default::default();
         self.defaults_asked = None;
+        self.defaults_ask_kept = None;
         self.health_error = None;
         self.health_retry_at = None;
         self.health_loading = false;
