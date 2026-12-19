@@ -594,13 +594,13 @@ impl<'s> Edit<'s> {
             ));
         }
         // Codex, Antigravity and `claude.cmd` on Windows read the system prompt in a session's
-        // first turn only (4.1 is a later stage).
+        // first turn only: their next turn starts with what changed (4.1).
         let prompt: Vec<&str> =
             changed.iter().copied().filter(|f| ["name", "description", "system_prompt"].contains(f)).collect();
         let session = old.session_id.is_some() || state.is_some_and(|n| n.session_id.is_some());
         if !prompt.is_empty() && session && (node.runtime != Rt::ClaudeCli || cfg!(windows)) {
             self.notes.push(format!(
-                "{} is a {} agent: the new {} applies from its next new session, which the user can start",
+                "{} is a {} agent: its session is told the new {} when its next turn starts; the user can also start a new session",
                 node.name,
                 runtime_word(node.runtime),
                 prompt.join(", ")

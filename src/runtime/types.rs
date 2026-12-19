@@ -528,6 +528,11 @@ pub struct NodeState {
     pub(super) peers_seen: Option<PeerList>,
     /// What `peers_seen` was before the running turn announced a change; a failed turn goes back.
     pub(super) peers_before: Option<PeerList>,
+    /// The name, role and instructions its session was last told (`setup_hash`); `None` before
+    /// its first turn and in an older save (graph-edit spec 4.1).
+    pub(super) setup_seen: Option<u64>,
+    /// What `setup_seen` was before the running turn told a change; a failed turn goes back.
+    pub(super) setup_before: Option<u64>,
     pub log: Vec<LogEntry>,
     /// Log cursor survives clearing; a clear reserves a sequence number as a reset marker.
     pub(super) next_seq: u64,
@@ -625,6 +630,8 @@ impl NodeState {
             sent_notices: Vec::new(),
             peers_seen: None,
             peers_before: None,
+            setup_seen: None,
+            setup_before: None,
             log: Vec::new(),
             next_seq: 0,
             draft: None,

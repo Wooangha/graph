@@ -83,6 +83,8 @@ mod save_guard_tests;
 #[cfg(test)]
 mod save_tests;
 #[cfg(test)]
+mod setup_notice_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod unlimited_tests;
@@ -539,6 +541,7 @@ impl AgentRuntime {
             }
             st.notices = project.notices.get(&n.id).cloned().unwrap_or_default();
             st.peers_seen = project.peers_seen.get(&n.id).cloned();
+            st.setup_seen = project.setup_seen.get(&n.id).copied();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
                     st.resumed = q.resumed || (q.quota_retry_at_ms.is_some() && !q.held_by_block);

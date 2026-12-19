@@ -557,7 +557,7 @@ fn edit_graph_schema() -> Value {
                 "description": "add_agent (name, description; optional system_prompt, runtime, model, effort, allow_shell, allow_web, allow_spawn), update_agent (agent and at least one of name, description, system_prompt, model, effort), archive_agent / restore_agent (agent), add_edge / remove_edge (from, to)."
             },
             "agent": { "type": "string", "description": "The agent to change: name or id. A name added or changed earlier in this call works." },
-            "name": { "type": "string", "description": "One line, at most 60 characters." },
+            "name": { "type": "string", "description": "One line, at most 40 characters, with no hidden or direction-changing characters; not user or 사용자." },
             "description": { "type": "string", "description": "Role: one line, at most 500 characters." },
             "system_prompt": { "type": "string", "description": "The whole new instructions (at most 20000 characters)." },
             "runtime": field("runtime"),

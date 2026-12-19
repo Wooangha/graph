@@ -371,12 +371,13 @@ pub(super) fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &P
     }
     let user_prompt = job.prompt_with_image_guidance();
     let prompt = if !is_batch(program) {
+        // Given the current system prompt every turn: no setup note.
         cmd.arg("--append-system-prompt").arg(&job.system);
         user_prompt
     } else if job.first_turn && !job.system.trim().is_empty() {
         format!("{}\n\n===\n\n{}", job.system, user_prompt)
     } else {
-        user_prompt
+        job.with_setup_note(user_prompt)
     };
     if !n.model.trim().is_empty() {
         cmd.args(["--model", n.model.trim()]);
@@ -438,7 +439,11 @@ pub(super) fn build_codex_command_with(
 
     // Codex has no system-prompt flag; the first turn carries it.
     let user_prompt = job.prompt_with_image_guidance();
-    let prompt = if job.first_turn { format!("{}\n\n===\n\n{}", job.system, user_prompt) } else { user_prompt };
+    let prompt = if job.first_turn {
+        format!("{}\n\n===\n\n{}", job.system, user_prompt)
+    } else {
+        job.with_setup_note(user_prompt)
+    };
     (cmd, prompt)
 }
 
@@ -779,6 +784,7 @@ mod tests {
         .unwrap();
         let system = "Rule 1\nA & B \"quoted\" | <x> %PATH% ^caret";
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode { runtime: Runtime::ClaudeCli, ..AgentNode::default() },
             workdir: dir.clone(),
             session: None,
@@ -818,6 +824,7 @@ mod tests {
     #[test]
     fn claudes_mcp_config_carries_the_token_in_a_header_not_the_url() {
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode::default(),
             workdir: ".".into(),
             session: None,
@@ -882,6 +889,7 @@ mod tests {
     #[test]
     fn the_mcp_config_goes_in_a_file_and_an_exe_gets_the_system_prompt_as_a_flag() {
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode { runtime: Runtime::ClaudeCli, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,
@@ -912,6 +920,7 @@ mod tests {
     #[test]
     fn orchestration_tools_are_allowed_in_claude_and_codex_commands() {
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode { runtime: Runtime::CodexCli, allow_shell: false, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,

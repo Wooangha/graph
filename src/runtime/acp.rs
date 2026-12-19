@@ -120,6 +120,8 @@ impl Acp {
         if job.first_turn || job.session.is_none() {
             prompt = format!("{}\n\n===\n\n{}", job.system, prompt);
             has_system = true;
+        } else {
+            prompt = job.with_setup_note(prompt);
         }
         Self {
             session: job.session.clone(),
@@ -639,6 +641,7 @@ mod tests {
     #[test]
     fn streams_a_throttled_draft_and_keeps_complete_tool_output() {
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode::default(),
             workdir: ".".into(),
             session: None,
@@ -685,6 +688,7 @@ mod tests {
     #[test]
     fn read_only_acp_approves_new_graph_tools_in_direct_and_lazy_forms() {
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode { runtime: Runtime::Agy, allow_shell: false, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,
@@ -753,6 +757,7 @@ mod tests {
 
     fn acp_for(allow_shell: bool, allow_web: bool, store_root: &std::path::Path) -> Acp {
         let job = TurnJob {
+            setup_note: None,
             node: AgentNode { runtime: Runtime::Agy, allow_shell, allow_web, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,

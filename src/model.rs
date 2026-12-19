@@ -1409,6 +1409,10 @@ pub struct Project {
     /// The peers each node's session knows about.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub peers_seen: HashMap<u64, crate::runtime::PeerList>,
+    /// The name, role and instructions each node's session was told, as a hash (graph-edit
+    /// spec 4.1).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub setup_seen: HashMap<u64, u64>,
     /// Graph-wide turn count of the task in progress.
     #[serde(default)]
     pub total_turns: u32,

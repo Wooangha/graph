@@ -1796,7 +1796,7 @@ impl GraphEditor {
                                     .gap_2()
                                     .text_xs()
                                     .text_color(rgb(AMBER))
-                                    .child("이름·역할·지시사항은 다음 새 세션부터 적용돼요")
+                                    .child("다음 턴에 바뀐 내용을 알려줘요")
                                     .child(
                                         chip(
                                             SharedString::from(format!("fresh-session-{}", f.label)),
