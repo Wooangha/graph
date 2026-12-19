@@ -41,6 +41,7 @@ mod state;
 #[cfg(any(feature = "gui", test))]
 mod timeline;
 mod tools;
+mod trimmed;
 mod types;
 
 #[cfg(test)]
@@ -81,6 +82,8 @@ pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
 #[cfg(any(feature = "gui", test))]
 pub use timeline::{build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage};
+#[cfg_attr(not(feature = "gui"), allow(unused_imports))]
+pub use trimmed::{KEEP_ENTRIES, KEEP_TEXT_BYTES, Trimmed};
 pub use types::{
     ClaudeCostBaseline, InboxItem, KillReason, LogEntry, LogKind, MessageReceipt, NodeState, Notice, Party, PeerList,
     ReqId, Request, RequestStatus, RetryState, SavedQueue, Status,
@@ -159,6 +162,7 @@ impl AgentRuntime {
                 create_graph: None,
                 blocks: Default::default(),
                 defaults: Default::default(),
+                trim_keep: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -892,6 +896,9 @@ impl AgentRuntime {
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&node) {
             n.clear_log();
+            if s.trim_keep.keeps(node) {
+                s.trim_keep.break_off();
+            }
         }
         drop(s);
         self.bump();

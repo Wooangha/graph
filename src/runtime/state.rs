@@ -41,6 +41,8 @@ pub struct State {
     pub blocks: super::blocks::BlockLink,
     /// The CLIs' own defaults, shared with the backend's other graphs. Lock it last.
     pub defaults: std::sync::Arc<super::defaults::RuntimeDefaults>,
+    /// What a mirror cut from the log whose older history the editor holds (log-history 5.1).
+    pub trim_keep: super::trimmed::TrimKeep,
 }
 
 impl State {
