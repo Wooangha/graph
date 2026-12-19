@@ -193,6 +193,25 @@ pub struct LogEntry {
     /// The graph edit (`edit_graph`) this line records, by its number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_edit: Option<u64>,
+    /// Which record line of that graph edit this is. Absent from older backends and logs: the
+    /// editor then tells them apart by their words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_edit_kind: Option<GraphEditLine>,
+}
+
+/// The record lines of an agent's graph edit (`docs/graph-edit-mcp-spec.md` 6.2, 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphEditLine {
+    /// On the agent that made the edit: `그래프 편집 · …`.
+    Caller,
+    /// On an agent the edit changed: `head가 지시사항을 바꿨어요`.
+    Changed,
+    /// On the caller, when the user undid the edit.
+    Undone,
+    /// A kind from a newer backend: read by the line's words, as without a kind.
+    #[serde(other)]
+    Other,
 }
 
 impl LogEntry {
@@ -226,6 +245,7 @@ pub(super) struct LogMeta {
     pub usage: Option<Usage>,
     pub details: Option<String>,
     pub graph_edit: Option<u64>,
+    pub graph_edit_kind: Option<GraphEditLine>,
 }
 
 impl LogMeta {
@@ -668,6 +688,7 @@ impl NodeState {
             usage: meta.usage,
             details: meta.details,
             graph_edit: meta.graph_edit,
+            graph_edit_kind: meta.graph_edit_kind,
         });
         if let Some(draft) = &mut self.draft {
             draft.seq = self.next_seq;

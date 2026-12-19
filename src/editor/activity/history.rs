@@ -281,6 +281,55 @@ pub(super) fn older_row(
     Some(OlderRow { text, action, failed, file: None })
 }
 
+/// `보기` couldn't reach the record line: older history has no more, or not this far.
+pub(in crate::editor) const SEEK_TOO_OLD: &str = "기록이 너무 오래돼서 보기를 할 수 없어요";
+/// Loading older history for it failed.
+pub(in crate::editor) const SEEK_FAILED: &str = "이전 기록을 불러오지 못해서 보기를 할 수 없어요";
+
+/// The next step of `보기` toward a record line that may be older than the log on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seek {
+    /// It is loaded: jump to it.
+    Jump,
+    /// Load the next older page, then look again.
+    Load,
+    /// A page is on its way already: look again when it comes.
+    Wait,
+    /// It can't be reached: say why.
+    GiveUp(&'static str),
+}
+
+/// `found`: the line is among the entries loaded or in memory; `front_ms`: when the oldest of
+/// them was written; `edit_ms`: when the edit was made (lines are written right after it, so
+/// once the front is older the line would be loaded: it is gone); `more`: older entries the
+/// backend still has; `first`: the first look (a failure before it is tried again).
+pub(super) fn seek_step(
+    found: bool,
+    front_ms: Option<u64>,
+    edit_ms: Option<u64>,
+    state: &OlderState,
+    more: bool,
+    first: bool,
+) -> Seek {
+    if found {
+        return Seek::Jump;
+    }
+    if *state == OlderState::Loading {
+        return Seek::Wait;
+    }
+    if let (Some(front), Some(at)) = (front_ms.filter(|ms| *ms > 0), edit_ms.filter(|ms| *ms > 0))
+        && front < at
+    {
+        return Seek::GiveUp(SEEK_TOO_OLD);
+    }
+    match state {
+        OlderState::Failed(_) if !first => Seek::GiveUp(SEEK_FAILED),
+        OlderState::Capped | OlderState::OldBackend => Seek::GiveUp(SEEK_TOO_OLD),
+        _ if !more => Seek::GiveUp(SEEK_TOO_OLD),
+        _ => Seek::Load,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,5 +624,31 @@ mod tests {
         let entries = vec![LogEntry { text: "x".repeat(TEXT_CAP + 1), ..entry(1) }];
         assert!(history.apply(&request, &key(1), Some(10), Ok(OlderPage { entries, older: Some(1), lost: 0 })));
         assert_eq!(history.log.as_ref().unwrap().state, OlderState::Capped);
+    }
+
+    /// `보기` on a record line older than the log on screen: pages are loaded until it is there,
+    /// and it gives up, saying why, when there is no more, not this far back, or loading failed.
+    #[test]
+    fn seeking_a_record_line_loads_older_pages_until_it_is_there() {
+        let idle = OlderState::Idle;
+        assert_eq!(seek_step(true, Some(5), Some(9), &OlderState::Capped, false, true), Seek::Jump, "loaded");
+        assert_eq!(seek_step(false, Some(20), Some(9), &idle, true, true), Seek::Load, "older than the front");
+        assert_eq!(seek_step(false, Some(20), Some(9), &OlderState::Loading, true, true), Seek::Wait);
+        assert_eq!(seek_step(false, Some(20), Some(9), &idle, false, false), Seek::GiveUp(SEEK_TOO_OLD), "no more");
+        assert_eq!(
+            seek_step(false, Some(5), Some(9), &idle, true, false),
+            Seek::GiveUp(SEEK_TOO_OLD),
+            "loaded past it"
+        );
+        assert_eq!(seek_step(false, Some(9), Some(9), &idle, true, false), Seek::Load, "the same moment: not past");
+        assert_eq!(seek_step(false, Some(0), Some(9), &idle, true, false), Seek::Load, "legacy entries have no time");
+        assert_eq!(seek_step(false, Some(20), None, &idle, true, false), Seek::Load, "an edit no longer listed");
+        for state in [OlderState::Capped, OlderState::OldBackend] {
+            assert_eq!(seek_step(false, Some(20), Some(9), &state, true, false), Seek::GiveUp(SEEK_TOO_OLD));
+        }
+        let failed = OlderState::Failed("offline".into());
+        assert_eq!(seek_step(false, Some(20), Some(9), &failed, true, true), Seek::Load, "tried again first");
+        assert_eq!(seek_step(false, Some(20), Some(9), &failed, true, false), Seek::GiveUp(SEEK_FAILED));
+        assert_eq!(SEEK_TOO_OLD, "기록이 너무 오래돼서 보기를 할 수 없어요");
     }
 }

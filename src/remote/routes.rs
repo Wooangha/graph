@@ -193,7 +193,7 @@ pub(super) fn route<'a>(
         }
         (Post, ["api", "graph_undo"]) => {
             let id = body["id"].as_u64().ok_or_else(|| api_err(400, "`id` of a graph edit is required"))?;
-            let message = rt.undo_graph_edit(id).map_err(|e| api_err(409, e))?;
+            let message = rt.undo_graph_edit(id).map_err(|e| api_err(e.status(), e.message()))?;
             Ok(json!({ "ok": true, "message": message }))
         }
         (Post, ["api", "agent"]) => add_agent(rt, body),

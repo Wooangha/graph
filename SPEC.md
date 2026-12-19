@@ -5,7 +5,9 @@ A desktop app (Rust/GPUI) that connects agents as nodes in a directed graph and 
 ## 1. Model
 
 - **Node = agent** (or group). Connections form a **DAG**; edges that create a cycle are rejected.
-- Node fields: `id, name, description, system_prompt, runtime(claude_cli|codex_cli|agy), model, workdir, allow_shell, allow_spawn, archived, spawned_by, spawn_depth, group, max_turns, timeout_min, session_id`
+- Node fields: `id, name, description, system_prompt, runtime(claude_cli|codex_cli|agy), model, workdir, allow_shell, allow_web, allow_spawn, allow_edit_graph, archived, spawned_by, spawn_depth, group, max_turns, timeout_min, session_id`
+  - `allow_web`: the agent may search and fetch the web (on by default).
+  - `allow_edit_graph`: the agent may read and change its graph with `get_graph`/`edit_graph` (**그래프 편집**, off by default and for every agent an agent makes).
 - Groups are stored separately: `{ id, kind(array|vector), name, description, members[], max_members, max_turns }`. Members stay ordinary agents with a `group` reference; `members[0]` is the leader. Agent and group ids share one id space, and an edge endpoint is either an ungrouped agent or a group (never a member).
 - Node kinds
   - `agent`: a single agent

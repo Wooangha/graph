@@ -1442,13 +1442,14 @@ impl GraphEditor {
         if !matches!(self.drag, Drag::None) {
             return;
         }
+        let from = self.graph_rev;
         if let Some(g) = self.runtime.take_graph_update(&mut self.graph_rev) {
-            let before = self.graph.nodes.len();
             // The backend's graph is the truth (it already merged our last edit).
-            self.graph = g;
+            let before = std::mem::replace(&mut self.graph, g);
             self.runtime.fill_id_pool(&mut self.graph);
-            // Agents added by `edit_graph` get that edit's own toast (`watch_graph_edits`).
-            if self.graph.nodes.len() > before + self.unseen_graph_edit_adds() {
+            // Agents added by `edit_graph` get that edit's own toast (`watch_graph_edits`), also
+            // when it showed while this graph waited (a drag) or before this graph had them.
+            if self.new_agents_not_edits(&before, from) > 0 {
                 self.notice("에이전트가 새 에이전트를 만들었어요");
             }
             if self.selected.is_some_and(|id| self.graph.node(id).is_none() && self.graph.group(id).is_none()) {
@@ -1581,7 +1582,8 @@ impl GraphEditor {
             });
             let in_prompt = matches!(field, Field::Name | Field::Description | Field::System);
             let unlimited = self.cap_field_state(owner, field).is_some_and(|(on, _)| on);
-            let seen = graph_edit_ui::FieldSeen::new(graph_edit_ui::field_text(&self.graph, owner, field));
+            let seen =
+                graph_edit_ui::FieldSeen::new(graph_edit_ui::field_text(&self.graph, owner, field), self.graph_rev);
             self.fields.push(FieldEditor { kind: field, unlimited, label, hint, input, error: None, in_prompt, seen });
             self._field_subs.push(s);
         }
@@ -1690,7 +1692,7 @@ impl GraphEditor {
         // knows the old value, so it neither says the graph changed nor loses the text on blur.
         let now = graph_edit_ui::field_text(&self.graph, owner, field);
         if let Some(f) = self.fields.get_mut(idx) {
-            f.seen.typed(now);
+            f.seen.typed(now, self.graph_rev);
         }
     }
 

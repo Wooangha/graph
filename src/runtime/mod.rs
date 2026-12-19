@@ -21,6 +21,8 @@ pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MA
 pub use limit_notice::{LONG_BLOCK_MS, waits_long};
 mod graph_edit;
 mod graph_edits;
+#[allow(unused_imports)]
+pub use graph_edits::UndoError;
 mod graph_merge;
 pub(crate) use graph_merge::{EditorChange, RESERVED_IDS, Received};
 pub mod cli_jobs;
@@ -96,7 +98,7 @@ pub use types::{
     ReqId, Request, RequestStatus, RetryState, SavedQueue, Status,
 };
 #[allow(unused_imports)]
-pub use types::{MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superseded};
+pub use types::{GraphEditLine, MAX_LOG_ENTRIES, TOOL_FAILED, Usage, drop_superseded};
 
 use types::LogMeta;
 

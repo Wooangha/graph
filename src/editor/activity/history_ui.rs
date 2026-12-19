@@ -5,12 +5,16 @@ use gpui::{
     Point, StyledText, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
-use super::history::{HistoryKey, OlderAction, OlderRow, PAGE_SIZE, sync_with_mirror};
+use super::history::{
+    HistoryKey, OlderAction, OlderRequest, OlderRow, OlderState, PAGE_SIZE, SEEK_TOO_OLD, Seek, history_counts,
+    seek_step, sync_with_mirror,
+};
 use super::{ActivityUi, Anchor, FeedRow, RowId, item_first, item_last_seq};
 use crate::editor::components::{OneLine, ghost, tip};
 use crate::editor::sidebar::{menu_item, toolbar_menu_panel};
 use crate::editor::theme::{BORDER, FAINT, FS_BODY_SM, RED};
-use crate::editor::{GraphEditor, Tab};
+use crate::editor::{GraphEditor, Tab, graph_edit_ui};
+use crate::runtime::OlderPage;
 
 pub(super) struct OlderMenu {
     key: HistoryKey,
@@ -67,36 +71,123 @@ impl GraphEditor {
         cx.spawn_in(window, async move |this, cx| {
             let page = future.await;
             this.update_in(cx, |this, window, cx| {
-                let current_key = (this.active_machine.clone(), this.active_graph_id.clone(), request.key.2);
-                // Cut entries are joined before the answer is checked against the front (5.3).
-                let first = {
-                    let mut s = this.runtime.lock();
-                    if this.act.older.log.as_ref().is_some_and(|log| log.key == current_key) {
-                        let (first, discarded) = sync_with_mirror(&mut this.act.older, &mut s, &current_key);
-                        if discarded {
-                            this.act.limits.remove(&(current_key.1.clone(), current_key.2));
-                        }
-                        first
-                    } else {
-                        s.nodes.get(&request.key.2).and_then(|st| st.log.first()).map(|e| e.seq)
-                    }
-                };
-                let previous = this.act.older.log.as_ref().map_or(0, |log| log.entries.len());
                 let anchor = (this.tab == Tab::Activity).then(|| this.act.list.card_anchor()).flatten();
-                if this.act.older.apply(&request, &current_key, first, page) {
-                    this.act.older_anchor = anchor;
-                    this.finish_older_scroll(anchor, window, cx);
-                    let next = this.act.older.log.as_ref().map_or(0, |log| log.entries.len());
-                    // A fetched page is shown immediately, without another 400-entry unfold click.
-                    let feed_key = (request.key.1.clone(), request.key.2);
-                    let visible = this.act.limit(&feed_key).saturating_add(next.saturating_sub(previous));
-                    this.act.limits.insert(feed_key, visible);
+                if this.take_older_page(&request, page) {
+                    // `보기` waiting for this page jumps to its line instead.
+                    if this.ge.seek.is_some() {
+                        this.seek_graph_edit_line(false, cx);
+                    } else {
+                        this.act.older_anchor = anchor;
+                        this.finish_older_scroll(anchor, window, cx);
+                    }
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Takes in the page `request` brought; returns whether it applied.
+    fn take_older_page(&mut self, request: &OlderRequest, page: Result<OlderPage, String>) -> bool {
+        let current_key = (self.active_machine.clone(), self.active_graph_id.clone(), request.key.2);
+        // Cut entries are joined before the answer is checked against the front (5.3).
+        let first = {
+            let mut s = self.runtime.lock();
+            if self.act.older.log.as_ref().is_some_and(|log| log.key == current_key) {
+                let (first, discarded) = sync_with_mirror(&mut self.act.older, &mut s, &current_key);
+                if discarded {
+                    self.act.limits.remove(&(current_key.1.clone(), current_key.2));
+                }
+                first
+            } else {
+                s.nodes.get(&request.key.2).and_then(|st| st.log.first()).map(|e| e.seq)
+            }
+        };
+        let previous = self.act.older.log.as_ref().map_or(0, |log| log.entries.len());
+        if !self.act.older.apply(request, &current_key, first, page) {
+            return false;
+        }
+        let next = self.act.older.log.as_ref().map_or(0, |log| log.entries.len());
+        // A fetched page is shown immediately, without another 400-entry unfold click.
+        let feed_key = (request.key.1.clone(), request.key.2);
+        let visible = self.act.limit(&feed_key).saturating_add(next.saturating_sub(previous));
+        self.act.limits.insert(feed_key, visible);
+        true
+    }
+
+    /// `보기` toward the record line of `self.ge.seek`: jumps to it once it is loaded, loads the
+    /// next older page while the backend has one, or says why it can't be reached. Stops when
+    /// the user went elsewhere meanwhile. `first`: the look right after `보기`.
+    pub(in crate::editor) fn seek_graph_edit_line(&mut self, first: bool, cx: &mut Context<Self>) {
+        let Some((node, edit)) = self.ge.seek else { return };
+        if self.act.focus_edit != Some((node, edit)) || self.selected != Some(node) {
+            self.ge.seek = None;
+            return;
+        }
+        let key = (self.active_machine.clone(), self.active_graph_id.clone(), node);
+        let edit_ms = self.ge.edits.iter().flatten().find(|e| e.id == edit).map(|e| e.ms);
+        let old_backend = self.act.older.old_backends.contains(&self.active_machine);
+        let rt = self.runtime.clone();
+        let (step, request) = {
+            let mut s = rt.lock();
+            let (_, discarded) = sync_with_mirror(&mut self.act.older, &mut s, &key);
+            if discarded {
+                self.act.limits.remove(&(key.1.clone(), key.2));
+            }
+            let step = match s.nodes.get(&node) {
+                None => Seek::GiveUp(SEEK_TOO_OLD),
+                Some(st) => {
+                    let log = self.act.older.log.as_ref();
+                    let older = log.map_or(&[][..], |l| &l.entries[..]);
+                    let found = older.iter().chain(&st.log).any(|e| graph_edit_ui::records_edit_line(e, edit));
+                    let front_ms = older.first().or(st.log.first()).map(|e| e.ms);
+                    let (more, _) = history_counts(log, st.log_file.is_some(), st.dropped_entries, st.omitted_older);
+                    let state = match log.map(|l| &l.state) {
+                        _ if old_backend => OlderState::OldBackend,
+                        Some(state) => state.clone(),
+                        None => OlderState::Idle,
+                    };
+                    seek_step(found, front_ms, edit_ms, &state, more > 0, first)
+                }
+            };
+            let request = if step == Seek::Load { self.act.older.begin() } else { None };
+            s.keep_trimmed_for(self.act.older.keeping());
+            (step, request)
+        };
+        match step {
+            Seek::Jump => {
+                self.ge.seek = None;
+                self.act.older_anchor = None;
+                self.act.focus_jump = true;
+            }
+            Seek::Wait => {}
+            Seek::GiveUp(why) => {
+                self.ge.seek = None;
+                self.notice_warn(why);
+            }
+            Seek::Load => {
+                let Some(request) = request else {
+                    self.ge.seek = None;
+                    self.notice_warn(SEEK_TOO_OLD);
+                    return;
+                };
+                self.act.older_mirror = Some(rt.clone());
+                let before = request.before;
+                let task = cx.background_executor().spawn(async move { rt.fetch_older_log(node, before, PAGE_SIZE) });
+                cx.spawn(async move |this, cx| {
+                    let page = task.await;
+                    this.update(cx, |this, cx| {
+                        this.take_older_page(&request, page);
+                        this.seek_graph_edit_line(false, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
         cx.notify();
     }
 

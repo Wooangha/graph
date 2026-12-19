@@ -1423,6 +1423,12 @@ impl GraphEditor {
                     {
                         skip = skip.min(first);
                     }
+                    // So does `보기` to a graph edit's record line.
+                    if let Some((_, edit)) = self.act.focus_edit.filter(|(node, _)| *node == id)
+                        && let Some(at) = joined.iter().position(|e| super::graph_edit_ui::records_edit_line(e, edit))
+                    {
+                        skip = skip.min(at);
+                    }
                     let run = (st.status == Status::Running).then(|| RunInfo {
                         elapsed_ms: st
                             .active

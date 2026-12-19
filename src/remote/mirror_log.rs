@@ -136,6 +136,25 @@ mod tests {
         assert!(matches!(shrink_entry(&entry(2, "short")), Cow::Borrowed(_)));
     }
 
+    /// A graph edit's record line keeps its number, kind and details when its text is cut.
+    #[test]
+    fn a_cut_record_line_keeps_what_the_editor_reads() {
+        use crate::runtime::GraphEditLine;
+        let line = LogEntry {
+            kind: LogKind::System,
+            graph_edit: Some(9),
+            graph_edit_kind: Some(GraphEditLine::Changed),
+            details: Some("[지시사항 · 전]\na".into()),
+            ..entry(1, &"x".repeat(ENTRY_TEXT_MAX + 10))
+        };
+        let shown = shrink_entry(&line);
+        assert!(matches!(shown, Cow::Owned(_)));
+        assert_eq!((shown.graph_edit, shown.graph_edit_kind), (Some(9), Some(GraphEditLine::Changed)));
+        assert_eq!(shown.details, line.details);
+        let wire: LogEntry = serde_json::from_slice(&serde_json::to_vec(&*shown).unwrap()).unwrap();
+        assert_eq!(wire.graph_edit_kind, Some(GraphEditLine::Changed));
+    }
+
     #[test]
     fn the_budget_shrinks_with_the_rest_of_the_answer_but_never_to_nothing() {
         assert_eq!(log_budget(0), LOG_BUDGET_MAX);

@@ -619,6 +619,7 @@ mod tests {
             usage: Some(crate::runtime::Usage { input_tokens: 5, ..Default::default() }),
             details: Some("before\n---\nafter".into()),
             graph_edit: Some(9),
+            graph_edit_kind: Some(crate::runtime::GraphEditLine::Changed),
         };
         {
             let mut s = f.rt.lock();
@@ -648,6 +649,7 @@ mod tests {
                 && n.log[0].usage.is_some_and(|u| u.input_tokens == 5)
                 && n.log[0].details.as_deref() == Some("before\n---\nafter")
                 && n.log[0].graph_edit == Some(9)
+                && n.log[0].graph_edit_kind == Some(crate::runtime::GraphEditLine::Changed)
                 && n.draft.as_ref().is_some_and(|d| d.ms == 1_712_345_678_901)
         }));
         f.rt.set_archived(f.node, true);
@@ -1236,7 +1238,14 @@ mod tests {
         assert_eq!(mirror.undo_graph_edit(edit).unwrap(), "boss의 변경을 되돌렸어요");
         assert!(!f.rt.lock().graph.nodes.iter().any(|n| n.name == "qa"));
         assert!(wait_for(|| mirror.lock().graph_edits().is_some_and(|e| e[0].undone)));
-        assert!(mirror.undo_graph_edit(edit + 1000).is_err());
+        // The backend's refusal reaches the editor as it said it, with its status.
+        let refused = mirror.undo_graph_edit(edit + 1000).unwrap_err();
+        assert_eq!(
+            refused,
+            crate::runtime::UndoError::Refused {
+                status: 409, message: "이 변경은 오래돼서 되돌릴 수 없어요".into()
+            }
+        );
         mirror.shutdown();
         let _ = others;
     }

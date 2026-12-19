@@ -13,7 +13,7 @@ use super::theme::{ACCENT, AMBER, BORDER, CODE_BG, FAINT, FS_BODY_SM, MUTED, SUR
 use super::toast::{GraphRef, NodeRef, Severity, ToastAction, ToastSpec};
 use super::{Field, GraphEditor, Tab};
 use crate::model::{AgentNode, Graph};
-use crate::runtime::{LogEntry, LogKind};
+use crate::runtime::{GraphEditLine, LogEntry, LogKind};
 
 /// How many changes the caller's record line names before `외 N개` (the backend's rule).
 const LINE_ITEMS: usize = 4;
@@ -26,6 +26,10 @@ const SWITCH_OLD_BACKEND: &str = "백엔드를 업데이트하면 쓸 수 있어
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct EditView {
     pub id: u64,
+    /// The graph's revision after it.
+    pub rev: u64,
+    /// When it was made (epoch milliseconds).
+    pub ms: u64,
     pub by: u64,
     pub by_name: String,
     /// What it changed, in the words of the log (`qa-docs 추가`, `head → qa-docs 연결`).
@@ -44,10 +48,17 @@ pub(super) enum GeLine {
     Undo,
 }
 
-/// The record line `e` is, if it is one: a system line with an edit number or details.
+/// The record line `e` is, if it is one: a system line with an edit number or details. The
+/// backend says which (`graph_edit_kind`); lines of an older backend are told by their words.
 pub(super) fn ge_line(e: &LogEntry) -> Option<GeLine> {
     if e.kind != LogKind::System || (e.graph_edit.is_none() && e.details.is_none()) {
         return None;
+    }
+    match e.graph_edit_kind {
+        Some(GraphEditLine::Caller) => return Some(GeLine::Caller),
+        Some(GraphEditLine::Changed) => return Some(GeLine::Changed),
+        Some(GraphEditLine::Undone) => return Some(GeLine::Undo),
+        Some(GraphEditLine::Other) | None => {}
     }
     Some(if e.text.starts_with("그래프 편집을 되돌렸어요") {
         GeLine::Undo
@@ -58,9 +69,14 @@ pub(super) fn ge_line(e: &LogEntry) -> Option<GeLine> {
     })
 }
 
-/// Whether card `item` is the caller's record line of edit `edit` (where `보기` goes).
+/// Whether `e` is the caller's record line of edit `edit` (where `보기` goes).
+pub(super) fn records_edit_line(e: &LogEntry, edit: u64) -> bool {
+    e.graph_edit == Some(edit) && ge_line(e) == Some(GeLine::Caller)
+}
+
+/// Whether card `item` is the caller's record line of edit `edit`.
 pub(super) fn records_edit(item: &ActivityItem, edit: u64) -> bool {
-    matches!(item, ActivityItem::Message(e) if e.graph_edit == Some(edit) && ge_line(e) == Some(GeLine::Caller))
+    matches!(item, ActivityItem::Message(e) if records_edit_line(e, edit))
 }
 
 /// The caller's line: the first four changes and `외 N개`, or all of them when opened.
@@ -153,15 +169,15 @@ impl UndoState {
 }
 
 /// The state of edit `id`'s button: `edits` is the backend's list (`None`: an older backend),
-/// `waiting` the edits whose undo is on its way, `done` those this window undid.
+/// `waiting` whether its undo is on its way, `done` the edits this window undid.
 pub(super) fn ge_undo_state(
     edits: Option<&[EditView]>,
     id: u64,
-    waiting: &HashSet<u64>,
+    waiting: bool,
     done: &HashSet<u64>,
     can_edit: bool,
 ) -> UndoState {
-    if waiting.contains(&id) {
+    if waiting {
         return UndoState::Waiting;
     }
     match edits.and_then(|l| l.iter().find(|e| e.id == id)) {
@@ -248,6 +264,38 @@ fn field_label(field: Field) -> Option<&'static str> {
     }
 }
 
+/// The fields a changed agent's line holds before and after, in the backend's order
+/// (`runtime/graph_edits.rs` `FIELDS`).
+const DETAIL_LABELS: [&str; 5] = ["이름", "역할", "지시사항", "모델", "생각 강도"];
+
+/// The value field `label` got, from a changed agent's line's details
+/// (`[지시사항 · 전]\n…\n\n[지시사항 · 후]\n…`, one block per field, joined by an empty line).
+pub(super) fn ge_details_after<'a>(details: &'a str, label: &str) -> Option<&'a str> {
+    let marker = format!("[{label} · 후]\n");
+    let start = details.find(&format!("[{label} · 전]\n"))?;
+    let start = start + details[start..].find(&marker)? + marker.len();
+    let rest = &details[start..];
+    let next = DETAIL_LABELS.iter().skip_while(|l| **l != label).skip(1);
+    let end = next.filter_map(|l| rest.find(&format!("\n\n[{l} · 전]\n"))).min().unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// The agent edit that gave a field the value `now` it has, if it is that edit's: the latest edit
+/// that changed it (`item`, as `dev 지시사항 변경`), made after `since` (the revision of the
+/// graph the field last took its value from), not undone, and whose value after it (`after`,
+/// from the changed agent's line) is `now`. A later change from elsewhere (the user on another
+/// screen, an undo) gives another value, or has no line saying so: nobody is named then.
+pub(super) fn ge_field_author<'a>(
+    edits: &'a [EditView],
+    item: &str,
+    since: u64,
+    now: &str,
+    after: impl FnOnce(&EditView) -> Option<String>,
+) -> Option<&'a EditView> {
+    let edit = edits.iter().rev().find(|e| e.items.iter().any(|i| i == item))?;
+    (edit.rev > since && !edit.undone && after(edit).as_deref() == Some(now)).then_some(edit)
+}
+
 /// A new value of a field that came while the user typed in it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FieldNotice {
@@ -262,39 +310,47 @@ pub(super) struct FieldNotice {
 pub(super) struct FieldSeen {
     /// `None`: a field this doesn't follow (the limits).
     known: Option<String>,
+    /// The revision of the editor's graph `known` was taken from.
+    known_rev: u64,
     pub notice: Option<FieldNotice>,
 }
 
 impl FieldSeen {
-    pub fn new(value: Option<String>) -> Self {
-        Self { known: value, notice: None }
+    /// `rev`: the revision of the graph `value` is from.
+    pub fn new(value: Option<String>, rev: u64) -> Self {
+        Self { known: value, known_rev: rev, notice: None }
     }
 
-    /// The user's own edit went in: `now` is the graph's value after it.
-    pub fn typed(&mut self, now: Option<String>) {
+    /// The user's own edit went in: `now` is the graph's value after it, at revision `rev`.
+    pub fn typed(&mut self, now: Option<String>, rev: u64) {
         if self.known.is_some()
             && let Some(now) = now
         {
             self.known = Some(now);
+            self.known_rev = rev;
         }
         if let Some(n) = &mut self.notice {
             n.typed = true;
         }
     }
 
-    /// The graph's value is `now` while the field shows `input`: the text the field should show
-    /// instead, if any. `by` names who changed it, asked only for a notice.
+    /// The graph's value is `now` (at revision `rev`) while the field shows `input`: the text the
+    /// field should show instead, if any. `by` names who changed it since the revision the field
+    /// knew, asked only for a notice.
     pub fn follow(
         &mut self,
         now: &str,
+        rev: u64,
         input: &str,
         focused: bool,
-        by: impl FnOnce() -> Option<String>,
+        by: impl FnOnce(u64) -> Option<String>,
     ) -> Option<String> {
         let known = self.known.as_deref()?;
         if known != now {
             let action = ge_field_sync(known, now, input, focused);
+            let since = self.known_rev;
             self.known = Some(now.to_string());
+            self.known_rev = rev;
             match action {
                 FieldSync::Same => None,
                 FieldSync::Adopt => {
@@ -306,7 +362,7 @@ impl FieldSeen {
                     Some(now.to_string())
                 }
                 FieldSync::Notice => {
-                    self.notice = Some(FieldNotice { by: by(), value: now.to_string(), typed: false });
+                    self.notice = Some(FieldNotice { by: by(since), value: now.to_string(), typed: false });
                     None
                 }
             }
@@ -325,6 +381,9 @@ impl FieldSeen {
 /// edits are past and get no toast (first open, reconnect).
 type ListKey = (String, String, u64);
 
+/// An undo on its way: the backend and graph of the edit, and its number.
+type WaitKey = (String, String, u64);
+
 /// The agents' graph edits as this window knows them.
 #[derive(Default)]
 pub(super) struct GeState {
@@ -333,12 +392,15 @@ pub(super) struct GeState {
     seen: HashSet<u64>,
     /// The backend's list as last read; `None`: an older backend.
     pub edits: Option<Vec<EditView>>,
-    /// Edits whose undo is on its way.
-    pub waiting: HashSet<u64>,
+    /// Undos on their way. Kept over a reconnect (a new `key`): the call is still out, and the
+    /// button stays dimmed until it answers or the list shows the edit undone.
+    waiting: HashSet<WaitKey>,
     /// Edits this window undid, until the backend's list says so too.
     pub done: HashSet<u64>,
     /// How many edits each agent's toast counts, while it is up.
     toast_counts: HashMap<u64, usize>,
+    /// `보기` on a record line not loaded yet: (agent, edit) while older history is loaded for it.
+    pub seek: Option<(u64, u64)>,
 }
 
 impl GeState {
@@ -348,33 +410,47 @@ impl GeState {
         let new = if self.key.as_ref() == Some(&key) {
             list.iter().flatten().filter(|e| !self.seen.contains(&e.id)).cloned().collect()
         } else {
-            self.key = Some(key);
-            self.waiting.clear();
+            self.key = Some(key.clone());
             self.done.clear();
             self.toast_counts.clear();
             Vec::new()
         };
+        let undone = |id: u64| list.iter().flatten().any(|e| e.id == id && e.undone);
+        self.waiting.retain(|(b, g, id)| !(*b == key.0 && *g == key.1 && undone(*id)));
         self.seen = list.iter().flatten().map(|e| e.id).collect();
         self.edits = list;
         new
     }
 
-    /// The `추가` of edits in `list` not seen yet: agents that toast as an edit, not as a spawn.
-    pub fn unseen_adds(&self, list: &[EditView]) -> usize {
-        list.iter()
-            .filter(|e| !self.seen.contains(&e.id))
-            .flat_map(|e| &e.items)
-            .filter(|i| i.ends_with(" 추가"))
-            .count()
+    /// Whether the undo of edit `id` of the graph the list is from is on its way.
+    pub fn is_waiting(&self, id: u64) -> bool {
+        self.key.as_ref().is_some_and(|(b, g, _)| self.waiting.contains(&(b.clone(), g.clone(), id)))
+    }
+
+    /// The undo of edit `id` of graph `graph` on backend `backend` went out.
+    pub fn start_waiting(&mut self, backend: String, graph: String, id: u64) {
+        self.waiting.insert((backend, graph, id));
+    }
+
+    /// Its answer came.
+    pub fn stop_waiting(&mut self, backend: String, graph: String, id: u64) {
+        self.waiting.remove(&(backend, graph, id));
     }
 }
 
-/// The backend's error without the request and status code around it.
-fn undo_error_text(e: &str) -> &str {
-    match e.find(": HTTP ") {
-        Some(i) => e[i + 7..].split_once(": ").map_or(e, |(_, m)| m),
-        None => e,
-    }
+/// How many agents that `after` has and `before` hadn't no agent's graph edit added: those get
+/// `에이전트가 새 에이전트를 만들었어요`, the rest their edit's own toast. Counted against the
+/// revisions: `before` is the editor's graph at revision `from`, `after` the backend's at `to`,
+/// so the edits whose additions it holds are those after `from` up to `to`, whether or not their
+/// toast already showed (while a node was dragged, the graph waits; the edits' toasts don't).
+pub(super) fn ge_new_agents_not_edits(before: &Graph, after: &Graph, from: u64, to: u64, edits: &[EditView]) -> usize {
+    let added: HashSet<&str> = edits
+        .iter()
+        .filter(|e| e.rev > from && e.rev <= to)
+        .flat_map(|e| &e.items)
+        .filter_map(|i| i.strip_suffix(" 추가"))
+        .collect();
+    after.nodes.iter().filter(|n| before.node(n.id).is_none() && !added.contains(n.name.as_str())).count()
 }
 
 impl GraphEditor {
@@ -388,6 +464,8 @@ impl GraphEditor {
             l.iter()
                 .map(|e| EditView {
                     id: e.id,
+                    rev: e.rev,
+                    ms: e.ms.max(0) as u64,
                     by: e.by,
                     by_name: e.by_name.clone(),
                     items: e.items.clone(),
@@ -397,9 +475,11 @@ impl GraphEditor {
         })
     }
 
-    /// Agents that the edits not seen yet added (see `pull_runtime_graph`).
-    pub(super) fn unseen_graph_edit_adds(&self) -> usize {
-        self.ge_read_list().map_or(0, |l| self.ge.unseen_adds(&l))
+    /// How many agents the graph adopted now (`before` at revision `from` before it) has that no
+    /// agent's graph edit added (see `pull_runtime_graph`).
+    pub(super) fn new_agents_not_edits(&self, before: &Graph, from: u64) -> usize {
+        let edits = self.ge_read_list().unwrap_or_default();
+        ge_new_agents_not_edits(before, &self.graph, from, self.graph_rev, &edits)
     }
 
     /// After the runtime changed: a toast for each agent that changed the open graph (6.3). The
@@ -444,7 +524,7 @@ impl GraphEditor {
 
     /// The state of edit `id`'s `되돌리기`.
     pub(super) fn ge_undo_state(&self, id: u64) -> UndoState {
-        ge_undo_state(self.ge.edits.as_deref(), id, &self.ge.waiting, &self.ge.done, self.can_edit())
+        ge_undo_state(self.ge.edits.as_deref(), id, self.ge.is_waiting(id), &self.ge.done, self.can_edit())
     }
 
     /// What a card's look depends on beyond its lines: the undo state of a caller's record line.
@@ -475,14 +555,14 @@ impl GraphEditor {
         if !self.guard_edit(cx) {
             return;
         }
-        self.ge.waiting.insert(id);
         let shown = (self.backend_key(), self.active_graph_id.clone());
+        self.ge.start_waiting(shown.0.clone(), shown.1.clone(), id);
         let rt = self.runtime.clone();
         let task = cx.background_executor().spawn(async move { rt.undo_graph_edit(id) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.ge.waiting.remove(&id);
+                this.ge.stop_waiting(shown.0.clone(), shown.1.clone(), id);
                 match result {
                     Ok(message) => {
                         if this.ge_is_shown(&shown.0, &shown.1) {
@@ -490,7 +570,8 @@ impl GraphEditor {
                         }
                         this.notice_with(Severity::Info, message);
                     }
-                    Err(e) => this.notice_error(undo_error_text(&e).to_string()),
+                    // The backend's own words (`UndoError`), as it said them.
+                    Err(e) => this.notice_error(e.message().to_string()),
                 }
                 cx.notify();
             })
@@ -516,6 +597,9 @@ impl GraphEditor {
         self.act.focus_edit = Some((node.node_id, edit));
         self.act.focus_jump = true;
         self.act.kind = KindFilter::Any;
+        // Not in the log on screen: older history is loaded until it is (`seek_graph_edit_line`).
+        self.ge.seek = Some((node.node_id, edit));
+        self.seek_graph_edit_line(true, cx);
         cx.notify();
     }
 
@@ -670,7 +754,8 @@ impl GraphEditor {
             let focused = input.read(cx).focus_handle(cx).is_focused(window);
             let text = input.read(cx).text().to_string();
             let mut seen = std::mem::take(&mut self.fields[i].seen);
-            let shown = seen.follow(&now, &text, focused, || self.field_changed_by(owner, kind));
+            let rev = self.graph_rev;
+            let shown = seen.follow(&now, rev, &text, focused, |since| self.field_changed_by(owner, kind, since, &now));
             self.fields[i].seen = seen;
             if let Some(shown) = shown {
                 self.fields[i].error = None;
@@ -679,13 +764,26 @@ impl GraphEditor {
         }
     }
 
-    /// The agent whose edit last changed `field` of `owner`, by the record's words.
-    fn field_changed_by(&self, owner: u64, field: Field) -> Option<String> {
+    /// The agent whose edit gave `field` of `owner` its value `now`, changed since revision
+    /// `since` (`ge_field_author`): the value after it is read from the line it left on `owner`.
+    fn field_changed_by(&self, owner: u64, field: Field, since: u64, now: &str) -> Option<String> {
         let label = field_label(field)?;
         let name = self.graph.node(owner)?.name.clone();
         let item = format!("{name} {label} 변경");
-        let edit = self.ge_read_list()?.into_iter().rev().find(|e| e.items.contains(&item))?;
-        Some(self.graph.node(edit.by).map_or(edit.by_name, |n| n.name.clone()))
+        let edits = self.ge_read_list()?;
+        let after = |e: &EditView| {
+            let s = self.runtime.lock();
+            let line = s
+                .nodes
+                .get(&owner)?
+                .log
+                .iter()
+                .rev()
+                .find(|l| l.graph_edit == Some(e.id) && ge_line(l) == Some(GeLine::Changed))?;
+            ge_details_after(line.details.as_deref()?, label).map(str::to_string)
+        };
+        let edit = ge_field_author(&edits, &item, since, now, after)?;
+        Some(self.graph.node(edit.by).map_or_else(|| edit.by_name.clone(), |n| n.name.clone()))
     }
 
     /// `head가 이 칸을 바꿨어요 [새 내용 보기]` under field `fi`, while it has one.
@@ -735,7 +833,7 @@ mod tests {
     }
 
     fn edit(id: u64, by: u64, undone: bool) -> EditView {
-        EditView { id, by, by_name: "head".into(), items: items(&["qa-docs 추가"]), undone }
+        EditView { id, rev: id, ms: 0, by, by_name: "head".into(), items: items(&["qa-docs 추가"]), undone }
     }
 
     fn line(text: &str, graph_edit: Option<u64>, details: Option<&str>) -> LogEntry {
@@ -811,10 +909,7 @@ mod tests {
         let new = s.observe(key(1), Some(vec![edit(5, 1, false), edit(6, 1, false)]));
         assert_eq!(new.iter().map(|e| e.id).collect::<Vec<_>>(), vec![6]);
         assert!(s.observe(key(1), Some(vec![edit(5, 1, false), edit(6, 1, false)])).is_empty(), "once");
-        s.waiting.insert(6);
         assert!(s.observe(key(2), Some(vec![edit(6, 1, false), edit(7, 1, false)])).is_empty(), "reconnect");
-        assert!(s.waiting.is_empty(), "a new connection starts over");
-        assert_eq!(s.unseen_adds(&[edit(7, 1, false), edit(8, 1, false)]), 1, "8 is not seen: one agent added");
         assert!(s.observe(key(2), None).is_empty(), "an older backend");
         assert_eq!(s.edits, None);
     }
@@ -822,19 +917,130 @@ mod tests {
     #[test]
     fn ge_the_undo_button_follows_the_table() {
         let list = vec![edit(5, 1, false), edit(6, 1, true)];
-        let (none, mut waiting, mut done) = (HashSet::new(), HashSet::new(), HashSet::new());
-        let state = |w: &HashSet<u64>, d: &HashSet<u64>, id, can_edit| ge_undo_state(Some(&list), id, w, d, can_edit);
-        assert_eq!(state(&none, &none, 5, true), UndoState::Available);
-        assert_eq!(state(&none, &none, 6, true), UndoState::Undone, "undone, here or on another screen");
-        assert_eq!(state(&none, &none, 4, true), UndoState::Gone, "older than the last 20, or a restart");
-        assert_eq!(ge_undo_state(None, 5, &none, &none, true), UndoState::Gone, "an older backend");
-        assert_eq!(state(&none, &none, 5, false), UndoState::Blocked, "disconnected");
-        waiting.insert(5);
-        assert_eq!(state(&waiting, &none, 5, true), UndoState::Waiting, "pressed: not again");
+        let (none, mut done) = (HashSet::new(), HashSet::new());
+        let state = |w: bool, d: &HashSet<u64>, id, can_edit| ge_undo_state(Some(&list), id, w, d, can_edit);
+        assert_eq!(state(false, &none, 5, true), UndoState::Available);
+        assert_eq!(state(false, &none, 6, true), UndoState::Undone, "undone, here or on another screen");
+        assert_eq!(state(false, &none, 4, true), UndoState::Gone, "older than the last 20, or a restart");
+        assert_eq!(ge_undo_state(None, 5, false, &none, true), UndoState::Gone, "an older backend");
+        assert_eq!(state(false, &none, 5, false), UndoState::Blocked, "disconnected");
+        assert_eq!(state(true, &none, 5, true), UndoState::Waiting, "pressed: not again");
+        assert_eq!(state(true, &none, 5, false), UndoState::Waiting, "pressed, then disconnected");
         done.insert(5);
-        assert_eq!(state(&none, &done, 5, true), UndoState::Undone, "before the list says so");
-        assert_eq!(undo_error_text("POST /api/g/x/graph_undo: HTTP 409: 이 변경은 오래돼서"), "이 변경은 오래돼서");
-        assert_eq!(undo_error_text("이 변경은 오래돼서 되돌릴 수 없어요"), "이 변경은 오래돼서 되돌릴 수 없어요");
+        assert_eq!(state(false, &done, 5, true), UndoState::Undone, "before the list says so");
+    }
+
+    /// An undo on its way when the connection comes back (a new list key): the button stays
+    /// dimmed until the call answers or the list shows the edit undone, and only for its graph.
+    #[test]
+    fn ge_an_undo_on_its_way_stays_waiting_over_a_reconnect() {
+        let mut s = GeState::default();
+        let key = |graph: &str, generation| ("b".to_string(), graph.to_string(), generation);
+        s.observe(key("g", 1), Some(vec![edit(5, 1, false), edit(6, 1, false)]));
+        s.start_waiting("b".into(), "g".into(), 6);
+        assert!(s.is_waiting(6) && !s.is_waiting(5));
+        s.observe(key("g", 2), Some(vec![edit(5, 1, false), edit(6, 1, false)]));
+        assert!(s.is_waiting(6), "a reconnect keeps it");
+        let list = s.edits.clone();
+        let pressed = ge_undo_state(list.as_deref(), 6, s.is_waiting(6), &s.done, true);
+        assert_eq!(pressed, UndoState::Waiting, "not clickable again");
+        s.observe(key("other", 2), Some(vec![edit(6, 1, false)]));
+        assert!(!s.is_waiting(6), "edit 6 of another graph is another edit");
+        s.observe(key("g", 3), Some(vec![edit(5, 1, false), edit(6, 1, false)]));
+        assert!(s.is_waiting(6), "back on its graph: still on its way");
+        s.stop_waiting("b".into(), "g".into(), 6);
+        assert!(!s.is_waiting(6), "the call answered");
+        // Or the list says it was undone first (the answer lost with the old connection).
+        s.start_waiting("b".into(), "g".into(), 5);
+        s.observe(key("g", 4), Some(vec![edit(5, 1, true), edit(6, 1, false)]));
+        assert!(!s.is_waiting(5));
+        assert_eq!(ge_undo_state(s.edits.as_deref(), 5, false, &s.done, true), UndoState::Undone);
+    }
+
+    /// While a node is dragged the graph waits, but the edit's toast doesn't: when the graph is
+    /// then taken in, the agent that edit added is not also `에이전트가 새 에이전트를 만들었어요`.
+    #[test]
+    fn ge_an_agent_an_edit_added_while_dragging_gets_only_the_edits_toast() {
+        let mut before = Graph::default();
+        let head = before.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        before.node_mut(head).unwrap().name = "head".into();
+        let with = |names: &[&str]| {
+            let mut g = before.clone();
+            for name in names {
+                let id = g.add_agent(crate::model::Runtime::ClaudeCli, 0., 100.);
+                g.node_mut(id).unwrap().name = name.to_string();
+            }
+            g
+        };
+        // The editor's graph is at rev 6; edit 7 adds qa-docs and is toasted (seen) mid-drag.
+        let mut s = GeState::default();
+        let key = ("b".to_string(), "g".to_string(), 1);
+        s.observe(key.clone(), Some(vec![]));
+        let made = EditView { rev: 7, ..edit(7, head, false) };
+        assert_eq!(s.observe(key.clone(), Some(vec![made.clone()])).len(), 1, "the edit's toast");
+        // The drag ends: the graph at rev 7 comes in, with qa-docs.
+        let after = with(&["qa-docs"]);
+        let list = s.edits.clone().unwrap();
+        assert_eq!(ge_new_agents_not_edits(&before, &after, 6, 7, &list), 0, "no second toast");
+        // An agent spawned meanwhile still says so.
+        let after = with(&["qa-docs", "helper"]);
+        assert_eq!(ge_new_agents_not_edits(&before, &after, 6, 8, &list), 1);
+        // An edit the graph taken in doesn't hold yet (it landed after the graph was read)
+        // explains nothing; one already in the graph before is not new.
+        let later = EditView { rev: 9, ..edit(9, head, false) };
+        assert_eq!(ge_new_agents_not_edits(&before, &with(&["qa-docs"]), 6, 8, &[later]), 1);
+        assert_eq!(ge_new_agents_not_edits(&with(&["qa-docs"]), &with(&["qa-docs"]), 7, 9, &list), 0);
+    }
+
+    /// A field changed on another screen after an agent's edit is not that agent's: the agent is
+    /// named only when the field's value now is the one its edit, made after the field last took a
+    /// value, left on the agent's line.
+    #[test]
+    fn ge_a_field_names_the_agent_only_for_the_value_its_edit_gave() {
+        let details =
+            "[역할 · 전]\nold role\n\n[역할 · 후]\nnew role\n\n[지시사항 · 전]\nold\n\n[지시사항 · 후]\nnew\nprompt";
+        assert_eq!(ge_details_after(details, "역할"), Some("new role"));
+        assert_eq!(ge_details_after(details, "지시사항"), Some("new\nprompt"));
+        assert_eq!(ge_details_after(details, "이름"), None);
+        let made = EditView { rev: 7, items: items(&["dev 지시사항 변경"]), ..edit(7, 1, false) };
+        let list = vec![made.clone()];
+        let after = |e: &EditView| (e.rev == 7).then(|| "new\nprompt".to_string());
+        let item = "dev 지시사항 변경";
+        assert_eq!(ge_field_author(&list, item, 6, "new\nprompt", after).map(|e| e.id), Some(7), "the agent's value");
+        assert_eq!(ge_field_author(&list, item, 6, "the user's", after), None, "changed again elsewhere");
+        assert_eq!(ge_field_author(&list, item, 7, "new\nprompt", after), None, "known since: not this change");
+        assert_eq!(ge_field_author(&list, "dev 역할 변경", 6, "new\nprompt", after), None, "another field");
+        assert_eq!(ge_field_author(&list, item, 6, "new\nprompt", |_| None), None, "no line to say so");
+        let undone = vec![EditView { undone: true, ..made }];
+        assert_eq!(ge_field_author(&undone, item, 6, "new\nprompt", after), None, "the user undid it");
+        // Through `follow`: the revision the field knew is what `by` is asked about.
+        let mut seen = FieldSeen::new(Some("old".into()), 6);
+        let mut asked = None;
+        seen.follow("new", 8, "typing", true, |since| {
+            asked = Some(since);
+            None
+        });
+        assert_eq!(asked, Some(6));
+        assert_eq!(ge_field_notice_text(seen.notice.as_ref().unwrap().by.as_deref()), "다른 곳에서 이 칸을 바꿨어요");
+        seen.typed(Some("mine".into()), 9);
+        assert_eq!(seen.known_rev, 9);
+    }
+
+    /// The backend's kind tells the record lines apart before their words do.
+    #[test]
+    fn ge_the_backends_kind_wins_over_the_words() {
+        let kind = |text: &str, kind| LogEntry { graph_edit_kind: Some(kind), ..line(text, Some(9), Some("x")) };
+        // Words that would read as another line: the kind decides.
+        assert_eq!(ge_line(&kind("그래프 편집 · head가 바꿨어요", GraphEditLine::Changed)), Some(GeLine::Changed));
+        assert_eq!(ge_line(&kind("qa-docs 추가", GraphEditLine::Caller)), Some(GeLine::Caller));
+        assert_eq!(ge_line(&kind("되돌림", GraphEditLine::Undone)), Some(GeLine::Undo));
+        assert!(records_edit_line(&kind("qa-docs 추가", GraphEditLine::Caller), 9));
+        // A kind this editor doesn't know, or none (an older backend): the words.
+        assert_eq!(ge_line(&kind("그래프 편집 · qa 추가", GraphEditLine::Other)), Some(GeLine::Caller));
+        assert_eq!(ge_line(&line("그래프 편집 · qa 추가", Some(9), None)), Some(GeLine::Caller));
+        // Still only on system lines.
+        let tool = LogEntry { kind: LogKind::ToolResult, ..kind("x", GraphEditLine::Caller) };
+        assert_eq!(ge_line(&tool), None);
     }
 
     #[test]
@@ -856,41 +1062,41 @@ mod tests {
         // Left without pressing `새 내용 보기`: the new value, unless the user typed since.
         assert!(ge_blur_replaces(false, "my text", "new"));
         assert!(!ge_blur_replaces(true, "my text v2", "my text v2"));
-        let mut seen = FieldSeen::new(Some("old".into()));
+        let mut seen = FieldSeen::new(Some("old".into()), 1);
         seen.notice = Some(FieldNotice { by: Some("head".into()), value: "new".into(), typed: false });
-        seen.typed(Some("my text".into()));
+        seen.typed(Some("my text".into()), 2);
         assert_eq!(seen.known.as_deref(), Some("my text"), "the user's text is what the field knows");
         assert!(seen.notice.as_ref().is_some_and(|n| n.typed && n.value == "new"));
-        let mut limit = FieldSeen::new(None);
-        limit.typed(Some("30".into()));
+        let mut limit = FieldSeen::new(None, 1);
+        limit.typed(Some("30".into()), 2);
         assert_eq!(limit.known, None, "limits are not followed");
         // The same steps through `follow`, as drawing runs them.
-        let mut seen = FieldSeen::new(Some("old".into()));
-        let by = || Some("head".to_string());
-        assert_eq!(seen.follow("new", "my text", true, by), None, "typing: the text stays");
+        let mut seen = FieldSeen::new(Some("old".into()), 1);
+        let by = |_| Some("head".to_string());
+        assert_eq!(seen.follow("new", 2, "my text", true, by), None, "typing: the text stays");
         assert!(seen.notice.as_ref().is_some_and(|n| n.by.as_deref() == Some("head") && !n.typed));
-        assert_eq!(seen.follow("new", "my text", false, by), Some("new".into()), "left untouched: the new value");
+        assert_eq!(seen.follow("new", 2, "my text", false, by), Some("new".into()), "left untouched: the new value");
         assert!(seen.notice.is_none());
-        assert_eq!(seen.follow("newer", "new", false, by), Some("newer".into()), "not typed in: replaced");
+        assert_eq!(seen.follow("newer", 3, "new", false, by), Some("newer".into()), "not typed in: replaced");
     }
 
     #[test]
     fn ge_typing_while_disconnected_keeps_the_text() {
         // `sync` put the old graph back (nothing can be edited): the user's "abc" is not in it,
         // and `apply_field` records the graph's value after that.
-        let mut seen = FieldSeen::new(Some("old".into()));
-        let by = || panic!("no notice: nobody changed the field");
+        let mut seen = FieldSeen::new(Some("old".into()), 1);
+        let by = |_| panic!("no notice: nobody changed the field");
         for typed in ["a", "ab", "abc"] {
-            seen.typed(Some("old".into()));
+            seen.typed(Some("old".into()), 1);
             assert_eq!(ge_field_sync(seen.known.as_deref().unwrap(), "old", typed, true), FieldSync::Same);
-            assert_eq!(seen.follow("old", typed, true, by), None, "each keystroke");
+            assert_eq!(seen.follow("old", 1, typed, true, by), None, "each keystroke");
             assert!(seen.notice.is_none(), "no `다른 곳에서 이 칸을 바꿨어요`");
         }
-        assert_eq!(seen.follow("old", "abc", false, by), None, "blur keeps the text");
+        assert_eq!(seen.follow("old", 1, "abc", false, by), None, "blur keeps the text");
         // Back online, the graph unchanged: the text stays, and the next input saves it.
-        assert_eq!(seen.follow("old", "abc", false, by), None);
-        seen.typed(Some("abcd".into()));
-        assert_eq!(seen.follow("abcd", "abcd", false, by), None);
+        assert_eq!(seen.follow("old", 1, "abc", false, by), None);
+        seen.typed(Some("abcd".into()), 2);
+        assert_eq!(seen.follow("abcd", 2, "abcd", false, by), None);
         assert_eq!(seen.known.as_deref(), Some("abcd"));
     }
 }

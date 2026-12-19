@@ -3,7 +3,7 @@
 //! tests don't depend on the tool's own checks.
 
 use super::graph_change::ChangeAuthor;
-use super::{AgentRuntime, ChangeSource, LogKind, Status};
+use super::{AgentRuntime, ChangeSource, GraphEditLine, LogKind, Status, UndoError};
 use crate::model::{Graph, LimitKind, Runtime};
 
 /// `head` (1, may edit the graph) → `dev` (2), and `qa-lead` (3) on its own.
@@ -73,9 +73,11 @@ fn an_edit_is_logged_on_its_agent_and_on_every_agent_it_changed() {
     assert_eq!(line.kind, LogKind::System);
     assert_eq!(line.text, "그래프 편집 · dev 지시사항 변경 · qa 추가 · head → qa 연결 · qa-lead → qa 연결");
     assert_eq!(line.graph_edit, Some(rev));
+    assert_eq!(line.graph_edit_kind, Some(GraphEditLine::Caller));
     let changed = last_line(&rt, dev);
     assert_eq!(changed.text, "head가 지시사항을 바꿨어요");
     assert_eq!(changed.graph_edit, Some(rev));
+    assert_eq!(changed.graph_edit_kind, Some(GraphEditLine::Changed));
     let details = changed.details.unwrap();
     assert!(details.contains("dev instructions") && details.contains("new dev instructions"), "{details}");
     assert!(!changed.text.contains("instructions"), "the text stays short for peek_log and older editors");
@@ -110,7 +112,9 @@ fn editors_see_the_last_twenty_edits_without_instructions() {
     }
     let edits = rt.lock().graph_edits_json();
     assert_eq!(edits.len(), super::graph_edits::MAX_GRAPH_EDITS);
-    assert!(rt.undo_graph_edit(rev).is_err(), "older than the last twenty");
+    let refused =
+        UndoError::Refused { status: 409, message: "이 변경은 오래돼서 되돌릴 수 없어요".into() };
+    assert_eq!(rt.undo_graph_edit(rev), Err(refused), "older than the last twenty");
     // A restarted backend remembers none.
     let again = AgentRuntime::inert();
     again.sync_graph(&rt.lock().graph);
@@ -140,7 +144,9 @@ fn undo_puts_back_what_nobody_changed_since_and_tells_the_agent() {
         assert!(s.nodes[&lead].notices.is_empty());
         assert_eq!(s.graph_edits_json()[0]["undone"], true);
     }
-    assert!(last_line(&rt, head).text.starts_with(&format!("그래프 편집을 되돌렸어요 (rev {rev})")));
+    let undone = last_line(&rt, head);
+    assert!(undone.text.starts_with(&format!("그래프 편집을 되돌렸어요 (rev {rev})")));
+    assert_eq!((undone.graph_edit, undone.graph_edit_kind), (Some(rev), Some(GraphEditLine::Undone)));
     // Again: nothing more happens.
     assert_eq!(rt.undo_graph_edit(rev).unwrap(), "되돌렸어요");
     assert_eq!(rt.lock().graph_rev, rev_before_undo + 1);
@@ -376,4 +382,54 @@ fn the_log_names_an_edit_graph_call_by_its_changes() {
         super::cli::tool_brief("mcp__graph__edit_graph", &call),
         "edit_graph: add_agent qa · add_edge dev → qa · update_agent dev · archive_agent old 외 1개"
     );
+}
+
+/// A mirror's undo that the backend refused carries the backend's own words and status, not the
+/// request line around them; one that never reached it says so.
+#[test]
+fn a_refused_remote_undo_keeps_the_backends_message() {
+    use crate::remote::RemoteApiError;
+    // As `post_result` hands it on: the user's message on top, the refusal under it.
+    let refused = anyhow::Error::new(RemoteApiError::refused(409, "이 변경은 오래돼서 되돌릴 수 없어요"))
+        .context("이 변경은 오래돼서 되돌릴 수 없어요");
+    let e = UndoError::from_remote(&refused);
+    assert_eq!(e, UndoError::Refused { status: 409, message: "이 변경은 오래돼서 되돌릴 수 없어요".into() });
+    assert_eq!((e.status(), e.message(), e.to_string().as_str()), (409, e.message(), e.message()));
+    assert!(!e.message().contains("HTTP"));
+    let old = UndoError::from_remote(&anyhow::Error::new(RemoteApiError::refused(404, "not found")));
+    assert_eq!(old.status(), 404);
+    assert!(old.message().contains("오래된 버전"), "{old}");
+    let io = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+    let down = UndoError::from_remote(&anyhow::Error::new(io));
+    assert!(matches!(&down, UndoError::Unreachable(m) if m.starts_with("백엔드에 연결할 수 없어요")), "{down:?}");
+    assert_eq!(down.status(), 502);
+}
+
+/// The kind of a record line goes over the wire and into log files, is left out when there is
+/// none, and an entry written before it existed (or by a newer backend's unknown kind) reads.
+#[test]
+fn the_record_lines_kind_round_trips_and_older_entries_read_without_it() {
+    let line = super::LogEntry {
+        kind: LogKind::System,
+        text: "그래프 편집 · qa 추가".into(),
+        graph_edit: Some(7),
+        graph_edit_kind: Some(GraphEditLine::Caller),
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&line).unwrap();
+    assert_eq!(json["graph_edit_kind"], "caller");
+    let back: super::LogEntry = serde_json::from_value(json).unwrap();
+    assert_eq!((back.graph_edit, back.graph_edit_kind), (Some(7), Some(GraphEditLine::Caller)));
+    for (kind, word) in [(GraphEditLine::Changed, "changed"), (GraphEditLine::Undone, "undone")] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), word);
+    }
+    let plain = serde_json::to_value(super::LogEntry::default()).unwrap();
+    assert!(plain.get("graph_edit_kind").is_none(), "no kind, no field");
+    let old =
+        serde_json::json!({ "time": "12:00:00", "kind": "System", "text": "그래프 편집 · qa 추가", "graph_edit": 7 });
+    let old: super::LogEntry = serde_json::from_value(old).unwrap();
+    assert_eq!((old.graph_edit, old.graph_edit_kind), (Some(7), None));
+    let newer = serde_json::json!({ "time": "", "kind": "System", "text": "x", "graph_edit_kind": "merged" });
+    let newer: super::LogEntry = serde_json::from_value(newer).unwrap();
+    assert_eq!(newer.graph_edit_kind, Some(GraphEditLine::Other));
 }

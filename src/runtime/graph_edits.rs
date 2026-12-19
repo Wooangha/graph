@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::graph_change::ChangeAuthor;
-use super::types::{LogMeta, Notice};
+use super::types::{GraphEditLine, LogMeta, Notice};
 use super::{AgentRuntime, ChangeSource, LogKind, State, Status};
 use crate::graph_diff::GraphDiff;
 use crate::model::{AgentNode, Graph, LimitKind};
@@ -182,7 +182,12 @@ impl State {
         } else {
             format!("그래프 편집 · {shown}")
         };
-        let meta = LogMeta { details: Some(items.join("\n")), graph_edit: Some(rev), ..LogMeta::default() };
+        let meta = LogMeta {
+            details: Some(items.join("\n")),
+            graph_edit: Some(rev),
+            graph_edit_kind: Some(GraphEditLine::Caller),
+            ..LogMeta::default()
+        };
         self.log_with(caller, LogKind::System, line, meta);
         for (id, before, after) in diff.node_changes() {
             if let (Some(b), Some(a)) = (before, after)
@@ -193,7 +198,12 @@ impl State {
                     *id,
                     LogKind::System,
                     line,
-                    LogMeta { details, graph_edit: Some(rev), ..LogMeta::default() },
+                    LogMeta {
+                        details,
+                        graph_edit: Some(rev),
+                        graph_edit_kind: Some(GraphEditLine::Changed),
+                        ..LogMeta::default()
+                    },
                 );
             }
         }
@@ -239,6 +249,54 @@ impl State {
     }
 }
 
+/// Why an undo did not happen ([`AgentRuntime::undo_graph_edit`]): the editor shows `message`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoError {
+    /// The backend refused it, in its words for the user; `status` is the HTTP status it
+    /// answers with (409 from this backend).
+    Refused { status: u16, message: String },
+    /// The backend a mirror follows could not be reached, or its answer read.
+    Unreachable(String),
+}
+
+impl UndoError {
+    fn refused(message: impl Into<String>) -> Self {
+        Self::Refused { status: 409, message: message.into() }
+    }
+
+    /// From a mirror's call to its backend: a refusal keeps the backend's message as it sent it.
+    pub(super) fn from_remote(error: &anyhow::Error) -> Self {
+        let message = super::mirror::action_error(error);
+        match error.chain().find_map(|c| c.downcast_ref::<crate::remote::RemoteApiError>()) {
+            Some(api) => Self::Refused { status: api.status, message },
+            None => Self::Unreachable(message),
+        }
+    }
+
+    /// The HTTP status `POST /graph_undo` answers with.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::Refused { status, .. } => *status,
+            Self::Unreachable(_) => 502,
+        }
+    }
+
+    /// What the editor shows.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Refused { message, .. } | Self::Unreachable(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for UndoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for UndoError {}
+
 /// What undoing an edit did, as the editor says it.
 #[derive(Default)]
 struct Undo {
@@ -251,28 +309,34 @@ struct Undo {
 impl AgentRuntime {
     /// Undoes the agent's graph edit `id` (`POST /graph_undo`), as far as nothing changed it since
     /// (`docs/graph-edit-mcp-spec.md` 6.3). Answers what the editor says.
-    pub fn undo_graph_edit(&self, id: u64) -> Result<String, String> {
+    pub fn undo_graph_edit(&self, id: u64) -> Result<String, UndoError> {
         if let Some(b) = &self.remote {
-            let v = b.post_result("/graph_undo", serde_json::json!({ "id": id })).map_err(|e| e.to_string())?;
+            let v = b
+                .post_result("/graph_undo", serde_json::json!({ "id": id }))
+                .map_err(|e| UndoError::from_remote(&e))?;
             return Ok(v["message"].as_str().unwrap_or_default().to_string());
         }
         let mut s = self.lock();
         let Some(edit) = s.graph_history.edits.iter().find(|e| e.id == id).cloned() else {
-            return Err("이 변경은 오래돼서 되돌릴 수 없어요".into());
+            return Err(UndoError::refused("이 변경은 오래돼서 되돌릴 수 없어요"));
         };
         if edit.undone {
             return Ok("되돌렸어요".into());
         }
         let plan = plan_undo(&s, &edit);
-        let undo = s.change_graph(ChangeSource { by: ChangeAuthor::User, editor_save: false, save_id: None }, |g| {
-            Ok::<_, String>(apply_undo(g, &plan))
-        })?;
+        let undo = s
+            .change_graph(ChangeSource { by: ChangeAuthor::User, editor_save: false, save_id: None }, |g| {
+                Ok::<_, String>(apply_undo(g, &plan))
+            })
+            .map_err(UndoError::refused)?;
         if let Some(e) = s.graph_history.edits.iter_mut().find(|e| e.id == id) {
             e.undone = true;
         }
         let message = undo_message(&edit.by_name, &undo);
         let line = format!("그래프 편집을 되돌렸어요 (rev {}) · {message}", edit.rev);
-        s.log_with(edit.by, LogKind::System, line, LogMeta { graph_edit: Some(edit.id), ..LogMeta::default() });
+        let meta =
+            LogMeta { graph_edit: Some(edit.id), graph_edit_kind: Some(GraphEditLine::Undone), ..LogMeta::default() };
+        s.log_with(edit.by, LogKind::System, line, meta);
         if let Some(n) = s.nodes.get_mut(&edit.by) {
             n.notices.push(Notice {
                 from: "user".into(),
