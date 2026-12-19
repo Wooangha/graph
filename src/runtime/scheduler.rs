@@ -1650,8 +1650,18 @@ fn peer_changes(s: &mut State, id: u64) -> Option<String> {
 /// A hash of what a session is told about its agent in the system prompt: name, role and
 /// instructions. FNV-1a, so a saved value means the same in the next version.
 pub(super) fn setup_hash(node: &AgentNode) -> u64 {
+    fnv(&[node.name.trim(), "\u{0}", node.description.trim(), "\u{0}", node.system_prompt.trim()])
+}
+
+/// [`setup_hash`] as 2848d9d and before saved it: the instructions untrimmed. A session told that
+/// is taken as told the same, so blank lines alone never make a block.
+fn setup_hash_untrimmed(node: &AgentNode) -> u64 {
+    fnv(&[node.name.trim(), "\u{0}", node.description.trim(), "\u{0}", node.system_prompt.as_str()])
+}
+
+fn fnv(parts: &[&str]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [node.name.trim(), "\u{0}", node.description.trim(), "\u{0}", node.system_prompt.as_str()] {
+    for part in parts {
         for b in part.bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
@@ -1668,7 +1678,7 @@ fn setup_change(s: &mut State, id: u64, node: &AgentNode) -> Option<String> {
     let now = setup_hash(node);
     let n = s.nodes.get_mut(&id)?;
     let before = n.setup_seen.replace(now)?;
-    if before == now || !n.first_turn_done {
+    if before == now || before == setup_hash_untrimmed(node) || !n.first_turn_done {
         return None;
     }
     n.setup_before = Some(before);
