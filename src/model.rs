@@ -1479,6 +1479,15 @@ pub struct Project {
     pub usage: HashMap<u64, crate::runtime::Usage>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub claude_cost: HashMap<u64, crate::runtime::ClaudeCostBaseline>,
+    /// Agents another CLI runs while their own is held back, by node (quota-routing spec 5.3).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub standin: HashMap<u64, crate::runtime::Standin>,
+    /// Turns and usage of each agent by the CLI that ran them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub usage_by_runtime: HashMap<u64, HashMap<Runtime, crate::runtime::RuntimeUsage>>,
+    /// What an agent's own CLI is told at its next turn after a stand-in run.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub standin_return: HashMap<u64, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub dropped_entries: HashMap<u64, u64>,
     /// What the node log files held when this was read from a store.

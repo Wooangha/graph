@@ -324,7 +324,12 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
             }
             Ev::ClaudeQuotaAllowed => out.claude_rejection = None,
             Ev::ClaudeUsage { .. } => unreachable!("Claude usage is normalized before applying events"),
-            Ev::Usage { input, output, cost } => node.usage.add(input, output, cost),
+            Ev::Usage { input, output, cost } => {
+                node.usage.add(input, output, cost);
+                if let Some(runtime) = node.turn_runtime {
+                    node.usage_by_runtime.entry(runtime).or_default().usage.add(input, output, cost);
+                }
+            }
         }
     }
 }
@@ -422,6 +427,10 @@ impl AgentRuntime {
                 }
                 continue;
             }
+            // Another CLI may start, go on with or stop running it (quota-routing spec 5.3); its
+            // turns, blocks and places under the per-CLI limit are that CLI's.
+            changed |= s.standin_step(id, now_ms);
+            let node_cfg = s.run_cfg(id).unwrap_or(node_cfg);
             // A usage-limit block comes before the node's own retry time: a held node never wakes
             // on its own time, and only one agent per block tests whether it is over.
             let mut probe_slot = None;
@@ -628,6 +637,8 @@ impl AgentRuntime {
         {
             settle_probe(&mut s, id);
         }
+        // A stand-in turn's session and cost baseline are the stand-in run's.
+        let own_first_done = s.nodes.get_mut(&id).unwrap().swap_in_standin();
         let events = normalize_claude_usage(s.nodes.get_mut(&id).unwrap(), events);
         for event in &events {
             if let Ev::Usage { input, output, cost } = event {
@@ -637,7 +648,11 @@ impl AgentRuntime {
                 }
             }
         }
-        let runtime = s.graph.node(id).map(|cfg| cfg.runtime);
+        let runtime = if own_first_done.is_some() {
+            s.nodes.get(&id).and_then(|n| n.turn_runtime)
+        } else {
+            s.graph.node(id).map(|cfg| cfg.runtime)
+        };
         let Some(n) = s.nodes.get_mut(&id) else { return false };
         let events = if n.turn_runtime.is_some() && n.turn_runtime != runtime {
             events.into_iter().filter(|event| !matches!(event, Ev::Session(_))).collect()
@@ -648,6 +663,7 @@ impl AgentRuntime {
         n.last_activity = now;
         *last_touch = now;
         apply_events_to_node(n, events, out);
+        n.swap_out_standin(own_first_done);
         drop(s);
         self.bump();
         true
@@ -757,6 +773,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
     }
     if killed == Some(KillReason::Suspended) {
         // The backend is shutting down: leave requests open so a restart re-runs this turn.
+        n.turn_failed_note();
         return true;
     }
 
@@ -772,7 +789,9 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
         if setup_before.is_some() {
             n.setup_seen = setup_before;
         }
+        n.turn_failed_note();
     }
+    n.turn_note = None;
 
     match (killed, out.error) {
         (Some(reason), _) => {
@@ -816,8 +835,8 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
                         crate::quota::quota_backoff(now_secs, prior_retries)
                     } else {
                         // The model it ran: Antigravity's limits are per model group.
-                        let model = s.graph.node(id).map_or_else(String::new, |node| {
-                            super::defaults::agent_model(&s.graph, node, s.cli_defaults(node).as_ref()).0
+                        let model = s.run_cfg(id).map_or_else(String::new, |node| {
+                            super::defaults::agent_model(&s.graph, &node, s.cli_defaults(&node).as_ref()).0
                         });
                         crate::quota::quota_retry_plan_for(
                             runtime,
@@ -894,6 +913,10 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
         }
         (None, None) => {
             if let Some(n) = s.nodes.get_mut(&id) {
+                // Its own CLI works again: a later limit may be stood in for on its own.
+                if !n.turn_standin {
+                    n.standin_declined = false;
+                }
                 n.quota_retries = 0;
                 n.quota_retry_at_ms = None;
                 n.net_retries = 0;
@@ -948,7 +971,8 @@ fn waiting_line(s: &State, r: ReqId, children: &[ReqId]) -> String {
 /// Records the block a quota failure of `id` with a known reset puts on its CLI (Antigravity's
 /// limits are its own). Returns whether a block now holds `id` back, so it wakes when the block goes.
 fn record_block(s: &mut State, id: u64, plan: crate::quota::QuotaRetry, now_secs: i64) -> bool {
-    let Some(cfg) = s.graph.node(id) else { return false };
+    // A stand-in run's limit is its CLI's.
+    let Some(cfg) = s.run_cfg(id) else { return false };
     // The limit is the one of the CLI the turn ran, even if the agent was switched meanwhile.
     let turn_runtime = turn_cli(s, id).map_or(cfg.runtime, |(runtime, _)| runtime);
     if !plan.backoff && turn_runtime != Rt::Agy {
@@ -963,15 +987,17 @@ fn record_block(s: &mut State, id: u64, plan: crate::quota::QuotaRetry, now_secs
         // agent's retry, or every held agent would test it at once, one after the other.
         s.blocks.blocks.extend(key, plan.at_secs * 1000 - super::WAKE_BUFFER_MS);
     }
-    let family = s.family_of(cfg);
+    let family = s.family_of(&cfg);
     s.blocks.blocks.covering(cfg.runtime, family).is_some()
 }
 
 /// The CLI `id`'s last turn ran (its config's when it ran none) and the model family it had then,
 /// as far as the config still tells: what a turn's limit, or its success, is about.
 fn turn_cli(s: &State, id: u64) -> Option<(Rt, Option<crate::quota::QuotaScope>)> {
-    let mut cfg = s.graph.node(id)?.clone();
-    if let Some(runtime) = s.nodes.get(&id).and_then(|n| n.turn_runtime) {
+    let n = s.nodes.get(&id);
+    // A stand-in turn ran with the stand-in run's model.
+    let mut cfg = if n.is_some_and(|n| n.turn_standin) { s.run_cfg(id)? } else { s.graph.node(id)?.clone() };
+    if let Some(runtime) = n.and_then(|n| n.turn_runtime) {
         cfg.runtime = runtime;
     }
     Some((cfg.runtime, s.family_of(&cfg)))
@@ -1479,16 +1505,39 @@ fn reply_parent(s: &State, item: &InboxItem) -> Option<ReqId> {
 /// waits for others (later items go ahead), unless one of them is an error. Status notices are
 /// never held and never go with replies: they come out together, by themselves, and those that
 /// are old news by now are dropped.
+/// Where in `id`'s inbox the first item is that may be taken now and is about one of `requests`
+/// (the request itself, or replies for it): a stand-in run finishes its work first (quota-routing
+/// spec 5.3).
+pub(super) fn ready_item_of(s: &State, id: u64, requests: &[ReqId]) -> Option<usize> {
+    let wait_all = s.graph.node(id).is_some_and(|n| n.wait_all_replies);
+    let node = s.nodes.get(&id)?;
+    let parents: Vec<Option<ReqId>> =
+        node.inbox.iter().map(|i| if i.is_notice() { None } else { reply_parent(s, i) }).collect();
+    (0..node.inbox.len()).find(|&pos| {
+        let about = match &node.inbox[pos] {
+            InboxItem::Request(r) => Some(*r),
+            item if item.is_notice() => None,
+            _ => parents[pos],
+        };
+        about.is_some_and(|r| requests.contains(&r))
+            && parents[pos].is_none_or(|p| replies_ready(s, node, &parents, p, wait_all))
+    })
+}
+
 pub(super) fn take_next_item(s: &mut State, id: u64, wait_all: bool) -> Option<(InboxItem, bool)> {
     super::limit_notice::drop_stale_notices(s, id);
     let node = s.nodes.get(&id)?;
     let inbox = &node.inbox;
     let parents: Vec<Option<ReqId>> =
         inbox.iter().map(|i| if i.is_notice() { None } else { reply_parent(s, i) }).collect();
-    let pos = parents.iter().position(|p| p.is_none_or(|p| replies_ready(s, node, &parents, p, wait_all)))?;
+    // A stand-in run whose limit is over finishes its own work before anything new.
+    let finishing = node.standin.as_ref().filter(|_| node.standin_finishing).map(|st| st.requests.clone());
+    let first = || parents.iter().position(|p| p.is_none_or(|p| replies_ready(s, node, &parents, p, wait_all)));
+    let pos = finishing.and_then(|requests| ready_item_of(s, id, &requests)).or_else(first)?;
     let parent = parents[pos];
     let notice = inbox[pos].is_notice();
     let n = s.nodes.get_mut(&id)?;
+    n.standin_finishing = false;
     if let Some(p) = parent {
         n.release_held.retain(|r| *r != p);
     }
@@ -1819,7 +1868,7 @@ fn begin_turn(
     id: u64,
     mut node_cfg: AgentNode,
     active: Option<ReqId>,
-    prompt: String,
+    mut prompt: String,
     now: Instant,
 ) -> TurnJob {
     if let Some(req) = active.and_then(|id| s.requests.get_mut(&id)) {
@@ -1842,6 +1891,11 @@ fn begin_turn(
         *turns = turns.saturating_add(1);
     }
 
+    // On a stand-in run: its own session, and the text it is told once (quota-routing spec 5.3).
+    let (on_standin, note) = s.standin_turn(id, &node_cfg, active);
+    if let Some(note) = note {
+        prompt = format!("{note}\n\n{prompt}");
+    }
     let n = s.nodes.get_mut(&id).unwrap();
     n.turns = n.turns.saturating_add(1);
     n.status = Status::Running;
@@ -1858,16 +1912,22 @@ fn begin_turn(
     n.held_by_block = false;
     n.last_activity = now;
 
-    let setup_note = setup_change(s, id, &node_cfg);
+    // A stand-in session is new: its system prompt has it all, and the agent's own session is
+    // told a change when it is back.
+    let setup_note = if on_standin { None } else { setup_change(s, id, &node_cfg) };
     let n = s.nodes.get_mut(&id).unwrap();
+    let (session, first_turn) = match n.standin.as_ref().filter(|_| on_standin) {
+        Some(st) => (st.session_id.clone(), st.session_id.is_none()),
+        None => (n.session_id.clone(), !n.first_turn_done),
+    };
     #[cfg(test)]
     let launcher = test_launcher(&node_cfg.name);
     TurnJob {
         setup_note,
         node: node_cfg,
         workdir,
-        session: n.session_id.clone(),
-        first_turn: !n.first_turn_done,
+        session,
+        first_turn,
         mcp_url: format!("http://127.0.0.1:{port}/mcp/{}", n.token),
         system,
         prompt,

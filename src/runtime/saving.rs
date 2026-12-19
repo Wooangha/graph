@@ -217,6 +217,9 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     let mut setup_seen = HashMap::new();
     let mut usage = HashMap::new();
     let mut claude_cost = HashMap::new();
+    let mut standin = HashMap::new();
+    let mut usage_by_runtime = HashMap::new();
+    let mut standin_return = HashMap::new();
     let mut dropped_entries = HashMap::new();
     for n in &mut graph.nodes {
         if let Some(st) = s.nodes.get(&n.id) {
@@ -225,6 +228,25 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             usage.insert(n.id, st.usage);
             if let Some(baseline) = &st.claude_cost {
                 claude_cost.insert(n.id, baseline.clone());
+            }
+            if let Some(run) = &st.standin {
+                let mut run = run.clone();
+                // A first turn cut off here runs again, and gets the handover again.
+                if st.status == Status::Running && st.turn_note == Some(super::standin_engine::TurnNote::Handover) {
+                    run.handed_over = false;
+                }
+                standin.insert(n.id, run);
+            }
+            if !st.usage_by_runtime.is_empty() {
+                usage_by_runtime.insert(n.id, st.usage_by_runtime.clone());
+            }
+            // A turn cut off here runs again, and is told it again.
+            let told = match &st.turn_note {
+                Some(super::standin_engine::TurnNote::Return(text)) if st.status == Status::Running => Some(text),
+                _ => None,
+            };
+            if let Some(text) = told.or(st.standin_return.as_ref()) {
+                standin_return.insert(n.id, text.clone());
             }
             if with_logs {
                 logs.insert(n.id, st.log.clone());
@@ -282,6 +304,9 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
         total_usage: s.total_usage,
         usage,
         claude_cost,
+        standin,
+        usage_by_runtime,
+        standin_return,
         dropped_entries,
         log_files: HashMap::new(),
     }

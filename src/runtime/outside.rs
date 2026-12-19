@@ -82,7 +82,8 @@ pub fn held_agents(s: &State, now_ms: i64) -> Vec<(super::BlockKey, u64)> {
         .iter()
         .filter(|(_, n)| n.status != Status::Running && n.quota_retry_at_ms.is_some())
         .filter_map(|(&id, _)| {
-            let cfg = s.graph.node(id)?;
+            // An agent another CLI runs is held by that CLI's blocks (quota-routing spec 5.3).
+            let cfg = &s.run_cfg(id)?;
             let family = s.family_of(cfg);
             Some((s.blocks.blocks.covering_at(cfg.runtime, family, now_ms)?.key(), id))
         })
