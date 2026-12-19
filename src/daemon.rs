@@ -456,13 +456,21 @@ impl Hub {
             } else {
                 self.save_graph(&g, false)
             };
+            let mut errors = self.save_errors.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 Ok(()) => {
                     g.saved.store(v, Ordering::Relaxed);
-                    self.save_errors.lock().unwrap_or_else(|e| e.into_inner()).remove(&g.id);
+                    if errors.remove(&g.id).is_some() {
+                        crate::daemon_log::line(&format!("그래프 {} 저장이 다시 돼요", g.id));
+                    }
                 }
                 Err(e) => {
-                    self.save_errors.lock().unwrap_or_else(|e| e.into_inner()).insert(g.id.clone(), format!("{e:#}"));
+                    let message = format!("{e:#}");
+                    // Once per failure, not every second it goes on.
+                    if errors.get(&g.id) != Some(&message) {
+                        crate::daemon_log::line(&format!("그래프 {} 저장 실패: {message}", g.id));
+                    }
+                    errors.insert(g.id.clone(), message);
                 }
             }
         }
@@ -488,13 +496,16 @@ impl Hub {
         let batch = g.rt.take_save();
 
         // Logs first: a crash in between leaves a log that is ahead of the state, not a gap.
-        let logs = self.write_logs(g, files, &batch, last);
-        if logs.is_err() && files.state.is_none() {
-            // The state file may still hold an older version's logs: don't replace it yet.
-            return logs;
-        }
-
+        let logs = self.write_logs(g, files, &batch, last).context("writing the log files");
         let mut project = batch.project;
+        if logs.is_err() {
+            // The graph is saved all the same: an agent's edit must not wait for the log files.
+            // What they didn't take (and an older version's logs the state file may still hold)
+            // goes into the state file, which a load reads after the log files.
+            for b in batch.logs.iter().filter(|b| !b.entries.is_empty()) {
+                project.logs.insert(b.node, b.entries.clone());
+            }
+        }
         // The log files tell where a log goes on, so new entries alone don't rewrite the state,
         // except after a clear.
         let cleared = batch.logs.iter().any(|b| b.clear);
@@ -1040,6 +1051,50 @@ mod tests {
             assert!(s.nodes[&t.node].log.is_empty());
             assert_eq!(s.nodes[&t.node].log_next_seq(), next);
         }
+        hub.shutdown();
+    }
+
+    #[test]
+    fn an_agents_edit_is_saved_when_the_log_files_cant_be_written_and_its_log_follows() {
+        let t = TempHub::new("logs-fail");
+        let (hub, g) = t.open();
+        t.log(&g, 0..3);
+        // The log folder can't be written: something else is where it goes.
+        let logs = hub.store.logs_dir(&t.id);
+        std::fs::remove_dir_all(&logs).ok();
+        std::fs::create_dir_all(logs.parent().unwrap()).unwrap();
+        std::fs::write(&logs, "in the way").unwrap();
+        // An agent adds an agent, as `edit_graph` does.
+        let mut added = 0;
+        g.rt.lock()
+            .change_graph(crate::runtime::ChangeSource::agent(t.node), |graph| {
+                added = graph.add_agent(crate::model::Runtime::ClaudeCli, 50., 50.);
+                graph.node_mut(added).unwrap().name = "added".into();
+                graph.node_mut(added).unwrap().max_turns = 0;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        g.rt.bump();
+        hub.save_changed();
+        let error = hub.graphs_status()[&t.id]["save_error"].as_str().unwrap_or_default().to_string();
+        assert!(error.contains("log files"), "the app hears of it: {error:?}");
+        let state = hub.store.load_state(&t.id).unwrap();
+        assert!(state.graph.node(added).is_some(), "the agent's edit is on disk");
+        hub.shutdown();
+        // The disk is right again; the backend starts again.
+        std::fs::remove_file(&logs).unwrap();
+        let (hub, g) = t.open();
+        {
+            let s = g.rt.lock();
+            assert_eq!(s.graph.node(added).unwrap().name, "added");
+            let texts: Vec<&str> = s.nodes[&t.node].log.iter().map(|e| e.text.as_str()).collect();
+            assert_eq!(texts, ["항목 0", "항목 1", "항목 2"], "the log the files didn't take");
+        }
+        hub.save_changed();
+        hub.shutdown();
+        let (hub, g) = t.open();
+        assert_eq!(g.rt.lock().nodes[&t.node].log.len(), 3, "in the log file now, once");
+        assert!(hub.graphs_status()[&t.id]["save_error"].is_null());
         hub.shutdown();
     }
 
