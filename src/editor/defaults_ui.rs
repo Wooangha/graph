@@ -40,6 +40,9 @@ pub enum Source {
     Cli(Origin),
     /// Antigravity's effort, read off the field's own model id (`gemini-4-neon-high` → `high`).
     ModelId(String),
+    /// Antigravity's effort in an agent's field without a model of its own, read off the
+    /// project's default model id (3.4).
+    ProjectModelId(String),
     /// The backend doesn't know it, and the files it couldn't read.
     NotFound(Vec<String>),
     /// No answer from the backend yet, or one from an older backend.
@@ -157,6 +160,7 @@ pub fn source_text(machine: Option<&str>, runtime: Runtime, field: Field, shown:
     Some(match &shown.from {
         Source::Agent | Source::Waiting => return None,
         Source::ModelId(id) => format!("모델 이름 {id}에 들어 있는 강도예요"),
+        Source::ProjectModelId(id) => format!("개요 설정의 기본 모델 {id}에 들어 있는 강도예요"),
         Source::Project => match field {
             Field::Model => "개요 설정의 기본 모델에서 정했어요".to_string(),
             Field::Effort => "개요 설정의 기본 강도에서 정했어요".to_string(),
@@ -184,14 +188,40 @@ pub fn source_text(machine: Option<&str>, runtime: Runtime, field: Field, shown:
 /// The Antigravity effort field (3.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgyEffort {
-    /// These efforts can be picked; `suffix`, the effort in the field's own model id.
-    Choose { efforts: Vec<&'static str>, suffix: Option<&'static str> },
+    /// These efforts can be picked; `suffix`, the effort at the end of the model in use, with
+    /// where that id is set ([`Source::ModelId`] or [`Source::ProjectModelId`]).
+    Choose { efforts: Vec<&'static str>, suffix: Option<(&'static str, Source)> },
     /// `모델에 따름`: the model in use has no effort variants, or there is none.
     Disabled,
 }
 
+impl AgyEffort {
+    /// What the field shows (3.2, 3.4): `shown` (from [`shown_default`]), `기본 · {suffix}` when
+    /// the model in use ends with an effort, or `모델에 따름`.
+    pub fn shown(&self, shown: Shown) -> Shown {
+        match self {
+            Self::Disabled => shown.follow_model(),
+            Self::Choose { suffix: Some((s, from)), .. } => {
+                Shown {
+                    text: format!("기본 · {s}"), value: Some(s.to_string()), from: from.clone(), disabled: false
+                }
+            }
+            Self::Choose { suffix: None, .. } => shown,
+        }
+    }
+
+    /// The efforts the list offers.
+    pub fn efforts(self) -> Vec<&'static str> {
+        match self {
+            Self::Choose { efforts, .. } => efforts,
+            Self::Disabled => Vec::new(),
+        }
+    }
+}
+
 /// Antigravity's effort field (3.4). `model`: the field's own model (an agent's, or the card's
-/// project default); `project_model`: the project default, used by an agent that has none.
+/// project default); `project_model`: the project default, used by an agent that has none (its
+/// efforts are listed, and an effort at the end of its id is what the agent runs with).
 /// `known`: the model list, `None` while it loads.
 pub fn agy_effort(scope: Scope, model: &str, project_model: &str, known: Option<&[(String, String)]>) -> AgyEffort {
     let model = model.trim();
@@ -209,7 +239,9 @@ pub fn agy_effort(scope: Scope, model: &str, project_model: &str, known: Option<
     if real_suffix.is_none() && efforts.is_empty() {
         return AgyEffort::Disabled;
     }
-    AgyEffort::Choose { efforts, suffix: super::model_lists::agy_current(known, model).1 }
+    // `real` is the field's own model unless that is empty (then this is an agent's field).
+    let from = if model.is_empty() { Source::ProjectModelId } else { Source::ModelId };
+    AgyEffort::Choose { efforts, suffix: real_suffix.map(|s| (s, from(real.to_string()))) }
 }
 
 /// The text of a canvas card's model (3.5): on the card, then in its tooltip.
@@ -281,6 +313,16 @@ pub fn defaults_ask_now(kept: &mut bool, event: bool, due: bool) -> bool {
     let want = event || *kept;
     *kept = want && !due;
     want && due
+}
+
+/// [`defaults_ask_now`] with the mark the editor keeps (`defaults_ask_kept`): the backend
+/// (`backend_key`) the kept ask is for, one mark however many events. A mark for another backend
+/// isn't asked of this one; `reset_health` sets it to `None`.
+pub fn defaults_ask_step(mark: &mut Option<String>, key: &str, event: bool, due: bool) -> bool {
+    let mut kept = mark.as_deref() == Some(key);
+    let ask = defaults_ask_now(&mut kept, event, due);
+    *mark = kept.then(|| key.to_string());
+    ask
 }
 
 /// What an edit sent to the backend changed that the defaults depend on (3.7): an agent added,
@@ -362,10 +404,7 @@ impl GraphEditor {
         let last = self.defaults_asked.as_ref().filter(|(k, _)| *k == key).map(|(_, at)| *at);
         let due = defaults_recheck_due(self.health_loading, self.health_retry_at, last, now);
         // An ask kept for another backend doesn't go to this one (`reset_health` drops it too).
-        let mut kept = self.defaults_ask_kept.as_ref() == Some(&key);
-        let ask = defaults_ask_now(&mut kept, event, due);
-        self.defaults_ask_kept = kept.then(|| key.clone());
-        if ask {
+        if defaults_ask_step(&mut self.defaults_ask_kept, &key, event, due) {
             self.defaults_asked = Some((key, now));
             self.ask_health(cx, Backend::health);
         }
@@ -552,6 +591,10 @@ mod tests {
                 src(Agy, Effort, Source::ModelId("gemini-4-neon-high".into())).unwrap(),
                 "모델 이름 gemini-4-neon-high에 들어 있는 강도예요"
             );
+            assert_eq!(
+                src(Agy, Effort, Source::ProjectModelId("gemini-4-neon-high".into())).unwrap(),
+                "개요 설정의 기본 모델 gemini-4-neon-high에 들어 있는 강도예요"
+            );
             let disabled = at(Source::NotFound(vec![])).follow_model();
             assert_eq!(source_text(machine, Agy, Effort, &disabled).unwrap(), AGY_EFFORT_REASON);
             // An older backend, not known yet: no tooltip, as before. Nor for an agent's own pick.
@@ -599,29 +642,82 @@ mod tests {
         assert!(asks >= 1);
     }
 
-    /// 3.7 (head's decision): an event the 10 seconds, a running check or the wait after a failure
-    /// hold back isn't dropped. One ask is kept and made when it is due, however many events.
-    #[test]
-    fn rd_t23b_a_held_back_event_asks_once_when_the_window_ends() {
-        let start = Instant::now();
-        let at = |t: u64| start + Duration::from_secs(t);
-        // Ticks every second; `events`: the seconds with an event; `loading`: seconds a check runs.
-        let asks_for = |events: &[u64], loading: &[u64]| {
-            let (mut kept, mut last_ask, mut asks) = (false, None, Vec::new());
-            for t in 0..40 {
-                let due = defaults_recheck_due(loading.contains(&t), None, last_ask, at(t));
-                if defaults_ask_now(&mut kept, events.contains(&t), due) {
-                    asks.push(t);
-                    last_ask = Some(at(t));
-                }
+    /// The editor's state for asking again (3.7): the mark (`defaults_ask_kept`), the last ask of
+    /// this backend (`defaults_asked`), and the seconds asks were made at.
+    #[derive(Default)]
+    struct Asking {
+        mark: Option<String>,
+        last: Option<Instant>,
+        asks: Vec<u64>,
+    }
+
+    impl Asking {
+        /// Second `t`: an `event` or a tick (a redraw, or the once-a-second check), while a check
+        /// runs (`loading`) or until `retry_at`.
+        fn at(&mut self, start: Instant, t: u64, event: bool, loading: bool, retry_at: Option<Instant>) {
+            let now = start + Duration::from_secs(t);
+            let due = defaults_recheck_due(loading, retry_at, self.last, now);
+            if defaults_ask_step(&mut self.mark, "local", event, due) {
+                self.asks.push(t);
+                self.last = Some(now);
             }
-            asks
-        };
-        assert_eq!(asks_for(&[0], &[]), [0], "nothing held back, nothing more");
-        assert_eq!(asks_for(&[0, 3], &[]), [0, 10], "the event at 3 s asks when the 10 s are over");
-        let many: Vec<u64> = (0..10).collect();
-        assert_eq!(asks_for(&many, &[]), [0, 10], "ten held back events: still one ask");
-        assert_eq!(asks_for(&[0, 12], &[12, 13, 14]), [0, 15], "after the running check");
+        }
+    }
+
+    /// 15a (3.7 `걸린 사건은 버리지 않아요`): events held back leave one mark, and one ask is made
+    /// when the hold ends: the 10 seconds pass, the running check ends, or the wait after a failure
+    /// does. `reset_health` clears the mark.
+    #[test]
+    fn rd_t15a_held_back_events_leave_one_mark_and_ask_once() {
+        let start = Instant::now();
+        let mark = || Some("local".to_string());
+
+        // Three events within 10 s of an ask: no ask, one mark; one ask once the 10 s are over.
+        let mut s = Asking::default();
+        s.at(start, 0, true, false, None);
+        for t in 1..10 {
+            s.at(start, t, [2, 4, 6].contains(&t), false, None);
+            assert_eq!(s.asks, [0], "second {t}");
+            assert_eq!(s.mark, if t >= 2 { mark() } else { None }, "second {t}");
+        }
+        for t in 10..40 {
+            s.at(start, t, false, false, None);
+        }
+        assert_eq!((s.asks.as_slice(), &s.mark), (&[0, 10][..], &None), "one ask for the three");
+
+        // An event while a check runs: asked once, after its answer.
+        let mut s = Asking::default();
+        for t in 0..20 {
+            let loading = (0..5).contains(&t);
+            s.at(start, t, t == 2, loading, None);
+            assert_eq!(s.mark, if (2..5).contains(&t) { mark() } else { None }, "second {t}");
+        }
+        assert_eq!(s.asks, [5]);
+
+        // And during the wait after a failure: asked once when it ends.
+        let mut s = Asking::default();
+        let retry_at = Some(start + Duration::from_secs(30));
+        for t in 0..40 {
+            s.at(start, t, t == 1 || t == 20, false, retry_at);
+        }
+        assert_eq!(s.asks, [30]);
+
+        // `reset_health` clears the mark (health_ui.rs): nothing is asked for it afterwards.
+        let mut s = Asking::default();
+        s.at(start, 0, true, false, None);
+        s.at(start, 3, true, false, None);
+        assert_eq!(s.mark, mark());
+        s.mark = None;
+        s.last = None;
+        for t in 4..30 {
+            s.at(start, t, false, false, None);
+        }
+        assert_eq!((s.asks.as_slice(), &s.mark), (&[0][..], &None));
+        // A mark kept for another backend isn't asked of this one, and goes.
+        let mut other = Some("ssh:a:22".to_string());
+        assert!(!defaults_ask_step(&mut other, "local", false, true));
+        assert_eq!(other, None);
+
         // Without events nothing is kept, and a kept ask is made once.
         let mut kept = true;
         assert!(!defaults_ask_now(&mut kept, false, false) && kept, "still held back");
@@ -647,20 +743,66 @@ mod tests {
         assert_eq!(agy_effort(Agent, "gemini-4-flash", "", None), AgyEffort::Choose { efforts: vec![], suffix: None });
         assert!(matches!(agy_effort(Agent, "", "gemini-4-flash", None), AgyEffort::Choose { .. }));
         // The agent's own model with variants.
+        let id = |s: &str| Source::ModelId(s.into());
         assert_eq!(
             agy_effort(Agent, "gemini-4-neon-high", "", k),
-            AgyEffort::Choose { efforts: vec!["low", "high"], suffix: Some("high") }
+            AgyEffort::Choose { efforts: vec!["low", "high"], suffix: Some(("high", id("gemini-4-neon-high"))) }
         );
-        // No model of its own: only the efforts of the project default's family.
-        assert_eq!(
+        // No model of its own: only the efforts of the project default's family (and its effort, 15b).
+        assert!(matches!(
             agy_effort(Agent, "", "gemini-4-neon-high", k),
-            AgyEffort::Choose { efforts: vec!["low", "high"], suffix: None }
-        );
-        // The card: the project default.
+            AgyEffort::Choose { efforts, suffix: Some(("high", Source::ProjectModelId(_))) } if efforts == ["low", "high"]
+        ));
+        // The card: the project default, as its own model.
         assert_eq!(
             agy_effort(Project, "gemini-4-neon-low", "gemini-4-neon-low", k),
-            AgyEffort::Choose { efforts: vec!["low", "high"], suffix: Some("low") }
+            AgyEffort::Choose { efforts: vec!["low", "high"], suffix: Some(("low", id("gemini-4-neon-low"))) }
         );
+    }
+
+    /// 15b (3.2–3.4, qa advice c): an Antigravity agent without a model of its own, and a project
+    /// default model id ending with an effort, shows that effort, with where it comes from.
+    #[test]
+    fn rd_t15b_an_agent_on_a_project_model_with_an_effort_shows_it() {
+        use Scope::{Agent, Project};
+        let known = agy_known();
+        let k = Some(known.as_slice());
+        let none = cli(None, None);
+        // What `model_effort_dropdowns` shows in an agent's effort field.
+        let field = |scope, model: &str, project_model: &str, node_effort: &str, graph_effort: &str| {
+            let shown =
+                shown_default(scope, Runtime::Agy, node_effort, graph_effort, Some(&none), Field::Effort, &known);
+            let shown = agy_effort(scope, model, project_model, k).shown(shown);
+            let tip = source_text(None, Runtime::Agy, Field::Effort, &shown);
+            (shown.text, tip)
+        };
+        let project_tip = Some("개요 설정의 기본 모델 gemini-4-neon-high에 들어 있는 강도예요".to_string());
+        assert_eq!(field(Agent, "", "gemini-4-neon-high", "", ""), ("기본 · high".to_string(), project_tip.clone()));
+        // Not `기본 강도`, even with a project default effort, nor while waiting for the backend.
+        assert_eq!(field(Agent, "", "gemini-4-neon-high", "", "low").0, "기본 · high");
+        let waiting = shown_default(Agent, Runtime::Agy, "", "", None, Field::Effort, &known);
+        let waiting = agy_effort(Agent, "", "gemini-4-neon-high", k).shown(waiting);
+        assert_eq!(source_text(Some("서버"), Runtime::Agy, Field::Effort, &waiting), project_tip);
+        // The agent's own model with an effort: its own line, as before.
+        assert_eq!(
+            field(Agent, "gemini-4-neon-low", "gemini-4-neon-high", "", ""),
+            ("기본 · low".to_string(), Some("모델 이름 gemini-4-neon-low에 들어 있는 강도예요".to_string()))
+        );
+        // The card's model is the project default itself: the model line.
+        assert_eq!(
+            field(Project, "gemini-4-neon-high", "gemini-4-neon-high", "", ""),
+            ("기본 · high".to_string(), Some("모델 이름 gemini-4-neon-high에 들어 있는 강도예요".to_string()))
+        );
+        // A project default without an effort in its id: as before; none at all: `모델에 따름`.
+        let family = vec![("".into(), "기본값".into()), ("gemini-4-neon".into(), "Gemini 4 Neon".into())]
+            .into_iter()
+            .chain(known.iter().skip(1).cloned())
+            .collect::<Vec<(String, String)>>();
+        let plain = agy_effort(Agent, "", "gemini-4-neon", Some(&family));
+        assert!(matches!(plain, AgyEffort::Choose { suffix: None, .. }), "{plain:?}");
+        let shown = shown_default(Agent, Runtime::Agy, "", "", Some(&none), Field::Effort, &family);
+        assert_eq!(plain.shown(shown).text, "기본 강도");
+        assert_eq!(field(Agent, "", "", "", ""), ("모델에 따름".to_string(), Some(AGY_EFFORT_REASON.to_string())));
     }
 
     #[test]
@@ -804,10 +946,11 @@ mod tests {
         assert_eq!(canvas_model_text(Runtime::CodexCli, &waiting).0, "Codex");
     }
 
-    /// 22a, the answer that reached the backend before the edit did: the app already has the node
-    /// on Codex (and asked with Codex), but the backend still read Claude's defaults. The answer
-    /// says so and waits; one read for Codex is used, whatever the app asked with; one that doesn't
-    /// say (an older backend) goes by what the app asked with, as before.
+    /// 22a and 15c (`WorkdirHealth.runtime`), the answer that reached the backend before the edit
+    /// did: the app already has the node on Codex (and asked with Codex), but the backend still
+    /// read Claude's defaults. The answer says so and waits; one read for Codex is used, whatever
+    /// the app asked with; one that doesn't say (an older backend) goes by what the app asked
+    /// with, as before.
     #[test]
     fn rd_t22a_health_from_before_the_push_is_not_used() {
         use Field::{Effort, Model};

@@ -3277,7 +3277,9 @@ impl GraphEditor {
 
     /// The faint `마무리 글 보기 ▸` line under sent answer `reply` (5.2), and the text when open:
     /// muted, body size, Markdown as messages. The line is a button that takes the focus; Enter
-    /// and Space open and close it as a click does.
+    /// and Space open and close it as a click does. gpui itself turns Enter or Space pressed and
+    /// released on the focused button into one keyboard click (`ClickEvent::Keyboard`), so
+    /// `on_click` is the only listener: a key-down listener of our own toggled it a second time.
     fn render_closing(&self, reply: u64, texts: &[LogEntry], cx: &mut Context<Self>) -> AnyElement {
         let open = closing_open(&self.expanded_log_items, reply, texts, &self.act.rows.query);
         let focus = self
@@ -3302,13 +3304,6 @@ impl GraphEditor {
             .cursor_pointer()
             .hover(|s| s.text_color(rgb(MUTED)))
             .child(if open { "마무리 글 접기 ▾" } else { "마무리 글 보기 ▸" })
-            .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
-                if super::sidebar::dropdown_key_toggles(&e.keystroke) {
-                    toggle(&mut this.expanded_log_items, reply);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 toggle(&mut this.expanded_log_items, reply);
                 cx.notify();
@@ -4161,11 +4156,10 @@ mod tests {
 
     #[test]
     fn rr_t31_the_closing_button_opens_with_enter_or_space_and_expand_all_leaves_it() {
-        use super::super::sidebar::dropdown_key_toggles;
-        for key in ["enter", "space"] {
-            assert!(dropdown_key_toggles(&gpui::Keystroke::parse(key).unwrap()), "{key}");
-        }
-        assert!(!dropdown_key_toggles(&gpui::Keystroke::parse("shift-enter").unwrap()));
+        // Enter or Space on the focused button reaches `on_click` once, as gpui's keyboard click
+        // (key down then key up); there is no key-down listener of ours, so a press is one
+        // toggle. A gpui test of the key path needs gpui's `test-support` feature, which this
+        // build doesn't have (it would add crates to Cargo.lock), so the toggle is tested here.
         let log = answered_then("정리했어요");
         let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         let ActivityItem::ReplyWithClosing { entry, closing } = &items[2] else { panic!("{items:?}") };

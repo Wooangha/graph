@@ -16,9 +16,7 @@ use super::components::{
     OneLine, PARTIAL_COST_TIP, card, chip, cost_label, dot, ghost, icon_button, limit_meter, meta_text, meter_color,
     section_label, setting, status_pill, summed_usage, tab_button, tip, toggle_line, toggle_row, usage_breakdown,
 };
-use super::defaults_ui::{
-    AgyEffort, Field, Scope, Shown, Source, agy_effort, runtime_defaults, shown_default, source_text,
-};
+use super::defaults_ui::{Field, Scope, Shown, agy_effort, runtime_defaults, shown_default, source_text};
 use super::limits_ui::{cap_text, finite_cap, near_cap, spawn_hint, unlimited_advice, unlimited_tip};
 use super::palette::pretty_key;
 use super::shortcuts;
@@ -2611,9 +2609,8 @@ fn popup_rows(options: &[DropOption], disabled_reason: Option<&str>) -> Vec<Popu
     }
 }
 
-/// Keys that open (or close) a dropdown that has the focus, as a click does (also the log's
-/// `마무리 글 보기` button).
-pub(super) fn dropdown_key_toggles(keystroke: &gpui::Keystroke) -> bool {
+/// Keys that open (or close) a dropdown that has the focus, as a click does.
+fn dropdown_key_toggles(keystroke: &gpui::Keystroke) -> bool {
     matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified()
 }
 
@@ -2947,25 +2944,11 @@ impl GraphEditor {
             }
             (opts, model.to_string(), set_model)
         };
-        let mut effort_shown = defaults.effort;
-        let efforts = match agy {
-            Some(AgyEffort::Disabled) => {
-                effort_shown = effort_shown.follow_model();
-                Vec::new()
-            }
-            Some(AgyEffort::Choose { efforts, suffix }) => {
-                // The model id carries the effort: that is what empty means for this agent.
-                if let Some(s) = suffix {
-                    effort_shown = Shown {
-                        text: format!("기본 · {s}"),
-                        value: Some(s.to_string()),
-                        from: Source::ModelId(model.trim().to_string()),
-                        disabled: false,
-                    };
-                }
-                efforts
-            }
-            None => loading_efforts(rt, model),
+        // Antigravity: the model id in use (the agent's own, else the project's default) can carry
+        // the effort, which is then what empty means for this agent.
+        let (effort_shown, efforts) = match agy {
+            Some(agy) => (agy.shown(defaults.effort), agy.efforts()),
+            None => (defaults.effort, loading_efforts(rt, model)),
         };
         let effort_source = source_text(machine.as_deref(), rt, Field::Effort, &effort_shown);
         let disabled_reason = effort_source.clone().filter(|_| effort_shown.disabled);

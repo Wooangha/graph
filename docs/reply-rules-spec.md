@@ -1,7 +1,7 @@
 # 답장 규칙: 하위 답을 다 받은 뒤에 답하기, 같은 답 두 번 보이지 않기
 
 상태: 확정 (요청 248·262, head). design-check 대조(249), qa 검토(250, 260 조건부 통과)를 반영했어요. 구현은 10장의 네 단계로 나눠요.
-구현 상태: 1·2·4단계와 3단계의 백엔드(`turn_req`, `fold_marks`) 완료, 3단계 앱 화면 남음. main의 4662167(`src/runtime/log_fold.rs`, `src/remote/server.rs`의 콘솔 JS, `src/runtime/types.rs`의 `push_log_with`)에 맞춰 5.2를 고쳤어요(요청 328).
+구현 상태: 1–4단계 완료(3단계 앱 화면 포함). main의 4662167(`src/runtime/log_fold.rs`, `src/remote/server.rs`의 콘솔 JS, `src/runtime/types.rs`의 `push_log_with`)에 맞춰 5.2를 고쳤어요(요청 328).
 범위: `reply_message`의 거절 규칙, 턴 끝 처리, 에이전트에게 주는 안내문, 활동 로그·그룹 피드·웹 콘솔의 답장 표시.
 하지 않을 일: 요청 자료형(`Request`)에 새 필드나 새 enum 값 더하기, 기한 설정(`max_wait_min`) 바꾸기.
 더하는 로그 필드: `LogEntry.turn_req`(5.2, 3단계), 로그 응답의 `folded_into`(5.2, 4단계). 둘 다 없으면 직렬화하지 않아요.
