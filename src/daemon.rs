@@ -223,6 +223,8 @@ pub struct Hub {
     quitting: Mutex<()>,
     /// Last save error per graph, shown to clients.
     save_errors: Mutex<HashMap<String, String>>,
+    /// Every graph's questions and recent replies (`GET /api/inbox`).
+    inbox: Mutex<inbox::InboxCache>,
 }
 
 impl Hub {
@@ -268,11 +270,16 @@ impl Hub {
             quit: AtomicBool::new(false),
             quitting: Mutex::new(()),
             save_errors: Mutex::new(HashMap::new()),
+            inbox: Mutex::default(),
         });
-        let ids: Vec<String> = hub.index().graphs.iter().map(|g| g.id.clone()).collect();
-        for id in ids {
-            let unfinished =
-                hub.store.load_state(&id).is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
+        for meta in hub.index().graphs {
+            let id = meta.id;
+            let project = hub.store.load_state(&id);
+            // The inbox has the graphs that stay unloaded too (ask-user spec 3).
+            if let Ok(p) = &project {
+                hub.keep_inbox_from_file(&id, &meta.name, p);
+            }
+            let unfinished = project.is_ok_and(|p| !p.queues.is_empty() || p.requests.iter().any(|r| r.open));
             if unfinished && let Err(e) = hub.graph(&id) {
                 crate::daemon_log::line(&format!("그래프 {id} 를 불러오지 못했어요: {e:#}"));
             }
@@ -424,6 +431,8 @@ impl Hub {
         }
         let project = Project { graph, ..Default::default() };
         let meta = self.store.create_graph(&mut index, &project.graph.workspace, name, &project)?;
+        drop(index);
+        self.inbox_changed(&meta.id);
         // A loaded graph's copy is written when it is saved.
         let copy = store::workspace_file_for(&meta.id, &meta.name, &project.graph);
         if let Err(e) = store::write_workspace_file(&meta.workspace, &copy) {
@@ -734,6 +743,8 @@ impl Hub {
     pub fn store_op(&self, op: &str, body: &Value) -> Result<Value> {
         let text = |k: &str| body[k].as_str().unwrap_or_default().to_string();
         let mut extra = json!({});
+        // The graph whose part of the inbox is made again (ask-user spec 3).
+        let mut changed: Option<String> = None;
         // These touch the graph's files: not while they are being saved.
         let loaded = matches!(op, "move_graph_workspace" | "delete_graph")
             .then(|| self.graphs.lock().unwrap_or_else(|e| e.into_inner()).get(&text("id")).cloned())
@@ -760,9 +771,13 @@ impl Hub {
                         },
                     };
                     let meta = self.store.create_graph(&mut index, &text("workspace"), &text("name"), &project)?;
+                    changed = Some(meta.id.clone());
                     extra = json!({ "graph": meta.id });
                 }
-                "rename_graph" => self.store.rename_graph(&mut index, &text("id"), &text("name"))?,
+                "rename_graph" => {
+                    self.store.rename_graph(&mut index, &text("id"), &text("name"))?;
+                    changed = Some(text("id"));
+                }
                 "move_graph_workspace" => {
                     let id = text("id");
                     let ws = self.store.ensure_workspace(&mut index, &text("workspace"));
@@ -778,6 +793,7 @@ impl Hub {
                         g.rt.bump();
                     }
                     self.store.move_graph_workspace(&mut index, &id, &ws)?;
+                    changed = Some(id);
                 }
                 "delete_graph" => {
                     let id = text("id");
@@ -788,6 +804,7 @@ impl Hub {
                     if let Some(g) = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                         g.rt.shutdown();
                     }
+                    changed = Some(id);
                 }
                 "toggle_workspace_collapsed" => {
                     self.store.toggle_workspace_collapsed(&mut index, &text("workspace"))?
@@ -799,6 +816,9 @@ impl Hub {
                 }
                 other => bail!("unknown store operation {other:?}"),
             }
+        }
+        if let Some(id) = changed {
+            self.inbox_changed(&id);
         }
         if matches!(op, "set_active" | "open_workspace")
             && let Ok(g) = self.active()
@@ -908,6 +928,9 @@ pub fn run(args: &[String]) {
     println!("Wovi 백엔드를 종료했어요.");
 }
 
+mod inbox;
+#[cfg(test)]
+mod inbox_tests;
 #[cfg(test)]
 mod log_history_tests;
 

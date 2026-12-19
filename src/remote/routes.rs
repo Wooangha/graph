@@ -72,7 +72,21 @@ pub(super) fn route<'a>(
         }
         (Post, ["api", "attachments"]) => return upload_attachment(body),
         (Get, ["api", "graphs"]) => {
-            return Ok(json!({ "index": hub.index(), "status": hub.graphs_status(), "blocks": hub.blocks_status() }));
+            return Ok(json!({
+                "index": hub.index(),
+                "status": hub.graphs_status(),
+                "blocks": hub.blocks_status(),
+                "inbox_rev": hub.inbox_rev(),
+                "started_ms": hub.started_ms,
+            }));
+        }
+        // Every graph's questions and recent replies (ask-user spec 3).
+        (Get, ["api", "inbox"]) => return serde_json::to_value(hub.inbox()).map_err(|e| api_err(500, e.to_string())),
+        // A reply in full. Before the graph routes: those would load the graph for it.
+        (Get, ["api", "g", gid, "request", id]) => {
+            let id: u64 = id.parse().map_err(|_| api_err(400, "the request id must be a number"))?;
+            let text = hub.request_text(gid, id).ok_or_else(|| api_err(404, "no such request; it may be pruned"))?;
+            return serde_json::to_value(text).map_err(|e| api_err(500, e.to_string()));
         }
         // `[기다리기]`: the user waits this usage limit out, on every screen.
         (Post, ["api", "blocks", runtime, scope, "wait"]) => {
