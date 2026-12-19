@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::download::{UpdateLock, lock_holder, updates_dir};
+use super::download::{LockSeen, UpdateLock, lock_seen, updates_dir};
 use super::error::{Reason, UpdateError};
 use super::platform::{Os, Platform, update_target};
 use super::state::{Applied, Staged, UpdateCheck};
@@ -57,9 +57,36 @@ pub fn mark_started(store: &Path, current: &str, now_ms: i64) -> anyhow::Result<
     .map(drop)
 }
 
+/// How often the mark is tried: the old app may be writing `update.json` at the same moment, or an
+/// antivirus holding it.
+pub const MARK_TRIES: u32 = 5;
+pub const MARK_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// [`mark_started`], tried `tries` times `delay` apart: without the mark the old app rolls this
+/// one back.
+pub fn mark_started_retried(
+    store: &Path,
+    current: &str,
+    now_ms: i64,
+    tries: u32,
+    delay: Duration,
+) -> anyhow::Result<()> {
+    let mut last = None;
+    for i in 0..tries.max(1) {
+        if i > 0 {
+            std::thread::sleep(delay);
+        }
+        match mark_started(store, current, now_ms) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("not tried")))
+}
+
 /// `main`, before `client::connect_local()`: the mark, then up to 15 s for the old app to end.
 pub fn begin_after_update(store: &Path, old_pid: u32) {
-    if let Err(e) = mark_started(store, APP_VERSION, now_ms()) {
+    if let Err(e) = mark_started_retried(store, APP_VERSION, now_ms(), MARK_TRIES, MARK_RETRY_DELAY) {
         eprintln!("업데이트: 켜짐 표시를 쓰지 못했어요: {e:#}");
     }
     if !wait_for_exit(old_pid, OLD_APP_WAIT) {
@@ -235,10 +262,9 @@ pub fn swap_and_launch_with(
     if !release::is_newer(&staged.version, current) {
         return Err(UpdateError::new(Reason::BadRelease, format!("v{} is not newer than {current}", staged.version)));
     }
-    let from = staged.full_path(store);
-    if !from.exists() {
-        return Err(UpdateError::new(Reason::Content, format!("{} is gone", from.display())));
-    }
+    let Some(from) = staged.full_path(store).filter(|p| p.exists()) else {
+        return Err(UpdateError::new(Reason::Content, format!("{:?} is gone, or not below the store", staged.path)));
+    };
     let lock = UpdateLock::acquire(store)?;
     let plan = plan(layout, target, &from, current, &staged.version, pid);
     // The note the new app turns into its mark (it learns `from` from it).
@@ -307,8 +333,12 @@ pub fn on_startup_with(
     }
     state.drop_stale_staged(store, current);
     // Another window is downloading or swapping: its files stay.
-    let busy = lock_holder(&updates_dir(store).join(".lock"))
-        .is_some_and(|pid| pid != std::process::id() && crate::runtime::pid_alive(pid));
+    let busy = match lock_seen(&updates_dir(store).join(".lock")) {
+        LockSeen::Held(Some(pid)) => pid != std::process::id(),
+        // Young and without its pid yet: someone's, on its way in.
+        LockSeen::Held(None) => true,
+        LockSeen::Gone | LockSeen::Stale(_) => false,
+    };
     if state.staged.is_none() && !busy {
         if let Some((target, layout)) = target {
             note.not_removed.extend(remove_leftovers(target, layout));
@@ -466,6 +496,28 @@ mod tests {
         assert!(!store.join("updates").exists());
         assert_eq!(names(&d), ["ai-graph.exe", "notes.old", "other.exe.old-1", "x.old"]);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The mark is tried again when `update.json` can't be written for a moment, and gives up
+    /// after the tries.
+    #[test]
+    fn the_start_mark_is_tried_again() {
+        let store = temp("mark-retry");
+        // `update.json` can't replace a folder of that name, until it goes.
+        std::fs::create_dir_all(UpdateCheck::path(&store).join("x")).unwrap();
+        let blocker = UpdateCheck::path(&store);
+        let started = Instant::now();
+        assert!(mark_started_retried(&store, "0.4.0", 7, 3, Duration::from_millis(20)).is_err());
+        assert!(started.elapsed() >= Duration::from_millis(40), "waited between tries");
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::remove_dir_all(&blocker).unwrap();
+        });
+        mark_started_retried(&store, "0.4.0", 7, MARK_TRIES, MARK_RETRY_DELAY).unwrap();
+        freed.join().unwrap();
+        let applied = UpdateCheck::load(&store).applied.unwrap();
+        assert_eq!((applied.to.as_str(), applied.started_ms), ("0.4.0", 7));
+        std::fs::remove_dir_all(&store).ok();
     }
 
     /// 2.3: a plain restart keeps the folder and `--remote`, never `--after-update`.

@@ -13,7 +13,7 @@ use super::theme::{ACCENT, AMBER, BORDER, CODE_BG, FAINT, FS_BODY_SM, MUTED, SUR
 use super::toast::{GraphRef, NodeRef, Severity, ToastAction, ToastSpec};
 use super::{Field, GraphEditor, Tab};
 use crate::model::{AgentNode, Graph};
-use crate::runtime::{GraphEditLine, LogEntry, LogKind};
+use crate::runtime::{GraphEditLine, LogEntry, LogKind, subject_particle};
 
 /// How many changes the caller's record line names before `외 N개` (the backend's rule).
 const LINE_ITEMS: usize = 4;
@@ -35,6 +35,8 @@ pub(super) struct EditView {
     /// What it changed, in the words of the log (`qa-docs 추가`, `head → qa-docs 연결`).
     pub items: Vec<String>,
     pub undone: bool,
+    /// The agents it added, by id; `None` from an older backend (then the names in `items`).
+    pub added: Option<Vec<u64>>,
 }
 
 /// Which record line of a graph edit a log line is.
@@ -129,9 +131,9 @@ pub(super) fn ge_counts(items: &[String]) -> String {
 /// edit says what it did; more say how many, and are undone from the record.
 pub(super) fn ge_toast_text(by: &str, items: &[String], count: usize) -> (String, bool) {
     if count <= 1 {
-        (format!("{by}가 그래프를 바꿨어요{}", ge_counts(items)), true)
+        (format!("{by}{} 그래프를 바꿨어요{}", subject_particle(by), ge_counts(items)), true)
     } else {
-        (format!("{by}가 그래프를 {count}번 바꿨어요"), false)
+        (format!("{by}{} 그래프를 {count}번 바꿨어요", subject_particle(by)), false)
     }
 }
 
@@ -237,7 +239,7 @@ pub(super) fn ge_blur_replaces(typed: bool, input: &str, now: &str) -> bool {
 
 pub(super) fn ge_field_notice_text(by: Option<&str>) -> String {
     match by {
-        Some(by) => format!("{by}가 이 칸을 바꿨어요"),
+        Some(by) => format!("{by}{} 이 칸을 바꿨어요", subject_particle(by)),
         None => "다른 곳에서 이 칸을 바꿨어요".to_string(),
     }
 }
@@ -443,14 +445,18 @@ impl GeState {
 /// revisions: `before` is the editor's graph at revision `from`, `after` the backend's at `to`,
 /// so the edits whose additions it holds are those after `from` up to `to`, whether or not their
 /// toast already showed (while a node was dragged, the graph waits; the edits' toasts don't).
+/// An edit is matched by the ids it added (the backend may have renamed one on a clash, `qa` →
+/// `qa-2`); one from an older backend, which doesn't list them, by the names in its items.
 pub(super) fn ge_new_agents_not_edits(before: &Graph, after: &Graph, from: u64, to: u64, edits: &[EditView]) -> usize {
-    let added: HashSet<&str> = edits
+    let held = || edits.iter().filter(|e| e.rev > from && e.rev <= to);
+    let ids: HashSet<u64> = held().filter_map(|e| e.added.as_ref()).flatten().copied().collect();
+    let names: HashSet<&str> =
+        held().filter(|e| e.added.is_none()).flat_map(|e| &e.items).filter_map(|i| i.strip_suffix(" 추가")).collect();
+    after
+        .nodes
         .iter()
-        .filter(|e| e.rev > from && e.rev <= to)
-        .flat_map(|e| &e.items)
-        .filter_map(|i| i.strip_suffix(" 추가"))
-        .collect();
-    after.nodes.iter().filter(|n| before.node(n.id).is_none() && !added.contains(n.name.as_str())).count()
+        .filter(|n| before.node(n.id).is_none() && !ids.contains(&n.id) && !names.contains(n.name.as_str()))
+        .count()
 }
 
 impl GraphEditor {
@@ -470,6 +476,7 @@ impl GraphEditor {
                     by_name: e.by_name.clone(),
                     items: e.items.clone(),
                     undone: e.undone,
+                    added: e.added.clone(),
                 })
                 .collect()
         })
@@ -833,7 +840,16 @@ mod tests {
     }
 
     fn edit(id: u64, by: u64, undone: bool) -> EditView {
-        EditView { id, rev: id, ms: 0, by, by_name: "head".into(), items: items(&["qa-docs 추가"]), undone }
+        EditView {
+            id,
+            rev: id,
+            ms: 0,
+            by,
+            by_name: "head".into(),
+            items: items(&["qa-docs 추가"]),
+            undone,
+            added: None,
+        }
     }
 
     fn line(text: &str, graph_edit: Option<u64>, details: Option<&str>) -> LogEntry {
@@ -990,6 +1006,49 @@ mod tests {
         let later = EditView { rev: 9, ..edit(9, head, false) };
         assert_eq!(ge_new_agents_not_edits(&before, &with(&["qa-docs"]), 6, 8, &[later]), 1);
         assert_eq!(ge_new_agents_not_edits(&with(&["qa-docs"]), &with(&["qa-docs"]), 7, 9, &list), 0);
+    }
+
+    /// The backend renamed the agent an edit added (`qa` was taken: `qa-2`): matched by the id
+    /// the edit lists, not by the name in its items, so there is no second toast. An older
+    /// backend's list has no ids: the names, as before.
+    #[test]
+    fn ge_an_agent_renamed_on_a_clash_is_still_the_edits() {
+        let mut before = Graph::default();
+        let head = before.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        before.node_mut(head).unwrap().name = "head".into();
+        let mut after = before.clone();
+        let qa = after.add_agent(crate::model::Runtime::ClaudeCli, 0., 100.);
+        after.node_mut(qa).unwrap().name = "qa-2".into();
+        let made = EditView { rev: 7, items: items(&["qa 추가"]), added: Some(vec![qa]), ..edit(7, head, false) };
+        assert_eq!(ge_new_agents_not_edits(&before, &after, 6, 7, std::slice::from_ref(&made)), 0, "by id");
+        // Without the ids the name doesn't match: the old rule counts it.
+        let old_backend = EditView { added: None, ..made.clone() };
+        assert_eq!(ge_new_agents_not_edits(&before, &after, 6, 7, &[old_backend]), 1);
+        // The old rule still works when the name is the item's.
+        let named = EditView { added: None, items: items(&["qa-2 추가"]), ..made.clone() };
+        assert_eq!(ge_new_agents_not_edits(&before, &after, 6, 7, &[named]), 0, "by name");
+        // An edit with ids explains only those: another new agent named like its item still counts.
+        let mut more = after.clone();
+        let other = more.add_agent(crate::model::Runtime::ClaudeCli, 0., 200.);
+        more.node_mut(other).unwrap().name = "qa".into();
+        assert_eq!(ge_new_agents_not_edits(&before, &more, 6, 7, std::slice::from_ref(&made)), 1);
+        // An edit outside the revisions taken in explains nothing.
+        assert_eq!(ge_new_agents_not_edits(&before, &after, 7, 8, &[made]), 1);
+    }
+
+    /// `이` after a final consonant, `가` otherwise, in every sentence naming who changed it.
+    #[test]
+    fn ge_the_subject_particle_follows_the_name() {
+        assert_eq!(ge_field_notice_text(Some("리뷰어팀")), "리뷰어팀이 이 칸을 바꿨어요");
+        assert_eq!(ge_field_notice_text(Some("검토자")), "검토자가 이 칸을 바꿨어요");
+        assert_eq!(ge_toast_text("리뷰어팀", &[], 1).0, "리뷰어팀이 그래프를 바꿨어요");
+        assert_eq!(ge_toast_text("리뷰어팀", &[], 2).0, "리뷰어팀이 그래프를 2번 바꿨어요");
+        assert_eq!(ge_toast_text("head", &[], 2).0, "head가 그래프를 2번 바꿨어요");
+        // A line of either particle, without the backend's kind, is still a changed agent's.
+        for text in ["리뷰어팀이 지시사항을 바꿨어요", "검토자가 보관했어요", "qa-lead가 이름·역할을 바꿨어요"]
+        {
+            assert_eq!(ge_line(&line(text, Some(9), Some("…"))), Some(GeLine::Changed), "{text}");
+        }
     }
 
     /// A field changed on another screen after an agent's edit is not that agent's: the agent is

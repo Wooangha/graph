@@ -15,6 +15,11 @@
 #   bash update-gate.sh transloc    optional: is an app opened from Downloads translocated?
 #   bash update-gate.sh clean       removes everything this script made, and nothing else
 #
+# The two copies are built and signed once, kept in ~/Library/Caches/WoviGateTest/kit, and copied
+# as they are on every run: signing again would give the app another identity (cdhash), and the
+# App Management permission granted to the first one would not count for it. `clean` removes the
+# kit too; the next `run` builds a new one (and its permission must be granted again).
+#
 # Only these are ever created or removed:
 #   /Applications/WoviGateTest.app, /Applications/.WoviGateTest.app.new-2,
 #   /Applications/.WoviGateTest.app.old-1, ~/Library/Caches/WoviGateTest,
@@ -30,6 +35,7 @@ OLD="$APPS/.$NAME.app.old-1"
 WORK="$HOME/Library/Caches/$NAME"
 TRANSLOC="$HOME/Downloads/$NAME-transloc"
 LOG="$WORK/gate.log"
+KIT="$WORK/kit"
 
 say() { printf '%s\n' "$*"; }
 die() { say "오류: $*" >&2; exit 1; }
@@ -85,7 +91,7 @@ esac
 
 log "  running-from: $SELF"
 ok=1
-step "1-copy-new"   /usr/bin/ditto "$WORK/new/$NAME.app" "$NEW" || ok=0
+step "1-copy-new"   /usr/bin/ditto "$WORK/kit/new/$NAME.app" "$NEW" || ok=0
 if [ "$ok" = 1 ]; then
   step "2-rename-self-to-old" /bin/mv "$SELF" "$OLD" || ok=0
   if [ "$ok" = 1 ]; then
@@ -154,6 +160,28 @@ print_block() {
   say "===== 여기까지 ====="
 }
 
+# The kit: both copies, built and signed the first time only. A copy that no longer verifies is
+# built again (said in the log, since its permission is then a new one).
+ensure_kit() {
+  if /usr/bin/codesign --verify --strict "$KIT/v1/$NAME.app" >/dev/null 2>&1 \
+    && /usr/bin/codesign --verify --strict "$KIT/new/$NAME.app" >/dev/null 2>&1; then
+    say "만들어 둔 시험 앱을 다시 써요."
+    printf '  kit: reused\n' >> "$LOG"
+    return 0
+  fi
+  local again=""
+  [ -e "$KIT" ] && again=yes
+  rm -rf "$KIT"
+  say "시험 앱을 만드는 중이에요(처음 한 번만)…"
+  build_app "$KIT/new" 2 || die "새 복사본을 만들지 못했어요."
+  build_app "$KIT/v1" 1 || die "시험 앱을 만들지 못했어요."
+  if [ -n "$again" ]; then
+    printf '  kit: rebuilt (the old one did not verify; App Management must be allowed again)\n' >> "$LOG"
+  else
+    printf '  kit: built\n' >> "$LOG"
+  fi
+}
+
 cmd_run() {
   mkdir -p "$WORK" || die "$WORK 를 만들지 못했어요."
   local run
@@ -165,13 +193,13 @@ cmd_run() {
   for p in "$APP" "$NEW" "$OLD"; do
     [ -e "$p" ] && die "$p 가 남아 있어요. 지운 뒤 다시 돌려 주세요."
   done
-  say "시험 앱을 만드는 중이에요…"
-  build_app "$WORK/new" 2 || die "새 복사본을 만들지 못했어요."
-  build_app "$WORK/v1" 1 || die "시험 앱을 만들지 못했어요."
-  if ! /usr/bin/ditto "$WORK/v1/$NAME.app" "$APP"; then
+  printf 'run %s (%s)\n' "$run" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
+  ensure_kit
+  # `ditto` copies the signed bundle as it is: the same identity every run.
+  if ! /usr/bin/ditto "$KIT/v1/$NAME.app" "$APP"; then
     die "$APP 에 넣지 못했어요."
   fi
-  printf 'run %s (%s)\n' "$run" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
+  printf '  cdhash: %s\n' "$(/usr/bin/codesign -dvvv "$APP" 2>&1 | sed -n 's/^CDHash=//p')" >> "$LOG"
   say "$APP 를 열어요. 화면에 무엇이 뜨는지 봐 두세요(허락 창, 알림, '그래도 열기')."
   /usr/bin/open "$APP" || die "열지 못했어요."
   local i

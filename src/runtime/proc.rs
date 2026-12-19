@@ -7,7 +7,7 @@
 use std::process::{Child, Command, ExitStatus};
 
 /// Prepares `cmd` so its process can be tracked as a tree (Unix: its own process group).
-pub(super) fn tree_command(cmd: &mut Command) {
+pub(crate) fn tree_command(cmd: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -59,7 +59,7 @@ pub(crate) struct ProcessTree {
 
 impl ProcessTree {
     /// Takes over a child started with [`tree_command`].
-    pub(super) fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         #[cfg(windows)]
         {
             // Without a job (very old Windows, or a parent job that forbids it) only the top

@@ -915,6 +915,10 @@ impl GraphEditor {
     pub(super) fn shutdown_backend(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend().cloned() else { return };
         let machine = self.active_machine.clone();
+        // This PC's closes the window: not while the app is being swapped.
+        if machine == MachineId::Local && !self.may_close_now(cx) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { backend.shutdown() }).await;
             this.update(cx, |this, cx| match got {

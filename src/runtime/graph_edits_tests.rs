@@ -94,6 +94,46 @@ fn an_edit_is_logged_on_its_agent_and_on_every_agent_it_changed() {
     assert_eq!(line.details.unwrap().lines().count(), 6);
 }
 
+/// `{by}이`/`{by}가` by the caller's name: 이 after a Hangul final consonant, 가 otherwise.
+#[test]
+fn a_changed_agents_line_takes_the_subject_particle_of_the_callers_name() {
+    use super::graph_edits::subject_particle;
+    for (word, particle) in [("리뷰어팀", "이"), ("검토자", "가"), ("head", "가"), ("qa-2", "가"), ("", "가")]
+    {
+        assert_eq!(subject_particle(word), particle, "{word:?}");
+    }
+    let (rt, [head, dev, qa]) = backend();
+    rt.lock().graph.node_mut(head).unwrap().name = "리뷰어팀".into();
+    agent_edit(&rt, head, &["dev: system_prompt changed"], |g| {
+        g.node_mut(dev).unwrap().system_prompt = "new".into();
+    });
+    assert_eq!(last_line(&rt, dev).text, "리뷰어팀이 지시사항을 바꿨어요");
+    agent_edit(&rt, head, &["archived qa-lead"], |g| g.node_mut(qa).unwrap().archived = true);
+    assert_eq!(last_line(&rt, qa).text, "리뷰어팀이 보관했어요");
+    rt.lock().graph.node_mut(head).unwrap().name = "검토자".into();
+    agent_edit(&rt, head, &["restored qa-lead"], |g| g.node_mut(qa).unwrap().archived = false);
+    assert_eq!(last_line(&rt, qa).text, "검토자가 복원했어요");
+}
+
+/// The list says which agents an edit added, by id, also through a mirror; an older backend's
+/// list without them reads as `None`.
+#[test]
+fn the_list_names_the_agents_an_edit_added_by_id() {
+    let (rt, ids) = backend();
+    let (_, qa) = typical_edit(&rt, ids);
+    let listed = serde_json::Value::Array(rt.lock().graph_edits_json());
+    assert_eq!(listed[0]["added"], serde_json::json!([qa]));
+    let decoded = super::graph_edits::decode_edits(&listed);
+    assert_eq!(decoded[0].added, Some(vec![qa]));
+    let mut older = listed.clone();
+    older[0].as_object_mut().unwrap().remove("added");
+    assert_eq!(super::graph_edits::decode_edits(&older)[0].added, None, "an older backend");
+    // An edit that adds nobody lists none.
+    let [head, dev, _] = ids;
+    agent_edit(&rt, head, &["x"], |g| g.node_mut(dev).unwrap().model = "m".into());
+    assert_eq!(rt.lock().graph_edits_json()[1]["added"], serde_json::json!([]));
+}
+
 #[test]
 fn editors_see_the_last_twenty_edits_without_instructions() {
     let (rt, ids @ [head, ..]) = backend();
