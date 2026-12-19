@@ -334,20 +334,21 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if self.marked.is_some() {
-            return; // the IME owns keys while composing
-        }
-        if k.key == "escape" && p.has_selection() {
-            p.clear_selection();
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        if m.shift && (k.key == "pageup" || k.key == "pagedown") {
-            let (_, rows) = p.size();
-            p.scroll(if k.key == "pageup" { rows as i32 - 1 } else { 1 - rows as i32 });
-            cx.stop_propagation();
-            return;
+        match terminal_key(self.marked.is_some(), &k.key, m.shift, p.has_selection()) {
+            TermKey::Ime => return, // the IME owns keys while composing
+            TermKey::ClearSelection => {
+                p.clear_selection();
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            TermKey::Scroll { up } => {
+                let (_, rows) = p.size();
+                p.scroll(if up { rows as i32 - 1 } else { 1 - rows as i32 });
+                cx.stop_propagation();
+                return;
+            }
+            TermKey::Shell => {}
         }
         // Option types its own characters on macOS (Option+B is "∫"), where a shell expects Alt+B.
         let key_char = if cfg!(target_os = "macos") && m.alt { None } else { k.key_char.as_deref() };
@@ -375,6 +376,28 @@ impl TerminalView {
                 cx.notify();
             }
         }
+    }
+}
+
+/// What the terminal does with a key after copy and paste.
+#[derive(Debug, PartialEq, Eq)]
+enum TermKey {
+    /// The IME is composing: the key is its own, and nothing else sees it here.
+    Ime,
+    /// Esc with text selected.
+    ClearSelection,
+    /// Shift+PageUp / Shift+PageDown.
+    Scroll { up: bool },
+    /// To the shell (or the input handler).
+    Shell,
+}
+
+fn terminal_key(composing: bool, key: &str, shift: bool, has_selection: bool) -> TermKey {
+    match key {
+        _ if composing => TermKey::Ime,
+        "escape" if has_selection => TermKey::ClearSelection,
+        "pageup" | "pagedown" if shift => TermKey::Scroll { up: key == "pageup" },
+        _ => TermKey::Shell,
     }
 }
 
@@ -836,6 +859,22 @@ impl EntityInputHandler for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_while_composing_is_the_imes() {
+        // Not sent to the shell, the selection kept, and nothing else hears it.
+        for selection in [true, false] {
+            assert_eq!(terminal_key(true, "escape", false, selection), TermKey::Ime);
+        }
+        assert_eq!(terminal_key(true, "pageup", true, false), TermKey::Ime);
+        assert_eq!(terminal_key(true, "a", false, false), TermKey::Ime);
+        // Committed: Esc clears a selection, else goes to the shell.
+        assert_eq!(terminal_key(false, "escape", false, true), TermKey::ClearSelection);
+        assert_eq!(terminal_key(false, "escape", false, false), TermKey::Shell);
+        assert_eq!(terminal_key(false, "pageup", true, false), TermKey::Scroll { up: true });
+        assert_eq!(terminal_key(false, "pagedown", true, false), TermKey::Scroll { up: false });
+        assert_eq!(terminal_key(false, "pageup", false, false), TermKey::Shell);
+    }
 
     #[test]
     fn wide_characters_are_cut_out_at_their_own_column() {

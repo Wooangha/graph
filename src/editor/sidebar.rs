@@ -15,6 +15,9 @@ use super::components::{
     OneLine, PARTIAL_COST_TIP, card, chip, cost_label, dot, ghost, icon_button, limit_meter, meta_text, meter_color,
     section_label, setting, status_pill, summed_usage, tab_button, tip, toggle_line, toggle_row, usage_breakdown,
 };
+use super::defaults_ui::{
+    AgyEffort, Field, Scope, Shown, Source, agy_effort, runtime_defaults, shown_default, source_text,
+};
 use super::limits_ui::{cap_text, finite_cap, near_cap, spawn_hint, unlimited_advice, unlimited_tip};
 use super::palette::pretty_key;
 use super::shortcuts;
@@ -58,7 +61,7 @@ impl ModelListWaits {
     }
 }
 
-fn loading_efforts(rt: Runtime, model: &str) -> Vec<&'static str> {
+pub(super) fn loading_efforts(rt: Runtime, model: &str) -> Vec<&'static str> {
     if rt == Runtime::Agy && !model.is_empty() { Vec::new() } else { crate::capabilities::effort_options(rt).to_vec() }
 }
 
@@ -687,13 +690,19 @@ impl GraphEditor {
         for rt in Runtime::ALL {
             let current = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
             let current_effort = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
+            let (cli, names) = (runtime_defaults(self.health.as_ref(), rt), self.model_names(rt));
+            let defaults = FieldDefaults {
+                scope: Scope::Project,
+                project_model: current.clone(),
+                model: shown_default(Scope::Project, rt, "", &current, cli, Field::Model, &names),
+                effort: shown_default(Scope::Project, rt, "", &current_effort, cli, Field::Effort, &names),
+            };
             let (model, effort) = self.model_effort_dropdowns(
                 &format!("dm-{}", rt.label()),
                 rt,
                 &current,
                 &current_effort,
-                "CLI 기본값".to_string(),
-                "기본 강도".to_string(),
+                defaults,
                 Rc::new(move |this, v, cx| this.set_default_model(rt, v, cx)),
                 Rc::new(move |this, v, cx| this.set_default_effort(rt, v, cx)),
                 cx,
@@ -731,7 +740,9 @@ impl GraphEditor {
                                     .text_xs()
                                     .line_height(relative(1.45))
                                     .text_color(rgb(MUTED))
-                                    .child("에이전트 설정에서 모델을 '기본값'으로 두면 여기서 고른 모델을 써요."),
+                                    .child(
+                                        "에이전트 설정에서 모델을 '기본값'으로 두면 여기서 고른 모델을 써요. 여기도 비워 두면 각 CLI 설정을 따르고, Codex 모델만 앱 기본값을 써요.",
+                                    ),
                             )
                             .child(default_rows),
                     ),
@@ -1449,14 +1460,22 @@ impl GraphEditor {
         }
 
         // Model and effort: two dropdowns on one row, then what this combination is good at.
-        let default_effort = self.graph.default_efforts.get(&node.runtime).cloned().unwrap_or_default();
+        let rt = node.runtime;
+        let project_model = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
+        let project_effort = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
+        let (cli, names) = (self.node_cli_defaults(node), self.model_names(rt));
+        let defaults = FieldDefaults {
+            scope: Scope::Agent,
+            model: shown_default(Scope::Agent, rt, "", &project_model, cli, Field::Model, &names),
+            effort: shown_default(Scope::Agent, rt, "", &project_effort, cli, Field::Effort, &names),
+            project_model,
+        };
         let (model_select, effort_select) = self.model_effort_dropdowns(
             &format!("node-{id}"),
-            node.runtime,
+            rt,
             &node.model,
             &node.effort,
-            self.default_label(node.runtime).map(|d| format!("기본값 · {d}")).unwrap_or_else(|| "기본값".to_string()),
-            if default_effort.is_empty() { "기본 강도".to_string() } else { format!("기본 · {default_effort}") },
+            defaults,
             Rc::new(move |this, v, cx| {
                 if let Some(n) = this.graph.node_mut(id) {
                     n.model = v;
@@ -1473,7 +1492,7 @@ impl GraphEditor {
             }),
             cx,
         );
-        let profile = crate::capabilities::node_profile(&self.graph, node, None);
+        let profile = crate::capabilities::node_profile(&self.graph, node, self.node_cli_defaults(node));
         let effort_box = div()
             .flex()
             .flex_col()
@@ -2426,30 +2445,184 @@ impl GraphEditor {
 /// Called with the value picked from a dropdown.
 type Pick = Rc<dyn Fn(&mut GraphEditor, String, &mut Context<GraphEditor>)>;
 
+/// One item of a dropdown, with a faint second line under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DropOption {
+    pub value: String,
+    pub label: String,
+    pub sub: Option<String>,
+}
+
+impl DropOption {
+    fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self { value: value.into(), label: label.into(), sub: None }
+    }
+}
+
+/// A dropdown's keyboard focus, and whether its closed text was cut short at the last paint.
+pub(super) struct DropHandles {
+    focus: gpui::FocusHandle,
+    cut: Rc<std::cell::Cell<bool>>,
+}
+
+/// Where the focus goes when a dropdown's list or reason closes (`docs/runtime-defaults-spec.md`
+/// 3.3): back where it was before the dropdown took it, however it was opened, so the canvas's
+/// shortcuts work right after; the canvas when that place is gone. `T`: a focus handle.
+#[derive(Debug)]
+pub(super) struct FocusReturn<T> {
+    /// What had the focus at the last redraw that wasn't a dropdown (`None`: nothing).
+    before: Option<T>,
+    /// Where a closing dropdown sent the focus, while it still has it.
+    sent: Option<T>,
+}
+
+impl<T> Default for FocusReturn<T> {
+    fn default() -> Self {
+        Self { before: None, sent: None }
+    }
+}
+
+impl<T: Clone + PartialEq> FocusReturn<T> {
+    /// At each redraw: what has the focus, and whether that is a dropdown.
+    pub fn seen(&mut self, now: Option<T>, in_dropdown: bool) {
+        if self.sent.is_some() && self.sent != now {
+            self.sent = None;
+        }
+        if !in_dropdown {
+            self.before = now;
+        }
+    }
+
+    /// A dropdown closed: where the focus goes. `alive`: whether a focus handle still exists.
+    pub fn back(&mut self, canvas: T, alive: impl Fn(&T) -> bool) -> T {
+        let to = self.before.clone().filter(|t| alive(t)).unwrap_or(canvas);
+        self.sent = Some(to.clone());
+        to
+    }
+
+    /// Nothing drawn has the focus anymore (`focused`: the handle that still holds it): whether
+    /// that is the place a dropdown sent it to, gone since, so the canvas takes it.
+    pub fn lost(&mut self, focused: Option<&T>) -> bool {
+        self.sent.take().is_some_and(|s| focused.is_none_or(|f| *f == s))
+    }
+}
+
+/// One row of an open dropdown.
+#[derive(Debug, PartialEq, Eq)]
+enum PopupRow {
+    /// The option at this index, to pick.
+    Pick(usize),
+    /// Why the field can't be changed; nothing to pick.
+    Reason(String),
+}
+
+/// What an open dropdown lists: its options, or only the reason when it is disabled.
+fn popup_rows(options: &[DropOption], disabled_reason: Option<&str>) -> Vec<PopupRow> {
+    match disabled_reason {
+        Some(reason) => vec![PopupRow::Reason(reason.to_string())],
+        None => (0..options.len()).map(PopupRow::Pick).collect(),
+    }
+}
+
+/// Keys that open (or close) a dropdown that has the focus, as a click does.
+fn dropdown_key_toggles(keystroke: &gpui::Keystroke) -> bool {
+    matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified()
+}
+
+/// The closed field's tooltip: its whole text first when it is cut short, then where its value
+/// comes from (`docs/runtime-defaults-spec.md` 3.3).
+fn closed_tooltip(text: &str, cut: bool, source: Option<&str>) -> Option<String> {
+    match (cut, source) {
+        (true, Some(source)) => Some(format!("{text}\n{source}")),
+        (true, None) => Some(text.to_string()),
+        (false, source) => source.map(str::to_string),
+    }
+}
+
 impl GraphEditor {
     fn just_dismissed(&mut self, key: &str) -> bool {
         matches!(self.popup_dismissed.take(), Some((k, at)) if k == key && at.elapsed() < std::time::Duration::from_millis(400))
     }
 
-    /// A compact select box: shows the current choice; the list opens below it.
+    /// Opens dropdown `key`, or closes it when it is open.
+    fn toggle_dropdown(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_select.as_deref() == Some(key) {
+            self.close_dropdown(window, cx);
+        } else {
+            self.open_select = Some(key.to_string());
+            cx.notify();
+        }
+    }
+
+    /// Closes the open dropdown, if any, and gives the focus back (3.3). Whether one was open.
+    pub(super) fn close_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.open_select.take().is_none() {
+            return false;
+        }
+        self.return_dropdown_focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// The focus goes back where it was before a dropdown took it, else to the canvas.
+    fn return_dropdown_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to = self.dropdown_focus.back(self.focus.downgrade(), |h| h.upgrade().is_some());
+        window.focus(&to.upgrade().unwrap_or_else(|| self.focus.clone()), cx);
+    }
+
+    /// Called every frame: remembers what had the focus before a dropdown took it, and sends it
+    /// to the canvas when the place a dropdown gave it back to is no longer drawn.
+    pub(super) fn watch_dropdown_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dropdown_focus_lost.is_none() {
+            self.dropdown_focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| {
+                let focused = window.focused(cx).map(|f| f.downgrade());
+                if this.dropdown_focus.lost(focused.as_ref()) {
+                    window.focus(&this.focus, cx);
+                }
+            }));
+        }
+        let now = window.focused(cx);
+        let in_dropdown = now.as_ref().is_some_and(|f| self.dropdowns.borrow().values().any(|h| h.focus == *f));
+        self.dropdown_focus.seen(now.map(|f| f.downgrade()), in_dropdown);
+    }
+
+    fn dropdown_handles(&self, key: &str, cx: &mut Context<Self>) -> (gpui::FocusHandle, Rc<std::cell::Cell<bool>>) {
+        let mut all = self.dropdowns.borrow_mut();
+        let h = all
+            .entry(key.to_string())
+            .or_insert_with(|| DropHandles { focus: cx.focus_handle().tab_stop(true), cut: Rc::default() });
+        (h.focus.clone(), h.cut.clone())
+    }
+
+    /// A compact select box: shows the current choice; the list opens below it (on a click, or
+    /// Enter or Space while it has the focus). `tooltip`: where the shown value comes from. With
+    /// `disabled_reason` it is faint and opens to that reason alone.
+    #[allow(clippy::too_many_arguments)]
     fn dropdown(
         &self,
         key: String,
-        mut options: Vec<(String, String)>,
+        mut options: Vec<DropOption>,
         current: &str,
         pick: Pick,
+        tooltip: Option<String>,
+        disabled_reason: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !options.iter().any(|(v, _)| v == current) {
-            options.push((current.to_string(), current.to_string()));
+        if disabled_reason.is_none() && !options.iter().any(|o| o.value == current) {
+            options.push(DropOption::new(current, current));
         }
-        let label = options.iter().find(|(v, _)| v == current).map(|(_, l)| l.clone()).unwrap_or_default();
+        let disabled = disabled_reason.is_some();
+        // A disabled field reads as its empty item, whatever is stored.
+        let shown = if disabled { options.first() } else { options.iter().find(|o| o.value == current) };
+        let label = shown.map(|o| o.label.clone()).unwrap_or_default();
         let open = self.open_select.as_deref() == Some(key.as_str());
+        let (focus, cut) = self.dropdown_handles(&key, cx);
         let list = open.then(|| {
             let mut panel = div()
                 .id(SharedString::from(format!("{key}-list")))
                 .occlude()
                 .min_w(px(200.))
+                .max_w(px(320.))
                 .max_h(px(320.))
                 .overflow_y_scroll()
                 .p_1()
@@ -2464,22 +2637,54 @@ impl GraphEditor {
                 .text_color(rgb(TEXT))
                 .on_mouse_down_out(cx.listener({
                     let key = key.clone();
-                    move |this, _: &MouseDownEvent, _, cx| {
-                        this.open_select = None;
+                    // Before what was pressed takes the focus itself (this runs first).
+                    move |this, _: &MouseDownEvent, window, cx| {
+                        this.close_dropdown(window, cx);
                         this.popup_dismissed = Some((key.clone(), std::time::Instant::now()));
-                        cx.notify();
                     }
                 }));
-            for (i, (value, label)) in options.into_iter().enumerate() {
+            for row in popup_rows(&options, disabled_reason.as_deref()) {
+                let i = match row {
+                    PopupRow::Reason(reason) => {
+                        panel = panel.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .text_xs()
+                                .line_height(relative(1.45))
+                                .text_color(rgb(MUTED))
+                                .whitespace_normal()
+                                .child(reason),
+                        );
+                        continue;
+                    }
+                    PopupRow::Pick(i) => i,
+                };
+                let DropOption { value, label, sub } = options[i].clone();
                 let on = value == current;
                 let pick = pick.clone();
                 panel = panel.child(
                     menu_item(SharedString::from(format!("{key}-opt-{i}")))
                         .when(on, |d| d.bg(alpha(ACCENT, 0x22)))
                         .child(div().w(px(12.)).text_xs().text_color(rgb(ACCENT)).child(if on { "✓" } else { "" }))
-                        .child(div().flex_1().whitespace_nowrap().child(label))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_select = None;
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().whitespace_nowrap().child(label))
+                                .children(sub.map(|s| {
+                                    div()
+                                        .text_xs()
+                                        .line_height(relative(1.4))
+                                        .text_color(rgb(FAINT))
+                                        .whitespace_normal()
+                                        .child(s)
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.close_dropdown(window, cx);
                             pick(this, value.clone(), cx);
                             cx.notify();
                         })),
@@ -2487,12 +2692,39 @@ impl GraphEditor {
             }
             deferred(anchored().anchor(Anchor::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(panel))
         });
+        // Measures the closed text against its box at each paint: cut short, the tooltip leads with it.
+        let measure = {
+            let (cut, text) = (cut.clone(), SharedString::from(label.clone()));
+            gpui::canvas(
+                move |bounds, window, _| {
+                    let style = window.text_style();
+                    let size = style.font_size.to_pixels(window.rem_size());
+                    let run = style.to_run(text.len());
+                    let width = window.text_system().shape_line(text, size, &[run], None).width;
+                    cut.set(width > bounds.size.width);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        let source = disabled_reason.or(tooltip);
+        let has_tooltip = source.is_some() || cut.get();
+        let full = label.clone();
+        let tooltip = move |window: &mut Window, cx: &mut gpui::App| {
+            let text = closed_tooltip(&full, cut.get(), source.as_deref()).unwrap_or_else(|| full.clone());
+            tip(text)(window, cx)
+        };
+        let key_for_keys = key.clone();
         div()
             .relative()
             .w_full()
             .child(
                 div()
                     .id(SharedString::from(format!("{key}-btn")))
+                    .track_focus(&focus)
                     .w_full()
                     .h(px(30.))
                     .px_2p5()
@@ -2505,20 +2737,54 @@ impl GraphEditor {
                     .border_color(if open { alpha(ACCENT, 0x99) } else { rgb(BORDER) })
                     .cursor_pointer()
                     .hover(|s| s.border_color(alpha(ACCENT, 0x66)))
-                    .child(div().flex_1().min_w_0().one_line().text_sm().text_color(rgb(TEXT)).child(label))
-                    .child(div().flex_none().text_xs().text_color(rgb(FAINT)).child("▾"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .one_line()
+                            .text_sm()
+                            .text_color(rgb(if disabled { FAINT } else { TEXT }))
+                            .child(label)
+                            .child(measure),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .when(disabled, |d| d.opacity(0.5))
+                            .child("▾"),
+                    )
+                    .when(has_tooltip, |d| d.tooltip(tooltip))
+                    .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
+                        if dropdown_key_toggles(&e.keystroke) {
+                            this.toggle_dropdown(&key_for_keys, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if this.just_dismissed(&key) {
+                            // The press that closed it put the focus on the button again.
+                            this.return_dropdown_focus(window, cx);
                             return;
                         }
-                        this.open_select =
-                            if this.open_select.as_deref() == Some(key.as_str()) { None } else { Some(key.clone()) };
-                        cx.notify();
+                        this.toggle_dropdown(&key, window, cx);
                     })),
             )
             .children(list)
             .into_any_element()
     }
+}
+
+/// What a pair of model and effort fields shows when left empty, and where that comes from
+/// (`docs/runtime-defaults-spec.md` 3.1–3.4).
+pub(super) struct FieldDefaults {
+    pub scope: Scope,
+    /// The project's default model: Antigravity's effort follows it when the agent has none.
+    pub project_model: String,
+    pub model: Shown,
+    pub effort: Shown,
 }
 
 impl GraphEditor {
@@ -2540,7 +2806,8 @@ impl GraphEditor {
 
     /// The model and effort dropdowns for one runtime. Antigravity bakes effort into the model id
     /// (`gemini-4-neon-high`), so its model list shows families and its effort list shows only the
-    /// efforts that family comes in.
+    /// efforts that family comes in. Left empty, each reads as `defaults`, with where its value
+    /// comes from in its tooltip and under its empty item.
     #[allow(clippy::too_many_arguments)]
     fn model_effort_dropdowns(
         &self,
@@ -2548,59 +2815,84 @@ impl GraphEditor {
         rt: Runtime,
         model: &str,
         effort: &str,
-        default_model_label: String,
-        mut default_effort_label: String,
+        defaults: FieldDefaults,
         set_model: Pick,
         set_effort: Pick,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        let default = (String::new(), default_model_label);
+        let machine = self.source_machine();
+        let model_source = source_text(machine.as_deref(), rt, Field::Model, &defaults.model);
+        let default =
+            DropOption { value: String::new(), label: defaults.model.text.clone(), sub: model_source.clone() };
         let known = self.model_options_ready(rt);
         if known.is_none() && self.model_source(rt) == super::model_lists::ModelSource::Local {
             self.redraw_when_models_arrive(rt, cx);
         }
-        let (model_opts, model_current, efforts, set_model): (_, String, Vec<&'static str>, Pick) = if known.is_none() {
+        let agy =
+            (rt == Runtime::Agy).then(|| agy_effort(defaults.scope, model, &defaults.project_model, known.as_deref()));
+        let (model_opts, model_current, set_model): (Vec<DropOption>, String, Pick) = if known.is_none() {
             // Keep Antigravity's full id: without the list its effort can't be split off safely.
             let loading = |label: &str| format!("{label} · 모델 목록 불러오는 중…");
             let opts = if model.is_empty() {
-                vec![(String::new(), loading(&default.1))]
+                vec![DropOption { label: loading(&default.label), ..default }]
             } else {
-                vec![default, (model.to_string(), loading(model))]
+                vec![default, DropOption::new(model, loading(model))]
             };
-            let efforts = loading_efforts(rt, model);
-            (opts, model.to_string(), efforts, set_model)
+            (opts, model.to_string(), set_model)
         } else if let Some(known) = known.as_ref().filter(|_| rt == Runtime::Agy) {
             let families = crate::capabilities::agy_families(known);
             let (base, suffix) = super::model_lists::agy_current(known, model);
-            if let Some(s) = suffix {
-                default_effort_label = format!("기본 · {s}");
-            }
-            let efforts = if model.is_empty() {
-                crate::capabilities::effort_options(rt).to_vec()
-            } else {
-                families.iter().find(|f| f.base == base).map(|f| f.efforts.clone()).unwrap_or_default()
-            };
             let opts = std::iter::once(default)
-                .chain(families.iter().map(|f| (f.base.clone(), f.label.clone())))
+                .chain(families.iter().map(|f| DropOption::new(f.base.clone(), f.label.clone())))
                 .collect::<Vec<_>>();
             let current = model.to_string();
             let pick: Pick = Rc::new(move |this, base: String, cx| {
                 let id = super::model_lists::agy_pick(&families, base, suffix, &current);
                 set_model(this, id, cx)
             });
-            (opts, base.to_string(), efforts, pick)
+            (opts, base.to_string(), pick)
         } else {
-            let mut opts = known.unwrap_or_default();
-            if let Some(first) = opts.iter_mut().find(|(v, _)| v.is_empty()) {
-                first.1 = default.1;
+            let mut opts: Vec<DropOption> =
+                known.unwrap_or_default().into_iter().map(|(v, l)| DropOption::new(v, l)).collect();
+            if let Some(first) = opts.iter_mut().find(|o| o.value.is_empty()) {
+                *first = default;
             }
-            (opts, model.to_string(), crate::capabilities::effort_options(rt).to_vec(), set_model)
+            (opts, model.to_string(), set_model)
         };
-        let effort_opts: Vec<(String, String)> = std::iter::once((String::new(), default_effort_label))
-            .chain(efforts.into_iter().map(|e| (e.to_string(), e.to_string())))
-            .collect();
-        let m = self.dropdown(format!("{key}-model"), model_opts, &model_current, set_model, cx);
-        let e = self.dropdown(format!("{key}-effort"), effort_opts, effort, set_effort, cx);
+        let mut effort_shown = defaults.effort;
+        let efforts = match agy {
+            Some(AgyEffort::Disabled) => {
+                effort_shown = effort_shown.follow_model();
+                Vec::new()
+            }
+            Some(AgyEffort::Choose { efforts, suffix }) => {
+                // The model id carries the effort: that is what empty means for this agent.
+                if let Some(s) = suffix {
+                    effort_shown = Shown {
+                        text: format!("기본 · {s}"),
+                        value: Some(s.to_string()),
+                        from: Source::ModelId(model.trim().to_string()),
+                        disabled: false,
+                    };
+                }
+                efforts
+            }
+            None => loading_efforts(rt, model),
+        };
+        let effort_source = source_text(machine.as_deref(), rt, Field::Effort, &effort_shown);
+        let disabled_reason = effort_source.clone().filter(|_| effort_shown.disabled);
+        let effort_opts: Vec<DropOption> = std::iter::once(DropOption {
+            value: String::new(),
+            label: effort_shown.text.clone(),
+            sub: effort_source.clone().filter(|_| !effort_shown.disabled),
+        })
+        .chain(efforts.into_iter().map(|e| DropOption::new(e, e)))
+        .collect();
+        let model_tip = model_source.filter(|_| model.trim().is_empty());
+        let effort_tip = effort_source.filter(|_| effort.trim().is_empty() && !effort_shown.disabled);
+        let m = self.dropdown(format!("{key}-model"), model_opts, &model_current, set_model, model_tip, None, cx);
+        let e =
+            self.dropdown(format!("{key}-effort"), effort_opts, effort, set_effort, effort_tip, disabled_reason, cx);
         (m, e)
     }
 }
@@ -2608,6 +2900,80 @@ impl GraphEditor {
 #[cfg(test)]
 mod model_list_tests {
     use super::*;
+
+    /// A disabled dropdown (`docs/runtime-defaults-spec.md` 3.3, test 22): a click, Enter or Space
+    /// opens it to its reason alone, with nothing to pick.
+    #[test]
+    fn rd_t22_a_disabled_dropdown_opens_to_its_reason_only() {
+        let options = vec![DropOption::new("", "모델에 따름"), DropOption::new("high", "high")];
+        let reason = crate::editor::defaults_ui::AGY_EFFORT_REASON;
+        for key in ["enter", "space"] {
+            assert!(dropdown_key_toggles(&gpui::Keystroke::parse(key).unwrap()), "{key}");
+        }
+        assert!(!dropdown_key_toggles(&gpui::Keystroke::parse("ctrl-enter").unwrap()));
+        assert!(!dropdown_key_toggles(&gpui::Keystroke::parse("a").unwrap()));
+        let rows = popup_rows(&options, Some(reason));
+        assert_eq!(rows, vec![PopupRow::Reason(reason.to_string())]);
+        assert!(!rows.iter().any(|r| matches!(r, PopupRow::Pick(_))), "nothing can be picked");
+        // Enabled, it lists every option.
+        assert_eq!(popup_rows(&options, None), vec![PopupRow::Pick(0), PopupRow::Pick(1)]);
+        // Hovering shows the reason too.
+        assert_eq!(closed_tooltip("모델에 따름", false, Some(reason)).as_deref(), Some(reason));
+    }
+
+    /// Test 22: closing the list or the reason (Esc, a press outside, a pick) gives the focus back
+    /// where it was before the dropdown took it, opened by a click or a key alike; the canvas when
+    /// that place is gone.
+    #[test]
+    fn rd_t22_closing_a_dropdown_gives_the_focus_back() {
+        let alive = |_: &&str| true;
+        // Opened by a click: the press focuses the button, after a redraw with the canvas focused.
+        let mut f = FocusReturn::default();
+        f.seen(Some("canvas"), false);
+        f.seen(Some("dropdown"), true);
+        assert_eq!(f.back("canvas", alive), "canvas");
+        // From a text field, opened with Enter while the button has the focus.
+        let mut f = FocusReturn::default();
+        f.seen(Some("name field"), false);
+        f.seen(Some("dropdown"), true);
+        f.seen(Some("dropdown"), true);
+        assert_eq!(f.back("canvas", alive), "name field");
+        // Another dropdown opened from this one: still the place before both.
+        f.seen(Some("other dropdown"), true);
+        assert_eq!(f.back("canvas", alive), "name field");
+        // That place is gone (its handle dropped): the canvas.
+        assert_eq!(f.back("canvas", |h: &&str| *h != "name field"), "canvas");
+        // Nothing had the focus: the canvas, so its shortcuts work.
+        let mut f = FocusReturn::default();
+        f.seen(None, false);
+        assert_eq!(f.back("canvas", alive), "canvas");
+        // Given back to a place no longer drawn: once nothing drawn has the focus, the canvas.
+        let mut f = FocusReturn::default();
+        f.seen(Some("chat"), false);
+        f.seen(Some("dropdown"), true);
+        assert_eq!(f.back("canvas", alive), "chat");
+        f.seen(Some("chat"), false);
+        assert!(f.lost(Some(&"chat")));
+        assert!(!f.lost(Some(&"chat")), "only once");
+        // A focus lost later, elsewhere, isn't the dropdown's to handle.
+        let mut f = FocusReturn::default();
+        f.seen(Some("chat"), false);
+        f.back("canvas", alive);
+        f.seen(Some("terminal"), false);
+        assert!(!f.lost(Some(&"terminal")));
+    }
+
+    #[test]
+    fn a_cut_closed_text_leads_its_tooltip() {
+        let src = "이 PC의 ~/.claude/settings.json에 있는 \"model\" 값이에요";
+        assert_eq!(closed_tooltip("CLI 설정 · Opus", false, Some(src)).as_deref(), Some(src));
+        assert_eq!(
+            closed_tooltip("기본값 · Gemini 4 Neon (High)", true, Some(src)).unwrap(),
+            format!("기본값 · Gemini 4 Neon (High)\n{src}")
+        );
+        assert_eq!(closed_tooltip("기본값 · Gemini", true, None).as_deref(), Some("기본값 · Gemini"));
+        assert_eq!(closed_tooltip("기본값", false, None), None, "an older backend: no tooltip, as before");
+    }
 
     #[test]
     fn model_list_waits_are_independent_per_runtime_and_window() {

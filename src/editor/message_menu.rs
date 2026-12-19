@@ -176,16 +176,21 @@ impl GraphEditor {
             .map_or(MessageState::Closed, |n| message_state(req, n.current.as_ref(), &n.inbox, n.resumed))
     }
 
-    pub(super) fn close_popup_on_escape(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_popup_on_escape(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // A text field keeps Esc itself while composing; a terminal only sees it after this.
         let terminal_composing = self
             .terminals
             .values()
             .chain(self.setup_terminal.as_ref().map(|(_, _, view)| view))
-            .any(|view| view.read(cx).is_composing());
-        if e.keystroke.key == "escape"
-            && !terminal_composing
-            && (self.image_view.take().is_some() || self.message_menu.take().is_some() || self.act.close_older_menu())
+            .any(|view| view.read(cx).is_composing())
+            || self.cli_login_composing(cx);
+        if escape_closes_popups(&e.keystroke.key, terminal_composing)
+            && (self.image_view.take().is_some()
+                || self.message_menu.take().is_some()
+                || self.act.close_older_menu()
+                // A dropdown with the focus (the canvas's own Esc closes it otherwise); the
+                // focus goes back where it was.
+                || self.close_dropdown(window, cx))
         {
             cx.stop_propagation();
             cx.notify();
@@ -395,6 +400,12 @@ impl GraphEditor {
     }
 }
 
+/// Whether a key closes the open popups: Esc, unless a terminal's IME is composing (it is the
+/// IME's then).
+pub(super) fn escape_closes_popups(key: &str, terminal_composing: bool) -> bool {
+    key == "escape" && !terminal_composing
+}
+
 #[cfg(test)]
 mod tests {
     use super::MessageAction::*;
@@ -411,6 +422,13 @@ mod tests {
             open,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn esc_while_a_terminal_composes_is_the_imes() {
+        assert!(escape_closes_popups("escape", false));
+        assert!(!escape_closes_popups("escape", true), "a terminal (or the CLI login) is composing");
+        assert!(!escape_closes_popups("enter", false));
     }
 
     #[test]

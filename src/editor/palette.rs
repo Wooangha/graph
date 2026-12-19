@@ -287,20 +287,18 @@ impl GraphEditor {
     }
 
     pub(super) fn palette_up(&mut self, _: &PaletteUp, _: &mut Window, cx: &mut Context<Self>) {
-        // ↑/↓ are the IME's while it composes (they win over the field's own ↑/↓).
-        if self.overlay.input.read(cx).is_composing() {
-            return;
-        }
-        self.overlay.selected = self.overlay.selected.saturating_sub(1);
+        let composing = self.overlay.input.read(cx).is_composing();
+        self.overlay.selected = palette_step(self.overlay.selected, 0, true, composing);
         cx.notify();
     }
 
     pub(super) fn palette_down(&mut self, _: &PaletteDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.input.read(cx).is_composing() {
+        let composing = self.overlay.input.read(cx).is_composing();
+        if composing {
             return;
         }
         let last = self.palette_results().len().saturating_sub(1);
-        self.overlay.selected = (self.overlay.selected + 1).min(last);
+        self.overlay.selected = palette_step(self.overlay.selected, last, false, composing);
         cx.notify();
     }
 
@@ -543,9 +541,30 @@ impl GraphEditor {
     }
 }
 
+/// The palette row ↑ (`up`) or ↓ moves to, `last` being the last row. ↑/↓ are the IME's while it
+/// composes (they win over the field's own ↑/↓): the row stays.
+fn palette_step(selected: usize, last: usize, up: bool, composing: bool) -> usize {
+    match (composing, up) {
+        (true, _) => selected,
+        (false, true) => selected.saturating_sub(1),
+        (false, false) => (selected + 1).min(last),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_arrows_while_composing_leave_the_row() {
+        for up in [true, false] {
+            assert_eq!(palette_step(2, 5, up, true), 2, "up {up}: the IME's");
+        }
+        assert_eq!(palette_step(2, 5, true, false), 1);
+        assert_eq!(palette_step(0, 5, true, false), 0);
+        assert_eq!(palette_step(2, 5, false, false), 3);
+        assert_eq!(palette_step(5, 5, false, false), 5);
+    }
 
     #[test]
     fn the_cheat_sheet_is_the_shortcut_table() {

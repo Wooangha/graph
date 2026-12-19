@@ -812,7 +812,7 @@ impl TextInput {
     /// Esc is the IME's while it composes. Otherwise it goes on to the outer bindings (closing
     /// the palette, cancelling a rename) and key handlers (closing a dialog).
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_composing() {
+        if escape_passes_on(self.is_composing()) {
             cx.propagate();
         }
     }
@@ -830,7 +830,7 @@ impl TextInput {
         f: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
     ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
         move |this, action, window, cx| {
-            if !this.is_composing() {
+            if edit_key_acts(this.is_composing()) {
                 f(this, action, window, cx);
             }
         }
@@ -1139,6 +1139,18 @@ enum EnterKey {
     Nothing,
     Submit,
     Newline,
+}
+
+/// Whether Esc goes on to the outer bindings and key handlers: not while the IME composes, as
+/// it ends or cancels the composition with it.
+fn escape_passes_on(composing: bool) -> bool {
+    !composing
+}
+
+/// Whether a caret or editing key (the actions wrapped with `unless_composing`) acts: not while
+/// the IME composes. It is taken either way, so no outer binding acts on it.
+fn edit_key_acts(composing: bool) -> bool {
+    !composing
 }
 
 fn enter_key(composing: bool, shift: bool, multiline: bool, submit_on_enter: bool) -> EnterKey {
@@ -1956,9 +1968,9 @@ fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
 mod tests {
     use super::{
         COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot, EnterKey, MAX_UNDO_HISTORY,
-        TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content, enter_key,
-        next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history, single_line_scroll,
-        styled_text_runs, undo_history,
+        TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content, edit_key_acts,
+        enter_key, escape_passes_on, next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history,
+        single_line_scroll, styled_text_runs, undo_history,
     };
     use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
     use std::ops::Range;
@@ -2592,6 +2604,31 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.content, "한글");
         assert!(ed.marked.is_none());
+    }
+
+    #[test]
+    fn esc_and_editing_keys_while_composing_are_the_imes() {
+        let mut ed = TestEditor::new("안");
+        ed.content = "안녕".to_string();
+        ed.marked = Some(3..6);
+        ed.sel = 6..6;
+        let composing = ed.marked.is_some();
+        assert!(!escape_passes_on(composing), "Esc is swallowed: no dialog closes under the IME");
+        // Backspace, ←, Home, Ctrl+Backspace …: none acts on the syllable being composed.
+        if edit_key_acts(composing) {
+            ed.edit(3..6, "", EditKind::DeleteBack);
+            ed.sel = 0..0;
+        }
+        assert_eq!((ed.content.as_str(), ed.marked.clone(), ed.sel.clone()), ("안녕", Some(3..6), 6..6));
+        // Once committed, Esc goes on to the outer bindings and the keys act again.
+        ed.marked = None;
+        let composing = ed.marked.is_some();
+        assert!(escape_passes_on(composing));
+        assert!(edit_key_acts(composing));
+        if edit_key_acts(composing) {
+            ed.edit(3..6, "", EditKind::DeleteBack);
+        }
+        assert_eq!(ed.content, "안");
     }
 
     #[test]
