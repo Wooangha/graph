@@ -65,7 +65,7 @@ fn save(rt: &AgentRuntime, shape: Shape, save_id: &str, base: &Graph, seen: u64,
     match shape {
         Shape::New => {
             let d = GraphDiff::between(base, after).expect("something changed");
-            let out = rt.apply_editor_changes(&[(save_id.to_string(), d)]).unwrap();
+            let out = rt.apply_editor_diffs(&[(save_id.to_string(), d)]).unwrap();
             assert!(out.results[0].ok, "{:?}", out.results[0]);
             out.graph
         }
@@ -133,7 +133,7 @@ fn an_edge_that_would_close_a_cycle_is_left_out_and_counted() {
     let (known, _) = graph_of(&rt);
     by_agent(&rt, |g| g.add_edge(a, b).unwrap());
     let d = diff(&known, |g| g.add_edge(b, a).unwrap());
-    let out = rt.apply_editor_changes(&[("s1".into(), d)]).unwrap();
+    let out = rt.apply_editor_diffs(&[("s1".into(), d)]).unwrap();
     assert!(out.results[0].ok);
     assert_eq!(out.results[0].skipped, 1);
     assert!(!out.graph.edges.iter().any(|e| e.from == b && e.to == a));
@@ -147,7 +147,7 @@ fn a_refused_diff_among_three_leaves_the_others_applied_and_both_graphs_equal() 
     let d1 = diff(&known, |g| g.node_mut(a).unwrap().x = 10.);
     let d2 = diff(&known, |g| g.node_mut(b).unwrap().name = "gamma".into());
     let d3 = diff(&known, |g| g.node_mut(c).unwrap().x = 30.);
-    let out = rt.apply_editor_changes(&[("1".into(), d1.clone()), ("2".into(), d2), ("3".into(), d3.clone())]).unwrap();
+    let out = rt.apply_editor_diffs(&[("1".into(), d1.clone()), ("2".into(), d2), ("3".into(), d3.clone())]).unwrap();
     let ok: Vec<bool> = out.results.iter().map(|r| r.ok).collect();
     assert_eq!(ok, [true, false, true]);
     assert!(out.results[1].error.is_some());
@@ -158,7 +158,7 @@ fn a_refused_diff_among_three_leaves_the_others_applied_and_both_graphs_equal() 
     assert_eq!(shape_of(&client), shape_of(&out.graph));
     // Its next edit is saved.
     let d4 = diff(&client, |g| g.node_mut(a).unwrap().x = 99.);
-    let next = rt.apply_editor_changes(&[("4".into(), d4)]).unwrap();
+    let next = rt.apply_editor_diffs(&[("4".into(), d4)]).unwrap();
     assert!(next.results[0].ok);
     assert_eq!(next.graph.node(a).unwrap().x, 99.);
 }
@@ -170,10 +170,10 @@ fn a_save_that_was_applied_is_answered_again_not_applied_twice() {
     let d = diff(&known, |g| {
         g.add_agent(Runtime::ClaudeCli, 5., 5.);
     });
-    let first = rt.apply_editor_changes(&[("same".into(), d.clone())]).unwrap();
+    let first = rt.apply_editor_diffs(&[("same".into(), d.clone())]).unwrap();
     let rev = first.rev;
     by_agent(&rt, |g| g.node_mut(a).unwrap().system_prompt = "later".into());
-    let again = rt.apply_editor_changes(&[("same".into(), d)]).unwrap();
+    let again = rt.apply_editor_diffs(&[("same".into(), d)]).unwrap();
     assert_eq!(first.results[0], again.results[0]);
     assert_eq!(again.graph.nodes.len(), 4, "not added twice");
     assert_eq!(again.rev, rev + 1, "only the agent's change moved the revision");
@@ -196,8 +196,8 @@ fn two_editors_and_an_agent_create_at_once_with_their_own_ids_and_a_resend_adds_
     };
     let spawned =
         rt.tool_spawn_node(a, &json!({"name":"newcomer","description":"work"})).unwrap()["id"].as_u64().unwrap();
-    let one = rt.apply_editor_changes(&[("e1".into(), make(first_range))]).unwrap();
-    let two = rt.apply_editor_changes(&[("e2".into(), make(second_range))]).unwrap();
+    let one = rt.apply_editor_diffs(&[("e1".into(), make(first_range))]).unwrap();
+    let two = rt.apply_editor_diffs(&[("e2".into(), make(second_range))]).unwrap();
     assert_eq!(one.results[0].renamed.len(), 1, "the editor's newcomer gets a number");
     assert_eq!(two.results[0].renamed.len(), 1);
     let (g, _) = graph_of(&rt);
@@ -212,7 +212,7 @@ fn two_editors_and_an_agent_create_at_once_with_their_own_ids_and_a_resend_adds_
     names.dedup();
     assert_eq!(names.len(), 6, "every name is its own");
     // The first editor sends its save again after losing the answer.
-    let again = rt.apply_editor_changes(&[("e1".into(), make(first_range))]).unwrap();
+    let again = rt.apply_editor_diffs(&[("e1".into(), make(first_range))]).unwrap();
     assert_eq!(again.results[0], one.results[0]);
     assert_eq!(again.graph.nodes.len(), 6);
 }
@@ -382,7 +382,7 @@ fn an_old_editors_save_does_not_delete_what_a_new_editor_made_from_a_reserved_ra
             assert_eq!(id, start);
             g.node_mut(id).unwrap().name = "from-new-editor".into();
         });
-        let out = rt.apply_editor_changes(&[("n1".into(), make)]).unwrap();
+        let out = rt.apply_editor_diffs(&[("n1".into(), make)]).unwrap();
         assert!(out.results[0].ok);
         // The old editor saves a move, based on the graph from before it.
         let moved = edited(&seen_graph, |g| g.node_mut(a).unwrap().x = 9.);

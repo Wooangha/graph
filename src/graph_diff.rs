@@ -308,6 +308,11 @@ impl GraphDiff {
         &self.nodes
     }
 
+    /// The groups it changes: (id, before, after), `None` meaning absent.
+    pub fn group_changes(&self) -> &[(u64, Option<Group>, Option<Group>)] {
+        &self.groups
+    }
+
     /// The edges it adds or removes: (edge, there before, there after).
     pub fn edge_changes(&self) -> &[(Edge, bool, bool)] {
         &self.edges
@@ -385,6 +390,28 @@ impl GraphDiff {
             }
         }
         self.groups.retain(|(_, b, a)| json(b) != json(a));
+    }
+
+    /// Leaves out the deletion of the edges `made` says were made since the diff's editor last
+    /// saw the graph: what it never had can't be what it removed.
+    pub fn forget_edges(&mut self, made: impl Fn(&Edge) -> bool) {
+        self.edges.retain(|(e, b, a)| !(*b && !*a && made(e)));
+    }
+
+    /// How many things it takes away: agents, groups, edges and group members.
+    pub fn removals(&self) -> usize {
+        let nodes = self.nodes.iter().filter(|(_, b, a)| b.is_some() && a.is_none()).count();
+        let groups = self.groups.iter().filter(|(_, b, a)| b.is_some() && a.is_none()).count();
+        let edges = self.edges.iter().filter(|(_, b, a)| *b && !*a).count();
+        let members: usize = self
+            .groups
+            .iter()
+            .map(|(_, b, a)| match (b, a) {
+                (Some(b), Some(a)) => b.members.iter().filter(|m| !a.members.contains(m)).count(),
+                _ => 0,
+            })
+            .sum();
+        nodes + groups + edges + members
     }
 
     /// Leaves out everything that takes something away: deleted agents, groups, edges and

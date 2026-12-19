@@ -517,9 +517,12 @@ pub(super) fn put_graph(rt: &AgentRuntime, body: &Value) -> ApiResult {
         for (i, change) in list.iter().enumerate() {
             let save_id = change["save_id"].as_str().ok_or_else(|| invalid(format!("[{i}] has no save_id")))?;
             let diff = serde_json::from_value(change["diff"].clone()).map_err(|e| invalid(format!("[{i}] {e}")))?;
-            parsed.push((save_id.to_string(), diff));
+            let base_rev = change["base_rev"].as_u64();
+            parsed.push(crate::runtime::EditorChange { save_id: save_id.to_string(), diff, base_rev });
         }
-        let out = rt.apply_editor_changes(&parsed).map_err(|e| api_err(400, e.to_string()))?;
+        // Who saved, as the app says it (for the record of what a save deleted); short.
+        let client = body["client"].as_str().map(|c| c.chars().take(80).collect::<String>());
+        let out = rt.apply_editor_changes(&parsed, client.as_deref()).map_err(|e| api_err(400, e.to_string()))?;
         return Ok(json!({ "graph": out.graph, "graph_rev": out.rev, "rev": out.rev, "results": out.results }));
     }
     if !body["graph"].is_object() {
