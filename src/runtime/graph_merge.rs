@@ -89,6 +89,10 @@ fn write_deletion_record(dir: Option<&std::path::Path>, lines: &[String]) {
         crate::daemon_log::line(line);
     }
     let Some(dir) = dir.filter(|_| !lines.is_empty()) else { return };
+    // Two saves at once must not both start the file over: the second would put the first's
+    // fresh file over the older record.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     let text: String = lines.iter().map(|l| format!("{now} {l}\n")).collect();
     let file = dir.join(SAVE_DELETIONS_FILE);

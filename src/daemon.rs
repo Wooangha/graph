@@ -114,7 +114,21 @@ struct GraphFiles {
     workspace: Option<(u64, String, String)>,
     /// Graph revision whose nodes the log files were checked against.
     nodes_rev: Option<u64>,
+    /// Hash of the state file's contents without the log entries it holds while the log files
+    /// can't be written.
+    plain: Option<u64>,
+    /// When the state file last took such entries.
+    inline_at: Option<Instant>,
 }
+
+impl GraphFiles {
+    fn new(logs: GraphLogs) -> Self {
+        Self { logs, state: None, workspace: None, nodes_rev: None, plain: None, inline_at: None }
+    }
+}
+
+/// While the log files can't be written, how often the state file takes their new entries.
+const INLINE_LOGS_EVERY: Duration = Duration::from_secs(5);
 
 impl Loaded {
     fn files(&self) -> MutexGuard<'_, GraphFiles> {
@@ -394,12 +408,7 @@ impl Hub {
             id: id.to_string(),
             saved: AtomicU64::new(u64::MAX), /* first save also writes the workspace copy */
             rt,
-            files: Mutex::new(GraphFiles {
-                logs: GraphLogs::new(log_dir),
-                state: None,
-                workspace: None,
-                nodes_rev: None,
-            }),
+            files: Mutex::new(GraphFiles::new(GraphLogs::new(log_dir))),
         });
         graphs.insert(id.to_string(), loaded.clone());
         Ok(loaded)
@@ -498,6 +507,13 @@ impl Hub {
         // Logs first: a crash in between leaves a log that is ahead of the state, not a gap.
         let logs = self.write_logs(g, files, &batch, last).context("writing the log files");
         let mut project = batch.project;
+        // The log files tell where a log goes on, so new entries alone don't rewrite the state,
+        // except after a clear.
+        let cleared = batch.logs.iter().any(|b| b.clear);
+        let next_seq = std::mem::take(&mut project.next_seq);
+        // Through a `Value`, whose keys are sorted: equal states give equal text.
+        let plain = hash(&serde_json::to_vec(&serde_json::to_value(&project)?)?);
+        let mut state = plain;
         if logs.is_err() {
             // The graph is saved all the same: an agent's edit must not wait for the log files.
             // What they didn't take (and an older version's logs the state file may still hold)
@@ -505,18 +521,20 @@ impl Hub {
             for b in batch.logs.iter().filter(|b| !b.entries.is_empty()) {
                 project.logs.insert(b.node, b.entries.clone());
             }
+            state = hash(&serde_json::to_vec(&serde_json::to_value(&project)?)?);
         }
-        // The log files tell where a log goes on, so new entries alone don't rewrite the state,
-        // except after a clear.
-        let cleared = batch.logs.iter().any(|b| b.clear);
-        let next_seq = std::mem::take(&mut project.next_seq);
-        // Through a `Value`, whose keys are sorted: equal states give equal text.
-        let state = hash(&serde_json::to_vec(&serde_json::to_value(&project)?)?);
-        if last || cleared || files.state != Some(state) {
+        // Those entries grow while the failure lasts: for them alone the state is written now and
+        // then, not at each save. A change of the graph's own state is written at once.
+        let inline_due = logs.is_ok()
+            || files.plain != Some(plain)
+            || files.inline_at.is_none_or(|at| at.elapsed() >= INLINE_LOGS_EVERY);
+        if last || cleared || (files.state != Some(state) && inline_due) {
             project.next_seq = next_seq;
             self.store.write_state(&g.id, &serde_json::to_vec(&project)?)?;
             self.store.graph_saved(&mut self.index_mut(), &g.id, &project.graph)?;
             files.state = Some(state);
+            files.plain = Some(plain);
+            files.inline_at = logs.is_err().then(Instant::now);
         }
 
         let copy = (batch.graph_rev, name, project.graph.workspace.clone());
@@ -900,7 +918,7 @@ mod tests {
             id: "test".into(),
             rt: rt.clone(),
             saved: AtomicU64::new(0),
-            files: Mutex::new(GraphFiles { logs, state: None, workspace: None, nodes_rev: None }),
+            files: Mutex::new(GraphFiles::new(logs)),
         };
         let (mut all, more, _) = loaded.full_log(node, 0, 1).unwrap();
         assert!(more);
@@ -1096,6 +1114,40 @@ mod tests {
         assert_eq!(g.rt.lock().nodes[&t.node].log.len(), 3, "in the log file now, once");
         assert!(hub.graphs_status()[&t.id]["save_error"].is_null());
         hub.shutdown();
+    }
+
+    #[test]
+    fn while_the_log_files_fail_new_entries_alone_dont_rewrite_the_state_but_a_graph_change_does() {
+        let t = TempHub::new("logs-fail-often");
+        let (hub, g) = t.open();
+        let logs = hub.store.logs_dir(&t.id);
+        std::fs::remove_dir_all(&logs).ok();
+        std::fs::create_dir_all(logs.parent().unwrap()).unwrap();
+        std::fs::write(&logs, "in the way").unwrap();
+        t.log(&g, 0..2);
+        hub.save_changed();
+        let first = std::fs::read_to_string(hub.store.graph_path(&t.id)).unwrap();
+        assert!(first.contains("항목 1"), "the first failure puts the entries in the state");
+        // More entries a moment later: not written yet.
+        t.log(&g, 2..4);
+        hub.save_changed();
+        assert_eq!(std::fs::read_to_string(hub.store.graph_path(&t.id)).unwrap(), first);
+        // A change of the graph is.
+        g.rt.lock()
+            .change_graph(crate::runtime::ChangeSource::agent(t.node), |graph| {
+                graph.node_mut(t.node).unwrap().description = "changed".into();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        g.rt.bump();
+        hub.save_changed();
+        let changed = std::fs::read_to_string(hub.store.graph_path(&t.id)).unwrap();
+        assert!(changed.contains("changed") && changed.contains("항목 3"), "{changed}");
+        // And the last save of a stopping backend writes everything.
+        t.log(&g, 4..5);
+        hub.shutdown();
+        assert!(std::fs::read_to_string(hub.store.graph_path(&t.id)).unwrap().contains("항목 4"));
+        std::fs::remove_file(&logs).unwrap();
     }
 
     #[test]
