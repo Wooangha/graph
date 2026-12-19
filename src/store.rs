@@ -398,6 +398,12 @@ impl Store {
         name: &str,
         project: &Project,
     ) -> Result<GraphMeta> {
+        if project.graph.node(0).is_some() {
+            bail!("번호 0인 에이전트가 있어서 열 수 없어요");
+        }
+        // Questions came along from where the file was: asked there, answered there.
+        let mut closed = project.clone();
+        let project = if Self::close_imported_questions(&mut closed) { &closed } else { project };
         let workspace = self.ensure_workspace(index, workspace);
         let name = match name.trim() {
             "" => Self::default_name(index, &workspace),
@@ -415,6 +421,37 @@ impl Store {
         index.graphs.push(meta.clone());
         self.save_index(index)?;
         Ok(meta)
+    }
+
+    /// Closes the open questions of an imported graph (docs/ask-user-spec.md 6), and the open requests
+    /// to 0 that an older version saved without saying what they were, and gives their parents the
+    /// replies back. Returns whether there were any.
+    fn close_imported_questions(project: &mut Project) -> bool {
+        use crate::runtime::{AskOutcome, RequestStatus};
+        let now = chrono::Local::now().timestamp_millis();
+        let mut parents = Vec::new();
+        let mut any = false;
+        for r in project.requests.iter_mut().filter(|r| r.open && (r.ask.is_some() || r.to == 0)) {
+            any = true;
+            r.open = false;
+            r.pending = 0;
+            r.status = RequestStatus::Cancelled;
+            r.reply = Some("파일에서 열어서 질문을 닫았어요".into());
+            r.finished_ms = Some(now);
+            let blocking = r.ask.as_ref().is_none_or(|a| a.default.is_none());
+            if let Some(ask) = &mut r.ask {
+                ask.outcome = Some(AskOutcome::Closed { reason: "파일에서 열었어요".into() });
+            }
+            if blocking && let Some(p) = r.parent {
+                parents.push(p);
+            }
+        }
+        for p in parents {
+            if let Some(parent) = project.requests.iter_mut().find(|r| r.id == p) {
+                parent.pending = parent.pending.saturating_sub(1);
+            }
+        }
+        any
     }
 
     /// Graph `id` with the recent part of its logs. Entries still in the state file itself (an
@@ -795,6 +832,56 @@ mod tests {
         } else {
             assert_eq!(idx.workspaces.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_graph_opened_from_a_file_brings_no_open_question_and_no_agent_zero() {
+        use crate::runtime::{Ask, AskOutcome, Party, RequestStatus};
+        let t = TempStore::new("questions");
+        let s = &t.store;
+        let mut idx = StoreIndex::default();
+        let mut p = project(2, "");
+        let req = |id, from, to, parent, pending, ask: Option<Ask>| Request {
+            id,
+            from,
+            to,
+            parent,
+            pending,
+            open: true,
+            ask,
+            content: format!("요청 {id}"),
+            ..Default::default()
+        };
+        let question = |default: Option<&str>| Ask {
+            to_user: true,
+            question: "어느 쪽?".into(),
+            default: default.map(Into::into),
+            ..Default::default()
+        };
+        p.requests = vec![
+            // The user's request to agent 1, which asked the user twice (once with a default) and
+            // once in a version that didn't say it was a question, and asked agent 2 for work.
+            req(1, Party::User, 1, None, 3, None),
+            req(2, Party::Node(1), 0, Some(1), 0, Some(question(None))),
+            req(3, Party::Node(1), 0, Some(1), 0, Some(question(Some("A")))),
+            req(4, Party::Node(1), 0, Some(1), 0, None),
+            req(5, Party::Node(1), 2, Some(1), 0, None),
+        ];
+        let meta = s.create_graph(&mut idx, "", "opened", &p).unwrap();
+        let opened = s.load_state(&meta.id).unwrap();
+        let by_id = |id| opened.requests.iter().find(|r| r.id == id).unwrap();
+        for id in [2, 3, 4] {
+            assert!(!by_id(id).open, "{id}");
+            assert_eq!(by_id(id).status, RequestStatus::Cancelled);
+        }
+        assert!(matches!(by_id(2).ask.as_ref().unwrap().outcome, Some(AskOutcome::Closed { .. })));
+        assert!(by_id(1).open && by_id(5).open, "the rest opens paused as before");
+        assert_eq!(by_id(1).pending, 1, "still waits for agent 2, not for the closed questions");
+        // Agent 0 can't come in.
+        let mut zero = project(1, "");
+        zero.graph.nodes[0].id = 0;
+        let err = s.create_graph(&mut idx, "", "zero", &zero).unwrap_err();
+        assert_eq!(err.to_string(), "번호 0인 에이전트가 있어서 열 수 없어요");
     }
 
     #[test]
