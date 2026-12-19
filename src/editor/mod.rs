@@ -9,6 +9,7 @@ mod canvas;
 mod cli_ui;
 mod clip;
 mod components;
+mod defaults_ui;
 mod health_ui;
 mod image_view;
 mod limits_ui;
@@ -362,6 +363,20 @@ pub struct GraphEditor {
     pub(super) health_focus: Option<Runtime>,
     /// Counts health requests: only the answer to the newest one is shown.
     health_asked: u64,
+    /// The graph and its agents' runtimes when the shown health was asked: an agent whose runtime
+    /// changed since doesn't take the defaults of the old one.
+    health_runtimes: defaults_ui::AskedRuntimes,
+    /// When an event last asked for health again, and of which backend (`backend_key`).
+    defaults_asked: Option<(String, std::time::Instant)>,
+    /// The settings on screen at the last redraw: opening them asks again.
+    defaults_view: Option<defaults_ui::SettingsView>,
+    /// An edit added an agent or changed a working folder: ask again at the next redraw.
+    defaults_edit_pending: bool,
+    /// Per dropdown: its keyboard focus and whether its text was cut short at the last paint.
+    dropdowns: std::cell::RefCell<HashMap<String, sidebar::DropHandles>>,
+    /// Where the focus goes back to when a dropdown closes.
+    dropdown_focus: sidebar::FocusReturn<gpui::WeakFocusHandle>,
+    dropdown_focus_lost: Option<Subscription>,
     /// The CLI whose install waits for a yes in the health card.
     cli_confirm: Option<Runtime>,
     cli_login: Option<cli_ui::CliLogin>,
@@ -622,6 +637,13 @@ impl GraphEditor {
             health_retry_at: None,
             health_focus: None,
             health_asked: 0,
+            health_runtimes: Default::default(),
+            defaults_asked: None,
+            defaults_view: None,
+            defaults_edit_pending: false,
+            dropdowns: Default::default(),
+            dropdown_focus: Default::default(),
+            dropdown_focus_lost: None,
             cli_confirm: None,
             cli_login: None,
             login_ended: HashSet::new(),
@@ -1389,8 +1411,11 @@ impl GraphEditor {
             }
             return false;
         }
+        let asks = defaults_ui::edit_asks_defaults(&self.runtime.lock().graph, &self.graph);
         self.runtime.sync_editor(&mut self.graph, &mut self.graph_rev);
         self.runtime.fill_id_pool(&mut self.graph);
+        // Asked once this edit is out (3.7).
+        self.defaults_edit_pending |= asks;
         true
     }
 
@@ -1700,7 +1725,7 @@ impl GraphEditor {
         cx.notify();
     }
 
-    pub(super) fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
         if self.image_view.take().is_some()
             || self.message_menu.take().is_some()
             || self.nav_menu.take().is_some()
@@ -1710,8 +1735,7 @@ impl GraphEditor {
             cx.notify();
             return;
         }
-        if self.open_select.take().is_some() {
-            cx.notify();
+        if self.close_dropdown(window, cx) {
             return;
         }
         if self.pending_delete.take().is_some() {
@@ -1886,14 +1910,6 @@ impl GraphEditor {
         }
         self.sync();
         cx.notify();
-    }
-
-    /// Label of the model a runtime falls back to, for "기본값" chips.
-    pub(super) fn default_label(&self, rt: Runtime) -> Option<String> {
-        let m = self.graph.default_models.get(&rt).filter(|m| !m.is_empty())?;
-        // Drawn every frame: until the CLI's list arrives, the id has to do.
-        let known = self.model_options_ready(rt).unwrap_or_default();
-        Some(known.into_iter().find(|(v, _)| v == m).map(|(_, l)| l).unwrap_or_else(|| m.clone()))
     }
 
     pub(super) fn set_runtime(&mut self, id: u64, rt: Runtime, cx: &mut Context<Self>) {
@@ -2252,7 +2268,11 @@ impl Render for GraphEditor {
         perf::begin_frame();
         self.sync_turn_fields(cx);
         // Focus changes always redraw.
-        self.window_active = window.is_window_active();
+        let active = window.is_window_active();
+        let came_back = active && !self.window_active;
+        self.window_active = active;
+        self.watch_defaults_events(came_back, cx);
+        self.watch_dropdown_focus(window, cx);
         sharp_image::set_scale(window.scale_factor());
         self.apply_overlay_requests(window, cx);
         if let Some((machine, purpose)) = self.folder_picker_request.take() {

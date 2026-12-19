@@ -732,7 +732,7 @@ impl GraphEditor {
                 }
                 Status::Error => match st.quota_retry_at_ms {
                     Some(at_ms) => {
-                        let family = crate::runtime::model_family(&self.graph, n, None);
+                        let family = crate::runtime::model_family(&self.graph, n, self.node_cli_defaults(n));
                         let block = super::attention::block_for(blocks, &self.active_graph_id, id, n.runtime, family);
                         let long = crate::runtime::waits_long(st, now_ms);
                         let text =
@@ -1349,18 +1349,24 @@ impl GraphEditor {
         } else {
             alpha(status_color(status), 0xbb)
         };
-        let effective = self.graph.model_for(n);
-        let model = if effective.is_empty() {
-            n.runtime.label().to_string()
-        } else {
-            format!("{} · {}", n.runtime.label(), effective)
-        };
+        // What it runs with, by its list name; `(기본값)` only in the tooltip (runtime-defaults 3.5).
+        let project_model = self.graph.default_models.get(&n.runtime).map_or("", |m| m.as_str());
+        let shown = super::defaults_ui::shown_default(
+            super::defaults_ui::Scope::Agent,
+            n.runtime,
+            &n.model,
+            project_model,
+            self.node_cli_defaults(n),
+            super::defaults_ui::Field::Model,
+            &self.model_names(n.runtime),
+        );
+        let (model, model_tip) = super::defaults_ui::canvas_model_text(n.runtime, &shown);
         let description = n.description.trim();
         let parent = n.spawned_by.and_then(|p| self.graph.node(p));
         let mut tooltip = match &live_line {
-            Some((text, _, _)) if member => format!("{text}\n{model}"),
-            _ if description.is_empty() => model.clone(),
-            _ => format!("{model}\n{}", preview(description, 240)),
+            Some((text, _, _)) if member => format!("{text}\n{model_tip}"),
+            _ if description.is_empty() => model_tip,
+            _ => format!("{model_tip}\n{}", preview(description, 240)),
         };
         let leader = self.graph.is_leader(id);
         let is_unread = self.unread.is_node_unread(&self.active_graph_id, id);

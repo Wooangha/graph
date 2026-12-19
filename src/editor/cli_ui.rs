@@ -344,6 +344,11 @@ impl GraphEditor {
         self.show_setup_terminal("CLI 로그인", title, view, window, cx);
     }
 
+    /// The IME is composing in the CLI login terminal.
+    pub(super) fn cli_login_composing(&self, cx: &gpui::App) -> bool {
+        self.cli_login.as_ref().and_then(|l| l.view.upgrade()).is_some_and(|v| v.read(cx).is_composing())
+    }
+
     /// Checks again once the login terminal has ended or was closed.
     pub(super) fn watch_cli_login(&mut self, cx: &mut Context<Self>) {
         let Some(login) = &self.cli_login else { return };

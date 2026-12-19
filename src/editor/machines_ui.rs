@@ -1135,6 +1135,7 @@ impl GraphEditor {
             let s = self.runtime.lock();
             self.unread.on_switch_graph(&self.active_graph_id, &s);
         }
+        self.note_graph_loaded();
         self.active_seen_version = self.runtime.version();
         // Another graph's budget is taken in as it is; only later crossings are announced.
         self.baseline_budget();
@@ -1152,6 +1153,8 @@ impl GraphEditor {
         }
         self.complete_pending_toast_nav(cx);
         self.complete_pending_budget_action(cx);
+        // The graph just opened may not be in the last health answer (runtime-defaults 3.7).
+        self.recheck_defaults(cx);
         cx.notify();
     }
 

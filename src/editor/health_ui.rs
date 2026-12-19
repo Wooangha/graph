@@ -142,6 +142,12 @@ pub fn health_poll_due(
     pending && retry_at.is_none_or(|t| now >= t)
 }
 
+/// Whether a health answer is still wanted: it answers the newest request, and the window still
+/// shows the backend it was asked of.
+pub fn answer_applies(asked: u64, key: &str, newest: u64, key_now: &str) -> bool {
+    asked == newest && key == key_now
+}
+
 /// The graphs that report a save error in a `/api/graphs` status map, as (id, message).
 pub fn save_errors(status: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> =
@@ -173,8 +179,11 @@ impl GraphEditor {
     }
 
     /// Forgets the health of the previous backend and asks the new one (after switching backend).
+    /// Its CLI defaults go with it, and events may ask the new one at once.
     pub(super) fn reset_health(&mut self, cx: &mut Context<Self>) {
         self.health = None;
+        self.health_runtimes = Default::default();
+        self.defaults_asked = None;
         self.health_error = None;
         self.health_retry_at = None;
         self.health_loading = false;
@@ -218,12 +227,16 @@ impl GraphEditor {
         self.health_loading = true;
         self.health_asked += 1;
         let (asked, key) = (self.health_asked, self.backend_key());
+        // The runtimes the answer's node defaults are for: the graph as sent to the backend (when
+        // switching machines, `self.graph` is still the one left behind).
+        let runtimes: super::defaults_ui::AskedRuntimes =
+            (self.active_graph_id.clone(), self.runtime.lock().graph.nodes.iter().map(|n| (n.id, n.runtime)).collect());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { ask(&backend) }).await;
             this.update(cx, |this, cx| {
                 // The window may have moved to another backend while the check ran.
-                if this.health_asked != asked || this.backend_key() != key {
+                if !answer_applies(asked, &key, this.health_asked, &this.backend_key()) {
                     return;
                 }
                 this.health_loading = false;
@@ -231,6 +244,11 @@ impl GraphEditor {
                     Ok(report) => {
                         this.watch_models(&report, cx);
                         this.health = Some(report);
+                        // Asked for a graph no longer shown: the one shown keeps the runtimes it
+                        // was loaded with (`note_graph_loaded`).
+                        if runtimes.0 == this.active_graph_id {
+                            this.health_runtimes = runtimes;
+                        }
                         this.health_error = None;
                         this.health_retry_at = None;
                     }
