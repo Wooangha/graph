@@ -654,6 +654,19 @@ impl Hub {
                 .filter(|r| r.from == Party::User && r.status == RequestStatus::Answered)
                 .max_by_key(|r| r.finished_ms)
                 .map(|r| json!({ "node": r.to, "name": name(r.to), "ms": r.finished_ms.unwrap_or(0) }));
+            // Questions agents wait for the user to answer (docs/ask-user-spec.md 3, 8 stage 1):
+            // the count for the graph's row, and who asks, for the toast. Default questions don't
+            // hold anything up and aren't announced.
+            let mut asked: Vec<&crate::runtime::Request> =
+                s.requests.values().filter(|r| r.open && r.is_user_question() && r.is_blocking_question()).collect();
+            asked.sort_by_key(|r| r.id);
+            let question_nodes: Vec<Value> = asked
+                .iter()
+                .filter_map(|r| match r.from {
+                    Party::Node(node) => Some(json!({ "id": node, "name": name(node), "request": r.id })),
+                    Party::User => None,
+                })
+                .collect();
             let (running, waiting) = (count(Status::Running), count(Status::Waiting));
             let open_requests = s.requests.values().filter(|r| r.open).count();
             let queued = s.nodes.values().map(|n| n.queued()).sum::<usize>();
@@ -672,6 +685,8 @@ impl Hub {
                     "error_nodes": error_nodes,
                     "answered": answered,
                     "open_requests": open_requests,
+                    "questions": asked.len(),
+                    "question_nodes": question_nodes,
                     "queued": queued,
                     "paused": s.paused,
                     "save_error": errors.get(id),

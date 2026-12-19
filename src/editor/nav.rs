@@ -209,6 +209,8 @@ pub(super) struct GraphStatusSummary {
     pub retrying: usize,
     /// Waiting for a long usage limit ("오래 막힘"): not counted in `retrying`.
     pub limited: usize,
+    /// Questions agents wait for the user to answer.
+    pub questions: usize,
     pub node_count: usize,
 }
 
@@ -216,6 +218,8 @@ pub(super) struct GraphStatusSummary {
 struct BgStatusSnapshot {
     errors: usize,
     open_requests: usize,
+    /// Questions to the user, which are open requests too.
+    questions: usize,
 }
 
 /// Tracks unread user replies and errors on unselected nodes and background graphs.
@@ -303,13 +307,18 @@ impl UnreadTracker {
             let cur = BgStatusSnapshot {
                 errors: val["errors"].as_u64().unwrap_or(0) as usize,
                 open_requests: val["open_requests"].as_u64().unwrap_or(0) as usize,
+                questions: val["questions"].as_u64().unwrap_or(0) as usize,
             };
             let prev = self.bg_snapshots.insert(gid.clone(), cur);
             if gid == active_graph_id {
                 continue;
             }
             if let Some(prev) = prev
-                && (cur.errors > prev.errors || cur.open_requests < prev.open_requests)
+                && (cur.errors > prev.errors
+                    || cur.questions > prev.questions
+                    // A request done, not a question answered.
+                    || cur.open_requests - cur.questions.min(cur.open_requests)
+                        < prev.open_requests - prev.questions.min(prev.open_requests))
             {
                 self.unread_graphs.insert(gid.clone());
             }
@@ -346,15 +355,23 @@ impl UnreadTracker {
     }
 }
 
+/// Answers to the user and questions to the user, with the agent each is from: news for its dot.
 fn completed_user_requests(state: &RuntimeState) -> Vec<(ReqId, u64)> {
-    state
+    let answered = state
         .requests
         .values()
         .filter(|r| {
             r.from == Party::User && !r.open && matches!(r.status, RequestStatus::Answered | RequestStatus::Error)
         })
-        .map(|r| (r.id, r.to))
-        .collect()
+        .map(|r| (r.id, r.to));
+    let asked =
+        state.requests.values().filter(|r| r.open && r.is_user_question() && r.is_blocking_question()).filter_map(
+            |r| match r.from {
+                Party::Node(node) => Some((r.id, node)),
+                Party::User => None,
+            },
+        );
+    answered.chain(asked).collect()
 }
 
 fn latest_error_seqs(state: &RuntimeState) -> Vec<(u64, u64)> {
@@ -372,6 +389,7 @@ enum PillKind {
     Waiting,
     Limited,
     Retrying,
+    Question,
     Error,
 }
 
@@ -382,6 +400,7 @@ impl PillKind {
             Self::Waiting => "대기",
             Self::Limited => "한도",
             Self::Retrying => "재시도",
+            Self::Question => "질문",
             Self::Error => "오류",
         }
     }
@@ -390,18 +409,19 @@ impl PillKind {
         match self {
             Self::Running => ACCENT,
             Self::Waiting => BLUE,
-            Self::Limited | Self::Retrying => AMBER,
+            Self::Limited | Self::Retrying | Self::Question => AMBER,
             Self::Error => RED,
         }
     }
 
-    /// Higher is more urgent: 오류 > 질문 > 한도 > 재시도 > 실행 > 대기 (no question badge yet).
+    /// Higher is more urgent: 오류 > 질문 > 한도 > 재시도 > 실행 > 대기.
     fn urgency(self) -> u8 {
         match self {
             Self::Waiting => 0,
             Self::Running => 1,
             Self::Retrying => 2,
             Self::Limited => 3,
+            Self::Question => 4,
             Self::Error => 5,
         }
     }
@@ -602,6 +622,7 @@ fn badges_for(summary: GraphStatusSummary, is_active: bool) -> GraphBadges {
         (PillKind::Waiting, summary.waiting),
         (PillKind::Limited, summary.limited),
         (PillKind::Retrying, summary.retrying),
+        (PillKind::Question, summary.questions),
         (PillKind::Error, summary.error),
     ]
     .into_iter()
@@ -628,7 +649,8 @@ fn summarize_runtime(rt: &AgentRuntime, node_count: usize, now_ms: i64) -> Graph
             Status::Idle | Status::Archived => {}
         }
     }
-    GraphStatusSummary { running, waiting, error, retrying, limited, node_count }
+    let questions = s.requests.values().filter(|r| r.open && r.is_user_question() && r.is_blocking_question()).count();
+    GraphStatusSummary { running, waiting, error, retrying, limited, questions, node_count }
 }
 
 /// A background graph's summary from its `/api/graphs` entry.
@@ -642,6 +664,7 @@ fn summary_from_status(st: Option<&serde_json::Value>, node_count: usize) -> Gra
         error: n("errors"),
         retrying: n("retrying").saturating_sub(limited),
         limited,
+        questions: n("questions"),
         node_count,
     }
 }
@@ -1720,7 +1743,15 @@ mod tests {
     #[test]
     fn usage_limits_sit_before_retries_and_outrank_them() {
         use PillKind::*;
-        let s = GraphStatusSummary { running: 1, waiting: 1, retrying: 1, limited: 2, node_count: 5, error: 0 };
+        let s = GraphStatusSummary {
+            questions: 0,
+            running: 1,
+            waiting: 1,
+            retrying: 1,
+            limited: 2,
+            node_count: 5,
+            error: 0,
+        };
         let b = badges_for(s, false);
         assert_eq!(
             labels(&b),
@@ -1816,7 +1847,15 @@ mod tests {
     #[test]
     fn badges_show_running_waiting_and_error_counts_together() {
         let b = badges_for(
-            GraphStatusSummary { running: 2, waiting: 1, error: 1, node_count: 4, retrying: 0, limited: 0 },
+            GraphStatusSummary {
+                questions: 0,
+                running: 2,
+                waiting: 1,
+                error: 1,
+                node_count: 4,
+                retrying: 0,
+                limited: 0,
+            },
             false,
         );
         assert_eq!(b.dot_color, ACCENT);
@@ -1824,35 +1863,75 @@ mod tests {
 
         // Background graph with one running and one failed agent shows both states.
         let b = badges_for(
-            GraphStatusSummary { running: 1, waiting: 0, error: 1, node_count: 2, retrying: 0, limited: 0 },
+            GraphStatusSummary {
+                questions: 0,
+                running: 1,
+                waiting: 0,
+                error: 1,
+                node_count: 2,
+                retrying: 0,
+                limited: 0,
+            },
             false,
         );
         assert_eq!(b.dot_color, ACCENT);
         assert_eq!(labels(&b), vec![("1 실행".into(), ACCENT), ("1 오류".into(), RED),]);
 
         let b = badges_for(
-            GraphStatusSummary { running: 0, waiting: 1, error: 2, node_count: 3, retrying: 0, limited: 0 },
+            GraphStatusSummary {
+                questions: 0,
+                running: 0,
+                waiting: 1,
+                error: 2,
+                node_count: 3,
+                retrying: 0,
+                limited: 0,
+            },
             false,
         );
         assert_eq!(b.dot_color, BLUE);
         assert_eq!(labels(&b), vec![("1 대기".into(), BLUE), ("2 오류".into(), RED),]);
 
         let b = badges_for(
-            GraphStatusSummary { running: 0, waiting: 0, error: 1, node_count: 3, retrying: 0, limited: 0 },
+            GraphStatusSummary {
+                questions: 0,
+                running: 0,
+                waiting: 0,
+                error: 1,
+                node_count: 3,
+                retrying: 0,
+                limited: 0,
+            },
             false,
         );
         assert_eq!(b.dot_color, RED);
         assert_eq!(labels(&b), vec![("1 오류".into(), RED)]);
 
         let b = badges_for(
-            GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0, limited: 0 },
+            GraphStatusSummary {
+                questions: 0,
+                running: 0,
+                waiting: 0,
+                error: 0,
+                node_count: 5,
+                retrying: 0,
+                limited: 0,
+            },
             false,
         );
         assert_eq!(b.dot_color, BORDER_STRONG);
         assert!(b.pills.is_empty(), "an idle graph shows no count");
 
         let b_active = badges_for(
-            GraphStatusSummary { running: 0, waiting: 0, error: 0, node_count: 5, retrying: 0, limited: 0 },
+            GraphStatusSummary {
+                questions: 0,
+                running: 0,
+                waiting: 0,
+                error: 0,
+                node_count: 5,
+                retrying: 0,
+                limited: 0,
+            },
             true,
         );
         assert_eq!(b_active.dot_color, MUTED);
@@ -1927,5 +2006,60 @@ mod tests {
         // Removing g3 clears its state.
         tracker.remove_graph("g3");
         assert!(!tracker.is_graph_unread("g1", "g3"));
+    }
+
+    #[test]
+    fn a_question_marks_its_graph_and_its_agent_and_answering_it_marks_nothing() {
+        // In the background: a question is news; answering it closes a request but is no news.
+        let mut tracker = UnreadTracker::default();
+        let status = |open: u64, questions: u64| {
+            HashMap::from([(
+                "g2".to_string(),
+                serde_json::json!({ "errors": 0, "open_requests": open, "questions": questions }),
+            )])
+        };
+        tracker.observe_background("g1", &status(1, 0));
+        tracker.observe_background("g1", &status(2, 1));
+        assert!(tracker.is_graph_unread("g1", "g2"), "a question was asked");
+        tracker.remove_graph("g2");
+        tracker.observe_background("g1", &status(2, 1));
+        tracker.observe_background("g1", &status(1, 0));
+        assert!(!tracker.is_graph_unread("g1", "g2"), "the user answered it");
+        tracker.observe_background("g1", &status(0, 0));
+        assert!(tracker.is_graph_unread("g1", "g2"), "the request is done");
+
+        // In the graph on screen: the agent that asks gets the dot, not the one the user looks at.
+        let mut g = Graph::default();
+        let a = g.add_agent(crate::model::Runtime::ClaudeCli, 0., 0.);
+        let b = g.add_agent(crate::model::Runtime::CodexCli, 100., 0.);
+        let rt = crate::runtime::AgentRuntime::inert();
+        rt.sync_graph(&g);
+        let request = |id, from, to, open, ask| crate::runtime::Request {
+            id,
+            from,
+            to,
+            open,
+            ask,
+            status: if open { RequestStatus::Open } else { RequestStatus::Answered },
+            ..Default::default()
+        };
+        let question =
+            || Some(crate::runtime::Ask { to_user: true, question: "어느 쪽?".into(), ..Default::default() });
+        let mut tracker = UnreadTracker::default();
+        {
+            let mut s = rt.lock();
+            s.requests.insert(1, request(1, Party::User, b, true, None));
+            tracker.seed_active("g1", &s);
+            s.requests.insert(2, request(2, Party::Node(b), 0, true, question()));
+            tracker.observe_active("g1", Some(a), &g, &s);
+        }
+        assert!(tracker.is_node_unread("g1", b), "b asks");
+        tracker.clear_opened("g1", b, &g);
+        {
+            let mut s = rt.lock();
+            s.requests.get_mut(&2).unwrap().open = false;
+            tracker.observe_active("g1", Some(a), &g, &s);
+        }
+        assert!(!tracker.is_node_unread("g1", b), "answering it is no news");
     }
 }
