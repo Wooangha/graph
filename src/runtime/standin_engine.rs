@@ -142,9 +142,7 @@ impl State {
                 shared: true,
             });
         }
-        // A wait a block holds it with is that block's: over when the block is.
-        let n =
-            self.nodes.get(&id).filter(|n| n.status != Status::Running && n.standin.is_none() && !n.held_by_block)?;
+        let n = self.nodes.get(&id).filter(|n| n.status != Status::Running && n.standin.is_none())?;
         let at = n.quota_retry_at_ms.filter(|at| *at > now_ms)?;
         Some(StandinBlock {
             runtime: cfg.runtime,
@@ -248,9 +246,10 @@ impl State {
         let Some(own) = self.graph.node(id).map(|c| c.runtime) else { return };
         let Some(n) = self.nodes.get_mut(&id) else { return };
         let Some(st) = n.standin.take() else { return };
-        // A turn of the run that still runs ends as the run's: its session and cost are not the
-        // agent's own.
-        if n.status == Status::Running && n.turn_standin {
+        // A turn of the run that still runs ends as the run's: its session and cost, and the limit
+        // or error it ends with, are not the agent's own. It waits for its own limit after it.
+        let running = n.status == Status::Running && n.turn_standin;
+        if running {
             n.ended_standin = Some(st.clone());
         }
         let since = st.since_ms;
@@ -265,13 +264,6 @@ impl State {
             own.label(),
             st.runtime.label()
         ));
-        // A wait of the stand-in CLI is not the agent's own.
-        n.end_wait();
-        n.clear_block_wait();
-        n.quota_retries = 0;
-        if n.status == Status::Error {
-            n.status = Status::Idle;
-        }
         let line = match why {
             End::Over => format!("↩ {} 한도가 풀려서 돌아왔어요", own.label()),
             End::Stopped => format!("↩ 대신하기를 그만뒀어요. {} 한도가 풀리면 이어서 해요", own.label()),
@@ -283,16 +275,8 @@ impl State {
         if why == End::Stopped {
             n.standin_declined = Some(st.block);
         }
-        // Back to waiting for its own limit: a block holds it again on its own; its own wait
-        // is set again here.
-        if why != End::Over && !st.block.shared && now_ms < st.block.reset_ms {
-            let at = st.block.reset_ms;
-            n.quota_retry_at_ms = Some(at);
-            n.retry = Some(super::RetryState { kind: super::health::FailureKind::Quota, attempt: 1, at_ms: at });
-            n.failure_kind = Some(super::health::FailureKind::Quota);
-            n.quota_known = true;
-            n.quota_since_ms = Some(since);
-            n.status = Status::Error;
+        if !running {
+            n.wait_own_limit(&st, why != End::Over, now_ms);
         }
         self.refresh_status(id);
     }
@@ -316,11 +300,14 @@ impl State {
         let Some(st) = n.standin.clone() else {
             let declined = n.standin_declined;
             if let Some(declined) = declined {
-                // The user stopped standing in for this limit; once it is over, or another one
-                // holds the agent back, a stand-in run may start on its own again.
+                // The user stopped standing in for this limit. Its own wait may go before the limit
+                // does (new work, `지금 재시도`, a backoff), so only another limit, a turn of its own
+                // CLI that works, or the button lets a run start again.
                 match self.own_block(id, now_ms) {
-                    Some(block) if declined.same_limit(&block) => return false,
-                    _ => self.nodes.get_mut(&id).unwrap().standin_declined = None,
+                    Some(block) if !declined.same_limit(&block) => {
+                        self.nodes.get_mut(&id).unwrap().standin_declined = None;
+                    }
+                    _ => return false,
                 }
             }
             if cfg.archived || mode != LongBlock::StandIn || !long_blocked(self, id, now_ms) {
@@ -462,6 +449,26 @@ impl NodeState {
             return &mut self.turn_run_mut().unwrap().peers_seen;
         }
         &mut self.peers_seen
+    }
+
+    /// Back from stand-in run `st`: a wait of the stand-in CLI is not the agent's own. `wait`: it
+    /// waits for its own limit again; a block holds it again on its own, its own wait is set here.
+    pub(super) fn wait_own_limit(&mut self, st: &Standin, wait: bool, now_ms: i64) {
+        self.end_wait();
+        self.clear_block_wait();
+        self.quota_retries = 0;
+        if self.status == Status::Error {
+            self.status = Status::Idle;
+        }
+        if wait && !st.block.shared && now_ms < st.block.reset_ms {
+            let at = st.block.reset_ms;
+            self.quota_retry_at_ms = Some(at);
+            self.retry = Some(super::RetryState { kind: super::health::FailureKind::Quota, attempt: 1, at_ms: at });
+            self.failure_kind = Some(super::health::FailureKind::Quota);
+            self.quota_known = true;
+            self.quota_since_ms = Some(st.since_ms);
+            self.status = Status::Error;
+        }
     }
 
     /// A failed turn tells again what it was told once.

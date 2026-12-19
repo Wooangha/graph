@@ -744,8 +744,15 @@ fn logged_quota_clock_retries(
 fn end_turn(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
     let probe = s.nodes.get(&id).filter(|n| n.turn_seq == seq && n.finished_seq != Some(seq)).and_then(|n| n.probe);
     let finished = end_turn_inner(s, id, seq, out, now_secs);
-    if finished && let Some(n) = s.nodes.get_mut(&id) {
-        n.ended_standin = None;
+    if finished && let Some(st) = s.nodes.get_mut(&id).and_then(|n| n.ended_standin.take()) {
+        // The last turn of a run the user stopped: the limit or retry it ended with is the
+        // stand-in CLI's (its block is kept); the agent waits for its own limit again. An error
+        // that waits for the user stays.
+        let n = s.nodes.get_mut(&id).unwrap();
+        if n.status != Status::Error || n.retry.is_some() {
+            n.wait_own_limit(&st, true, now_secs * 1000);
+            s.refresh_status(id);
+        }
     }
     // A probe that neither got past the limit nor hit it again (another error, a stop) tests
     // nothing any more: the next held agent may.

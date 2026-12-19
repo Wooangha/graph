@@ -486,7 +486,7 @@ fn declined(t: &T, node: u64) -> Option<super::StandinBlock> {
 }
 
 #[test]
-fn a_stop_outlives_a_restart_until_its_limit_is_over_and_a_new_limit_is_stood_in_for_again() {
+fn a_stop_outlives_a_restart_until_its_own_cli_works_and_a_new_limit_is_stood_in_for_again() {
     let t = stopped();
     let core = t.ids[0];
     let next = reopened(&t, saved(&t));
@@ -495,12 +495,13 @@ fn a_stop_outlives_a_restart_until_its_limit_is_over_and_a_new_limit_is_stood_in
     assert!(next.ticks(next.now).is_empty(), "it waits for its own limit");
     assert!(next.standin(core).is_none());
 
-    // The limit is over: the mark goes with it, and its own CLI goes on.
+    // The limit is over: its own CLI goes on, and the mark goes once a turn of it works.
     next.lift(Runtime::CodexCli);
     let job = next.turn(next.now);
     assert_eq!(job.node.runtime, Runtime::CodexCli);
-    assert!(declined(&next, core).is_none(), "the limit is over before its turn ends");
+    assert!(declined(&next, core).is_some(), "not before its own CLI got past the limit");
     stream(&next.rt, &job, &success(Runtime::CodexCli), next.now);
+    assert!(declined(&next, core).is_none());
     // A new limit is stood in for on its own again.
     next.block(Runtime::CodexCli, 3 * DAY);
     next.send(core, "later");
@@ -680,4 +681,93 @@ fn the_run_is_told_peer_changes_after_its_start_and_the_own_session_all_of_them_
     stream(&t.rt, &job, &success(Runtime::CodexCli), t.now);
     t.send(core, "sixth");
     assert!(!t.turn(t.now).prompt.contains("[peers changed]"));
+}
+
+const CODEX_LIMIT: &str = "You've hit your usage limit. Try again later.";
+
+/// dev-core (Codex) hit a limit whose end Codex doesn't tell, 40 minutes ago: it stands in on
+/// Claude, which works a turn.
+fn own_wait() -> T {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    t.send(core, "task");
+    let job = t.turn(t.now);
+    assert_eq!(job.node.runtime, Runtime::CodexCli);
+    stream(&t.rt, &job, &[failure(Runtime::CodexCli, CODEX_LIMIT)], t.now);
+    t.rt.lock().nodes.get_mut(&core).unwrap().quota_since_ms = Some((t.now - 40 * 60) * 1000);
+    let job = t.turn(t.now);
+    assert_eq!(job.node.runtime, Runtime::ClaudeCli);
+    assert!(!t.standin(core).unwrap().block.shared);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+    t
+}
+
+/// The turns of `node` from now on, `step` seconds apart, each failing with Codex's limit, until
+/// `until`. Returns how many ran; none of them may be a stand-in's.
+fn codex_keeps_failing(t: &T, node: u64, step: i64, until: i64) -> usize {
+    let mut ran = 0;
+    let mut at = t.now;
+    while at <= until {
+        for job in t.ticks(at) {
+            assert_eq!(job.node.runtime, Runtime::CodexCli, "no run starts on its own at {}", at - t.now);
+            stream(&t.rt, &job, &[failure(Runtime::CodexCli, CODEX_LIMIT)], at);
+            ran += 1;
+        }
+        assert!(t.standin(node).is_none());
+        at += step;
+    }
+    ran
+}
+
+#[test]
+fn a_stop_holds_while_its_own_wait_comes_and_goes_for_the_same_limit() {
+    let t = own_wait();
+    let core = t.ids[0];
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    // New work lets its own CLI try again at once; it hits the same limit, again and again.
+    t.send(core, "more");
+    let ran = codex_keeps_failing(&t, core, 31 * 60, t.now + 6 * 3600);
+    assert!(ran >= 3, "its own CLI kept trying: {ran}");
+    assert!(declined(&t, core).is_some());
+    // Its own CLI works again: a later limit may be stood in for on its own.
+    let at = t.now + DAY;
+    let job = t.turn(at);
+    assert_eq!(job.node.runtime, Runtime::CodexCli);
+    stream(&t.rt, &job, &success(Runtime::CodexCli), at);
+    assert!(declined(&t, core).is_none());
+}
+
+#[test]
+fn a_stop_holds_when_its_own_cli_hits_the_limit_again_after_the_shared_one() {
+    let t = stopped();
+    let core = t.ids[0];
+    t.lift(Runtime::CodexCli);
+    let ran = codex_keeps_failing(&t, core, 31 * 60, t.now + 6 * 3600);
+    assert!(ran >= 3, "its own CLI kept trying: {ran}");
+    assert!(declined(&t, core).is_some(), "the same limit, without a known end now");
+}
+
+/// The run is stopped while its turn runs, and Claude's own limit ends that turn: the wait is
+/// for Codex's limit, not Claude's (whose block the account keeps).
+#[test]
+fn a_turn_of_a_stopped_run_that_hits_the_stand_ins_limit_waits_for_its_own() {
+    let t = own_wait();
+    let core = t.ids[0];
+    t.send(core, "second");
+    let job = t.turn(t.now);
+    assert_eq!(job.node.runtime, Runtime::ClaudeCli);
+    let own = t.standin(core).unwrap().block.reset_ms;
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    assert_eq!(t.rt.lock().nodes[&core].status, super::Status::Running, "its turn still runs");
+    let claude_reset = chrono::DateTime::from_timestamp(t.now + DAY, 0).unwrap().to_rfc3339();
+    stream(&t.rt, &job, &[failure(Runtime::ClaudeCli, &format!("usage limit · resets {claude_reset}"))], t.now);
+
+    let s = t.rt.lock();
+    let n = &s.nodes[&core];
+    assert_eq!(n.quota_retry_at_ms, Some(own), "Codex's wait, not Claude's");
+    assert_eq!(n.retry.as_ref().map(|r| r.at_ms), Some(own));
+    assert!(!n.on_block && !n.held_by_block);
+    assert_eq!(n.inbox.len(), 1, "its work waits for it");
+    drop(s);
+    assert!(t.blocks.covering(Runtime::ClaudeCli, None).is_some(), "Claude's limit is still known");
 }
