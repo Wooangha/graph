@@ -360,6 +360,7 @@ impl AgentRuntime {
                 create_graph: None,
                 blocks: Default::default(),
                 defaults: Default::default(),
+                trim_keep: Default::default(),
             })),
             version: Arc::new(AtomicU64::new(0)),
             changed: Arc::default(),
@@ -412,6 +413,7 @@ impl AgentRuntime {
                 create_graph: None,
                 blocks: Default::default(),
                 defaults: Default::default(),
+                trim_keep: Default::default(),
                 paused: false,
                 port: 0,
             })),
@@ -737,7 +739,7 @@ impl AgentRuntime {
     /// lock is held only to swap fields in. A response that brings nothing new (an empty
     /// long-poll at the same version) updates the state quietly, without a UI refresh.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    fn apply_mirror(&self, v: &Value) -> u64 {
+    pub(super) fn apply_mirror(&self, v: &Value) -> u64 {
         let version = v["version"].as_u64().unwrap_or(0);
         let rev = v["graph_rev"].as_u64().unwrap_or(0);
         let known_rev = self.lock().graph_rev;
@@ -806,8 +808,10 @@ impl AgentRuntime {
         let seen: Vec<u64> = nodes.iter().map(|n| n.id).collect();
         news |= s.nodes.len() != seen.len() || seen.iter().any(|id| !s.nodes.contains_key(id));
         for n in nodes {
+            let s = &mut *s;
+            let keep = s.trim_keep.keeps(n.id).then_some(&mut s.trim_keep);
             let st = s.nodes.entry(n.id).or_insert_with(|| NodeState::new(String::new()));
-            news |= n.apply(st);
+            news |= n.apply(st, keep);
         }
         s.nodes.retain(|id, _| seen.contains(id));
         let held = locked_at.elapsed();
@@ -970,8 +974,10 @@ impl MirrorNode {
     }
 
     /// Writes this node into `st`. Returns whether anything the UI shows changed, apart from the
-    /// idle clock and usage (both only move along with other news).
-    fn apply(self, st: &mut NodeState) -> bool {
+    /// idle clock and usage (both only move along with other news). With `keep`, what is cut
+    /// from the front of the log is kept for the editor's older history, and any other change
+    /// of the front breaks it off (`docs/log-history-spec.md` 5.1).
+    fn apply(self, st: &mut NodeState, mut keep: Option<&mut super::trimmed::TrimKeep>) -> bool {
         let omitted_older = self.omitted_older.unwrap_or(if self.reset { 0 } else { st.omitted_older });
         let news = st.status != self.status
             || st.turns != self.turns
@@ -1014,22 +1020,41 @@ impl MirrorNode {
         st.held_by_block = self.held_by_block;
         st.retry = self.retry;
         st.draft = self.draft;
+        // The backend let go of its oldest entries: the same cut, from its side.
         if let Some(first) = self.first_seq {
-            st.log.retain(|e| e.seq >= first);
+            let cut = st.log.partition_point(|e| e.seq < first);
+            let cut = st.log.drain(..cut);
+            match keep.as_deref_mut() {
+                Some(keep) if !self.reset => keep.cut(cut),
+                _ => drop(cut),
+            }
         }
         st.last_activity = Instant::now().checked_sub(self.idle).unwrap_or_else(Instant::now);
         if self.reset {
             st.log = self.log;
+            if let Some(keep) = keep.as_deref_mut() {
+                keep.break_off();
+            }
         } else {
             let next = st.log.last().map_or(0, |l| l.seq + 1);
             st.log.extend(self.log.into_iter().filter(|e| e.seq >= next));
         }
         if resent {
+            let first = st.log.first().map(|e| e.seq);
             drop_superseded(&mut st.log);
+            if st.log.first().map(|e| e.seq) != first
+                && let Some(keep) = keep.as_deref_mut()
+            {
+                keep.break_off();
+            }
         }
         if st.log.len() > MAX_MIRROR_LOG {
             let drop_n = st.log.len() - MAX_MIRROR_LOG;
-            st.log.drain(..drop_n);
+            let cut = st.log.drain(..drop_n);
+            match keep {
+                Some(keep) => keep.cut(cut),
+                None => drop(cut),
+            }
         }
         st.next_seq = self.next_seq.unwrap_or_else(|| st.log.last().map_or(0, |e| e.seq + 1));
         news
@@ -1093,7 +1118,7 @@ mod tests {
     fn omitted_older_changes_are_visible_to_the_mirror() {
         let mut node = NodeState::new("test".into());
         let payload = json!({"id":1,"status":"idle","omitted_older":42,"log":[]});
-        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node, None));
         assert_eq!(node.omitted_older, 42);
     }
 
@@ -1101,11 +1126,11 @@ mod tests {
     fn omitted_older_survives_incremental_updates_and_resets_when_a_reset_omits_it() {
         let mut node = NodeState::new("test".into());
         assert_eq!(node.omitted_older, 0);
-        MirrorNode::decode(&json!({"id":1,"reset":true,"omitted_older":12})).unwrap().apply(&mut node);
+        MirrorNode::decode(&json!({"id":1,"reset":true,"omitted_older":12})).unwrap().apply(&mut node, None);
         assert_eq!(node.omitted_older, 12);
-        MirrorNode::decode(&json!({"id":1})).unwrap().apply(&mut node);
+        MirrorNode::decode(&json!({"id":1})).unwrap().apply(&mut node, None);
         assert_eq!(node.omitted_older, 12);
-        MirrorNode::decode(&json!({"id":1,"reset":true})).unwrap().apply(&mut node);
+        MirrorNode::decode(&json!({"id":1,"reset":true})).unwrap().apply(&mut node, None);
         assert_eq!(node.omitted_older, 0);
         node.omitted_older = 5;
         node.clear_log();
@@ -1127,12 +1152,12 @@ mod tests {
     fn resumed_marker_clears_when_the_backend_sends_false() {
         let mut node = NodeState::new("test".into());
         let mut payload = json!({"id": 1, "status": "idle", "resumed": true, "inbox": []});
-        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node, None));
         assert!(node.resumed);
         payload["resumed"] = json!(false);
-        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert!(MirrorNode::decode(&payload).unwrap().apply(&mut node, None));
         assert!(!node.resumed);
-        assert!(!MirrorNode::decode(&payload).unwrap().apply(&mut node));
+        assert!(!MirrorNode::decode(&payload).unwrap().apply(&mut node, None));
     }
 
     fn binding(graph_id: &str) -> Binding {

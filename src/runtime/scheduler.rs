@@ -1691,6 +1691,7 @@ mod tests {
             create_graph: None,
             blocks: Default::default(),
             defaults: Default::default(),
+            trim_keep: Default::default(),
         };
         s.nodes.insert(id, NodeState::new("t".into()));
         let rt = AgentRuntime {
