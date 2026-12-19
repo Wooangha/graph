@@ -448,7 +448,7 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 | 시각을 모를 때 | 백오프 | 백오프 | 백오프. 3단계에서 `agy usage`의 초기화 시각으로 메운다 [추정] |
 
 - 남은 양이 오래된 값이면(`observed_at`이 1시간보다 오래되면) 화면과 `list_peers`에 몇 시간 전 값인지 붙인다.
-- 지금 `quota_retry_plan`은 Antigravity에 계정 정보를 쓰지 않는다(`Runtime::Agy => None`).
+- `quota_retry_plan`은 Antigravity의 시각을 모르는 실패를 백엔드가 마지막으로 읽은 `agy usage` 값에서 그 에이전트 모델의 묶음 창으로 메운다(3단계, `quota_ahead::reading`, `agy_group_runs`). 값이 없거나 그 묶음에 여유가 있으면 지금처럼 백오프다.
 
 ## 9. 옛 버전과 섞어 쓰기
 

@@ -1178,13 +1178,16 @@ impl GraphEditor {
     }
 
     /// Fetches the backend's settings for the machine on screen, off the UI thread.
-    fn refresh_backend_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_backend_settings(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend().cloned() else { return };
         let machine = self.active_machine.clone();
+        // Another machine's, or not yet read: nothing is saved until they come.
+        self.backend_settings_read = false;
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { backend.settings() }).await;
             this.update(cx, |this, cx| {
                 if this.active_machine == machine {
+                    this.backend_settings_read = got.is_ok();
                     this.backend_settings = got.unwrap_or_default();
                     cx.notify();
                 }

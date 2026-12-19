@@ -434,8 +434,11 @@ pub struct GraphEditor {
     terminal_exited_seen: bool,
     /// The settings tab shows this PC's access token in full.
     pub(super) show_local_token: bool,
-    /// Backend settings (auto-resume), fetched at startup.
+    /// Backend settings (auto-resume, 동시 실행), fetched at startup and on a machine switch.
     pub(super) backend_settings: crate::daemon::Settings,
+    /// Whether `backend_settings` are the shown backend's: until they are, nothing is saved, or the
+    /// defaults would overwrite its settings.
+    pub(super) backend_settings_read: bool,
     /// The inbox: questions, limits, errors and replies of every machine (docs/ask-user-spec.md 4).
     pub(super) inbox: inbox_ui::InboxUi,
 }
@@ -710,6 +713,7 @@ impl GraphEditor {
             terminal_exited_seen: false,
             show_local_token: false,
             backend_settings,
+            backend_settings_read: false,
             inbox,
         };
         if save_machines {
@@ -918,18 +922,25 @@ impl GraphEditor {
         self.save_backend_settings(s, cx);
     }
 
-    /// Sends the shown backend's settings; the card shows them once it took them.
+    /// Sends the shown backend's settings. The card shows them at once, so a second press builds
+    /// on the first; a failure reads the backend's again. Not before they were read.
     fn save_backend_settings(&mut self, s: crate::daemon::Settings, cx: &mut Context<Self>) {
         let Some(backend) = self.backend().cloned() else { return };
+        if !self.backend_settings_read {
+            self.notice("백엔드 설정을 아직 읽지 못했어요. 잠시 뒤 다시 해 주세요.");
+            self.refresh_backend_settings(cx);
+            return;
+        }
+        self.backend_settings = s.clone();
         let machine = self.active_machine.clone();
         cx.spawn(async move |this, cx| {
-            let sent = s.clone();
-            let got = cx.background_executor().spawn(async move { backend.set_settings(&sent) }).await;
+            let got = cx.background_executor().spawn(async move { backend.set_settings(&s) }).await;
             this.update(cx, |this, cx| {
-                match got {
-                    Ok(()) if this.active_machine == machine => this.backend_settings = s,
-                    Ok(()) => {}
-                    Err(e) => this.notice(format!("설정 저장 실패: {e:#}")),
+                if let Err(e) = got {
+                    this.notice(format!("설정 저장 실패: {e:#}"));
+                    if this.active_machine == machine {
+                        this.refresh_backend_settings(cx);
+                    }
                 }
                 cx.notify();
             })
