@@ -332,3 +332,20 @@ fn the_record_is_written_without_holding_the_state() {
     assert!(text.contains("에이전트 'gamma'"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_diff_without_a_save_id_is_not_recorded_as_a_whole_graph() {
+    let dir = log_dir("no-id");
+    let (rt, [_, _, c]) = backend();
+    rt.lock().saving.log_dir = Some(dir.clone());
+    let known = graph(&rt);
+    let mine = edited(&known, |g| g.remove_node(c));
+    let out = rt.apply_editor_changes(&[change("", &known, &mine, Some(rev(&rt)))], None).unwrap();
+    assert!(out.results[0].ok);
+    let text = record(&dir);
+    assert!(text.contains("에이전트 'gamma'"), "{text}");
+    for line in text.lines() {
+        assert!(line.contains("save_id 없음 · ") && !line.contains("통째"), "{line}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

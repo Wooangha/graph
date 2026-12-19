@@ -89,8 +89,17 @@ impl RemoteServer {
         // 0.0.0.0 bind can't be connected to, so nudge it through loopback as well.
         let nudge = SocketAddr::from(([127, 0, 0, 1], self.addr.port()));
         TcpStream::connect_timeout(&nudge, Duration::from_millis(200)).ok();
+        // tiny_http's accept thread closes the listener after it wakes, on its own time: a server
+        // started right after this on the same port (a restart) must find it free.
+        let deadline = std::time::Instant::now() + PORT_RELEASE_WAIT;
+        while std::net::TcpListener::bind(self.addr).is_err() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
+
+/// How long [`RemoteServer::stop`] waits for its port to be free again.
+const PORT_RELEASE_WAIT: Duration = Duration::from_secs(3);
 
 impl Drop for RemoteServer {
     fn drop(&mut self) {

@@ -1332,6 +1332,8 @@ mod tests {
         assert!(!f.server.is_running());
         f.server.stop(); // idempotent
         let addr = SocketAddr::from(([127, 0, 0, 1], f.server.port()));
+        // Free at once: a backend started again on it right away (a restart) gets it.
+        std::net::TcpListener::bind(addr).expect("the port is free when stop returns");
         assert!(
             wait_for(|| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err()),
             "port should stop accepting connections"
