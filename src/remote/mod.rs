@@ -161,6 +161,23 @@ mod tests {
         server.stop();
     }
 
+    /// Each node's defaults in `/api/health` say the runtime the backend read them for: the one the
+    /// node has in the backend's graph when it answers.
+    #[test]
+    fn health_says_which_runtime_a_nodes_defaults_were_read_for() {
+        let f = fixture();
+        let runtime_of = |report: &Value| {
+            let w = report["workdirs"].as_array().unwrap().iter().find(|w| w["node_id"] == f.node).unwrap();
+            w["runtime"].clone()
+        };
+        let health = || client(&f).call("GET", "/api/health", None).unwrap();
+        assert_eq!(runtime_of(&health()), json!("ClaudeCli"));
+        f.rt.lock().graph.node_mut(f.node).unwrap().runtime = Runtime::CodexCli;
+        assert_eq!(runtime_of(&health()), json!("CodexCli"));
+        let w = f.hub.health().workdirs.into_iter().find(|w| w.node_id == f.node).unwrap();
+        assert_eq!(w.runtime, Some(Runtime::CodexCli));
+    }
+
     #[test]
     fn graph_status_counts_retrying_nodes_apart_from_errors() {
         let f = fixture();

@@ -152,7 +152,7 @@ fn older_and_newer_health_reads() {
     assert!(read.defaults.is_none());
     let read: WorkdirHealth =
         serde_json::from_value(json!({"graph_id": "g", "node_id": 1, "path": "D:/w", "exists": true})).unwrap();
-    assert!(read.defaults.is_none());
+    assert!(read.defaults.is_none() && read.runtime.is_none());
 
     let newer = json!({
         "model": {"value": "gemini-x", "from": {"kind": "agy_config", "file": "x"}},
@@ -169,6 +169,40 @@ fn older_and_newer_health_reads() {
         json!({"value": "opus", "from": {"kind": "file", "path": "~/.claude/settings.json", "key": "model"}})
     );
     assert_eq!(serde_json::to_value(Origin::App).unwrap(), json!({"kind": "app"}));
+}
+
+/// A node's defaults say which runtime they were read for, in the form `RuntimeHealth` uses, and
+/// read back the same; an older app reading them skips the field.
+#[test]
+fn workdir_health_says_the_runtime_its_defaults_are_for() {
+    let w = WorkdirHealth {
+        graph_id: "g".into(),
+        node_id: 1,
+        path: "D:/w".into(),
+        exists: true,
+        defaults: Some(CliDefaults { model: Some(file("opus", "model")), effort: None, problems: vec![] }),
+        runtime: Some(Runtime::ClaudeCli),
+    };
+    let wire = serde_json::to_value(&w).unwrap();
+    assert_eq!(wire["runtime"], json!("ClaudeCli"));
+    assert_eq!(wire["runtime"], serde_json::to_value(RuntimeHealth::checking(Runtime::ClaudeCli)).unwrap()["runtime"]);
+    let read: WorkdirHealth = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!((read.runtime, read.defaults), (w.runtime, w.defaults));
+    for rt in Runtime::ALL {
+        let read: WorkdirHealth =
+            serde_json::from_value(json!({"graph_id": "g", "node_id": 1, "path": "", "exists": false, "runtime": rt}))
+                .unwrap();
+        assert_eq!(read.runtime, Some(rt));
+    }
+
+    /// An app from before the field: the struct as it was, without `runtime`.
+    #[derive(serde::Deserialize)]
+    struct Older {
+        node_id: u64,
+        defaults: Option<CliDefaults>,
+    }
+    let older: Older = serde_json::from_value(wire).unwrap();
+    assert_eq!((older.node_id, older.defaults.unwrap().model), (1, Some(file("opus", "model"))));
 }
 
 /// Item 14: a profile by what the agent runs with; without defaults, as before. Under tests the

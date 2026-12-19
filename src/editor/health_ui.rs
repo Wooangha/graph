@@ -490,6 +490,7 @@ mod tests {
                 path: "D:/gone".into(),
                 exists: false,
                 defaults: None,
+                runtime: None,
             }],
             actions: vec![],
         };

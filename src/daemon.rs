@@ -299,6 +299,7 @@ impl Hub {
                 path: path.as_ref().map_or_else(|| "(선택 안 함)".to_string(), |p| p.display().to_string()),
                 exists: path.as_ref().is_some_and(|p| p.is_dir()),
                 defaults: self.defaults.get(runtime, path.as_deref()),
+                runtime: Some(runtime),
             });
         }
         report

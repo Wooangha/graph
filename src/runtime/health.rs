@@ -252,6 +252,10 @@ pub struct WorkdirHealth {
     /// The node's CLI defaults in its folder; `None` from an older backend.
     #[serde(default)]
     pub defaults: Option<super::defaults::CliDefaults>,
+    /// The runtime `defaults` were read for: the node's in the backend's graph when it answered,
+    /// which can still be the old one while an edit is on its way. `None` from an older backend.
+    #[serde(default)]
+    pub runtime: Option<Runtime>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
