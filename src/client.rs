@@ -56,6 +56,19 @@ impl Backend {
         self.client.call("GET", "/api/graphs", None)
     }
 
+    /// Every graph's questions and recent replies; `None` from a backend older than the inbox.
+    #[allow(dead_code)] // For the inbox screen (ask-user spec 4.2, 4.5).
+    pub fn inbox(&self) -> Result<Option<crate::inbox::InboxResponse>> {
+        decode_unless_missing(self.client.call("GET", "/api/inbox", None))
+    }
+
+    /// A request with its whole reply; `None` once it is pruned, or from an older backend.
+    #[allow(dead_code)] // For the inbox screen (ask-user spec 4.2, 4.5).
+    pub fn request_text(&self, graph: &str, id: u64) -> Result<Option<crate::inbox::RequestText>> {
+        let path = format!("/api/g/{}/request/{id}", encode_query_component(graph));
+        decode_unless_missing(self.client.call("GET", &path, None))
+    }
+
     /// Lists directories on this backend; an omitted or empty path uses its home directory.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn list_dir(&self, path: Option<&str>, include_hidden: bool) -> Result<DirListing> {
@@ -163,6 +176,16 @@ impl Backend {
 
 fn decode_model_catalog(response: Result<Value>) -> Result<crate::model::ModelCatalog> {
     Ok(serde_json::from_value(response?)?)
+}
+
+/// An answer, or `None` when the backend says 404 (not there, or a backend that has no such route).
+#[allow(dead_code)] // For the inbox screen (ask-user spec 4.2, 4.5).
+fn decode_unless_missing<T: serde::de::DeserializeOwned>(response: Result<Value>) -> Result<Option<T>> {
+    match response {
+        Ok(v) => Ok(Some(serde_json::from_value(v)?)),
+        Err(e) if e.downcast_ref::<crate::remote::RemoteApiError>().is_some_and(|e| e.status == 404) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -498,6 +521,17 @@ mod tests {
         assert_eq!(replacing_shutdown(&json!({ "index": {}, "status": { "a": idle } })), Some(json!({})));
         let paused = json!({ "running": 0, "waiting": 0, "open_requests": 0, "queued": 0, "paused": true });
         assert_eq!(replacing_shutdown(&json!({ "index": {}, "status": { "a": paused } })), None);
+    }
+
+    #[test]
+    fn an_old_backend_or_a_pruned_request_answers_none_and_other_errors_stay() {
+        let missing = Err(crate::remote::RemoteApiError::refused(404, "not found").into());
+        assert_eq!(decode_unless_missing::<crate::inbox::InboxResponse>(missing).unwrap(), None);
+        let busy = Err(crate::remote::RemoteApiError::refused(500, "broken").into());
+        assert!(decode_unless_missing::<crate::inbox::RequestText>(busy).is_err());
+        let text = json!({ "id": 3, "content": "일", "reply": "답" });
+        let text = decode_unless_missing::<crate::inbox::RequestText>(Ok(text)).unwrap().unwrap();
+        assert_eq!((text.id, text.reply.as_deref()), (3, Some("답")));
     }
 
     #[test]
