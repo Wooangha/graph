@@ -36,6 +36,7 @@ mod setup_ui;
 mod sharp_image;
 mod shortcuts;
 mod sidebar;
+mod standin_ui;
 mod templates;
 mod term_view;
 mod terminal_panel;
@@ -346,6 +347,8 @@ pub struct GraphEditor {
     pub(super) toasts: toast::ToastStack,
     /// Failures and answers out of sight, not looked at yet.
     attention: attention::Attention,
+    /// What the screen sent to run agents on another CLI, and what came back.
+    standin_ui: standin_ui::StandinUi,
     notify_settings: attention::NotifySettings,
     /// The daily look for a newer version (`update.json`).
     update_check: update_check::UpdateCheck,
@@ -691,6 +694,7 @@ impl GraphEditor {
                 t
             },
             attention: attention::Attention::default(),
+            standin_ui: standin_ui::StandinUi::default(),
             notify_settings,
             update_check,
             update: update_check::UpdateUi::new(),

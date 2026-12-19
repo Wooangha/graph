@@ -1058,6 +1058,9 @@ struct FeedParams<'a> {
     quota_retry: Option<(u64, i64)>,
     /// The dim line under it: which limit, and who else waits for it.
     quota_note: Option<String>,
+    /// While another CLI runs the agent: `↪ Codex 주간 한도로 Claude가 대신 일해요` and
+    /// `[대신하기 그만]` (quota-routing spec 5.4).
+    standin_band: Option<AnyElement>,
     member_chips: Option<AnyElement>,
     /// "● 실행 중 · 대기 N" above the composer (running node or a queue).
     status_strip: Option<AnyElement>,
@@ -1560,6 +1563,7 @@ impl GraphEditor {
             failure_hint: if quota_retry_at_ms.is_some() { None } else { failure.map(|f| f.hint()) },
             quota_retry: quota_retry_at_ms.map(|at| (id, at)),
             quota_note: quota_retry_at_ms.and_then(|_| self.limit_note(id)),
+            standin_band: self.render_standin_band(id, cx),
             member_chips: None,
             status_strip,
             queue_len,
@@ -1934,6 +1938,7 @@ impl GraphEditor {
             failure_hint: None,
             quota_retry: None,
             quota_note: None,
+            standin_band: None,
             member_chips: Some(chips),
             status_strip: None,
             queue_len: 0,
@@ -2107,6 +2112,8 @@ impl GraphEditor {
 
         let failure_banner = if let Some((nid, at_ms)) = p.quota_retry {
             let eta = crate::quota::format_retry_eta(at_ms / 1000, crate::quota::now_secs());
+            // `[Claude로 대신하기]` beside `[지금 재시도]`, and why it can't (quota-routing spec 5.3).
+            let (standin_button, standin_lines) = self.quota_standin_offer(nid, cx);
             Some(
                 div()
                     .flex_none()
@@ -2128,8 +2135,10 @@ impl GraphEditor {
                             .child(format!("⏳ 한도 복구 대기 · {eta} 자동 재개"))
                             .when_some(p.quota_note.take(), |d, note| {
                                 d.child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(note))
-                            }),
+                            })
+                            .children(standin_lines),
                     )
+                    .children(standin_button)
                     .child(
                         div()
                             .id("quota-retry-now")
@@ -2173,6 +2182,7 @@ impl GraphEditor {
             .flex_col()
             .child(toolbar)
             .children(search_bar)
+            .children(p.standin_band.take())
             .children(failure_banner)
             .child(log_area)
             .children(p.status_strip.take())

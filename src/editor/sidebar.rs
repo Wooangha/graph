@@ -782,7 +782,13 @@ impl GraphEditor {
                             .flex_col()
                             .gap_2()
                             .child(section_label("한도와 예산"))
-                            .child(card().gap_3().children(rows).child(self.render_budget_rows(cx)))
+                            .child(
+                                card()
+                                    .gap_3()
+                                    .children(rows)
+                                    .children(self.render_standin_settings(cx))
+                                    .child(self.render_budget_rows(cx)),
+                            )
                             .into_any_element()
                     }),
                     SettingsCard::Notify => Some(self.render_notify_card(cx)),
@@ -961,6 +967,8 @@ impl GraphEditor {
             usage: Usage,
             turns: u32,
             max_turns: u32,
+            /// `Claude로 대신: 3턴, $1.20` (quota-routing spec 5.3).
+            standin: Vec<String>,
         }
         let (total_turns, max_turns, open_reqs, total_reqs, rows) = {
             let s = self.runtime.lock();
@@ -976,6 +984,7 @@ impl GraphEditor {
                         usage: st.usage,
                         turns: st.turns,
                         max_turns: n.max_turns,
+                        standin: super::standin_ui::usage_lines(n.runtime, &st.usage_by_runtime),
                     })
                 })
                 .collect();
@@ -1049,6 +1058,11 @@ impl GraphEditor {
                     cap_text("턴", u64::from(r.turns), r.max_turns),
                     usage_breakdown(&r.usage, false).text
                 )))
+                .children(
+                    r.standin
+                        .iter()
+                        .map(|l| div().w_full().whitespace_normal().text_xs().text_color(rgb(FAINT)).child(l.clone())),
+                )
         });
         let any_agent = rows.iter().any(|r| r.turns > 0 || r.usage.has_usage);
 
@@ -1873,15 +1887,22 @@ impl GraphEditor {
         let section = |title: &'static str| {
             div().pt_1().text_size(px(FS_META)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(FAINT)).child(title)
         };
-        let advanced = div().flex().flex_col().gap_5().children(adv_workspace).children(limits).child(
-            div().child(
-                ghost("save-preset")
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child("프리셋으로 저장")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_node_as_preset(id, cx))),
-            ),
-        );
+        let standin = self.render_agent_standin_setting(node, cx);
+        let advanced_hint = if standin.is_some() {
+            "▸ 작업 폴더 · 한도 · 대신 실행 · 프리셋"
+        } else {
+            "▸ 작업 폴더 · 한도 · 프리셋"
+        };
+        let advanced =
+            div().flex().flex_col().gap_5().children(adv_workspace).children(limits).children(standin).child(
+                div().child(
+                    ghost("save-preset")
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child("프리셋으로 저장")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_node_as_preset(id, cx))),
+                ),
+            );
 
         div()
             .id("settings")
@@ -1925,11 +1946,7 @@ impl GraphEditor {
                             .gap_1p5()
                             .cursor_pointer()
                             .child(section("고급"))
-                            .child(meta_text(if advanced_open {
-                                "▾"
-                            } else {
-                                "▸ 작업 폴더 · 한도 · 프리셋"
-                            }))
+                            .child(meta_text(if advanced_open { "▾" } else { advanced_hint }))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 SETTINGS_ADVANCED.set(!SETTINGS_ADVANCED.get());
                                 cx.notify();
@@ -2573,7 +2590,7 @@ impl GraphEditor {
 }
 
 /// Called with the value picked from a dropdown.
-type Pick = Rc<dyn Fn(&mut GraphEditor, String, &mut Context<GraphEditor>)>;
+pub(super) type Pick = Rc<dyn Fn(&mut GraphEditor, String, &mut Context<GraphEditor>)>;
 
 /// One item of a dropdown, with a faint second line under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2584,7 +2601,7 @@ pub(super) struct DropOption {
 }
 
 impl DropOption {
-    fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+    pub(super) fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
         Self { value: value.into(), label: label.into(), sub: None }
     }
 }
@@ -2728,7 +2745,7 @@ impl GraphEditor {
     /// Enter or Space while it has the focus). `tooltip`: where the shown value comes from. With
     /// `disabled_reason` it is faint and opens to that reason alone.
     #[allow(clippy::too_many_arguments)]
-    fn dropdown(
+    pub(super) fn dropdown(
         &self,
         key: String,
         mut options: Vec<DropOption>,

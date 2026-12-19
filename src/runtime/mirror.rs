@@ -150,6 +150,9 @@ pub struct Binding {
     hold: AtomicBool,
     /// The backend takes `changes` and reserves ids (it says so in its mirror answer).
     new_backend: AtomicBool,
+    /// The backend's graph has the stand-in settings (`limits.long_block`): it runs agents on
+    /// another CLI through a long limit (quota-routing spec 5, 9).
+    standin_api: AtomicBool,
 }
 
 /// Queued work for the backend, sent in order. One queued graph push sends every diff waiting.
@@ -406,6 +409,7 @@ impl AgentRuntime {
             #[cfg(test)]
             hold: AtomicBool::new(false),
             new_backend: AtomicBool::new(false),
+            standin_api: AtomicBool::new(false),
         });
         let rt = Self {
             state: Arc::new(Mutex::new(State {
@@ -535,6 +539,13 @@ impl AgentRuntime {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn binding(&self) -> Option<&Arc<Binding>> {
         self.remote.as_ref()
+    }
+
+    /// Whether the backend runs agents on another CLI through a long limit (quota-routing spec 5):
+    /// an older one has no such settings in its graph, and the screen hides them (9).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn backend_has_standin(&self) -> bool {
+        self.remote.as_ref().is_none_or(|b| b.standin_api.load(Ordering::Relaxed))
     }
 
     /// Reads `node`'s whole log from the backend, and how many older entries are lost. Blocks on
@@ -775,6 +786,9 @@ impl AgentRuntime {
         let rev = v["graph_rev"].as_u64().unwrap_or(0);
         let known_rev = self.lock().graph_rev;
         let graph = if rev >= known_rev { Graph::deserialize(&v["graph"]).ok() } else { None };
+        if let (Some(b), Some(limits)) = (&self.remote, v["graph"].get("limits")) {
+            b.standin_api.store(limits.get("long_block").is_some(), Ordering::Relaxed);
+        }
         let total_usage: super::Usage = decode(&v["total_usage"]);
         let group_turns: HashMap<u64, u32> = decode(&v["group_turns"]);
         let mut requests = Vec::<Request>::deserialize(&v["requests"]).ok().map(|mut reqs| {
@@ -1235,6 +1249,7 @@ mod tests {
             #[cfg(test)]
             hold: AtomicBool::new(false),
             new_backend: AtomicBool::new(false),
+            standin_api: AtomicBool::new(false),
         }
     }
 

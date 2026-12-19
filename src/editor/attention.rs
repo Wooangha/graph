@@ -168,10 +168,15 @@ impl Entry {
     fn waited(&self) -> bool {
         self.block.as_ref().is_some_and(|b| b.waiting)
     }
+
+    /// On the badge: not waited out, and something left to decide (quota-routing spec 5.1).
+    fn counted(&self) -> bool {
+        !self.waited() && self.block.as_ref().is_none_or(super::standin_ui::item_counted)
+    }
 }
 
 /// Which limit: one per CLI and scope on a machine.
-type BlockKey = (Runtime, QuotaScope);
+pub(super) type BlockKey = (Runtime, QuotaScope);
 
 /// One agent a limit holds back, from `/api/graphs` `blocks[].held`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -181,6 +186,19 @@ pub(super) struct HeldAgent {
     pub graph_name: String,
     pub node: u64,
     pub name: String,
+    /// The CLI `[Claude로 대신하기]` would run it on (quota-routing spec 5.5); `null` when none
+    /// may, and missing from an older backend. Kept raw: a CLI this version doesn't know must
+    /// not drop the whole limit.
+    pub standin: Option<Value>,
+    /// Why no CLI may stand in for it: `Claude로 대신할 수 없어요: 로그인이 필요해요`.
+    pub standin_refusal: Option<String>,
+}
+
+impl HeldAgent {
+    /// The CLI that would stand in for it, as far as this version knows that CLI.
+    pub fn offer(&self) -> Option<Runtime> {
+        self.standin.clone().and_then(|v| serde_json::from_value(v).ok())
+    }
 }
 
 /// A usage limit that holds back a CLI (or one model family of it) in every graph of a machine,
@@ -204,10 +222,14 @@ pub(super) struct LimitBlock {
     pub waiting: bool,
     #[serde(default)]
     pub held: Vec<HeldAgent>,
+    /// Every agent it holds is in a graph set to `기다리기` (quota-routing spec 5.1, 5.5): no
+    /// stand-in button, not on the badge. `None` from a backend without stand-in runs.
+    #[serde(default)]
+    pub waits_by_setting: Option<bool>,
 }
 
 impl LimitBlock {
-    fn key(&self) -> BlockKey {
+    pub(super) fn key(&self) -> BlockKey {
         (self.runtime, self.scope)
     }
 
@@ -232,13 +254,27 @@ impl LimitBlock {
 
     /// `POST` this to wait it out (`[기다리기]`).
     fn wait_path(&self) -> String {
+        self.path("wait")
+    }
+
+    /// `POST` this to run every agent it holds on another CLI (`[Claude로 대신하기]`, 5.5).
+    pub(super) fn standin_path(&self) -> String {
+        self.path("standin")
+    }
+
+    fn path(&self, action: &str) -> String {
         let name =
             |v: serde_json::Result<Value>| v.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         format!(
-            "/api/blocks/{}/{}/wait",
+            "/api/blocks/{}/{}/{action}",
             name(serde_json::to_value(self.runtime)),
             name(serde_json::to_value(self.scope))
         )
+    }
+
+    /// The backend runs agents on another CLI through it (stage 2 of the quota-routing spec).
+    pub(super) fn knows_standin(&self) -> bool {
+        self.waits_by_setting.is_some()
     }
 }
 
@@ -296,7 +332,15 @@ fn limit_lines(b: &LimitBlock, now_ms: i64) -> (String, String) {
     if !b.held.is_empty() {
         when.push_str(&format!(" · 에이전트 {}개가 멈춤", b.held.len()));
     }
-    let who = b.held.iter().map(|h| format!("{} · {}", h.name, h.graph_name)).collect::<Vec<_>>().join(", ");
+    // Those no CLI may stand in for have a line of their own, with why (`standin_ui::refused_lines`).
+    let refused = super::standin_ui::shows_refusals(b);
+    let who = b
+        .held
+        .iter()
+        .filter(|h| !(refused && h.standin_refusal.is_some()))
+        .map(|h| format!("{} · {}", h.name, h.graph_name))
+        .collect::<Vec<_>>()
+        .join(", ");
     (when, who)
 }
 
@@ -466,7 +510,14 @@ impl Attention {
                     }),
                 }
         });
-        // A limit's item tells what the last poll did: its time, who waits, whether it is waited out.
+        self.take_blocks(machine, blocks);
+        self.seen.insert(machine.clone(), now);
+        new
+    }
+
+    /// A limit's item tells what the backend said last: its time, who waits, whether it is
+    /// waited out.
+    fn take_blocks(&mut self, machine: &MachineId, blocks: &[LimitBlock]) {
         for e in self.entries.iter_mut().filter(|e| e.machine == *machine) {
             let Some(b) = e.limit_key().and_then(|key| blocks.iter().find(|b| b.key() == key)) else { continue };
             let waiting = e.waited();
@@ -475,8 +526,11 @@ impl Attention {
                 ..Entry::limit(machine, b)
             };
         }
-        self.seen.insert(machine.clone(), now);
-        new
+    }
+
+    /// Whether `machine` still has an item for limit `key`.
+    pub(super) fn has_limit(&self, machine: &MachineId, key: BlockKey) -> bool {
+        self.entries.iter().any(|e| e.machine == *machine && e.limit_key() == Some(key))
     }
 
     /// Adds an entry, replacing an older one of the same agent and kind (or the same limit).
@@ -488,12 +542,13 @@ impl Attention {
     /// What is counted: a limit the user waits out stays, dimmed, but is not counted.
     #[cfg(test)]
     fn counted(&self) -> usize {
-        self.entries.iter().filter(|e| !e.waited()).count()
+        self.entries.iter().filter(|e| e.counted()).count()
     }
 
-    /// The long limits counted on the inbox's badge (4.1).
+    /// The long limits counted on the inbox's badge (4.1): not those waited out, by the user or
+    /// by the graphs' `기다리기` (quota-routing spec 5.1).
     fn counted_limits(&self) -> usize {
-        self.entries.iter().filter(|e| e.kind == Kind::Limit && !e.waited()).count()
+        self.entries.iter().filter(|e| e.kind == Kind::Limit && e.counted()).count()
     }
 
     /// The limit `key` of `machine` is waited out now.
@@ -723,6 +778,9 @@ impl GraphEditor {
             }
         }
         self.clear_handled_toasts(machine, before);
+        // What the items' `[Claude로 대신하기]` said goes with the item.
+        let attention = &self.attention;
+        self.standin_ui.items.retain(|(m, key), _| m != machine || attention.has_limit(m, *key));
         // A limit that is over takes its toast along.
         for key in limits_before {
             if !self.attention.entries.iter().any(|e| e.machine == *machine && e.limit_key() == Some(key)) {
@@ -813,6 +871,65 @@ impl GraphEditor {
             .ok();
         })
         .detach();
+    }
+
+    /// `[Claude로 대신하기]`: the machine's backend runs every agent the limit holds that another
+    /// CLI may on that CLI (quota-routing spec 5.3, 5.5). The item tells how many, and the rest.
+    fn standin_limit(&mut self, e: &Entry, cx: &mut Context<Self>) {
+        let Some(block) = e.block.clone() else { return };
+        let item = (e.machine.clone(), block.key());
+        if self.standin_ui.items.get(&item).is_some_and(|s| s.sending) {
+            return;
+        }
+        let Some(backend) = self.machine(&e.machine).and_then(|m| m.backend.clone()) else {
+            self.notice_warn("대상 백엔드가 연결되어 있지 않아요.");
+            return;
+        };
+        self.standin_ui.items.insert(item.clone(), super::standin_ui::Sent { sending: true, ..Default::default() });
+        let path = block.standin_path();
+        cx.spawn(async move |this, cx| {
+            let body = serde_json::json!({});
+            let got =
+                cx.background_executor().spawn(async move { backend.client.call("POST", &path, Some(&body)) }).await;
+            this.update(cx, |this, cx| {
+                let machine = item.0.clone();
+                let sent = match got {
+                    Ok(v) => {
+                        // The limit as it is now: who still waits, and why.
+                        let blocks = parse_blocks(&v);
+                        if v.get("blocks").is_some() {
+                            if let Some(m) = this.machine_mut(&machine) {
+                                m.blocks = blocks.clone();
+                            }
+                            this.attention.take_blocks(&machine, &blocks);
+                        }
+                        super::standin_ui::Sent {
+                            note: Some(super::standin_ui::item_result_text(&v)),
+                            ..Default::default()
+                        }
+                    }
+                    // Over already.
+                    Err(err)
+                        if err.downcast_ref::<crate::remote::RemoteApiError>().is_some_and(|a| a.status == 404) =>
+                    {
+                        this.standin_ui.items.remove(&item);
+                        this.drop_entries(&[Entry::limit(&machine, &block)]);
+                        this.notice("한도가 이미 풀렸어요.");
+                        cx.notify();
+                        return;
+                    }
+                    Err(err) => super::standin_ui::Sent {
+                        error: Some(format!("대신 실행을 시작하지 못했어요: {err:#}")),
+                        ..Default::default()
+                    },
+                };
+                this.standin_ui.items.insert(item, sent);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn open_attention_node(&mut self, machine: &MachineId, graph: String, node: u64, cx: &mut Context<Self>) {
@@ -963,11 +1080,43 @@ impl GraphEditor {
         };
         let (wait, open, dismiss) = (e.clone(), b.first_agent().cloned(), e.clone());
         let machine_id = e.machine.clone();
+        // `[Claude로 대신하기]` first (2.4), or why there is none.
+        use super::standin_ui::{ItemOffer, NO_RUNTIME, by, item_offer, refused_lines, small_button};
+        let sent = self.standin_ui.items.get(&(e.machine.clone(), b.key())).cloned().unwrap_or_default();
+        let standin = match item_offer(b) {
+            ItemOffer::Button(rt) => {
+                let (busy, e) = (sent.sending, e.clone());
+                Some(
+                    small_button(("nav-limit-standin", i), format!("{} 대신하기", by(rt)), busy)
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.standin_limit(&e, cx);
+                            }))
+                        })
+                        .into_any_element(),
+                )
+            }
+            ItemOffer::NoRuntime => Some(
+                div()
+                    .text_size(px(FS_META))
+                    .line_height(gpui::relative(1.4))
+                    .text_color(rgb(MUTED))
+                    .child(NO_RUNTIME)
+                    .into_any_element(),
+            ),
+            ItemOffer::Hidden => None,
+        };
+        let mut notes: Vec<(String, u32)> = refused_lines(b).into_iter().map(|l| (l, FAINT)).collect();
+        notes.extend(self.standing_lines(&e.machine, b.key()).into_iter().map(|l| (l, FAINT)));
+        notes.extend(sent.note.map(|n| (n, MUTED)));
+        notes.extend(sent.error.map(|n| (n, RED)));
         let actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .pt_0p5()
+            .children(standin)
             .when(!b.waiting, |d| {
                 d.child(button("nav-limit-wait", "기다리기").on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
@@ -1022,6 +1171,14 @@ impl GraphEditor {
                     )
                     .child(text(when).pl_3().text_size(px(FS_META)).text_color(rgb(MUTED)))
                     .when(!who.is_empty(), |d| d.child(text(who).pl_3().text_size(px(FS_META)).text_color(rgb(FAINT))))
+                    .children(notes.into_iter().map(|(note, color)| {
+                        div()
+                            .pl_3()
+                            .text_size(px(FS_META))
+                            .line_height(gpui::relative(1.4))
+                            .text_color(rgb(color))
+                            .child(note)
+                    }))
                     .child(actions.pl_3()),
             )
             .child(
@@ -1343,6 +1500,7 @@ mod tests {
                 graph_name: format!("{graph}팀"),
                 node: *node,
                 name: name.to_string(),
+                ..HeldAgent::default()
             })
             .collect();
         LimitBlock {
@@ -1354,6 +1512,7 @@ mod tests {
             graph: held.first().map(|h| h.graph.clone()).unwrap_or_default(),
             waiting: false,
             held,
+            waits_by_setting: None,
         }
     }
 
@@ -1458,6 +1617,51 @@ mod tests {
             b.add(e);
         }
         assert_eq!((b.entries.len(), b.counted()), (1, 0));
+    }
+
+    /// Quota-routing spec 5.1 and 11장 2단계 자 1: a limit whose graphs all wait (`기다리기`) stays
+    /// in the inbox but not on its badge, without the stand-in button.
+    #[test]
+    fn a_limit_its_graphs_wait_out_is_not_on_the_badge() {
+        let (mut a, pc) = (Attention::default(), MachineId::Local);
+        let now = local_ms(12, 17, 17, 0);
+        let g = status(&[], 0, 0);
+        a.observe(&pc, 1, &g, &[], now);
+        let ask = LimitBlock {
+            waits_by_setting: Some(false),
+            ..block(Runtime::CodexCli, QuotaScope::Account, now + 2 * DAY, &[("g", 1, "dev-core")])
+        };
+        let wait = LimitBlock {
+            waits_by_setting: Some(true),
+            ..block(Runtime::ClaudeCli, QuotaScope::Account, now + 2 * DAY, &[("h", 2, "writer")])
+        };
+        for e in a.observe(&pc, 1, &g, &[ask.clone(), wait.clone()], now) {
+            a.add(e);
+        }
+        assert_eq!((a.entries.len(), a.counted_limits()), (2, 1), "both listed, the asking one counted");
+        let view = crate::inbox::view::InboxView::default();
+        assert_eq!(view.badge(a.counted_limits()), crate::inbox::view::Badge::Count { n: 1, red: false });
+        // Its graph changed to `묻기`: the next poll counts it.
+        let asks_now = LimitBlock { waits_by_setting: Some(false), ..wait };
+        a.observe(&pc, 1, &g, &[ask, asks_now], now);
+        assert_eq!(a.counted_limits(), 2);
+    }
+
+    #[test]
+    fn an_agent_no_cli_may_stand_in_for_is_named_with_why_not_in_the_list() {
+        let now = local_ms(12, 17, 17, 0);
+        let mut b = LimitBlock {
+            waits_by_setting: Some(false),
+            ..block(Runtime::CodexCli, QuotaScope::Account, now + DAY, &[("g", 1, "dev-core"), ("g", 2, "dev-ui")])
+        };
+        b.held[1].standin_refusal = Some("Claude로 대신할 수 없어요: 로그인이 필요해요".into());
+        assert_eq!(limit_lines(&b, now).1, "dev-core · g팀");
+        assert_eq!(
+            super::super::standin_ui::refused_lines(&b),
+            ["dev-ui · g팀 — Claude로 대신할 수 없어요: 로그인이 필요해요"]
+        );
+        let old = LimitBlock { waits_by_setting: None, ..b };
+        assert_eq!(limit_lines(&old, now).1, "dev-core · g팀, dev-ui · g팀", "an older backend: as before");
     }
 
     #[test]

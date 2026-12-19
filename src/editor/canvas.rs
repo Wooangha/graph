@@ -754,6 +754,13 @@ impl GraphEditor {
                 },
                 _ => (None, false),
             };
+            // Another CLI runs it through a long limit (quota-routing spec 2.4): `↪ Claude로 대신`.
+            let live_line = match &st.standin {
+                Some(run) => {
+                    Some(super::standin_ui::card_line(run.runtime, live_line.filter(|_| st.status == Status::Running)))
+                }
+                None => live_line,
+            };
             let asks = asked.contains_key(&id);
             live.cards.insert(id, CardLive { status: st.status, queued: st.queued(), live_line, idle_warn, asks });
         }
