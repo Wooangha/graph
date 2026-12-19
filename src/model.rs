@@ -269,7 +269,10 @@ pub struct AgentNode {
     pub max_turns: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns_before: Option<u32>,
+    /// Minutes without output before a running turn is stopped; [`UNLIMITED`] = never.
     pub timeout_min: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_min_before: Option<u32>,
     /// Longest one turn may run in total, even while it keeps producing output (minutes).
     /// 0 = no limit (backends before this rule read 0 as three times `timeout_min`).
     pub max_turn_wall_min: u32,
@@ -301,9 +304,10 @@ impl Default for AgentNode {
             spawned_by: None,
             spawn_depth: 0,
             group: None,
-            max_turns: 30,
+            max_turns: UNLIMITED,
             max_turns_before: None,
-            timeout_min: 30,
+            timeout_min: UNLIMITED,
+            timeout_min_before: None,
             max_turn_wall_min: 0,
             wait_all_replies: false,
             x: 0.0,
@@ -365,7 +369,7 @@ impl Default for Group {
             description: String::new(),
             members: Vec::new(),
             max_members: 6,
-            max_turns: 60,
+            max_turns: UNLIMITED,
             max_turns_before: None,
         }
     }
@@ -383,7 +387,7 @@ impl Group {
     }
 
     pub fn turns_restore_value(&self) -> u32 {
-        restore_limit(self.max_turns_before, 1, 1_000, Self::default().max_turns)
+        restore_limit(self.max_turns_before, 1, 1_000, GROUP_TURNS_FALLBACK)
     }
 
     pub fn leader(&self) -> Option<u64> {
@@ -391,8 +395,14 @@ impl Group {
     }
 }
 
-/// Stored sentinel for any cap whose finite value has been disabled.
+/// Stored sentinel for any cap whose finite value has been disabled. Every cap starts here.
 pub const UNLIMITED: u32 = u32::MAX;
+
+/// The numbers a cap goes back to when "no limit" is turned off and it remembers no earlier
+/// number. They were the defaults before every cap started unlimited.
+pub const AGENT_TURNS_FALLBACK: u32 = 30;
+pub const GROUP_TURNS_FALLBACK: u32 = 60;
+pub const TIMEOUT_MIN_FALLBACK: u32 = 30;
 
 pub fn is_unlimited(n: u32) -> bool {
     n == UNLIMITED
@@ -456,10 +466,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_nodes: 16,
-            max_children: 4,
-            max_depth: 2,
-            max_total_turns: 200,
+            max_nodes: UNLIMITED,
+            max_children: UNLIMITED,
+            max_depth: UNLIMITED,
+            max_total_turns: UNLIMITED,
             max_nodes_before: None,
             max_children_before: None,
             max_depth_before: None,
@@ -473,6 +483,16 @@ impl Default for Limits {
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl Limits {
+    /// What `kind` goes back to when "no limit" is turned off without an earlier number.
+    pub fn fallback(kind: LimitKind) -> u32 {
+        match kind {
+            LimitKind::Nodes => 16,
+            LimitKind::Children => 4,
+            LimitKind::Depth => 2,
+            LimitKind::TotalTurns => 200,
+        }
+    }
+
     pub fn get(&self, kind: LimitKind) -> u32 {
         match kind {
             LimitKind::Nodes => self.max_nodes,
@@ -514,7 +534,7 @@ impl Limits {
             LimitKind::Depth => self.max_depth_before,
             LimitKind::TotalTurns => self.max_total_turns_before,
         };
-        restore_limit(before, if kind == LimitKind::Depth { 0 } else { 1 }, 10_000, Self::default().get(kind))
+        restore_limit(before, if kind == LimitKind::Depth { 0 } else { 1 }, 10_000, Self::fallback(kind))
     }
 }
 
@@ -534,11 +554,24 @@ impl AgentNode {
     }
 
     pub fn turns_restore_value(&self) -> u32 {
-        restore_limit(self.max_turns_before, 1, 1_000, Self::default().max_turns)
+        restore_limit(self.max_turns_before, 1, 1_000, AGENT_TURNS_FALLBACK)
+    }
+
+    pub fn timeout_unlimited(&self) -> bool {
+        is_unlimited(self.timeout_min)
+    }
+
+    pub fn set_timeout_unlimited(&mut self, on: bool) {
+        let restore = self.timeout_restore_value();
+        toggle_unlimited(&mut self.timeout_min, &mut self.timeout_min_before, on, restore);
+    }
+
+    pub fn timeout_restore_value(&self) -> u32 {
+        restore_limit(self.timeout_min_before, 1, 1_440, TIMEOUT_MIN_FALLBACK)
     }
 
     /// The wall-clock limit of one turn, in minutes: `max_turn_wall_min`, or none when it is 0.
-    /// A turn that stays silent is still stopped after `timeout_min`.
+    /// A turn that stays silent is still stopped after `timeout_min`, unless that is unlimited.
     pub fn wall_limit_min(&self) -> Option<u32> {
         (self.max_turn_wall_min > 0).then_some(self.max_turn_wall_min)
     }
@@ -992,6 +1025,7 @@ impl Graph {
             max_turns: parent.max_turns,
             max_turns_before: parent.max_turns_before,
             timeout_min: parent.timeout_min,
+            timeout_min_before: parent.timeout_min_before,
             max_turn_wall_min: parent.max_turn_wall_min,
             ..Default::default()
         }
@@ -1744,7 +1778,7 @@ mod tests {
         assert_eq!(group.kind, GroupKind::Array);
         assert_eq!(members.len(), 2);
         assert_eq!(group.members, members);
-        assert_eq!((group.max_members, group.max_turns), (6, 60));
+        assert_eq!((group.max_members, group.max_turns), (6, UNLIMITED));
         assert!(g.edges.contains(&Edge { from: parent_group, to: gid }));
         assert!(g.can_send(parent, members[0]));
     }

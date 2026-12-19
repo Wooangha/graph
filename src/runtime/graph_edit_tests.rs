@@ -606,9 +606,10 @@ fn get_graph_shows_no_secrets_and_what_may_be_changed() {
     assert_eq!(answer["groups"][0]["leader"], "dev-lead");
     assert_eq!(answer["groups"][0]["members"], json!(["dev-lead", "dev-core"]));
     assert!(answer["edges"].as_array().unwrap().contains(&json!(["head", "dev"])));
-    assert_eq!(answer["max_live_agents"], 16);
-    t.rt.lock().graph.limits.set_unlimited(crate::model::LimitKind::Nodes, true);
-    assert_eq!(t.rt.tool_get_graph(head, &json!({})).unwrap()["max_live_agents"], Value::Null);
+    // Unlimited by default.
+    assert_eq!(answer["max_live_agents"], Value::Null);
+    t.rt.lock().graph.limits.set_value(crate::model::LimitKind::Nodes, 16);
+    assert_eq!(t.rt.tool_get_graph(head, &json!({})).unwrap()["max_live_agents"], 16);
 }
 
 /// Test 10: cutting an edge with an open request on it: that request runs and its reply arrives;

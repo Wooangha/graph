@@ -95,6 +95,7 @@ impl ClipNode {
             max_turns,
             max_turns_before: _,
             timeout_min,
+            timeout_min_before: _,
             max_turn_wall_min,
             wait_all_replies,
             x,
@@ -143,8 +144,8 @@ impl ClipNode {
             spawn_depth: 0,
             group: None,
             // The same ranges the settings fields accept.
-            max_turns: super::limits_ui::pasted_turn_cap(self.max_turns),
-            timeout_min: self.timeout_min.clamp(1, 1440),
+            max_turns: super::limits_ui::pasted_cap(self.max_turns, 1_000),
+            timeout_min: super::limits_ui::pasted_cap(self.timeout_min, 1_440),
             max_turn_wall_min: self.max_turn_wall_min,
             wait_all_replies: self.wait_all_replies,
             x: (self.x + dx).round(),
@@ -258,7 +259,7 @@ impl Clip {
                 name,
                 description: x.description,
                 max_members: x.max_members.clamp(1, 64).max(members.len() as u32),
-                max_turns: super::limits_ui::pasted_turn_cap(x.max_turns),
+                max_turns: super::limits_ui::pasted_cap(x.max_turns, 1_000),
                 members,
                 ..Default::default()
             });

@@ -977,6 +977,10 @@ pub(super) fn mark_killed_at(n: &mut NodeState, reason: KillReason, now: Instant
 }
 
 pub(super) fn enforce_timeout_at(s: &mut State, id: u64, timeout_min: u32, now: Instant) -> bool {
+    // "No limit": silence never stops a turn (the wall-clock limit still may).
+    if crate::model::is_unlimited(timeout_min) {
+        return false;
+    }
     let Some(n) = s.nodes.get_mut(&id) else { return false };
     let limit = Duration::from_secs(u64::from(timeout_min.max(1)) * 60);
     if n.status == Status::Running && now.saturating_duration_since(n.last_activity) >= limit && n.kill_reason.is_none()
@@ -1796,6 +1800,28 @@ mod tests {
         }
     }
 
+    /// The silence timeout starts unlimited: a turn without output is never stopped for it, and
+    /// a number set later stops it again.
+    #[test]
+    fn a_silent_turn_runs_on_without_a_timeout_and_stops_once_one_is_set() {
+        let (rt, id) = runtime_with_node();
+        assert!(rt.lock().graph.node(id).unwrap().timeout_unlimited(), "unlimited by default");
+        let started = Instant::now();
+        prepare_request_turn(&rt, id, started);
+        for later in [Duration::from_secs(30 * 60), Duration::from_secs(1_440 * 60), Duration::from_secs(400 * 86_400)]
+        {
+            rt.tick_at(started + later);
+            let s = rt.lock();
+            assert_eq!(s.nodes[&id].kill_reason, None, "stopped after {later:?}");
+            assert_eq!(s.nodes[&id].status, Status::Running);
+        }
+        rt.lock().graph.node_mut(id).unwrap().set_timeout_unlimited(false);
+        assert_eq!(rt.lock().graph.node(id).unwrap().timeout_min, crate::model::TIMEOUT_MIN_FALLBACK);
+        let later = started + Duration::from_secs(400 * 86_400 + 1);
+        assert!(rt.tick_at(later));
+        assert_eq!(rt.lock().nodes[&id].kill_reason, Some(KillReason::Timeout));
+    }
+
     #[test]
     fn timeout_uses_injected_time_and_gets_its_full_grace_before_forced_finish() {
         let (rt, id) = runtime_with_node();
@@ -2389,9 +2415,11 @@ mod tests {
     fn by_default_a_turn_that_keeps_streaming_is_never_cut_off() {
         let (rt, id) = runtime_with_node();
         let timeout = {
-            let s = rt.lock();
-            let n = s.graph.node(id).unwrap();
+            let mut s = rt.lock();
+            let n = s.graph.node_mut(id).unwrap();
             assert_eq!(n.max_turn_wall_min, 0);
+            // A finite timeout, so that silence can stop the turn at the end.
+            n.timeout_min = crate::model::TIMEOUT_MIN_FALLBACK;
             Duration::from_secs(u64::from(n.timeout_min) * 60)
         };
         prepare_test_turn(&rt, id);

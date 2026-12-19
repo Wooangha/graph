@@ -513,6 +513,7 @@ impl<'s> Edit<'s> {
             max_turns: me.max_turns,
             max_turns_before: me.max_turns_before,
             timeout_min: me.timeout_min,
+            timeout_min_before: me.timeout_min_before,
             max_turn_wall_min: me.max_turn_wall_min,
             x,
             y,

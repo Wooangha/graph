@@ -1089,6 +1089,7 @@ mod unlimited_tests {
     fn unlimited_mirror_and_state_keep_total_turn_limit_numeric() {
         let rt = AgentRuntime::inert();
         let mut graph = crate::model::Graph::default();
+        graph.limits.set_value(crate::model::LimitKind::TotalTurns, 200);
         graph.limits.set_unlimited(crate::model::LimitKind::TotalTurns, true);
         rt.sync_graph(&graph);
         let mirror = mirror_json(&rt, &json!({}));

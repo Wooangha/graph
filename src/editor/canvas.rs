@@ -1718,6 +1718,9 @@ fn paint_arrow(window: &mut Window, base: Point<Pixels>, zoom: f32, color: Hsla)
 
 /// Returns true when a running node has been silent for at least 75% of its timeout.
 fn is_idle_warning(idle_ms: u64, timeout_min: u32) -> bool {
+    if crate::model::is_unlimited(timeout_min) {
+        return false;
+    }
     let limit_ms = u64::from(timeout_min.max(1)) * 60_000;
     idle_ms.saturating_mul(4) >= limit_ms.saturating_mul(3)
 }
@@ -1760,16 +1763,19 @@ fn running_card_telemetry(
     idle_ms: u64,
     timeout_min: u32,
 ) -> (String, Option<String>, u32, bool) {
-    let limit_min = timeout_min.max(1);
-    let warn = is_idle_warning(idle_ms, limit_min);
+    let warn = is_idle_warning(idle_ms, timeout_min);
     let elapsed = active_created_ms.filter(|&ms| ms > 0).map(|ms| format_duration_ms((now_ms - ms).max(0)));
+    // No denominator without a timeout (docs/unlimited-limits-spec.md 3.3).
+    let silent = if crate::model::is_unlimited(timeout_min) {
+        format!("출력 없음 {}", format_idle_short(idle_ms))
+    } else {
+        format!("출력 없음 {} / {}분", format_idle_short(idle_ms), timeout_min.max(1))
+    };
     if warn {
-        let label = format!("⚠ 출력 없음 {} / {}분", format_idle_short(idle_ms), limit_min);
-        return (label, elapsed, AMBER, true);
+        return (format!("⚠ {silent}"), elapsed, AMBER, true);
     }
     if idle_ms >= 60_000 {
-        let label = format!("⚙ 출력 없음 {} / {}분", format_idle_short(idle_ms), limit_min);
-        return (label, elapsed, ACCENT, false);
+        return (format!("⚙ {silent}"), elapsed, ACCENT, false);
     }
     let summary = latest_turn_activity(log).unwrap_or_else(|| "작업 중".to_string());
     (format!("⚙ {summary}"), elapsed, ACCENT, false)
@@ -1920,6 +1926,16 @@ mod tests {
         assert_eq!(left, "⚠ 출력 없음 45초 / 1분");
         assert_eq!(color, AMBER);
         assert!(warn);
+
+        // Without a timeout: the silent time alone, never amber.
+        let unlimited = crate::model::UNLIMITED;
+        assert!(!is_idle_warning(10_000 * 60_000, unlimited));
+        let (left, _, color, warn) =
+            running_card_telemetry(&[], Some(1_000), 1_000 + 90 * 60_000, 90 * 60_000, unlimited);
+        assert_eq!(left, "⚙ 출력 없음 90분");
+        assert_eq!(color, ACCENT);
+        assert!(!warn);
+        assert!(!left.contains(&unlimited.to_string()));
     }
 
     #[test]

@@ -443,20 +443,20 @@ mod tests {
     }
 
     #[test]
-    fn new_templates_keep_finite_default_caps() {
+    fn new_templates_start_with_every_cap_unlimited() {
         for template in TEMPLATES {
             let mut graph = Graph::default();
             (template.build)(&mut graph);
-            for (kind, value) in [
-                (crate::model::LimitKind::Nodes, 16),
-                (crate::model::LimitKind::Children, 4),
-                (crate::model::LimitKind::Depth, 2),
-                (crate::model::LimitKind::TotalTurns, 200),
+            for kind in [
+                crate::model::LimitKind::Nodes,
+                crate::model::LimitKind::Children,
+                crate::model::LimitKind::Depth,
+                crate::model::LimitKind::TotalTurns,
             ] {
-                assert_eq!(graph.limits.get(kind), value, "{}", template.name);
+                assert!(graph.limits.is_unlimited(kind), "{}", template.name);
             }
-            assert!(graph.nodes.iter().all(|n| n.max_turns == 30));
-            assert!(graph.groups.iter().all(|g| g.max_turns == 60));
+            assert!(graph.nodes.iter().all(|n| n.turns_unlimited() && n.timeout_unlimited()), "{}", template.name);
+            assert!(graph.groups.iter().all(|g| g.turns_unlimited()), "{}", template.name);
         }
     }
 

@@ -159,9 +159,12 @@ The same card has **새 버전이 나왔을 때** (on by default): at most once 
 
 In **개요 → 설정 → 한도와 예산**, each of the four caps has a **제한 없음** button.
 It removes that cap alone; click it again to restore the previous number. Agent and group settings
-have the same button for their turn caps. Token and cost budgets still apply. New graphs and templates
-start with the finite defaults: 16 agents, 4 children, depth 2, 200 total turns, 30 turns per agent,
-and 60 turns per group.
+have the same button for their turn caps, and agent settings for **무응답 시간 초과 (분)** too: without
+a silence timeout a turn is never stopped for giving no output. Token and cost budgets still apply.
+Every cap starts unlimited: in new graphs and templates, and for every agent and group added by you or
+by an agent. Numbers already saved in a graph stay as they are. Turning **제한 없음** off with no
+earlier number gives 16 agents, 4 children, depth 2, 200 total turns, 30 turns per agent, 60 turns
+per group, and 30 minutes of silence.
 
 Token and cost budgets are cumulative per graph, including across new tasks and app restarts.
 At 80% usage the app shows an amber warning; at 100% it shows a red badge and starts no new turns.

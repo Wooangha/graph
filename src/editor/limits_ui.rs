@@ -69,8 +69,14 @@ pub(super) fn bumped_limit(limits: &Limits, kind: LimitKind, delta: i64) -> u32 
     (i64::from(limits.get(kind)) + delta).clamp(if kind == LimitKind::Depth { 0 } else { 1 }, 10_000) as u32
 }
 
-pub(super) fn pasted_turn_cap(cap: u32) -> u32 {
-    if is_unlimited(cap) { cap } else { cap.clamp(1, 1000) }
+/// A pasted cap in the range its settings field accepts (1..=`max`); "no limit" stays.
+pub(super) fn pasted_cap(cap: u32, max: u32) -> u32 {
+    if is_unlimited(cap) { cap } else { cap.clamp(1, max) }
+}
+
+/// What a settings field with "no limit" on shows instead of its text field.
+pub(super) fn unlimited_field_text(field: Field) -> &'static str {
+    if field == Field::Timeout { "출력이 없어도 중지하지 않아요" } else { "제한 없이 써요" }
 }
 
 pub(super) fn turn_field_value(cap: u32, restore: u32) -> u32 {
@@ -101,61 +107,78 @@ pub(super) fn limit_row(label: &'static str, hint: &'static str, controls: impl 
 }
 
 impl GraphEditor {
-    pub(super) fn sync_turn_fields(&mut self, cx: &mut Context<Self>) {
-        let state = self.selected.and_then(|id| {
-            self.graph
-                .node(id)
-                .map(|n| (n.turns_unlimited(), turn_field_value(n.max_turns, n.turns_restore_value())))
-                .or_else(|| {
-                    self.graph
-                        .group(id)
-                        .map(|g| (g.turns_unlimited(), turn_field_value(g.max_turns, g.turns_restore_value())))
-                })
-        });
-        let Some((unlimited, restore)) = state else { return };
-        for field in &mut self.fields {
-            if !matches!(field.kind, Field::MaxTurns | Field::GroupMaxTurns) {
-                continue;
-            }
-            if let Some(value) = turn_field_refresh(field.turns_unlimited, unlimited, restore) {
-                field.input.update(cx, |input, cx| input.set_text(value, cx));
-                field.error = None;
-            }
-            field.turns_unlimited = unlimited;
+    /// Whether the cap behind `field` of `owner` is unlimited, and the number its text field shows.
+    /// `None` for fields that have no "no limit".
+    pub(super) fn cap_field_state(&self, owner: u64, field: Field) -> Option<(bool, u32)> {
+        match field {
+            Field::MaxTurns => self
+                .graph
+                .node(owner)
+                .map(|n| (n.turns_unlimited(), turn_field_value(n.max_turns, n.turns_restore_value()))),
+            Field::Timeout => self
+                .graph
+                .node(owner)
+                .map(|n| (n.timeout_unlimited(), turn_field_value(n.timeout_min, n.timeout_restore_value()))),
+            Field::GroupMaxTurns => self
+                .graph
+                .group(owner)
+                .map(|g| (g.turns_unlimited(), turn_field_value(g.max_turns, g.turns_restore_value()))),
+            _ => None,
         }
     }
 
-    pub(super) fn turns_chip(
+    /// Hides or shows the text fields whose cap became unlimited or finite elsewhere, refilling a
+    /// field that comes back with the cap's number.
+    pub(super) fn sync_cap_fields(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.selected else { return };
+        let states: Vec<_> = self.fields.iter().map(|f| self.cap_field_state(owner, f.kind)).collect();
+        for (field, state) in self.fields.iter_mut().zip(states) {
+            let Some((unlimited, restore)) = state else { continue };
+            if let Some(value) = turn_field_refresh(field.unlimited, unlimited, restore) {
+                field.input.update(cx, |input, cx| input.set_text(value, cx));
+                field.error = None;
+            }
+            field.unlimited = unlimited;
+        }
+    }
+
+    /// The `제한 없음` chip of a settings field with a cap (`cap_field_state`).
+    pub(super) fn cap_chip(
         &self,
         id: impl Into<ElementId>,
         owner: u64,
-        group: bool,
+        field: Field,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
-        let (on, restore) = if group {
-            self.graph
-                .group(owner)
-                .map(|g| (g.turns_unlimited(), turn_field_value(g.max_turns, g.turns_restore_value())))
-                .unwrap_or((false, 60))
-        } else {
-            self.graph
-                .node(owner)
-                .map(|n| (n.turns_unlimited(), turn_field_value(n.max_turns, n.turns_restore_value())))
-                .unwrap_or((false, 30))
+        let fallback = match field {
+            Field::GroupMaxTurns => crate::model::GROUP_TURNS_FALLBACK,
+            Field::Timeout => crate::model::TIMEOUT_MIN_FALLBACK,
+            _ => crate::model::AGENT_TURNS_FALLBACK,
         };
+        let (on, restore) = self.cap_field_state(owner, field).unwrap_or((false, fallback));
         chip(id, "제한 없음", on)
             .flex_none()
             .whitespace_nowrap()
             .tooltip(tip(unlimited_tip(on, restore, None)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if group {
-                    if let Some(g) = this.graph.group_mut(owner) {
-                        g.set_turns_unlimited(!on);
+                match field {
+                    Field::GroupMaxTurns => {
+                        if let Some(g) = this.graph.group_mut(owner) {
+                            g.set_turns_unlimited(!on);
+                        }
                     }
-                } else if let Some(n) = this.graph.node_mut(owner) {
-                    n.set_turns_unlimited(!on);
+                    Field::Timeout => {
+                        if let Some(n) = this.graph.node_mut(owner) {
+                            n.set_timeout_unlimited(!on);
+                        }
+                    }
+                    _ => {
+                        if let Some(n) = this.graph.node_mut(owner) {
+                            n.set_turns_unlimited(!on);
+                        }
+                    }
                 }
-                this.sync_turn_fields(cx);
+                this.sync_cap_fields(cx);
                 this.sync();
                 cx.notify();
             }))
@@ -292,5 +315,21 @@ mod tests {
         for value in ["", "0", "1001", "4294967295"] {
             assert!(super::super::parse_limit(value, 1, 1000).is_err());
         }
+    }
+
+    #[test]
+    fn the_timeout_field_pastes_shows_and_restores_like_the_turn_fields() {
+        assert_eq!(pasted_cap(UNLIMITED, 1_440), UNLIMITED);
+        assert_eq!(pasted_cap(0, 1_440), 1);
+        assert_eq!(pasted_cap(5_000, 1_440), 1_440);
+        assert_eq!(pasted_cap(5_000, 1_000), 1_000);
+        assert_eq!(unlimited_field_text(Field::Timeout), "출력이 없어도 중지하지 않아요");
+        assert_eq!(unlimited_field_text(Field::MaxTurns), "제한 없이 써요");
+        let mut node = AgentNode::default();
+        assert_eq!(turn_field_value(node.timeout_min, node.timeout_restore_value()), 30);
+        node.timeout_min = 45;
+        node.set_timeout_unlimited(true);
+        assert_eq!(turn_field_value(node.timeout_min, node.timeout_restore_value()), 45);
+        assert_eq!(unlimited_tip(true, node.timeout_restore_value(), None), "다시 45까지로 제한해요");
     }
 }
