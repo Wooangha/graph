@@ -77,6 +77,9 @@ pub(super) struct MachineConn {
     pub(super) status: HashMap<String, serde_json::Value>,
     /// Usage limits that hold back its CLIs, from the last `/api/graphs` poll (none from an older backend).
     pub(super) blocks: Vec<super::attention::LimitBlock>,
+    /// Whether the last `/api/graphs` answer had `blocks` (a backend that tells `replaceable`);
+    /// `None` before the first answer. For the 앱 업데이트 card's `앱 다시 시작` (2.3).
+    pub(super) sends_blocks: Option<bool>,
     pub(super) unread: UnreadTracker,
     /// The graph last shown from this machine, to come back to it.
     pub(super) last_graph: Option<String>,
@@ -117,6 +120,7 @@ impl MachineConn {
             index: StoreIndex::default(),
             status: HashMap::new(),
             blocks: Vec::new(),
+            sends_blocks: None,
             unread: UnreadTracker::default(),
             last_graph: None,
             reconnect: Reconnect::default(),
@@ -635,6 +639,16 @@ impl GraphEditor {
     /// old daemon (its agents' work is saved for a resume), then reconnect, which starts the new one.
     pub(super) fn update_remote_daemon(&mut self, id: MachineId, cx: &mut Context<Self>) {
         let Some(m) = self.machine_mut(&id).filter(|m| !m.is_local() && m.connected()) else { return };
+        // The card offers it only then, but never put a newer remote back to this app's version
+        // (docs/app-update-spec.md 7).
+        let action = super::remote_backend_card::remote_action_of(m);
+        if !action.updates_remote() {
+            let why = action.note(crate::release::APP_VERSION);
+            self.notice_warn(why.unwrap_or_else(|| "원격 백엔드가 이미 이 앱과 같은 버전이에요.".to_string()));
+            cx.notify();
+            return;
+        }
+        let Some(m) = self.machine_mut(&id) else { return };
         let backend = m.backend.clone();
         m.epoch = next_machine_epoch();
         m.state = ConnState::Installing;
@@ -765,6 +779,7 @@ impl GraphEditor {
                 let status = v["status"].as_object().cloned();
                 let blocks = super::attention::parse_blocks(&v);
                 m.blocks = blocks.clone();
+                m.sends_blocks = Some(v.get("blocks").is_some());
                 if active {
                     this.apply_active_status(v, fresh_index);
                 } else {

@@ -262,23 +262,40 @@ fn replace_idle_backend(info: &DaemonInfo) -> bool {
 }
 
 /// The `POST /api/shutdown` body that replaces a backend whose `/api/graphs` answer is `graphs`,
-/// or `None` while it is busy. A backend that tells `replaceable` is trusted with it, and checks
-/// it again as it stops; an older one is idle only when nothing runs, waits, is open or queued.
+/// or `None` while it is busy. See [`backend_replaceable`].
 fn replacing_shutdown(graphs: &Value) -> Option<Value> {
-    let status = graphs["status"].as_object();
-    let tells =
-        graphs.get("blocks").is_some() || status.is_some_and(|m| m.values().any(|s| s.get("replaceable").is_some()));
-    if tells {
-        let replaceable = status.is_none_or(|m| m.values().all(|s| s["replaceable"] == true));
-        return replaceable.then(|| json!({ "if_replaceable": true }));
+    let none = serde_json::Map::new();
+    let status = graphs["status"].as_object().unwrap_or(&none);
+    let sends_blocks = graphs.get("blocks").is_some();
+    backend_replaceable(status.values(), sends_blocks).then(|| {
+        if tells_replaceable(status.values(), sends_blocks) { json!({ "if_replaceable": true }) } else { json!({}) }
+    })
+}
+
+/// Whether the backend tells `replaceable` itself: it sends `blocks`, or a graph has the field.
+fn tells_replaceable<'a>(mut statuses: impl Iterator<Item = &'a Value>, sends_blocks: bool) -> bool {
+    sends_blocks || statuses.any(|s| s.get("replaceable").is_some())
+}
+
+/// Whether this PC's backend may be replaced now (the rule an outdated backend is replaced by, and
+/// the 2.3 line's `앱 다시 시작` button in docs/app-update-spec.md). `statuses` are the graphs of its
+/// `/api/graphs` `status` (the screen: this PC's machine's `status` values); `sends_blocks` whether
+/// that answer had `blocks`. A backend that tells `replaceable` is trusted with it (and checks it
+/// again as it stops); an older one only when nothing runs, waits, is open or queued, and nothing
+/// is paused.
+pub fn backend_replaceable<'a, I>(statuses: I, sends_blocks: bool) -> bool
+where
+    I: IntoIterator<Item = &'a Value>,
+    I::IntoIter: Clone,
+{
+    let statuses = statuses.into_iter();
+    if tells_replaceable(statuses.clone(), sends_blocks) {
+        return statuses.into_iter().all(|s| s["replaceable"] == true);
     }
-    let busy = status.is_some_and(|m| {
-        m.values().any(|s| {
-            ["running", "waiting", "open_requests", "queued"].iter().any(|k| s[*k].as_u64().unwrap_or(0) > 0)
-                || s["paused"].as_bool() == Some(true)
-        })
-    });
-    (!busy).then(|| json!({}))
+    !statuses.into_iter().any(|s| {
+        ["running", "waiting", "open_requests", "queued"].iter().any(|k| s[*k].as_u64().unwrap_or(0) > 0)
+            || s["paused"].as_bool() == Some(true)
+    })
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -498,6 +515,25 @@ mod tests {
         assert_eq!(replacing_shutdown(&json!({ "index": {}, "status": { "a": idle } })), Some(json!({})));
         let paused = json!({ "running": 0, "waiting": 0, "open_requests": 0, "queued": 0, "paused": true });
         assert_eq!(replacing_shutdown(&json!({ "index": {}, "status": { "a": paused } })), None);
+    }
+
+    /// 8.14's rule, as the screen calls it with this PC's machine's `status` map.
+    #[test]
+    fn the_restart_button_follows_the_same_rule_as_replacing_the_backend() {
+        use std::collections::HashMap;
+        let status = |pairs: &[(&str, Value)]| -> HashMap<String, Value> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        };
+        let idle = json!({ "running": 0, "waiting": 0, "open_requests": 0, "queued": 0, "paused": false });
+        let working = json!({ "running": 1, "waiting": 0, "open_requests": 0, "queued": 0, "paused": false });
+        assert!(backend_replaceable(status(&[]).values(), false));
+        assert!(backend_replaceable(status(&[("a", idle.clone())]).values(), false), "an older backend, idle");
+        assert!(!backend_replaceable(status(&[("a", idle), ("b", working.clone())]).values(), false));
+        let mut limited = working;
+        limited["replaceable"] = json!(true);
+        assert!(backend_replaceable(status(&[("a", limited.clone())]).values(), false), "it tells");
+        limited["replaceable"] = json!(false);
+        assert!(!backend_replaceable(status(&[("a", limited)]).values(), true));
     }
 
     #[test]

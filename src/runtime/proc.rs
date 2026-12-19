@@ -18,7 +18,7 @@ pub(super) fn tree_command(cmd: &mut Command) {
 }
 
 /// Whether a process with this id is running.
-pub(super) fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks that the process exists and may be signalled.

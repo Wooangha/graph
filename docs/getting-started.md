@@ -9,6 +9,8 @@ This guide takes you from the download to two agents working together. The app's
 
 On another system, or to change the code, [build it from source](../README.md#build-from-source).
 
+New versions come through the app: **개요 → 설정 → 앱 업데이트** (overview → settings → app update).
+
 ## 2. First run
 
 A PC without a graph shows a setup screen with three steps:

@@ -753,7 +753,9 @@ impl GraphEditor {
         let scroll = div().id("overview").flex_1().min_h_0().overflow_y_scroll().p_4().flex().flex_col().gap_4();
         match tab {
             OverviewTab::Usage => scroll.child(self.render_usage_card()).child(quota_card),
+            // The cards' order: `update_check::CARD_INDEX` counts them to scroll to 앱 업데이트.
             OverviewTab::Settings => scroll
+                .track_scroll(&self.update.scroll)
                 .child(
                     div().flex().flex_col().gap_2().child(section_label("기본 모델")).child(
                         card()
@@ -779,6 +781,7 @@ impl GraphEditor {
                         .child(card().gap_3().children(limit_rows).child(self.render_budget_rows(cx))),
                 )
                 .child(self.render_notify_card(cx))
+                .child(self.render_update_card(cx))
                 .child(self.render_backend_card(cx))
                 .children(self.render_confirm(Confirm::ShutdownBackend, cx))
                 .children(self.render_remote_backend_card(cx))

@@ -38,6 +38,7 @@ pub use outside::{held_agents, limited_agents, waits_only_outside};
 mod pending;
 pub use pending::waiting_inbox;
 mod proc;
+pub(crate) use proc::pid_alive;
 mod saving;
 mod scheduler;
 mod slots;

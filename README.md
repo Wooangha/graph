@@ -153,7 +153,19 @@ A usage limit that holds agents back for long (**오래 막힘**) gets one **한
 
 Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), long usage limits (**사용 한도로 오래 멈췄을 때**, on), and OS notifications while the window is in the background (off).
 
-The same card has **새 버전이 나왔을 때** (on by default): at most once a day the app asks GitHub for the latest release and tells you once per new version. It only notifies; nothing is downloaded or installed.
+### Updating the app
+
+The card **앱 업데이트** (overview → 설정, below 알림) shows this app's version and whether a newer one is out. With **새 버전 자동 확인** (on by default) the app asks GitHub at most once a day and tells you once per new version; **지금 확인** asks right away, also when the automatic check is off. Only published releases count, and only a higher `x.y.z` than yours: the app never installs the same or a lower version.
+
+On Windows, **업데이트** downloads the new app zip, goes ahead only if its size and the SHA-256 GitHub lists for it match, unpacks it and checks the new app's version. The card then says the version is ready and offers **다시 시작**; nothing changes before you press it, and a ready version stays ready if you close the app instead. Restarting renames the running exe to `<name>.old-<version>`, puts the new one in its place under the same name (shortcuts and pinned icons keep working) and starts it. If the new app doesn't show that it started within 20 seconds, the old one puts itself back and says **새 버전이 켜지지 않아 이전 버전으로 돌아왔어요**. Only the app restarts: the backend keeps running, so agents don't stop.
+
+On macOS the card shows a newer version with **릴리스 보기**: download it from the release page as before (replacing the app from inside it comes later). On Linux and for an app built from source the card shows the same link and why it can't update itself.
+
+This PC's backend is replaced with the app's build only when the app starts and no agent is working. If it still runs the previous build, the card says so in amber, and **앱 다시 시작** (pressable once the agents are idle) restarts the app to replace it.
+
+**Going back by hand.** The new app removes the previous exe as soon as its window is up. If `<name>.old-<version>` is still next to it (it could not be removed), quit the app, rename the new exe out of the way and rename the `.old-…` file back to the exe's name. Otherwise download the previous version's zip from the [releases](https://github.com/Wooangha/graph/releases) page and extract it over the app's folder. Your graphs and settings are kept either way.
+
+**Remote backends** are never put back to an older version. When one is newer than this app, the **원격 데몬** card says so in amber and offers **앱 업데이트** (this card, checking at once) instead of updating the remote.
 
 ### Budgets
 
@@ -227,7 +239,7 @@ ssh -N -L 7878:127.0.0.1:7878 user@remote-host
 
 Only the web console page takes `?token=`. Scripts that call `/api/*` must send the header `Authorization: Bearer <token>`.
 
-Installing the backend on a Linux or macOS machine uses the release of the same version as the app, and goes ahead only if the file matches the SHA-256 that GitHub lists for it. It is installed as `~/.ai-graph/bin/ai-graph`. If that machine has no internet, this PC downloads the file (kept in `remote-bins/<version>/` in the store folder) and sends it over SSH.
+Installing the backend on a Linux or macOS machine uses the release of the same version as the app, and goes ahead only if the file matches the SHA-256 that GitHub lists for it. It is installed as `~/.ai-graph/bin/ai-graph`. A newer version already there is left alone (update the app instead); `ai-graph machine install --from <path-or-url>` installs what you give. If that machine has no internet, this PC downloads the file (kept in `remote-bins/<version>/` in the store folder) and sends it over SSH.
 
 ### Build from source
 

@@ -1,3 +1,6 @@
+// The screen (docs/app-update-spec.md 2, `editor::update_check`) uses most of it.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+mod app_update;
 mod attachments;
 mod backoff;
 mod capabilities;
@@ -54,6 +57,11 @@ fn take_login_path() {
     }
 }
 
+/// `ai-graph --version`, alone.
+fn is_version_query(args: &[String]) -> bool {
+    matches!(args, [only] if only == "--version")
+}
+
 /// Not the ones people set themselves, like `CARGO_HOME` or `CARGO_TARGET_DIR`.
 fn set_by_cargo_run(name: &str) -> bool {
     const NAMES: [&str; 7] = [
@@ -71,6 +79,12 @@ fn set_by_cargo_run(name: &str) -> bool {
 fn main() {
     drop_cargo_run_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // First of all: the update runs the new app with it to check it (docs/app-update-spec.md 4.5).
+    // No store, no backend, no login shell.
+    if is_version_query(&args) {
+        println!("{}", release::APP_VERSION);
+        return;
+    }
     if let Some(code) = machines::run_askpass_if_invoked(&args) {
         std::process::exit(code);
     }
@@ -156,13 +170,19 @@ fn mac_app_menu(editor: Option<gpui::Entity<editor::GraphEditor>>, cx: &mut App)
 
 #[cfg(feature = "gui")]
 fn run_desktop(args: &[String]) {
-    let (remote_selector, workspace_args) = match desktop_args(args) {
+    let DesktopArgs { remote: remote_selector, workspace: workspace_args, after_update } = match desktop_args(args) {
         Ok(options) => options,
         Err(error) => {
             eprintln!("{error:#}");
             std::process::exit(2);
         }
     };
+    // Started by an update: mark that it started, then let the old app end before this one talks
+    // to the backend (docs/app-update-spec.md 4.5). The screen reads the pid back.
+    if let Some(old_pid) = after_update {
+        app_update::set_after_update_pid(old_pid);
+        app_update::begin_after_update(store::Store::open_default().root(), old_pid);
+    }
     let open_workspace = workspace_to_open(&workspace_args, remote_selector.is_some());
     // `agy models` hits the network; warm the list up off the UI thread.
     std::thread::spawn(|| model::Runtime::Agy.model_options());
@@ -257,13 +277,27 @@ fn run_desktop(args: &[String]) {
     });
 }
 
+/// The desktop app's arguments.
 #[cfg(feature = "gui")]
-fn desktop_args(args: &[String]) -> anyhow::Result<(Option<String>, Vec<String>)> {
+#[derive(Debug, PartialEq, Eq)]
+struct DesktopArgs {
+    remote: Option<String>,
+    workspace: Vec<String>,
+    /// `--after-update <pid>`: the old app's pid when an update started this one.
+    after_update: Option<u32>,
+}
+
+#[cfg(feature = "gui")]
+fn desktop_args(args: &[String]) -> anyhow::Result<DesktopArgs> {
     let mut remote = None;
     let mut workspace = Vec::new();
+    let mut after_update = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--remote" {
+        if arg == "--after-update" {
+            // Taken with its value, or the pid would open as a folder. Not a number: ignored.
+            after_update = args.next().and_then(|pid| pid.trim().parse::<u32>().ok()).filter(|pid| *pid > 0);
+        } else if arg == "--remote" {
             anyhow::ensure!(remote.is_none(), "--remote may only be specified once");
             let value = args
                 .next()
@@ -274,7 +308,7 @@ fn desktop_args(args: &[String]) -> anyhow::Result<(Option<String>, Vec<String>)
             workspace.push(arg.clone());
         }
     }
-    Ok((remote, workspace))
+    Ok(DesktopArgs { remote, workspace, after_update })
 }
 
 #[cfg(feature = "gui")]
@@ -436,6 +470,11 @@ fn machine_command(args: &[String]) -> anyhow::Result<()> {
         Some("install") => {
             let (selector, source) = parse_machine_install(&args[1..])?;
             let cfg = find_machine(&list, selector).ok_or_else(|| anyhow!("unknown machine {selector:?}"))?.clone();
+            // Never put a newer remote back to this version (docs/app-update-spec.md 7). A file
+            // given with `--from` is the user's choice.
+            let installed = if source.is_none() { machines::installed_app_version(&cfg) } else { None };
+            app_update::install_precheck(installed.as_deref(), release::APP_VERSION, source.is_some())
+                .map_err(|refused| anyhow!(refused))?;
             println!("{}에 Wovi를 설치하는 중이에요…", cfg.label);
             let installed_path = machines::install_remote(&cfg, &root, source)?;
             let saved = list.iter_mut().find(|saved| saved.id == cfg.id).expect("selected a saved machine");
@@ -729,14 +768,36 @@ mod command_tests {
     #[cfg(feature = "gui")]
     #[test]
     fn desktop_remote_target_is_not_used_as_a_workspace() {
-        let (remote, workspace) = desktop_args(&args(&["--remote", "user@box:2222", "project"])).unwrap();
-        assert_eq!(remote.as_deref(), Some("user@box:2222"));
-        assert_eq!(workspace, args(&["project"]));
+        let parsed = desktop_args(&args(&["--remote", "user@box:2222", "project"])).unwrap();
+        assert_eq!(parsed.remote.as_deref(), Some("user@box:2222"));
+        assert_eq!(parsed.workspace, args(&["project"]));
         assert_eq!(workspace_to_open(&args(&["/remote/project"]), true).as_deref(), Some("/remote/project"));
         assert!(workspace_to_open(&[], true).is_none());
         assert!(desktop_args(&args(&["--remote"])).is_err());
         assert!(desktop_args(&args(&["--remote", "--other"])).is_err());
         assert!(desktop_args(&args(&["--remote", "one", "--remote", "two"])).is_err());
+    }
+
+    /// 8.13: `--after-update` and its value are taken out before the folder argument.
+    #[cfg(feature = "gui")]
+    #[test]
+    fn after_update_and_its_pid_are_not_a_workspace() {
+        let parsed = desktop_args(&args(&["--after-update", "4242", "project"])).unwrap();
+        assert_eq!(parsed.after_update, Some(4242));
+        assert_eq!(parsed.workspace, args(&["project"]));
+        let parsed = desktop_args(&args(&["project", "--after-update", "soon"])).unwrap();
+        assert_eq!((parsed.after_update, parsed.workspace), (None, args(&["project"])), "not a number: ignored");
+        let parsed = desktop_args(&args(&["--after-update"])).unwrap();
+        assert_eq!((parsed.after_update, parsed.workspace.len()), (None, 0));
+        assert_eq!(desktop_args(&args(&["9"])).unwrap().after_update, None);
+    }
+
+    #[test]
+    fn only_a_lone_version_flag_prints_the_version() {
+        assert!(is_version_query(&args(&["--version"])));
+        for other in [&[][..], &["--version", "x"], &["version"], &["daemon", "--version"]] {
+            assert!(!is_version_query(&args(other)), "{other:?}");
+        }
     }
 
     #[test]
