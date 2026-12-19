@@ -109,6 +109,9 @@ fn write_deletion_record(dir: Option<&std::path::Path>, lines: &[String]) {
     }
 }
 
+/// Agent 0 would take the user's questions (`to` 0, docs/ask-user-spec.md 2.1).
+const NODE_ZERO: &str = "번호 0인 에이전트는 만들 수 없어요";
+
 /// Ids and watermarks past this are refused: nobody makes that many, and `next_id` adds one.
 const MAX_ID: u64 = 1 << 48;
 
@@ -339,6 +342,10 @@ impl State {
         let rev_before = self.graph_rev;
         let applied = if diff.max_id() >= MAX_ID {
             Err("번호가 너무 커요".to_string())
+        } else if diff.node_changes().iter().any(|(id, b, a)| *id == 0 && b.is_none() && a.is_some())
+            && self.graph.node(0).is_none()
+        {
+            Err(NODE_ZERO.to_string())
         } else {
             let source = ChangeSource {
                 save_id: (!save_id.is_empty()).then(|| save_id.to_string()),
@@ -376,6 +383,10 @@ impl State {
         };
         if graph.next_id_hint >= MAX_ID || ids(&graph).iter().any(|id| *id >= MAX_ID) {
             return Err("번호가 너무 커요".into());
+        }
+        // A graph that has agent 0 already stays editable; one isn't made.
+        if graph.node(0).is_some() && self.graph.node(0).is_none() {
+            return Err(NODE_ZERO.into());
         }
         // What the editor can't have known of, so can't have deleted: numbers from its own next
         // number on, and what a newer editor, an agent or the app made after `seen` (a newer

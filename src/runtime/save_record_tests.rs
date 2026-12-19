@@ -375,3 +375,32 @@ fn saves_at_once_at_the_size_limit_keep_the_older_record() {
     assert_eq!(now.lines().count(), 16, "two lines from each of the eight saves: {now}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn an_editor_makes_no_agent_zero_but_edits_a_graph_that_has_one() {
+    // A diff or a whole graph that adds agent 0 is refused.
+    let (rt, [a, ..]) = backend();
+    let known = graph(&rt);
+    let mut zero = known.clone();
+    let id = zero.add_agent(Runtime::ClaudeCli, 1., 1.);
+    let n = zero.nodes.iter_mut().find(|n| n.id == id).unwrap();
+    n.id = 0;
+    n.name = "zero".into();
+    let out = rt.apply_editor_changes(&[change("s-1", &known, &zero, Some(rev(&rt)))], None).unwrap();
+    assert!(!out.results[0].ok);
+    assert_eq!(out.results[0].error.as_deref(), Some("번호 0인 에이전트는 만들 수 없어요"));
+    let whole = rt.apply_editor_received(Received::Json(&serde_json::to_value(&zero).unwrap()), rev(&rt));
+    assert_eq!(whole.unwrap_err().to_string(), "번호 0인 에이전트는 만들 수 없어요");
+    assert!(graph(&rt).node(0).is_none());
+    // A graph saved with one already stays editable, by diff and whole.
+    let mut g = known.clone();
+    g.nodes.iter_mut().find(|n| n.id == a).unwrap().id = 0;
+    let rt = AgentRuntime::inert();
+    rt.sync_graph(&g);
+    let known = graph(&rt);
+    let moved = edited(&known, |g| g.node_mut(0).unwrap().x = 5.);
+    assert!(rt.apply_editor_changes(&[change("s-1", &known, &moved, Some(rev(&rt)))], None).unwrap().results[0].ok);
+    let moved = edited(&graph(&rt), |g| g.node_mut(0).unwrap().y = 6.);
+    rt.apply_editor_received(Received::Json(&serde_json::to_value(&moved).unwrap()), rev(&rt)).unwrap();
+    assert_eq!(graph(&rt).node(0).unwrap().y, 6.);
+}
