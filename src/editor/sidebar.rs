@@ -9,6 +9,10 @@ use crate::model::{GroupKind, LimitKind, Runtime};
 use std::rc::Rc;
 
 use crate::quota::{self, QuotaInfo};
+use crate::quota_ahead;
+
+/// How old the account check may get while the overview shows before it is checked again.
+const QUOTA_STALE_SECS: i64 = 30 * 60;
 use crate::runtime::{Status, Usage};
 
 use super::components::{
@@ -344,11 +348,33 @@ impl GraphEditor {
         } else {
             div().flex_none().child(stop_all.px_2().text_color(rgb(FAINT)).child("■"))
         };
+        // A week that runs out before it resets at this pace (quota-routing spec 6); nothing otherwise.
+        let week_chips: Vec<_> = self
+            .weekly_runs_out(quota::now_secs())
+            .into_iter()
+            .map(|(rt, used)| {
+                div()
+                    .id(SharedString::from(format!("week-chip-{}", rt.label())))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(alpha(AMBER, 0x1e))
+                    .text_size(px(FS_META))
+                    .text_color(rgb(AMBER))
+                    .cursor_pointer()
+                    .child(format!("{} 주간 {used:.0}%", rt.label()))
+                    .tooltip(tip("이 속도면 초기화 전에 바닥나요. 눌러서 사용량 보기"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_overview_tab(OverviewTab::Usage, cx)))
+            })
+            .collect();
         let right = div()
             .flex_none()
             .flex()
             .items_center()
             .gap_1()
+            .children(week_chips)
             .children(turns_warn)
             .child(
                 ghost("palette-btn")
@@ -510,7 +536,9 @@ impl GraphEditor {
             match self.selected.filter(|id| self.graph.node(*id).is_some()) {
                 Some(id) => self.render_node_panel(id, cx),
                 None => {
-                    if self.shown_quota().is_none() && !self.quota_loading_here() {
+                    // Again after a while: the toolbar's week chip goes by it.
+                    let old = |q: &super::QuotaView| quota::now_secs() - q.checked_at > QUOTA_STALE_SECS;
+                    if self.shown_quota().is_none_or(old) && !self.quota_loading_here() {
                         self.refresh_quota(cx);
                     }
                     self.render_root_panel(cx)
@@ -1092,6 +1120,21 @@ impl GraphEditor {
         )
     }
 
+    /// The accounts whose weekly window runs out before it resets at this pace, and how much of it
+    /// is used: from the last account check of the machine shown.
+    fn weekly_runs_out(&self, now: i64) -> Vec<(Runtime, f64)> {
+        let Some(shown) = self.shown_quota() else { return Vec::new() };
+        let claude = shown.claude.clone().unwrap_or_else(quota::claude_quota);
+        [(Runtime::CodexCli, shown.codex.clone()), (Runtime::Agy, shown.agy.clone()), (Runtime::ClaudeCli, claude)]
+            .into_iter()
+            .filter_map(|(rt, info)| {
+                let QuotaInfo::Available(q) = info else { return None };
+                let w = quota_ahead::weekly_window(&q, now).filter(|w| quota_ahead::runs_out_before_reset(w, now))?;
+                Some((rt, w.used_percent))
+            })
+            .collect()
+    }
+
     /// Account rate-limit windows reported by the CLIs themselves (see `crate::quota`).
     fn render_account_quota(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let now = quota::now_secs();
@@ -1171,6 +1214,19 @@ impl GraphEditor {
             match info {
                 QuotaInfo::Available(q) => {
                     let plan = q.plan.clone();
+                    let warnings: Vec<_> = q
+                        .windows
+                        .iter()
+                        .filter_map(|w| Some((w.label.clone(), quota_ahead::warning(w, now)?)))
+                        .collect();
+                    let several = warnings.len() > 1;
+                    let warnings = warnings.into_iter().map(move |(label, text)| {
+                        div().text_xs().text_color(rgb(AMBER)).child(if several {
+                            format!("{label} · {text}")
+                        } else {
+                            text
+                        })
+                    });
                     let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
                     let tiles: Vec<_> = q
                         .windows
@@ -1200,6 +1256,7 @@ impl GraphEditor {
                             .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
                         )
                         .child(div().flex().flex_col().children(tiles))
+                        .children(warnings)
                         .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
                 }
                 QuotaInfo::Missing(why) => div()
@@ -1211,6 +1268,15 @@ impl GraphEditor {
             }
         };
         let divider = || div().h(px(1.)).bg(rgb(BORDER));
+        // Slower use is the user's call: the setting is one click away (spec 6).
+        let runs_out = |info: &QuotaInfo| matches!(info, QuotaInfo::Available(q) if q.windows.iter().any(|w| quota_ahead::runs_out_before_reset(w, now)));
+        let slow_down = [&codex, &agy, &claude].into_iter().any(runs_out).then(|| {
+            ghost("quota-slow-down")
+                .text_xs()
+                .text_color(rgb(BLUE))
+                .child("동시 실행 수를 줄이면 천천히 써요")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_overview_tab(OverviewTab::Settings, cx)))
+        });
         div()
             .flex()
             .flex_col()
@@ -1242,6 +1308,7 @@ impl GraphEditor {
                     .child(section(Runtime::Agy, agy, this_pc))
                     .child(divider())
                     .child(section(Runtime::ClaudeCli, claude, false))
+                    .children(slow_down)
                     .child(
                         div()
                             .text_xs()
