@@ -373,6 +373,26 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 .modal .box p{margin:0;color:var(--muted);font-size:13px}
 #toast{position:fixed;right:16px;bottom:16px;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:9px 14px;display:none;max-width:60vw;z-index:20}
 #toast.on{display:block}
+.qsec{font-size:12px;color:var(--muted);margin:14px 0 4px}
+.q{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
+.q .hd{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted)}
+.q .hd b{color:var(--text)}
+.q .path{font-size:12px;color:var(--muted);margin-top:2px;white-space:pre-wrap;word-break:break-word}
+.q .gone{font-size:12px;color:var(--muted);opacity:.8}
+.q .quote{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:8px 0}
+.q .quote .lbl{font-size:11px;color:var(--muted)}
+.q .quote .txt{white-space:pre-wrap;word-break:break-word}
+.q .quote .ctx{white-space:pre-wrap;word-break:break-word;color:var(--muted);font-size:13px;margin-top:4px}
+.q .opt{display:flex;gap:8px;align-items:flex-start;padding:4px 0;cursor:pointer}
+.q .opt .d{color:var(--muted);font-size:12px}
+.q .rec{font-size:11px;color:var(--warn);margin-left:4px}
+.q textarea{width:100%;resize:vertical;min-height:52px;margin-top:6px}
+.q .acts{display:flex;gap:8px;align-items:center;margin-top:6px}
+.q .acts .spacer{flex:1}
+.q .done{color:var(--ok)}
+.q .fail{color:var(--err);font-size:12px;margin-top:4px}
+.tab .n{font-size:11px;background:var(--warn);color:#1a1918;border-radius:99px;padding:0 6px;margin-left:4px}
+.tab .n:empty{display:none}
 @media(max-width:760px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{max-height:36vh}}
 </style>
 </head>
@@ -399,6 +419,7 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
       <button class="tab on" data-tab="log">로그 · 채팅</button>
       <button class="tab" data-tab="timeline">타임라인</button>
       <button class="tab" data-tab="term">터미널</button>
+      <button class="tab" data-tab="ask">질문<span class="n" id="askCount"></span></button>
     </div>
     <div class="view on" id="v-log">
       <div class="bar" id="nodeBar"><span class="stat">왼쪽에서 에이전트를 선택하세요.</span></div>
@@ -410,6 +431,9 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
     </div>
     <div class="view" id="v-timeline">
       <div class="scroll" id="timeline"></div>
+    </div>
+    <div class="view" id="v-ask">
+      <div class="scroll" id="questions"></div>
     </div>
     <div class="view" id="v-term">
       <div class="bar"><span class="stat" id="termCwd"></span><span class="spacer"></span><span class="badge" id="termState">idle</span></div>
@@ -562,11 +586,11 @@ async function poll(){
     $("setupModal").classList.toggle("on",s.graph===null);
     if(s.graph===null){st=null;$("stats").textContent="그래프 없음";$("agents").replaceChildren(el("div","empty","그래프가 없어요"));return;}
     st=s;renderHeader();renderAgents();
-    if(tab==="log")await pollLog();else if(tab==="timeline")renderTimeline();else await pollTerm();
+    if(tab==="log")await pollLog();else if(tab==="timeline")renderTimeline();else if(tab==="term")await pollTerm();
   }catch(e){if(e.message!=="401")setConn(false);}
   finally{busy=false;}
 }
-function setTab(t){tab=t;for(const b of document.querySelectorAll(".tab"))b.classList.toggle("on",b.dataset.tab===t);for(const v of ["log","timeline","term"])$("v-"+v).classList.toggle("on",v===t);}
+function setTab(t){tab=t;for(const b of document.querySelectorAll(".tab"))b.classList.toggle("on",b.dataset.tab===t);for(const v of ["log","timeline","term","ask"])$("v-"+v).classList.toggle("on",v===t);}
 for(const b of document.querySelectorAll(".tab"))b.onclick=()=>{setTab(b.dataset.tab);poll();};
 async function send(){
   const t=$("msg").value;if(!t.trim())return;
@@ -586,8 +610,86 @@ $("cmd").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();ru
 $("termStop").onclick=()=>act("POST","/api/terminal/stop",{},"터미널을 중지했어요");
 $("setupOk").onclick=()=>{const w=$("setupWs").value.trim();if(!w){toast("작업 폴더를 입력하세요");return;}act("POST","/api/store/open_workspace",{workspace:w},"그래프를 만들었어요");};
 $("setupWs").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)$("setupOk").click();};
+// Questions agents ask the user (ask-user spec 3, stage 3): from `/api/inbox`, asked again only
+// when `/api/graphs` says its `inbox_rev` (or the backend) changed. A card stays while its
+// question is open, so what is being written survives every refresh. Every text goes in as text.
+let inboxKey=null,inboxBusy=false;
+const cards=new Map();
+function ago(ms){const m=Math.max(0,Math.round((Date.now()-ms)/60000));return m<1?"방금":m<60?`${m}분 전`:m<1440?`${Math.floor(m/60)}시간 전`:`${Math.floor(m/1440)}일 전`;}
+function qKey(q){return q.graph+"/"+q.id;}
+function questionCard(q){
+  const c=el("div","q");c.dataset.key=qKey(q);
+  const hd=el("div","hd");hd.append(el("b",null,q.name),el("span",null,`${q.graph_name} · ${ago(q.created_ms)}`));
+  c.append(hd);
+  const p=q.path||{};const steps=[];if(p.first_line)steps.push(`"${p.first_line}"`);for(const a of p.agents||[])steps.push(a);
+  if(steps.length>1)c.append(el("div","path",steps.join(" › ")));
+  if(q.upstream_closed)c.append(el("div","gone","맡긴 요청은 이미 끝났어요. 답하면 이 에이전트만 이어서 일해요"));
+  const quote=el("div","quote");quote.append(el("div","lbl","에이전트의 질문"),el("div","txt",q.ask.question));
+  if(q.ask.context)quote.append(el("div","ctx",q.ask.context));
+  c.append(quote);
+  if(!q.blocking&&q.ask.default!=null)c.append(el("div","gone",`기본값으로 진행 중: ${q.ask.default}`));
+  let choice=null;
+  const opts=q.ask.options||[];
+  const name="q-"+qKey(q);
+  for(const o of opts){
+    const row=el("label","opt");const r=el("input");r.type="radio";r.name=name;r.value=o.label;
+    r.onchange=()=>{choice=o.label;sync();};
+    const t=el("div");const l=el("span",null,o.label);t.append(l);
+    if(q.ask.recommend===o.label)t.append(el("span","rec","추천"));
+    if(o.detail)t.append(el("div","d",o.detail));
+    row.append(r,t);c.append(row);
+  }
+  const ta=el("textarea");ta.placeholder="직접 쓰거나 덧붙이기 (비밀번호나 키는 적지 마세요)";
+  ta.oninput=sync;c.append(ta);
+  const acts=el("div","acts");
+  const free=el("button",null,"알아서 해 주세요");
+  const send=el("button","primary","보내기");send.title="답은 에이전트에게 글로만 전해져요. 앱의 권한은 바뀌지 않아요";
+  const fail=el("div","fail");
+  acts.append(free,el("span","spacer"),send);c.append(acts,fail);
+  function sync(){send.disabled=!(choice||ta.value.trim());}
+  sync();
+  async function answer(body,shown){
+    send.disabled=free.disabled=ta.disabled=true;send.textContent="보내는 중…";fail.textContent="";
+    try{
+      const j=await api("POST",`/api/g/${encodeURIComponent(q.graph)}/question/${q.id}/answer`,body);
+      const done=el("div","done",j.paused?"✓ 답했어요. 그래프가 멈춰 있어서 이어서 진행하면 전해져요":`✓ 답했어요: ${shown}`);
+      c.replaceChildren(hd,done);c.dataset.answered="1";inboxKey=null;
+    }catch(e){
+      send.textContent="보내기";free.disabled=ta.disabled=false;sync();
+      if(e.message!=="401")fail.textContent=`보내지 못했어요. 다시 보내 주세요: ${e.message}`;
+    }
+  }
+  send.onclick=()=>{const text=ta.value.trim();const body={};if(choice)body.choice=choice;if(text)body.text=text;answer(body,[choice,text].filter(Boolean).join(" · "));};
+  free.onclick=()=>answer({delegate:true},"알아서 해 주세요");
+  return c;
+}
+function renderQuestions(list){
+  const box=$("questions");
+  const open=new Set(list.map(qKey));
+  // Answered here: kept, folded. Closed elsewhere: dropped unless something was written in it.
+  for(const [k,c] of cards){if(open.has(k)||c.dataset.answered)continue;const ta=c.querySelector("textarea");
+    if(ta&&ta.value.trim()){if(!c.dataset.closed){c.dataset.closed="1";for(const i of c.querySelectorAll("button,input,textarea"))i.disabled=true;c.append(el("div","gone","질문이 닫혔어요. 쓴 글은 복사해서 채팅으로 보낼 수 있어요"));}continue;}
+    c.remove();cards.delete(k);}
+  // New ones go below: nothing moves under what is being written (oldest first the first time).
+  for(const q of list){const k=qKey(q);if(cards.has(k))continue;const c=questionCard(q);cards.set(k,c);box.append(c);}
+  const blocking=list.filter(q=>q.blocking).length,defaults=list.length-blocking;
+  for(const e of [...box.children])if(!e.classList.contains("q"))e.remove();
+  if(!cards.size){box.append(el("div","empty","확인할 것이 없어요"),el("div","empty","에이전트가 물으면 여기에 모여요"));}
+  else box.prepend(el("div","qsec",`질문 ${blocking}`+(defaults?` · 기본값으로 진행 중 ${defaults}`:"")));
+  $("askCount").textContent=blocking?String(blocking):"";
+}
+async function pollInbox(){
+  if(!token||inboxBusy)return;inboxBusy=true;
+  try{
+    const g=await api("GET","/api/graphs");
+    const key=`${g.started_ms}:${g.inbox_rev}`;
+    if(key!==inboxKey){const j=await api("GET","/api/inbox");inboxKey=key;renderQuestions(j.questions||[]);}
+  }catch(e){}
+  finally{inboxBusy=false;}
+}
 setInterval(poll,1000);
-poll();
+setInterval(pollInbox,2000);
+poll();pollInbox();
 </script>
 </body>
 </html>
@@ -636,6 +738,33 @@ mod tests {
         }
         // Text only ever goes in as text.
         assert!(!poll.contains("innerHTML"));
+    }
+
+    /// Ask-user stage 3 test 1, the console's side: its questions come from the API the app uses,
+    /// asked again only when `inbox_rev` moves, answers go to the question's route, and no text
+    /// ever goes in as HTML.
+    #[test]
+    fn console_lists_questions_from_the_inbox_and_answers_them_as_text() {
+        let script = CONSOLE_HTML.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
+        for part in [
+            r#"const g=await api("GET","/api/graphs");"#,
+            "const key=`${g.started_ms}:${g.inbox_rev}`;",
+            r#"if(key!==inboxKey){const j=await api("GET","/api/inbox");"#,
+            "`/api/g/${encodeURIComponent(q.graph)}/question/${q.id}/answer`",
+            "answer({delegate:true},",
+            r#"el("div","lbl","에이전트의 질문"),el("div","txt",q.ask.question)"#,
+            r#"ta.placeholder="직접 쓰거나 덧붙이기 (비밀번호나 키는 적지 마세요)";"#,
+            r#"send.title="답은 에이전트에게 글로만 전해져요. 앱의 권한은 바뀌지 않아요";"#,
+            "j.paused?",
+        ] {
+            assert!(script.contains(part), "{part}");
+        }
+        for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {
+            assert!(!script.contains(sink), "{sink}");
+        }
+        // Text goes in through `el` (textContent) or text nodes only.
+        let el = script.split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
+        assert!(el.contains("e.textContent=text"));
     }
 
     /// The console's script parses, where `node` is installed.
