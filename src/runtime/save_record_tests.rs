@@ -349,3 +349,29 @@ fn a_diff_without_a_save_id_is_not_recorded_as_a_whole_graph() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn saves_at_once_at_the_size_limit_keep_the_older_record() {
+    let dir = log_dir("at-once");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = format!("{}\n", "o".repeat(1 << 20));
+    std::fs::write(dir.join(SAVE_DELETIONS_FILE), &old).unwrap();
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let (rt, [_, _, c]) = backend();
+                rt.lock().saving.log_dir = Some(dir);
+                let known = graph(&rt);
+                let mine = edited(&known, |g| g.remove_node(c));
+                save_one(&rt, change(&format!("s{i}-1"), &known, &mine, Some(rev(&rt))));
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    let before = std::fs::read_to_string(dir.join(format!("{SAVE_DELETIONS_FILE}.1"))).unwrap();
+    assert_eq!(before, old, "the record before the limit is kept whole");
+    let now = record(&dir);
+    assert_eq!(now.lines().count(), 16, "two lines from each of the eight saves: {now}");
+    std::fs::remove_dir_all(&dir).ok();
+}

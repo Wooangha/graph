@@ -18,12 +18,7 @@ impl Fixture {
                 id: "test".into(),
                 rt,
                 saved: AtomicU64::new(0),
-                files: Mutex::new(GraphFiles {
-                    logs: GraphLogs::new(dir.clone()),
-                    state: None,
-                    workspace: None,
-                    nodes_rev: None,
-                }),
+                files: Mutex::new(GraphFiles::new(GraphLogs::new(dir.clone()))),
             },
             node,
             dir,
