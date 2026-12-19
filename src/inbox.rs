@@ -6,6 +6,8 @@
 use crate::runtime::Ask;
 use serde::{Deserialize, Serialize};
 
+pub mod view;
+
 /// Replies kept per graph (spec 3: "그래프마다 최근 20개").
 pub const REPLIES_PER_GRAPH: usize = 20;
 /// The list has the start of a reply; `GET /api/g/{graph}/request/{id}` the whole of it.
