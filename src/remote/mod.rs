@@ -1457,6 +1457,127 @@ mod tests {
         let log = std::fs::read_to_string(crate::daemon_log::path(&f.dir)).unwrap_or_default();
         assert!(!log.contains(secret));
     }
+
+    /// Reply-rules spec test 30: the log the web console gets says how each line folds, as
+    /// `fold_marks` judges the node's whole log; not yet for the turn running now.
+    #[test]
+    fn node_log_says_how_lines_fold() {
+        use crate::runtime::{LogEntry, ReqId, Status, fold_marks};
+        use serde::Deserialize;
+        let f = fixture();
+        let c = client(&f);
+        let line = |kind, text: &str, turn| LogEntry { kind, text: text.into(), turn_id: turn, ..Default::default() };
+        let request = |req: ReqId, turn| LogEntry {
+            req_id: Some(req),
+            peer: Some("lead".into()),
+            turn_req: Some(req),
+            ..line(LogKind::RequestIn, &format!("← lead (req {req}): do it"), turn)
+        };
+        let answer = |req: ReqId, body: &str, turn| LogEntry {
+            req_id: Some(req),
+            peer: Some("lead".into()),
+            ..line(LogKind::ReplyOut, &format!("→ lead (req {req}): {body}"), turn)
+        };
+        let text = |body: &str, turn| line(LogKind::Assistant, body, turn);
+        let end = |turn| line(LogKind::System, "턴 종료 · 3s", turn);
+
+        let (running, from) = {
+            let mut s = f.rt.lock();
+            let st = s.nodes.get_mut(&f.node).unwrap();
+            st.status = Status::Running;
+            let now = st.running_turn().unwrap();
+            let done = |n: u64| Some(now + n);
+            let lines = [
+                // Answered with reply_message, then a closing text (tests 19, 20).
+                request(5, done(1)),
+                answer(5, "the result", done(1)),
+                text("정리했어요", done(1)),
+                end(done(1)),
+                request(6, done(2)),
+                answer(6, "same words", done(2)),
+                text("  same words\n", done(2)),
+                // The last text sent as the answer when the turn ended (test 21).
+                request(7, done(3)),
+                text("done", done(3)),
+                end(done(3)),
+                answer(7, "done", done(3)),
+                // Another request answered only (test 22), and lines without turns (test 24).
+                request(8, done(4)),
+                answer(9, "for Q", done(4)),
+                text("still on 8", done(4)),
+                answer(10, "old", None),
+                text("old text", None),
+                // The turn running now.
+                request(11, Some(now)),
+                answer(11, "live", Some(now)),
+                text("after the answer", Some(now)),
+            ];
+            let mut from = None;
+            for (seq, mut e) in (st.log_next_seq()..).zip(lines) {
+                e.seq = seq;
+                if e.turn_id == Some(now) && from.is_none() {
+                    from = Some(seq);
+                }
+                st.log.push(e);
+            }
+            (now, from.unwrap())
+        };
+
+        // (seq, folded_into, fold_kind) of every line the answer has.
+        let shown = |since: u64| {
+            let page = c.fetch_node_log(f.node, since).unwrap();
+            let lines: Vec<(u64, Option<u64>, Option<String>)> = page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let kind = e.get("fold_kind").map(|k| k.as_str().unwrap().to_string());
+                    (e["seq"].as_u64().unwrap(), e.get("folded_into").map(|i| i.as_u64().unwrap()), kind)
+                })
+                .collect();
+            (page, lines)
+        };
+        let judged = |running: Option<u64>| {
+            let s = f.rt.lock();
+            let log = &s.nodes[&f.node].log;
+            let marks = fold_marks(log, running);
+            log.iter()
+                .map(|e| {
+                    let m = marks.iter().find(|m| m.seq == e.seq);
+                    let kind = m.map(|m| serde_json::to_value(m.kind).unwrap().as_str().unwrap().to_string());
+                    (e.seq, m.map(|m| m.into), kind)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (page, all) = shown(0);
+        assert_eq!(all, judged(Some(running)));
+        let kinds: Vec<&str> = all.iter().filter_map(|l| l.2.as_deref()).collect();
+        assert_eq!(kinds, ["closing", "same", "delivered"], "{all:?}");
+        assert!(all.iter().filter(|l| l.0 >= from).all(|l| l.1.is_none()), "the running turn isn't judged");
+        assert_eq!(page["running_from"], from);
+
+        // In two pieces: a line keeps its mark even when what it folds into came before.
+        let mid = all[2].0;
+        let (_, tail) = shown(mid);
+        assert_eq!(tail, all[2..]);
+
+        // Read the way clients read log lines, with the new fields and without (older backends).
+        let entries = Vec::<LogEntry>::deserialize(&page["entries"]).unwrap();
+        assert_eq!(entries.len(), all.len());
+        let older = json!([{ "time": "t", "kind": "Assistant", "text": "x", "seq": 1 }]);
+        assert_eq!(Vec::<LogEntry>::deserialize(&older).unwrap()[0].seq, 1);
+        let kept = serde_json::to_string(&f.rt.lock().nodes[&f.node].log).unwrap();
+        assert!(!kept.contains("folded_into") && !kept.contains("fold_kind"), "the kept log has no marks");
+
+        // The turn is over: asked again from its first line, its lines are judged.
+        f.rt.lock().nodes.get_mut(&f.node).unwrap().status = Status::Idle;
+        let (page, after) = shown(from);
+        let start = all.iter().position(|l| l.0 == from).unwrap();
+        assert_eq!(after, judged(None)[start..]);
+        assert!(after.iter().any(|l| l.2.as_deref() == Some("closing")), "{after:?}");
+        assert!(page.get("running_from").is_none());
+    }
 }
 
 #[cfg(test)]

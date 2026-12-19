@@ -655,11 +655,39 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
     out
 }
 
+/// A log line as the web console gets it: with how it folds into another line when shown
+/// (reply-rules spec 5.2, step 4). Only in the answer; the kept `LogEntry` has no such fields, and
+/// a client reading the lines as `LogEntry` passes over them.
+#[derive(serde::Serialize)]
+struct ShownEntry<'a> {
+    #[serde(flatten)]
+    entry: &'a crate::runtime::LogEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folded_into: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fold_kind: Option<crate::runtime::FoldKind>,
+}
+
 pub(super) fn node_log(rt: &AgentRuntime, id: u64, since: u64) -> ApiResult {
     let s = rt.lock();
     let st = s.nodes.get(&id).ok_or_else(|| api_err(404, format!("unknown node {id}")))?;
-    let entries: Vec<&crate::runtime::LogEntry> = st.log.iter().filter(|e| e.seq >= since).collect();
-    Ok(json!({
+    let running = st.running_turn();
+    // Judged on the whole log: a line here can fold into one the console got before.
+    let marks: std::collections::HashMap<u64, crate::runtime::FoldMark> = if st.log.iter().any(|e| e.seq >= since) {
+        crate::runtime::fold_marks(&st.log, running).into_iter().map(|m| (m.seq, m)).collect()
+    } else {
+        Default::default()
+    };
+    let entries: Vec<ShownEntry> = st
+        .log
+        .iter()
+        .filter(|e| e.seq >= since)
+        .map(|entry| {
+            let mark = marks.get(&entry.seq);
+            ShownEntry { entry, folded_into: mark.map(|m| m.into), fold_kind: mark.map(|m| m.kind) }
+        })
+        .collect();
+    let mut out = json!({
         "node": id,
         "entries": entries,
         "first_seq": st.log.first().map_or(st.log_next_seq(), |l| l.seq),
@@ -667,7 +695,14 @@ pub(super) fn node_log(rt: &AgentRuntime, id: u64, since: u64) -> ApiResult {
         "reset": since < st.log.first().map_or(st.log_next_seq(), |l| l.seq) || since > st.log_next_seq(),
         "log_len": st.log.len(),
         "dropped_entries": st.dropped_entries,
-    }))
+    });
+    // The first line of the turn running now: its lines aren't judged yet, so the console gets
+    // them again from here once the turn is over.
+    let running_from = running.and_then(|turn| st.log.iter().find(|e| e.turn_id == Some(turn)).map(|e| e.seq));
+    if let Some(seq) = running_from {
+        out["running_from"] = seq.into();
+    }
+    Ok(out)
 }
 
 pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value) -> ApiResult {
