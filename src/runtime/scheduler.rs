@@ -87,7 +87,7 @@ pub(super) enum Ev {
     Session(String),
     Log(LogKind, String),
     /// A log line with the facts behind its text.
-    LogWith(LogKind, String, LogMeta),
+    LogWith(LogKind, String, Box<LogMeta>),
     /// Assistant text; the last one is the turn's answer.
     Text(String),
     /// Assistant text the CLI wrote itself, not the model (Claude's `<synthetic>` model, e.g. its
@@ -117,7 +117,7 @@ impl Ev {
     pub(super) fn tool(name: &str, line: String, call: Option<&str>) -> Self {
         let name = name.strip_prefix("mcp__graph__").unwrap_or(name);
         let meta = LogMeta { tool_name: Some(name.to_string()), call_id: call.map(String::from), ..LogMeta::default() };
-        Self::LogWith(LogKind::Tool, line, meta)
+        Self::LogWith(LogKind::Tool, line, Box::new(meta))
     }
 
     /// Adds what the agent said a tool call is for.
@@ -134,7 +134,7 @@ impl Ev {
     pub(super) fn tool_result(text: &str, failed: bool, call: Option<&str>) -> Self {
         let mark = if failed { TOOL_FAILED } else { "" };
         let meta = LogMeta { call_id: call.map(String::from), ..LogMeta::default() };
-        Self::LogWith(LogKind::ToolResult, format!("{mark}{}", retained(text, 6144)), meta)
+        Self::LogWith(LogKind::ToolResult, format!("{mark}{}", retained(text, 6144)), Box::new(meta))
     }
 
     /// The line that closes a turn, with what the turn used. It is only logged; `Ev::Usage` is
@@ -142,7 +142,7 @@ impl Ev {
     pub(super) fn summary(line: String, input: u64, output: u64, cost: Option<f64>) -> Self {
         let mut usage = Usage::default();
         usage.add(input, output, cost);
-        Self::LogWith(LogKind::System, line, LogMeta { usage: Some(usage), ..LogMeta::default() })
+        Self::LogWith(LogKind::System, line, Box::new(LogMeta { usage: Some(usage), ..LogMeta::default() }))
     }
 }
 
@@ -274,7 +274,7 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
             Ev::Log(kind, text) => node.push_log_with(kind, text, in_turn(LogMeta::default())),
             // Codex reports a call when it starts and again when it is done.
             Ev::LogWith(LogKind::Tool, _, meta) if meta.call_id.is_some() && is_logged(node, turn, &meta) => {}
-            Ev::LogWith(kind, text, meta) => node.push_log_with(kind, text, in_turn(meta)),
+            Ev::LogWith(kind, text, meta) => node.push_log_with(kind, text, in_turn(*meta)),
             Ev::Text(text) | Ev::CliText(text) => {
                 node.draft = None;
                 node.push_log_with(LogKind::Assistant, text.clone(), in_turn(LogMeta::default()));
