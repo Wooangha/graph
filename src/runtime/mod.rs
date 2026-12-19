@@ -14,6 +14,7 @@ mod cli;
 mod codex_guard;
 mod graph_change;
 mod limit_notice;
+mod log_fold;
 #[allow(unused_imports)]
 pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MAX_GRAPH_CHANGES, SaveResult};
 #[allow(unused_imports)]
@@ -77,6 +78,9 @@ mod tests;
 #[cfg(test)]
 mod unlimited_tests;
 
+// The app's activity log will fold with these too (reply-rules spec 5.2, stage 3).
+#[allow(unused_imports)]
+pub use log_fold::{FoldKind, FoldMark, fold_marks, normalize_body, reply_body};
 pub use mirror::OlderPage;
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
