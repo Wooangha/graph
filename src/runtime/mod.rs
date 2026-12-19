@@ -442,7 +442,17 @@ impl AgentRuntime {
         s.requests.clear();
         s.graph = project.graph.clone();
         // A saved agent named "user" could pass itself off as the user: it gets a new name.
-        let renamed = s.graph.rename_reserved();
+        let renamed: Vec<(u64, String, String)> = {
+            let old = s.graph.clone();
+            let renamed = s.graph.rename_reserved();
+            renamed
+                .into_iter()
+                .map(|(id, name)| {
+                    let was = old.node(id).map(|n| n.name.trim().to_string()).unwrap_or_default();
+                    (id, was, name)
+                })
+                .collect()
+        };
         s.graph_rev = project.rev.saturating_add(1).max(now_secs).max(s.graph_rev.saturating_add(1));
         s.graph_history = GraphHistory::new(s.graph_rev);
         let rev = s.graph_rev;
@@ -568,9 +578,9 @@ impl AgentRuntime {
             }
             s.nodes.insert(n.id, st);
         }
-        for (id, name) in renamed {
+        for (id, was, name) in renamed {
             if let Some(n) = s.nodes.get_mut(&id) {
-                n.push_log(LogKind::System, format!("이름 'user'는 사용자 전용이라 '{name}'(으)로 바꿨어요"));
+                n.push_log(LogKind::System, format!("이름 '{was}'는 사용자 전용이라 '{name}'(으)로 바꿨어요"));
             }
         }
         if resume {
@@ -696,7 +706,10 @@ impl AgentRuntime {
         let (to, content) = {
             let s = self.lock();
             let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
-            anyhow::ensure!(req.ask.is_none() && !req.went_to_user(&s.graph), "질문은 다시 보낼 수 없어요. 물었던 요청을 다시 보내 주세요");
+            anyhow::ensure!(
+                req.ask.is_none() && !req.went_to_user(&s.graph),
+                "질문은 다시 보낼 수 없어요. 물었던 요청을 다시 보내 주세요"
+            );
             anyhow::ensure!(
                 !req.open && matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted),
                 "실패하거나 중단된 요청만 다시 보낼 수 있어요"

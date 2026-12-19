@@ -17,7 +17,8 @@ use crate::model::{AgentNode, Edge, Graph, LimitKind, NODE_H, Runtime as Rt, is_
 /// How many changes one call may carry.
 const MAX_CHANGES: usize = 50;
 /// Names and roles go into other agents' system prompts, so they stay one short line (rule 5).
-const MAX_NAME: usize = 60;
+/// Names: as every name an agent or group gets (ask-user spec 5.2), not the 60 of rule 5.
+const MAX_NAME: usize = crate::inbox::NAME_CHARS;
 const MAX_DESCRIPTION: usize = 500;
 /// Claude gets the instructions as a command-line argument [추정].
 const MAX_SYSTEM_PROMPT: usize = 20_000;
@@ -420,6 +421,9 @@ impl<'s> Edit<'s> {
         check_line("name", name, MAX_NAME)?;
         if is_reserved(name) {
             return Err(format!("\"{name}\" is reserved"));
+        }
+        if let Some(problem) = crate::inbox::name_problem(name) {
+            return Err(problem);
         }
         let taken = self.g.nodes.iter().any(|n| Some(n.id) != except && n.name.trim() == name)
             || self.g.groups.iter().any(|x| x.name.trim() == name);

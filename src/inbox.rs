@@ -133,6 +133,13 @@ pub fn display_name(name: &str) -> String {
     shorten(&flat, NAME_CHARS)
 }
 
+/// A name made one an agent or group can have: on one line, nothing hidden, at most `max`
+/// characters, no `…` (spec 5.2).
+pub fn clean_name(name: &str, max: usize) -> String {
+    let flat = plain_text(name).split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(max).collect::<String>().trim().to_string()
+}
+
 /// `text` cut to `max` characters with `…` when it is longer.
 pub fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -155,4 +162,43 @@ pub fn name_problem(name: &str) -> Option<String> {
         return Some(format!("이름은 {NAME_CHARS}자까지예요"));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stage 2 test 4: control and direction characters go; markdown and addresses come through
+    /// as they were written; names are one line of at most 40 characters.
+    #[test]
+    fn hidden_characters_go_and_markdown_and_addresses_stay() {
+        let written =
+            "**굵게** [누르기](https://example.com/x?a=1)\r\n`코드`\t끝\u{202E}txt.exe\u{2066}\u{200B}\u{7}\u{1b}[31m";
+        assert_eq!(plain_text(written), "**굵게** [누르기](https://example.com/x?a=1)\n`코드`끝txt.exe[31m");
+        assert_eq!(plain_text("줄\n바꿈은\n\n남아요"), "줄\n바꿈은\n\n남아요");
+        for c in [
+            '\u{200B}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{061C}',
+            '\u{FEFF}', '\u{2060}', '\u{0}', '\u{7f}', '\u{85}',
+        ] {
+            assert_eq!(plain_text(&format!("a{c}b")), "ab", "{:?}", c);
+        }
+        assert_eq!(display_name("dev\n\u{202E}ui  팀"), "dev ui 팀");
+        let long = "가".repeat(50);
+        assert_eq!(display_name(&long).chars().count(), NAME_CHARS);
+        assert!(display_name(&long).ends_with('…'));
+        assert_eq!(display_name(&"가".repeat(40)), "가".repeat(40));
+        assert_eq!(clean_name(" a\u{202E}b \n c ", 36), "ab c");
+        assert_eq!(clean_name(&"n".repeat(50), 36), "n".repeat(36));
+    }
+
+    /// Spec 5.2: what a new or changed name may not have.
+    #[test]
+    fn a_name_is_one_line_without_hidden_characters_and_at_most_forty() {
+        assert_eq!(name_problem("dev-ui"), None);
+        assert_eq!(name_problem(&"n".repeat(40)), None);
+        assert_eq!(name_problem(&"n".repeat(41)).unwrap(), "이름은 40자까지예요");
+        assert_eq!(name_problem("a\nb").unwrap(), "이름에는 줄바꿈을 넣을 수 없어요");
+        assert!(name_problem("a\u{202E}b").unwrap().contains("보이지 않는 문자"));
+        assert!(name_problem("a\u{200B}b").is_some());
+    }
 }
