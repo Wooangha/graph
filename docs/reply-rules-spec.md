@@ -1,6 +1,7 @@
 # 답장 규칙: 하위 답을 다 받은 뒤에 답하기, 같은 답 두 번 보이지 않기
 
-상태: 확정 (요청 248·262, head). design-check 대조(249), qa 검토(250, 260 조건부 통과)를 반영했어요. 코드는 고치지 않았어요. 구현은 10장의 네 단계로 나눠요.
+상태: 확정 (요청 248·262, head). design-check 대조(249), qa 검토(250, 260 조건부 통과)를 반영했어요. 구현은 10장의 네 단계로 나눠요.
+구현 상태: 1·2·4단계와 3단계의 백엔드(`turn_req`, `fold_marks`) 완료, 3단계 앱 화면 남음. main의 4662167(`src/runtime/log_fold.rs`, `src/remote/server.rs`의 콘솔 JS, `src/runtime/types.rs`의 `push_log_with`)에 맞춰 5.2를 고쳤어요(요청 328).
 범위: `reply_message`의 거절 규칙, 턴 끝 처리, 에이전트에게 주는 안내문, 활동 로그·그룹 피드·웹 콘솔의 답장 표시.
 하지 않을 일: 요청 자료형(`Request`)에 새 필드나 새 enum 값 더하기, 기한 설정(`max_wait_min`) 바꾸기.
 더하는 로그 필드: `LogEntry.turn_req`(5.2, 3단계), 로그 응답의 `folded_into`(5.2, 4단계). 둘 다 없으면 직렬화하지 않아요.
@@ -215,6 +216,9 @@ When you are done, answer once: reply_message(request_id={r}), or end your turn 
 | 마무리 턴 | `finish_prompt`의 `System` 줄 | 그 요청 |
 | 상태 알림 턴 | `notice_prompt`가 남기는 줄 | 알림의 부모(`active`) |
 | 턴 끝 | 3.1 줄, 자동 답 `ReplyOut`, 초안 `Assistant` | 그 턴의 `active` |
+| 모든 턴 | 실행 중인 턴의 **첫 줄**(`push_log_with`에서, 그 줄에 `turn_req`가 따로 없을 때) | 그때의 `active` |
+
+- 마지막 줄은 빠진 자리를 막아요. 예를 들어 하위 답을 기다리는 동안 다른 줄이 지나가지 않으면 사용자 요청 줄이 다시 쓰이지 않아, 위 표의 자리만으로는 그 턴에 `turn_req`가 없을 수 있어요. 위 표의 자리에서 넣은 값이 먼저예요(`meta.turn_req`가 있으면 그것).
 
 - 판정은 그 턴(`turn_id`)의 항목 가운데 `turn_req`가 있는 첫 항목의 값을 써요. 없으면 접지 않아요(이전 로그 호환).
 - 부모가 이미 닫힌 늦은 답장 턴도 `turn_req`는 그 닫힌 부모예요. 그 턴에서 `reply_message`로 부모에 답할 수 없으니 접힐 일이 없어요.
@@ -228,7 +232,7 @@ When you are done, answer once: reply_message(request_id={r}), or end your turn 
 - **`chat_count`**: 지금은 `Assistant`가 `run`에 들어갈 때 더해요(activity.rs:1205). 후처리에서 마무리 글로 붙인 만큼 빼요.
 - **`item_last_seq`는 `ReplyOut.seq` 그대로예요.** 마무리 글의 seq로 바꾸면 `count_cards_since`(`N new ↓`)가 같은 카드를 두 번 세요. 마무리 글이 붙은 것은 `row_key`의 `sig`에만 반영해요.
 - 비교할 본문: `ReplyOut.text`의 머리(`→ {target} (req {id}): `)를 떼고 `normalize_body`로 비교해요. 지금 `ReplyDelivered` 판정과 같은 도우미를 써요.
-- 지금의 `ReplyDelivered` 합치기(activity.rs:1221)는 `turn_id`를 보지 않아요. 이번에 "양쪽 `turn_id`가 모두 `Some`인데 다르면 합치지 않는다"를 더해요. 한쪽이라도 `None`이면(이전 판 로그는 자동 답 `ReplyOut`이 `None`이에요) 지금처럼 내용만 보고 합쳐요. 이전 화면을 망가뜨리지 않게요.
+- `ReplyDelivered`(웹 콘솔은 `delivered`) 합치기: 양쪽 `turn_id`가 모두 `Some`인데 서로 다르면 합치지 않아요(`fold_marks`의 `apart`). 한쪽이라도 `None`이면(이전 판 로그는 자동 답 `ReplyOut`이 `None`이에요) 지금처럼 내용만 보고 합쳐요. 이전 화면을 망가뜨리지 않게요.
 
 **표시**:
 - 마무리 글은 따로 카드로 그리지 않아요. 그 턴의 마지막 `ReplyOut` 카드 안 아래쪽에 흐린 한 줄 `마무리 글 보기 ▸`로 접어 둬요.
@@ -249,7 +253,7 @@ When you are done, answer once: reply_message(request_id={r}), or end your turn 
 - Markdown 내보내기(`export_markdown`): 접지 않고 순서대로 쓰되, 머리를 `마무리 글`로 써요(지금은 에이전트 이름).
 
 **웹 콘솔**(remote/server.rs의 JS 렌더, 4단계):
-- 판정은 브라우저에서 하지 않아요. 백엔드가 `fold_marks`로 계산해 로그 응답(`GET /api/node/{id}/log`, routes.rs:651)의 항목에 `folded_into: seq`와 `fold_kind: "closing" | "same" | "delivered"`를 붙여요(없으면 직렬화하지 않음). 계산은 노드의 메모리 로그 전체로 하고, 돌려주는 조각의 항목에만 붙여요. 저장되는 `LogEntry`에는 넣지 않아요.
+- 판정은 브라우저에서 하지 않아요. 백엔드가 `fold_marks`로 계산해 로그 응답(`GET /api/node/{id}/log`, routes.rs:651)의 항목에 `folded_into: seq`와 `fold_kind`를 붙여요(없으면 직렬화하지 않음). `fold_kind`의 serde 이름은 `"closing"`, `"same"`, `"delivered"`예요(`FoldKind`). 계산은 노드의 메모리 로그 전체로 하고, 돌려주는 조각의 항목에만 붙여요. 저장되는 `LogEntry`에는 넣지 않아요.
   - 마무리 글(`Assistant`): `folded_into` = 붙을 답장 카드의 `ReplyOut.seq`, `fold_kind: "closing"`. 답장과 같은 내용이면 `"same"`이에요.
   - 자동 답과 겹친 `ReplyOut`: `folded_into` = 앞 `Assistant.seq`, `fold_kind: "delivered"`(앱의 `ReplyDelivered`와 같은 판정).
 - 웹 콘솔은 `folded_into`만 보고 그려요.
@@ -257,8 +261,9 @@ When you are done, answer once: reply_message(request_id={r}), or end your turn 
   - `"same"`: 그리지 않아요.
   - `"delivered"`: 그 seq의 줄 아래에 `답장 보냄 · req {id}` 한 줄로 그려요.
   - 줄마다 `data-seq`를 달아 뒤에 온 항목이 앞 줄을 찾을 수 있게 해요.
-- 실행 중인 턴은 표시가 없어요(`running_turn`). 턴이 끝나도 새 로그가 없을 수 있으니, 노드의 `running`이 참에서 거짓으로 바뀌면 그 턴의 첫 seq부터 다시 받아(`?since=`) 그 줄들을 바꿔 그려요. 지금 `log_next_seq === logNext`이면 건너뛰는 검사(server.rs:484)는 `running`이 같을 때만 건너뛰어요.
-- 이전 백엔드는 `folded_into`를 보내지 않으니 웹 콘솔은 지금처럼 다 그려요. 웹 콘솔은 백엔드가 함께 내보내니 판이 어긋날 일이 없어요.
+- 실행 중인 턴은 표시가 없어요(`running_turn`). 로그 응답에는 실행 중인 턴의 첫 seq `running_from`이 붙어요(실행 중이 아니면 없음). 콘솔은 이 값을 기억했다가, 다음 응답의 `running_from`이 달라지면(그 턴이 끝났거나 다른 턴이 시작됨) 그 seq부터 다시 받아(`?since=`) 그 줄들을 바꿔 그려요. 턴이 끝날 때 새 로그가 없어도 표시가 붙게 하려는 거예요. 지금 `log_next_seq === logNext`이면 건너뛰는 검사는 `running`이 같을 때만 건너뛰어요.
+- 대상 줄이 콘솔에 없으면(백엔드 메모리 2000줄을 넘어 잘림 등) `closing`·`same`·`delivered` 줄도 보통 줄로 그려요. 붙일 곳 없이 사라지지 않게 하려는 거예요.
+- 이전 백엔드는 `folded_into`도 `running_from`도 보내지 않으니 웹 콘솔은 지금처럼 다 그려요. 웹 콘솔은 백엔드가 함께 내보내니 판이 어긋날 일이 없어요.
 
 ### 5.3 상태별
 - 빈 상태: 해당 없어요(답장이 있어야 생겨요).
@@ -311,7 +316,7 @@ When you are done, answer once: reply_message(request_id={r}), or end your turn 
     - 부모가 기한(`[timeout]`)으로 닫힌 뒤 온 자식의 답은 지금 글(`원래 요청이 이미 끝나서`)이고, 3.4의 새 글은 `parent == Some(GONE)`일 때만 나와요.
 17. **처음부터 끝까지**: 하위 요청 → `reply_message` 거절(2.2 글) → 턴 끝(3.1 줄) → 하위의 답 → 다시 깨움 → `reply_message` 성공. 로그에 늦은 답장 줄이 없어요.
 18. 턴 끝 경로의 자동 답 `ReplyOut`과 초안에서 흘려 넣은 `Assistant`에 그 턴의 `turn_id`가 있어요(지금은 `None`, 5.2).
-18a. (3단계) 5.2 표의 줄마다 `turn_req`가 들어가요: 요청 턴, 답장 턴(부모 있음·없음), 마무리 턴, 상태 알림 턴, 턴 끝 줄. 부모 없는 답장 턴에는 없어요.
+18a. (3단계) 5.2 표의 줄마다 `turn_req`가 들어가요: 요청 턴, 답장 턴(부모 있음·없음), 마무리 턴, 상태 알림 턴, 턴 끝 줄, 실행 중인 턴의 첫 줄. 부모 없는 답장 턴에는 표의 자리에는 없고, 첫 줄의 값만 그때의 `active`(없으면 없음)예요.
 
 자동 시험 (화면, `fold_marks`와 `prepare_activity_items`). 로그는 가능하면 17·18·18a의 런타임 시험이 남긴 것을 그대로 넣어요:
 19. 요청 R의 턴에서 `ReplyOut(t1, R)` 다음 `Assistant(t1, 다른 내용)` → 항목은 답장 카드 하나이고, 그 카드에 마무리 글이 붙어요. `chat_count`는 1 늘어요(답장만).
@@ -327,7 +332,7 @@ When you are done, answer once: reply_message(request_id={r}), or end your turn 
 27. 검색어가 마무리 글에만 있으면 검색 결과에 그 답장 카드가 나오고 펼쳐져 그려져요. 검색을 닫으면 다시 접히고 `row_key`가 바뀌어요.
 28. 마무리 글이 붙은 카드는 `count_cards_since`에서 한 번만 세어요.
 29. Markdown 내보내기에서 마무리 글의 머리가 `마무리 글`이에요.
-30. (4단계, Rust 시험) 19–24의 로그를 노드에 넣고 `GET /api/node/{id}/log`를 부르면, 항목의 `folded_into`·`fold_kind`가 `fold_marks`의 결과와 같아요. `since`로 두 조각으로 나눠 받아도 각 항목의 값이 같아요. 실행 중인 턴의 항목에는 표시가 없고, 턴이 끝난 뒤 다시 받으면 붙어 있어요. 이전 형태의 응답(필드 없음)도 역직렬화돼요.
+30. (4단계, Rust 시험) 19–24의 로그를 노드에 넣고 `GET /api/node/{id}/log`를 부르면, 항목의 `folded_into`·`fold_kind`가 `fold_marks`의 결과와 같아요. 실행 중이면 `running_from`이 그 턴의 첫 seq이고, 아니면 없어요. `since`로 두 조각으로 나눠 받아도 각 항목의 값이 같아요. 실행 중인 턴의 항목에는 표시가 없고, 턴이 끝난 뒤 다시 받으면 붙어 있어요. 이전 형태의 응답(필드 없음)도 역직렬화돼요.
 
 사용자 확인 (화면):
 31. `reply_message` 뒤에 정리 글을 쓴 턴은 답장 카드 하나와 `마무리 글 보기 ▸`로 보여요. Tab으로 버튼에 가서 Enter로 펼쳐져요. 그룹 피드와 웹 콘솔도 같아요.
