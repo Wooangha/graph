@@ -167,6 +167,24 @@ fn ask_and_wait_start_nothing_and_the_button_stands_in_for_whom_it_may() {
     assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
 }
 
+/// A turn still running on its own CLI (the limit's probe) ends there first: what it ends with
+/// is that CLI's, not the stand-in's.
+#[test]
+fn the_button_waits_for_a_running_turn_to_end() {
+    let t = graph(LongBlock::Ask, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "task");
+    assert!(t.ticks(t.now).is_empty());
+    t.rt.lock().nodes.get_mut(&core).unwrap().status = super::Status::Running;
+    assert_eq!(t.rt.standin_on(core).unwrap_err(), "지금 도는 턴이 끝난 뒤에 대신할 수 있어요");
+    let key = BlockKey { runtime: Runtime::CodexCli, scope: QuotaScope::Account };
+    assert_eq!(t.rt.standin_block(key), (0, 0), "a running agent is not one the block holds");
+    assert!(t.standin(core).is_none());
+    t.rt.lock().nodes.get_mut(&core).unwrap().status = super::Status::Error;
+    assert_eq!(t.rt.standin_on(core), Ok(Runtime::ClaudeCli));
+}
+
 // ---- 3. The handover, a session of its own, saved ----
 
 #[test]

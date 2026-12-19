@@ -292,13 +292,15 @@ pub struct AgentNode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentStandin {
-    /// The graph's setting ([`Limits::standin_for`]), then the other CLIs.
-    #[default]
-    Graph,
     /// Never: it waits (it relies on something only its CLI has).
     Never,
     /// Only this CLI.
     Use(Runtime),
+    /// The graph's setting ([`Limits::standin_for`]), then the other CLIs. A later choice this
+    /// version doesn't know reads as this.
+    #[default]
+    #[serde(other)]
+    Graph,
 }
 
 /// What a graph does when a usage limit holds its agents back for long (quota-routing spec 5.1).

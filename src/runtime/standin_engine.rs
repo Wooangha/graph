@@ -225,6 +225,11 @@ impl State {
         if let Some(st) = self.nodes.get(&id).and_then(|n| n.standin.as_ref()) {
             return Ok(st.runtime);
         }
+        // A running turn is on its own CLI (a probe of the limit, say): what it ends with is that
+        // CLI's, and would be read as the stand-in's.
+        if self.nodes.get(&id).is_some_and(|n| n.status == Status::Running) {
+            return Err("지금 도는 턴이 끝난 뒤에 대신할 수 있어요".into());
+        }
         let block = self.own_block(id, now_ms).ok_or("한도로 기다리는 중이 아니에요")?;
         match self.standin_choice(id) {
             Ok((target, lost)) => {
