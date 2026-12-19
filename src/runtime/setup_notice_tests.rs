@@ -223,3 +223,42 @@ fn antigravity_and_claude_cmd_are_told_and_claude_is_not() {
     let (_, first) = super::cli::build_claude_command(&first, Path::new("C:/npm/claude.cmd"), config);
     assert!(!first.contains(HEADER));
 }
+
+/// Blank lines or spaces around the instructions are no change (the system prompt trims them),
+/// also for a session told before they were trimmed in the hash.
+#[test]
+fn blank_lines_around_the_instructions_are_no_change_also_from_an_older_save() {
+    let g = agent(Runtime::CodexCli);
+    let first = g.turn();
+    g.ok(&first);
+    g.change(|n| n.system_prompt = "\n  Write Rust.\n\n".into());
+    let job = g.turn();
+    assert_eq!(told(&job), None, "only blank lines");
+    g.ok(&job);
+
+    // An older backend saved the hash with the instructions as they were (trailing newline).
+    g.change(|n| n.system_prompt = "Write Rust.\n".into());
+    let untrimmed = {
+        let n = g.rt.lock().graph.node(g.id).unwrap().clone();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [n.name.trim(), "\u{0}", n.description.trim(), "\u{0}", n.system_prompt.as_str()] {
+            for b in part.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    };
+    assert_ne!(untrimmed, super::scheduler::setup_hash(&g.rt.lock().graph.node(g.id).unwrap().clone()));
+    let g = g.restart(|p| {
+        p.setup_seen.insert(g.id, untrimmed);
+    });
+    g.rt.lock().nodes.get_mut(&g.id).unwrap().first_turn_done = true;
+    g.rt.lock().nodes.get_mut(&g.id).unwrap().session_id = Some("session-1".into());
+    let job = g.turn();
+    assert_eq!(told(&job), None, "told the same before the hash trimmed it");
+    g.ok(&job);
+    // A real change after that is still told.
+    g.change(|n| n.system_prompt = "Write Go.\n".into());
+    assert!(told(&g.turn()).is_some());
+}
