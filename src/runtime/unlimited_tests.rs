@@ -185,6 +185,9 @@ fn unlimited_creation_limits_in_peer_listing_follow_current_graph_without_notice
     let mut graph = Graph::default();
     let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
     graph.node_mut(caller).unwrap().allow_spawn = true;
+    graph.limits.set_value(LimitKind::Nodes, 16);
+    graph.limits.set_value(LimitKind::Children, 4);
+    graph.limits.set_value(LimitKind::Depth, 2);
     let rt = AgentRuntime::inert();
     rt.sync_graph(&graph);
     assert_eq!(
@@ -208,6 +211,7 @@ fn unlimited_create_graph_tool_keeps_all_caps_and_restore_values() {
     let mut graph = Graph::default();
     let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
     graph.node_mut(caller).unwrap().allow_spawn = true;
+    graph.node_mut(caller).unwrap().max_turns = 30;
     graph.node_mut(caller).unwrap().set_turns_unlimited(true);
     for kind in KINDS {
         graph.limits.set_unlimited(kind, true);
@@ -234,6 +238,7 @@ fn unlimited_create_graph_tool_keeps_all_caps_and_restore_values() {
 #[test]
 fn unlimited_mirror_decoding_keeps_numeric_sentinel_and_restore_fields() {
     let mut graph = Graph::default();
+    graph.limits.set_value(LimitKind::Nodes, 16);
     for kind in KINDS {
         graph.limits.set_unlimited(kind, true);
     }

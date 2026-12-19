@@ -382,8 +382,12 @@ pub fn fmt_span(ms: u64) -> String {
     }
 }
 
-/// "출력 없음 12분 / 30분" and whether it is at 75% of the idle timeout or more.
+/// "출력 없음 12분 / 30분" and whether it is at 75% of the idle timeout or more. Without a
+/// timeout: "출력 없음 12분", never a warning.
 pub fn idle_state(idle_ms: u64, timeout_min: u32) -> (String, bool) {
+    if crate::model::is_unlimited(timeout_min) {
+        return (format!("출력 없음 {}", fmt_span(idle_ms)), false);
+    }
     let limit_min = u64::from(timeout_min.max(1));
     let warn = idle_ms * 4 >= limit_min * 60_000 * 3;
     (format!("출력 없음 {} / {limit_min}분", fmt_span(idle_ms)), warn)
@@ -3669,6 +3673,10 @@ mod tests {
         assert!(!idle_state(22 * 60_000, 30).1);
         // The runtime treats 0 as 1 minute.
         assert!(idle_state(50_000, 0).1);
+        // Without a timeout: no denominator and never a warning.
+        let unlimited = crate::model::UNLIMITED;
+        assert_eq!(idle_state(12 * 60_000, unlimited), ("출력 없음 12분".to_string(), false));
+        assert!(!idle_state(u64::from(u32::MAX) * 60_000, unlimited).1);
     }
 
     fn items_for_filters() -> Vec<ActivityItem> {

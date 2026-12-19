@@ -1656,6 +1656,7 @@ impl GraphEditor {
             .map(|(fi, f)| {
                 (f.in_prompt, {
                     let note = f.in_prompt && Some(fi) == last_prompt;
+                    let capped = matches!(f.kind, super::Field::MaxTurns | super::Field::Timeout);
                     div()
                         .min_w_0()
                         .flex()
@@ -1671,23 +1672,33 @@ impl GraphEditor {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(TEXT))
-                                        .when(f.kind == super::Field::MaxTurns, |d| d.flex_none().whitespace_nowrap())
+                                        .when(capped, |d| d.flex_none().whitespace_nowrap())
                                         .child(f.label),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(FAINT))
-                                        .when(f.kind == super::Field::MaxTurns, |d| d.flex_1().min_w_0())
+                                        .when(capped, |d| d.flex_1().min_w_0())
                                         .child(f.hint),
                                 )
-                                .when(f.kind == super::Field::MaxTurns, |d| {
-                                    d.child(self.turns_chip("node-turns-unlimited", id, false, cx))
+                                .when(capped, |d| {
+                                    let chip_id = if f.kind == super::Field::Timeout {
+                                        "node-timeout-unlimited"
+                                    } else {
+                                        "node-turns-unlimited"
+                                    };
+                                    d.child(self.cap_chip(chip_id, id, f.kind, cx))
                                 }),
                         )
-                        .when(!f.turns_unlimited, |d| d.child(f.input.clone()))
-                        .when(f.turns_unlimited, |d| {
-                            d.child(div().text_sm().text_color(rgb(FAINT)).child("제한 없이 써요"))
+                        .when(!f.unlimited, |d| d.child(f.input.clone()))
+                        .when(f.unlimited, |d| {
+                            d.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(FAINT))
+                                    .child(super::limits_ui::unlimited_field_text(f.kind)),
+                            )
                         })
                         .when(note && new_session_runtime && has_session, |d| {
                             d.child(
@@ -2029,11 +2040,15 @@ impl GraphEditor {
                                 .child(f.hint),
                         )
                         .when(f.kind == super::Field::GroupMaxTurns, |d| {
-                            d.child(self.turns_chip("group-turns-unlimited", gid, true, cx))
+                            d.child(self.cap_chip("group-turns-unlimited", gid, f.kind, cx))
                         }),
                 )
-                .when(!f.turns_unlimited, |d| d.child(f.input.clone()))
-                .when(f.turns_unlimited, |d| d.child(div().text_sm().text_color(rgb(FAINT)).child("제한 없이 써요")))
+                .when(!f.unlimited, |d| d.child(f.input.clone()))
+                .when(f.unlimited, |d| {
+                    d.child(
+                        div().text_sm().text_color(rgb(FAINT)).child(super::limits_ui::unlimited_field_text(f.kind)),
+                    )
+                })
                 .children(
                     f.error.clone().map(|e| {
                         div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))

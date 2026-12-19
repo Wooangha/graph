@@ -153,7 +153,7 @@ impl AgentRuntime {
                 total_turns: 0,
                 total_usage: Usage::default(),
                 group_turns: HashMap::new(),
-                max_total_turns: 200,
+                max_total_turns: crate::model::Limits::default().max_total_turns,
                 paused: false,
                 port,
                 backend_budget: None,

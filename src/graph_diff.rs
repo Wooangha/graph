@@ -648,7 +648,9 @@ mod tests {
     fn graph_fields_roundtrip_and_merge_independent_limit_and_runtime_keys() {
         let mut before = Graph { workspace: "before".into(), ..Default::default() };
         before.default_models.insert(Runtime::ClaudeCli, "old".into());
+        before.limits.set_value(LimitKind::Nodes, 16);
         before.limits.set_unlimited(LimitKind::Children, true);
+        before.limits.set_value(LimitKind::TotalTurns, 200);
         let mut after = before.clone();
         after.workspace = "after".into();
         after.limits.max_nodes = 34;

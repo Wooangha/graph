@@ -199,7 +199,8 @@ enum Field {
 
 pub(super) struct FieldEditor {
     kind: Field,
-    pub(super) turns_unlimited: bool,
+    /// The field's cap is "no limit": the text field is hidden (`limits_ui::cap_field_state`).
+    pub(super) unlimited: bool,
     pub(super) label: &'static str,
     pub(super) hint: &'static str,
     pub(super) input: Entity<TextInput>,
@@ -1509,7 +1510,7 @@ impl GraphEditor {
                 Field::Timeout,
                 "무응답 시간 초과 (분)",
                 "출력이 없으면 중지해요",
-                node.timeout_min.to_string(),
+                limits_ui::turn_field_value(node.timeout_min, node.timeout_restore_value()).to_string(),
                 false,
                 "30",
             ),
@@ -1537,12 +1538,8 @@ impl GraphEditor {
                 cx.notify();
             });
             let in_prompt = matches!(field, Field::Name | Field::Description | Field::System);
-            let turns_unlimited = match field {
-                Field::MaxTurns => self.graph.node(owner).is_some_and(|n| n.turns_unlimited()),
-                Field::GroupMaxTurns => self.graph.group(owner).is_some_and(|g| g.turns_unlimited()),
-                _ => false,
-            };
-            self.fields.push(FieldEditor { kind: field, turns_unlimited, label, hint, input, error: None, in_prompt });
+            let unlimited = self.cap_field_state(owner, field).is_some_and(|(on, _)| on);
+            self.fields.push(FieldEditor { kind: field, unlimited, label, hint, input, error: None, in_prompt });
             self._field_subs.push(s);
         }
     }
@@ -1601,6 +1598,7 @@ impl GraphEditor {
                         }
                         Field::Timeout => {
                             if let Some(n) = self.graph.node_mut(owner) {
+                                n.set_timeout_unlimited(false);
                                 n.timeout_min = x;
                             }
                         }
@@ -1622,7 +1620,10 @@ impl GraphEditor {
                                 .graph
                                 .node(owner)
                                 .map(|n| limits_ui::turn_field_value(n.max_turns, n.turns_restore_value())),
-                            Field::Timeout => self.graph.node(owner).map(|n| n.timeout_min),
+                            Field::Timeout => self
+                                .graph
+                                .node(owner)
+                                .map(|n| limits_ui::turn_field_value(n.timeout_min, n.timeout_restore_value())),
                             Field::GroupMaxTurns => self
                                 .graph
                                 .group(owner)
@@ -2250,7 +2251,7 @@ impl Focusable for GraphEditor {
 impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         perf::begin_frame();
-        self.sync_turn_fields(cx);
+        self.sync_cap_fields(cx);
         // Focus changes always redraw.
         self.window_active = window.is_window_active();
         sharp_image::set_scale(window.scale_factor());

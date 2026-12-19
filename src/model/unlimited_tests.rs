@@ -73,7 +73,7 @@ fn unlimited_toggles_restore_clamp_and_preserve_each_previous_value() {
             *value = UNLIMITED;
             *slot = before;
             limits.set_unlimited(kind, false);
-            assert_eq!(limits.get(kind), Limits::default().get(kind));
+            assert_eq!(limits.get(kind), Limits::fallback(kind));
         }
     }
     let mut limits = Limits::default();
@@ -122,9 +122,9 @@ fn unlimited_old_files_keep_defaults_and_zero_depth_without_new_fields() {
     .unwrap();
     assert_eq!(
         (graph.limits.max_nodes, graph.limits.max_children, graph.limits.max_depth, graph.limits.max_total_turns),
-        (16, 4, 0, 200)
+        (UNLIMITED, UNLIMITED, 0, UNLIMITED)
     );
-    assert_eq!((graph.nodes[0].max_turns, graph.groups[0].max_turns), (9, 60));
+    assert_eq!((graph.nodes[0].max_turns, graph.groups[0].max_turns), (9, UNLIMITED));
     assert_eq!((graph.nodes[0].max_turns_before, graph.groups[0].max_turns_before), (None, None));
     let saved = serde_json::to_value(graph).unwrap();
     assert!(saved["limits"].as_object().unwrap().keys().all(|key| !key.ends_with("_before")));
@@ -164,7 +164,7 @@ fn unlimited_legacy_reader_drops_restore_values_but_preserves_numeric_caps() {
     for kind in KINDS {
         assert!(restored.limits.is_unlimited(kind));
         restored.limits.set_unlimited(kind, false);
-        assert_eq!(restored.limits.get(kind), Limits::default().get(kind));
+        assert_eq!(restored.limits.get(kind), Limits::fallback(kind));
     }
     assert!(restored.nodes[0].turns_unlimited() && restored.groups[0].turns_unlimited());
     restored.nodes[0].set_turns_unlimited(false);
@@ -206,9 +206,9 @@ fn unlimited_clone_create_graph_and_children_preserve_limits_and_restore_values(
         .unwrap();
     assert_eq!(serde_json::to_value(created.limits).unwrap(), serde_json::to_value(graph.limits).unwrap());
     assert!(created.nodes.iter().all(|node| node.turns_unlimited() && node.max_turns_before == Some(34)));
-    assert_eq!((created.groups[0].max_turns, created.groups[0].max_turns_before), (60, None));
-    assert_eq!(Limits::default().max_total_turns, 200);
-    assert_eq!(Graph::default().limits.max_nodes, 16);
+    assert_eq!((created.groups[0].max_turns, created.groups[0].max_turns_before), (UNLIMITED, None));
+    assert!(Limits::default().is_unlimited(LimitKind::TotalTurns));
+    assert!(Graph::default().limits.is_unlimited(LimitKind::Nodes));
 }
 
 #[test]
@@ -238,4 +238,126 @@ fn unlimited_disabling_node_cap_keeps_excess_agents_and_blocks_only_future_creat
     assert_eq!(graph.nodes.len(), 2);
     assert!(graph.node(child).is_some());
     assert_eq!(graph.spawn_child(caller, NewAgent::default()).unwrap_err(), "agent limit reached (1 live agents)");
+}
+
+/// Every cap starts unlimited however it is made, and turning "no limit" off without an earlier
+/// number gives the numbers that used to be the defaults.
+#[test]
+fn every_new_cap_starts_unlimited_and_turns_off_to_the_old_default_numbers() {
+    let limits = Limits::default();
+    for kind in KINDS {
+        assert!(limits.is_unlimited(kind), "{kind:?}");
+    }
+    let mut graph = Graph::default();
+    let agent = graph.add_agent(Runtime::CodexCli, 0., 0.);
+    let group = graph.add_group(GroupKind::Vector, 2, Runtime::Agy, 0., 0.);
+    for node in &graph.nodes {
+        assert!(node.turns_unlimited() && node.timeout_unlimited(), "{}", node.name);
+        assert_eq!((node.max_turns_before, node.timeout_min_before), (None, None));
+    }
+    assert!(graph.group(group).unwrap().turns_unlimited());
+
+    // A file without these fields (serde's defaults).
+    let read: Graph = serde_json::from_value(json!({"nodes":[{"id":1}], "groups":[{"id":2}]})).unwrap();
+    for kind in KINDS {
+        assert!(read.limits.is_unlimited(kind), "{kind:?}");
+    }
+    assert!(read.nodes[0].turns_unlimited() && read.nodes[0].timeout_unlimited());
+    assert!(read.groups[0].turns_unlimited());
+
+    let mut limits = Limits::default();
+    for (kind, number) in
+        [(LimitKind::Nodes, 16), (LimitKind::Children, 4), (LimitKind::Depth, 2), (LimitKind::TotalTurns, 200)]
+    {
+        limits.set_unlimited(kind, false);
+        assert_eq!(limits.get(kind), number, "{kind:?}");
+    }
+    let node = graph.node_mut(agent).unwrap();
+    node.set_turns_unlimited(false);
+    node.set_timeout_unlimited(false);
+    assert_eq!((node.max_turns, node.timeout_min), (30, 30));
+    let g = graph.group_mut(group).unwrap();
+    g.set_turns_unlimited(false);
+    assert_eq!(g.max_turns, 60);
+}
+
+/// Numbers already in a file stay as they are.
+#[test]
+fn saved_numbers_are_kept() {
+    let graph: Graph = serde_json::from_value(json!({
+        "limits":{"max_nodes":16,"max_children":4,"max_depth":2,"max_total_turns":200},
+        "nodes":[{"id":1,"max_turns":30,"timeout_min":30}], "groups":[{"id":2,"max_turns":60}]
+    }))
+    .unwrap();
+    assert_eq!(
+        (graph.limits.max_nodes, graph.limits.max_children, graph.limits.max_depth, graph.limits.max_total_turns),
+        (16, 4, 2, 200)
+    );
+    assert_eq!((graph.nodes[0].max_turns, graph.nodes[0].timeout_min, graph.groups[0].max_turns), (30, 30, 60));
+}
+
+#[test]
+fn the_silence_timeout_turns_unlimited_and_back_like_the_turn_caps() {
+    let mut node = AgentNode { timeout_min: 45, ..Default::default() };
+    node.set_timeout_unlimited(true);
+    node.set_timeout_unlimited(true); // again: the number is kept
+    assert!(node.timeout_unlimited());
+    assert_eq!((node.timeout_min_before, node.timeout_restore_value()), (Some(45), 45));
+    let saved = serde_json::to_value(&node).unwrap();
+    assert_eq!(saved["timeout_min"], json!(UNLIMITED));
+    assert_eq!(saved["timeout_min_before"], json!(45));
+    let mut node: AgentNode = serde_json::from_value(saved).unwrap();
+    node.set_timeout_unlimited(false);
+    assert_eq!((node.timeout_min, node.timeout_min_before), (45, None));
+    assert!(serde_json::to_value(&node).unwrap().get("timeout_min_before").is_none());
+    // An earlier number out of the field's range (1..=1440), or none: 30 minutes.
+    for before in [None, Some(0), Some(1_441), Some(UNLIMITED)] {
+        node.timeout_min = UNLIMITED;
+        node.timeout_min_before = before;
+        node.set_timeout_unlimited(false);
+        assert_eq!(node.timeout_min, TIMEOUT_MIN_FALLBACK, "{before:?}");
+    }
+    node.timeout_min = UNLIMITED;
+    node.timeout_min_before = Some(1_440);
+    assert_eq!(node.timeout_restore_value(), 1_440);
+}
+
+/// Agents and groups an agent makes: a group without `max_turns` is unlimited, and a new agent
+/// takes its maker's caps, as before.
+#[test]
+fn agents_and_groups_made_by_agents_start_unlimited_or_take_their_makers_caps() {
+    let mut graph = Graph::default();
+    let caller = graph.add_agent(Runtime::ClaudeCli, 0., 0.);
+    graph.node_mut(caller).unwrap().allow_spawn = true;
+    let child = graph.spawn_child(caller, NewAgent::default()).unwrap();
+    let child = graph.node(child).unwrap();
+    assert!(child.turns_unlimited() && child.timeout_unlimited());
+    let (gid, members) = graph.spawn_group(caller, NewGroup::default()).unwrap();
+    assert!(graph.group(gid).unwrap().turns_unlimited());
+    assert!(members.iter().all(|m| graph.node(*m).unwrap().timeout_unlimited()));
+
+    let maker = graph.node_mut(caller).unwrap();
+    maker.max_turns = 12;
+    maker.timeout_min = 45;
+    maker.set_timeout_unlimited(true);
+    let child = graph.spawn_child(caller, NewAgent::default()).unwrap();
+    let child = graph.node(child).unwrap();
+    assert_eq!((child.max_turns, child.timeout_min, child.timeout_min_before), (12, UNLIMITED, Some(45)));
+
+    let made = graph
+        .new_graph(
+            caller,
+            NewGraph {
+                agents: vec![NewAgent { name: Some("a".into()), ..Default::default() }],
+                groups: vec![NewGroup {
+                    name: Some("team".into()),
+                    members: vec![NewAgent { name: Some("m".into()), ..Default::default() }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(made.groups[0].turns_unlimited());
+    assert!(made.nodes.iter().all(|n| n.timeout_unlimited() && n.timeout_min_before == Some(45)));
 }
