@@ -1305,8 +1305,9 @@ pub fn prepare_activity_items(
     (items, stats)
 }
 
-/// The turn `st` is running, whose lines don't fold yet (5.2). A machine's mirror doesn't have the
-/// turn's number, only its lines: there it is the newest turn in the log.
+/// The turn `st` is running, whose lines don't fold yet (5.2). A machine's mirror gets the turn's
+/// number from its backend (`running_turn`); from an older backend it has only the lines: there
+/// it is the newest turn in the log.
 fn running_turn_of(st: &NodeState) -> Option<u64> {
     running_turn_in(st.running_turn(), &st.log)
 }
