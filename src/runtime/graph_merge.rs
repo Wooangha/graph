@@ -13,6 +13,9 @@ use serde_json::Value;
 /// The file in a graph's log folder that keeps what the user's saves deleted, across restarts.
 pub const SAVE_DELETIONS_FILE: &str = "graph-saves.log";
 
+/// The size past which that file starts over (the one before stays as `graph-saves.log.1`).
+const SAVE_DELETIONS_MAX_BYTES: u64 = 1 << 20;
+
 /// One diff an editor saved.
 #[derive(Clone, Debug)]
 pub struct EditorChange {
@@ -253,12 +256,17 @@ impl State {
         if let Some(dir) = &self.saving.log_dir {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let text: String = lines.iter().map(|l| format!("{now} {l}\n")).collect();
+            let file = dir.join(SAVE_DELETIONS_FILE);
+            // One older file is kept, so the record never grows past twice this.
+            if std::fs::metadata(&file).is_ok_and(|m| m.len() > SAVE_DELETIONS_MAX_BYTES) {
+                std::fs::rename(&file, dir.join(format!("{SAVE_DELETIONS_FILE}.1"))).ok();
+            }
             let written = std::fs::create_dir_all(dir).and_then(|_| {
                 use std::io::Write as _;
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(dir.join(SAVE_DELETIONS_FILE))
+                    .open(&file)
                     .and_then(|mut f| f.write_all(text.as_bytes()))
             });
             if let Err(e) = written {

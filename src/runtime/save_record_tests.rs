@@ -252,3 +252,20 @@ fn what_a_users_save_deletes_is_written_down_and_stays_after_a_restart() {
     assert!(text.contains("에이전트 't-dev'"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_full_record_starts_over_and_keeps_the_one_before() {
+    let dir = log_dir("full");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(SAVE_DELETIONS_FILE), "x".repeat((1 << 20) + 1)).unwrap();
+    let (rt, [_, _, c]) = backend();
+    rt.lock().saving.log_dir = Some(dir.clone());
+    let known = graph(&rt);
+    let mine = edited(&known, |g| g.remove_node(c));
+    save_one(&rt, change("s-1", &known, &mine, Some(rev(&rt))));
+    let text = record(&dir);
+    assert!(text.starts_with(|ch: char| ch.is_ascii_digit()) && text.contains("'gamma'"), "{text}");
+    let before = std::fs::read_to_string(dir.join(format!("{SAVE_DELETIONS_FILE}.1"))).unwrap();
+    assert_eq!(before.len(), (1 << 20) + 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
