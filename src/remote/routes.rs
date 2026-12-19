@@ -96,6 +96,23 @@ pub(super) fn route<'a>(
             }
             return Ok(json!({ "ok": true, "blocks": hub.blocks_status() }));
         }
+        // `[Claude로 대신하기]` on the limit's inbox item: every agent it holds that another CLI
+        // may run (quota-routing spec 5.3). `rest`: those that wait.
+        (Post, ["api", "blocks", runtime, scope, "standin"]) => {
+            let key = block_key(runtime, scope)?;
+            if !hub.blocks().current(chrono::Utc::now().timestamp_millis()).iter().any(|b| b.key() == key) {
+                return Err(api_err(404, "no such block"));
+            }
+            let (started, rest) = hub.standin_block(key);
+            let note = (rest > 0).then(|| format!("{rest}개는 대신할 수 없어서 기다려요"));
+            return Ok(json!({
+                "ok": true,
+                "started": started,
+                "rest": rest,
+                "note": note,
+                "blocks": hub.blocks_status(),
+            }));
+        }
         // The CLIs' usage limits as this machine sees them (its accounts, not the app's PC).
         (Get, ["api", "quota"]) => {
             let quotas = crate::quota::read_quotas(&|rt| hub.cli_jobs.locate(rt));
@@ -452,6 +469,8 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "quota_known": st.quota_known,
                 "quota_since_ms": st.quota_since_ms,
                 "held_by_block": st.held_by_block,
+                "standin": st.standin,
+                "usage_by_runtime": st.usage_by_runtime,
                 "retry": st.retry,
                 "first_seq": first,
                 "next_seq": next,
@@ -615,6 +634,8 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
                     v["quota_known"] = json!(st.quota_known);
                     v["quota_since_ms"] = json!(st.quota_since_ms);
                     v["held_by_block"] = json!(st.held_by_block);
+                    v["standin"] = json!(st.standin);
+                    v["usage_by_runtime"] = json!(st.usage_by_runtime);
                     v["turns"] = json!(st.turns);
                     v["usage"] = json!({
                         "input_tokens": st.usage.input_tokens,
@@ -768,6 +789,18 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
             rt.stop_node(id);
             Ok(json!({ "ok": true }))
         }
+        // The activity band's `[Claude로 대신하기]` and `[대신하기 그만]` (quota-routing spec 5.3).
+        "standin" => match body["on"].as_bool() {
+            Some(true) => {
+                let runtime = rt.standin_on(id).map_err(|e| api_err(409, e))?;
+                Ok(json!({ "ok": true, "runtime": runtime }))
+            }
+            Some(false) => {
+                rt.standin_off(id).map_err(|e| api_err(409, e))?;
+                Ok(json!({ "ok": true }))
+            }
+            None => Err(api_err(400, "`on` must be true or false")),
+        },
         "retry_now" => {
             rt.retry_quota_now(id);
             Ok(json!({ "ok": true }))

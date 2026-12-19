@@ -722,9 +722,18 @@ impl Hub {
                 let graph_name = index.graph(id).map_or(id.as_str(), |g| g.name.as_str());
                 for (key, node) in crate::runtime::held_agents(&s, now_ms) {
                     let name = s.graph.node(node).map_or("", |n| n.name.as_str());
-                    held.entry(key)
-                        .or_default()
-                        .push(json!({ "graph": id, "graph_name": graph_name, "node": node, "name": name }));
+                    // What the stand-in button would do for it, and whether its graph asks at
+                    // all (quota-routing spec 5.1, 5.3).
+                    let offer = crate::runtime::standin_offer(&s, node);
+                    held.entry(key).or_default().push(json!({
+                        "graph": id,
+                        "graph_name": graph_name,
+                        "node": node,
+                        "name": name,
+                        "long_block": s.graph.limits.long_block,
+                        "standin": offer.as_ref().ok(),
+                        "standin_refusal": offer.as_ref().err(),
+                    }));
                 }
             }
         }
@@ -732,11 +741,25 @@ impl Hub {
             .into_iter()
             .map(|b| {
                 let mut v = serde_json::to_value(&b).unwrap_or_default();
-                v["held"] = Value::Array(held.remove(&b.key()).unwrap_or_default());
+                let held = held.remove(&b.key()).unwrap_or_default();
+                // Every agent it holds is in a graph set to `기다리기`: no button, out of the badge.
+                let waits = !held.is_empty() && held.iter().all(|h| h["long_block"] == "wait");
+                v["waits_by_setting"] = json!(waits);
+                v["held"] = Value::Array(held);
                 v
             })
             .collect();
         Value::Array(list)
+    }
+
+    /// Every agent that `key` holds in a loaded graph and another CLI may run starts on it
+    /// (quota-routing spec 5.3): (started, the rest that keep waiting).
+    pub fn standin_block(&self, key: crate::runtime::BlockKey) -> (usize, usize) {
+        let runtimes: Vec<_> = {
+            let graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+            graphs.values().map(|g| g.rt.clone()).collect()
+        };
+        runtimes.iter().map(|rt| rt.standin_block(key)).fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
     }
 
     /// Store operations for clients. Each returns `{index, ...}` with the updated index.

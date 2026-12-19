@@ -945,6 +945,10 @@ struct MirrorNode {
     quota_known: bool,
     quota_since_ms: Option<i64>,
     held_by_block: bool,
+    /// Another CLI runs it through a long limit (quota-routing spec 5.3); `None` from an older
+    /// backend.
+    standin: Option<super::Standin>,
+    usage_by_runtime: std::collections::HashMap<crate::model::Runtime, super::RuntimeUsage>,
     retry: Option<super::types::RetryState>,
     draft: Option<LogEntry>,
     first_seq: Option<u64>,
@@ -997,6 +1001,8 @@ impl MirrorNode {
             quota_known: n["quota_known"].as_bool().unwrap_or(false),
             quota_since_ms: n["quota_since_ms"].as_i64(),
             held_by_block: n["held_by_block"].as_bool().unwrap_or(false),
+            standin: decode(&n["standin"]),
+            usage_by_runtime: decode(&n["usage_by_runtime"]),
             retry: decode(&n["retry"]),
             draft: decode(&n["draft"]),
             first_seq: n["first_seq"].as_u64(),
@@ -1030,6 +1036,8 @@ impl MirrorNode {
             || st.quota_known != self.quota_known
             || st.quota_since_ms != self.quota_since_ms
             || st.held_by_block != self.held_by_block
+            || st.standin != self.standin
+            || st.usage_by_runtime != self.usage_by_runtime
             || st.retry != self.retry
             || st.draft.as_ref().map(|d| &d.text) != self.draft.as_ref().map(|d| &d.text)
             || st.turn_seq != self.running_turn
@@ -1054,6 +1062,8 @@ impl MirrorNode {
         st.quota_known = self.quota_known;
         st.quota_since_ms = self.quota_since_ms;
         st.held_by_block = self.held_by_block;
+        st.standin = self.standin;
+        st.usage_by_runtime = self.usage_by_runtime;
         st.retry = self.retry;
         st.draft = self.draft;
         // `running_turn()` reads it while the node runs.
