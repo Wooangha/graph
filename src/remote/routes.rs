@@ -410,7 +410,7 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
             };
             missing.push((reset, entries));
             let (current, current_more) = flat_current(st);
-            json!({
+            let mut v = json!({
                 "id": id,
                 "status": st.status.label(),
                 "turns": st.turns,
@@ -443,7 +443,13 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "reset": reset,
                 "log": [],
                 "draft": st.draft,
-            })
+            });
+            // The running turn's number (the `turn_id` of its lines, `running_from`'s turn): a
+            // mirror knows it before the turn's first line, and doesn't take the last turn for it.
+            if let Some(turn) = st.running_turn() {
+                v["running_turn"] = turn.into();
+            }
+            v
         })
         .collect();
     let mut requests: Vec<&crate::runtime::Request> = s.requests.values().collect();
