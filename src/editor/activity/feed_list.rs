@@ -20,7 +20,16 @@ pub enum RowId {
     Card(u64),
     Draft,
     Retry(u64),
+    /// The waiting area at the end of a node's log (pending-messages spec 3): the line above it,
+    /// the line for other agents, and each message of the user by its request.
+    WaitHead,
+    WaitOthers,
+    WaitMine(u64),
 }
+
+/// The waiting area's band of row numbers: the top bit, then the kind, clear of cards
+/// (`node << 40 | seq` at most) and of the rows at `u64::MAX`.
+const WAIT_BAND: u64 = 1 << 63;
 
 impl RowId {
     /// The same identity as one number.
@@ -31,6 +40,9 @@ impl RowId {
             RowId::Retry(_) => u64::MAX - 1,
             RowId::Older => u64::MAX - 2,
             RowId::Empty => u64::MAX - 4,
+            RowId::WaitHead => WAIT_BAND | 1 << 56,
+            RowId::WaitOthers => WAIT_BAND | 2 << 56,
+            RowId::WaitMine(req) => WAIT_BAND | 3 << 56 | (req & ((1 << 56) - 1)),
         }
     }
 }
@@ -163,6 +175,20 @@ mod tests {
     fn at(list: &FeedList) -> (usize, f32) {
         let top = list.state.logical_scroll_top();
         (top.item_ix, f32::from(top.offset_in_item))
+    }
+
+    #[test]
+    fn waiting_rows_have_numbers_no_other_row_has() {
+        // The last seq of a node numbered up to 2^23 in the team feed.
+        let team_card = (((1 << 23) - 1) << 40) | ((1 << 40) - 1);
+        let others =
+            [RowId::Card(0), RowId::Card(team_card), RowId::Draft, RowId::Retry(3), RowId::Older, RowId::Empty];
+        let waiting = [RowId::WaitHead, RowId::WaitOthers, RowId::WaitMine(1), RowId::WaitMine(2)];
+        let mut nums: Vec<u64> = others.iter().chain(&waiting).map(|r| r.num()).collect();
+        nums.sort_unstable();
+        nums.dedup();
+        assert_eq!(nums.len(), others.len() + waiting.len());
+        assert!(waiting.iter().all(|r| r.num() > team_card && r.num() < u64::MAX - 4));
     }
 
     #[test]

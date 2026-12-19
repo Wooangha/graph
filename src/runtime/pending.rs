@@ -4,7 +4,8 @@ use super::types::LogMeta;
 use super::{InboxItem, LogKind, NodeState, Party, ReqId, Request, State};
 
 /// Unstarted requests and replies, in inbox order, with reply batches flattened. Status notices
-/// are no message anyone waits with: they are left out.
+/// are no message anyone waits with, and neither are the user's answers to questions: the log
+/// already shows them and there is nothing to edit or cancel (pending-messages spec 1).
 pub fn waiting_inbox(node: &NodeState, requests: &HashMap<ReqId, Request>) -> Vec<InboxItem> {
     let flat = node.flat_inbox_with_notices();
     let key = |item: &InboxItem| {
@@ -19,6 +20,13 @@ pub fn waiting_inbox(node: &NodeState, requests: &HashMap<ReqId, Request>) -> Ve
         .filter_map(|(pos, item)| {
             let waiting = match &item {
                 _ if item.is_notice() => false,
+                _ if item
+                    .reply_child()
+                    .and_then(|child| requests.get(&child))
+                    .is_some_and(Request::is_user_question) =>
+                {
+                    false
+                }
                 InboxItem::Request(id) => requests.get(id).is_some_and(|req| {
                     req.open
                         && req.started_ms.is_none()

@@ -569,7 +569,7 @@ impl AgentRuntime {
 
     /// One poll's wire payload, also used by the headless persistence tests.
     #[cfg(test)]
-    pub(super) fn apply_test_mirror(&self, value: &Value) -> u64 {
+    pub(crate) fn apply_test_mirror(&self, value: &Value) -> u64 {
         self.apply_mirror(value)
     }
 

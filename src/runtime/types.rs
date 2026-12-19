@@ -424,7 +424,7 @@ impl InboxItem {
     }
 
     /// The first request whose reply this is; every reply of a batch has the same parent.
-    pub(super) fn reply_child(&self) -> Option<ReqId> {
+    pub fn reply_child(&self) -> Option<ReqId> {
         match self {
             Self::Request(_) => None,
             Self::Reply { child, .. } => Some(*child),
@@ -640,6 +640,12 @@ pub struct NodeState {
 }
 
 impl NodeState {
+    /// An idle node for the screen's tests.
+    #[cfg(all(test, feature = "gui"))]
+    pub fn for_test() -> Self {
+        Self::new(String::new())
+    }
+
     pub(super) fn new(token: String) -> Self {
         Self {
             status: Status::Idle,
@@ -744,7 +750,7 @@ impl NodeState {
     }
 
     /// The inbox as it is saved: no batches, status notices included.
-    pub(super) fn flat_inbox_with_notices(&self) -> Vec<InboxItem> {
+    pub fn flat_inbox_with_notices(&self) -> Vec<InboxItem> {
         self.inbox.iter().flat_map(InboxItem::flat).collect()
     }
 

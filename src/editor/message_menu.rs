@@ -1,14 +1,14 @@
-//! Right-click menu on the messages the user sent (activity log, queue rows, timeline), and
+//! Right-click menu on the messages the user sent (activity log, its waiting area, timeline), and
 //! rewriting a sent message in the composer.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
-use crate::runtime::{InboxItem, LogEntry, MessageReceipt, Party, ReqId, Request};
+use crate::runtime::{InboxItem, LogEntry, MessageReceipt, NodeState, Party, ReqId, Request, waiting_inbox};
 
 use super::activity::ChatDraft;
 use super::components::ghost;
@@ -27,17 +27,15 @@ pub(super) enum MessageState {
     Closed,
 }
 
-/// The state of `req` at its node, by the same rules as `AgentRuntime::cancel_queued`.
+/// The state of `req` at its node: waiting by the backend's rule (`waiting_inbox`, the one
+/// `cancel_queued` and `edit_queued` use), so the menu edits what the waiting area shows.
 pub(super) fn message_state(
     req: Option<&Request>,
-    current: Option<&InboxItem>,
-    inbox: &VecDeque<InboxItem>,
-    resumed: bool,
+    node: &NodeState,
+    requests: &HashMap<ReqId, Request>,
 ) -> MessageState {
     let Some(req) = req.filter(|r| r.open) else { return MessageState::Closed };
-    let item = InboxItem::Request(req.id);
-    let place = inbox.iter().position(|i| *i == item);
-    if req.pending == 0 && current != Some(&item) && place.is_some_and(|pos| pos > 0 || !resumed) {
+    if waiting_inbox(node, requests).contains(&InboxItem::Request(req.id)) {
         MessageState::Waiting
     } else {
         MessageState::Running
@@ -148,10 +146,7 @@ impl GraphEditor {
                     (MessageTarget::Entry(e), None) => (this.entry_node(e.seq), e.text.clone()),
                     (MessageTarget::Request(_), None) => return,
                 };
-                let state = s
-                    .nodes
-                    .get(&node)
-                    .map_or(MessageState::Closed, |n| message_state(req, n.current.as_ref(), &n.inbox, n.resumed));
+                let state = s.nodes.get(&node).map_or(MessageState::Closed, |n| message_state(req, n, &s.requests));
                 (req.map(|r| r.id), node, text, state)
             };
             let (request, node, text, state) = found;
@@ -172,8 +167,7 @@ impl GraphEditor {
     fn state_of(&self, request: Option<ReqId>) -> MessageState {
         let s = self.runtime.lock();
         let req = request.and_then(|rid| s.requests.get(&rid));
-        req.and_then(|r| s.nodes.get(&r.to))
-            .map_or(MessageState::Closed, |n| message_state(req, n.current.as_ref(), &n.inbox, n.resumed))
+        req.and_then(|r| s.nodes.get(&r.to)).map_or(MessageState::Closed, |n| message_state(req, n, &s.requests))
     }
 
     pub(super) fn close_popup_on_escape(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -279,6 +273,25 @@ impl GraphEditor {
                 self.report_resent(sent, cx);
             }
         }
+    }
+
+    /// `수정` on a waiting message (pending-messages spec 3): the same as the menu's `수정`.
+    pub(super) fn edit_waiting(&mut self, node: u64, rid: ReqId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_edit(cx) {
+            return;
+        }
+        let text = self.runtime.lock().requests.get(&rid).map(|r| r.content.clone());
+        match (self.state_of(Some(rid)), text) {
+            (MessageState::Waiting, Some(text)) => {
+                self.start_rewrite(node, Some(rid), text, true, window, cx);
+            }
+            _ => self.notice(format!("요청 #{rid}은(는) 더 이상 대기 중이 아니라 고칠 수 없어요")),
+        }
+    }
+
+    /// Whether the composer is changing waiting request `rid` in place (`수정 중`).
+    pub(super) fn rewriting(&self, rid: ReqId) -> bool {
+        self.rewrite.as_deref().is_some_and(|r| r.in_place && r.request == Some(rid))
     }
 
     pub(super) fn cancel_request(&mut self, rid: ReqId, cx: &mut Context<Self>) {
@@ -444,23 +457,32 @@ mod tests {
     }
 
     #[test]
-    fn a_message_waits_until_a_turn_has_it() {
+    fn a_message_waits_until_a_turn_has_started_on_it() {
         let item = InboxItem::Request;
-        let inbox = VecDeque::from([item(2), item(3)]);
-        let state = |r: &Request, current: Option<InboxItem>, resumed| {
-            message_state(Some(r), current.as_ref(), &inbox, resumed)
+        let mut node = NodeState::for_test();
+        node.inbox = std::collections::VecDeque::from([item(2), item(3), item(5)]);
+        node.current = Some(item(1));
+        let mut requests: HashMap<ReqId, Request> = (1..=5).map(|id| (id, req(id, true))).collect();
+        // Started once (a retry, a restart): it waits in the queue but is no waiting message.
+        requests.get_mut(&3).unwrap().started_ms = Some(20_000);
+        let state = |id: ReqId, node: &NodeState, requests: &HashMap<ReqId, Request>| {
+            message_state(requests.get(&id), node, requests)
         };
-        assert_eq!(state(&req(1, true), Some(item(1)), false), MessageState::Running);
-        assert_eq!(state(&req(2, true), Some(item(1)), false), MessageState::Waiting);
-        // After a restart or before an automatic retry, the first item has already been started.
-        assert_eq!(state(&req(2, true), None, true), MessageState::Running);
-        assert_eq!(state(&req(3, true), None, true), MessageState::Waiting);
-        // Waiting for the answers of others.
-        assert_eq!(state(&Request { pending: 1, ..req(4, true) }, None, false), MessageState::Running);
+        assert_eq!(state(1, &node, &requests), MessageState::Running);
+        assert_eq!(state(2, &node, &requests), MessageState::Waiting);
+        assert_eq!(state(3, &node, &requests), MessageState::Running);
+        // Waiting for the answers of others, out of the queue.
+        requests.get_mut(&4).unwrap().pending = 1;
+        assert_eq!(state(4, &node, &requests), MessageState::Running);
+        // The first of the queue after a restart still waits when no turn has started on it.
+        node.current = None;
+        node.resumed = true;
+        assert_eq!(state(2, &node, &requests), MessageState::Waiting);
         for status in [RequestStatus::Answered, RequestStatus::Error, RequestStatus::Cancelled] {
-            assert_eq!(state(&Request { status, ..req(2, false) }, None, false), MessageState::Closed);
+            requests.insert(5, Request { status, ..req(5, false) });
+            assert_eq!(state(5, &node, &requests), MessageState::Closed);
         }
-        assert_eq!(message_state(None, None, &inbox, false), MessageState::Closed);
+        assert_eq!(message_state(None, &node, &requests), MessageState::Closed);
     }
 
     #[test]

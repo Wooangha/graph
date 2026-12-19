@@ -490,3 +490,74 @@ fn r7_editing_waiting_text_adds_no_system_break_and_keeps_sent_clock() {
     rt.cancel_queued(b).unwrap();
     assert!(message(&entries(&rt, node), b).turn_id.is_none());
 }
+
+/// R6a: what `waiting_inbox` leaves out besides started requests.
+#[test]
+fn r6a_notices_and_the_users_answers_are_not_waiting_while_held_and_delegated_questions_are() {
+    let (rt, node) = fixture();
+    let mut s = rt.lock();
+    let reply = |child: ReqId, notice: bool| InboxItem::Reply {
+        child,
+        from: 0,
+        content: "answer".into(),
+        error: false,
+        notice,
+    };
+    // Only a status notice.
+    let work = s.new_request(Party::Node(node), 1, "work".into(), None);
+    s.nodes.get_mut(&node).unwrap().inbox = VecDeque::from([reply(work, true)]);
+    assert!(waiting_inbox(&s.nodes[&node], &s.requests).is_empty());
+
+    // Two questions to the user: one answered (kept until the other is), then both while it works.
+    let parent = s.new_request(Party::User, node, "task".into(), None);
+    s.requests.get_mut(&parent).unwrap().started_ms = Some(1);
+    let questions: Vec<ReqId> = (0..2)
+        .map(|i| {
+            let q = s.new_request(Party::Node(node), 0, format!("question {i}"), Some(parent));
+            s.requests.get_mut(&q).unwrap().ask =
+                Some(Ask { to_user: true, question: format!("question {i}"), ..Default::default() });
+            q
+        })
+        .collect();
+    s.nodes.get_mut(&node).unwrap().inbox = VecDeque::from([reply(questions[0], false)]);
+    assert!(waiting_inbox(&s.nodes[&node], &s.requests).is_empty(), "one answer kept");
+    let state = s.nodes.get_mut(&node).unwrap();
+    state.inbox = VecDeque::from([reply(questions[0], false), reply(questions[1], false)]);
+    state.status = Status::Running;
+    assert!(waiting_inbox(&s.nodes[&node], &s.requests).is_empty(), "both answered while it works");
+    // A reply from an agent next to them still waits.
+    s.nodes.get_mut(&node).unwrap().inbox.push_back(reply(work, false));
+    assert_eq!(waiting_inbox(&s.nodes[&node], &s.requests), vec![reply(work, false)]);
+
+    // A question its delegator asked it is an ordinary request.
+    let delegated = s.new_request(Party::Node(1), node, "which file?".into(), None);
+    s.requests.get_mut(&delegated).unwrap().ask = Some(Ask { question: "which file?".into(), ..Default::default() });
+    let state = s.nodes.get_mut(&node).unwrap();
+    state.inbox = VecDeque::from([InboxItem::Request(delegated)]);
+    state.status = Status::Idle;
+    assert_eq!(waiting_inbox(&s.nodes[&node], &s.requests), vec![InboxItem::Request(delegated)]);
+    drop(s);
+
+    // Held by a shared limit block without a turn: waiting, also after loading a file.
+    let (rt, node) = fixture();
+    let held = send(&rt, node, "held");
+    {
+        let mut s = rt.lock();
+        let state = s.nodes.get_mut(&node).unwrap();
+        state.held_by_block = true;
+        state.quota_retry_at_ms = Some(i64::MAX);
+        state.status = Status::Error;
+        assert_eq!(waiting_inbox(&s.nodes[&node], &s.requests), vec![InboxItem::Request(held)]);
+    }
+    let graph = rt.lock().graph.clone();
+    let mut saved = rt.snapshot(&graph);
+    for req in &mut saved.requests {
+        req.started_ms = None;
+    }
+    assert!(saved.queues.values().any(|q| q.held_by_block && q.quota_retry_at_ms.is_some()));
+    let restored = AgentRuntime::inert();
+    restored.resume_project(&saved, false);
+    let s = restored.lock();
+    assert_eq!(s.requests[&held].started_ms, None);
+    assert_eq!(waiting_inbox(&s.nodes[&node], &s.requests), vec![InboxItem::Request(held)]);
+}

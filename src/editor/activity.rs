@@ -4,6 +4,7 @@
 mod feed_list;
 mod history;
 mod history_ui;
+pub mod waiting;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -16,14 +17,15 @@ use gpui::{
 };
 
 use crate::runtime::{
-    FoldKind, InboxItem, LogEntry, LogKind, NodeState, Party, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED,
-    fold_marks, fold_marks_in, log_pieces, pair_steps, reply_body,
+    FoldKind, LogEntry, LogKind, NodeState, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED, fold_marks,
+    fold_marks_in, log_pieces, pair_steps, reply_body,
 };
 use crate::text_input::select::selection_layer;
 use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use self::history::{OlderHistory, OlderRow, OlderState, history_counts, joined_entries, older_row};
+use self::waiting::{MyWaiting, OthersWaiting, WaitingView};
 use super::components::{OneLine, chip, copy_button, dot, ghost, status_word, tip};
 use super::markdown::{InlineOptions, render_markdown, render_markdown_muted, render_markdown_with_options};
 use super::message_menu::{MessageTarget, Rewrite};
@@ -547,6 +549,17 @@ fn error_preview(text: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
+/// The note under the composer after a chat message went (pending-messages spec 4.5): that it
+/// waits, or, when it answered questions (`answered`), that the agent goes on after its turn.
+/// `request_id` is then a question's number, not a new request's.
+pub fn queued_note(request_id: u64, queued: bool, answered: &[u64]) -> Option<String> {
+    match (queued, answered.is_empty()) {
+        (false, _) => None,
+        (true, false) => Some("질문에 답했어요. 지금 작업이 끝나면 이어서 해요".to_string()),
+        (true, true) => Some(format!("대기열 · 요청 #{request_id} — 앞선 작업이 끝나면 처리돼요")),
+    }
+}
+
 /// What the last send attempt said, shown under the composer while it still applies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendFeedback {
@@ -653,8 +666,14 @@ pub struct ActivityUi {
     pub last_view_sig: u64,
     /// Result of the last send: an error to show inline, or the "queued" note.
     pub send_feedback: Option<SendFeedback>,
-    /// The status strip's queue rows are open.
-    pub queue_open: bool,
+    /// When the screen first saw each waiting message (pending-messages spec 3, "시작할 때").
+    pub waiting_grace: RefCell<waiting::Grace>,
+    /// Waiting messages of the user opened in full (`전체 보기`), by request.
+    wait_open: HashSet<u64>,
+    /// The line for other agents' waiting requests and replies is open.
+    wait_others_open: bool,
+    /// The keyboard focus of the waiting area's buttons and `대기 N ↓` (spec 5), by [`WaitButton`].
+    wait_focus: RefCell<HashMap<WaitButton, FocusHandle>>,
     /// The log toolbar's ⋯ menu is open.
     pub menu_open: bool,
     /// Cards of the node log last shown.
@@ -697,7 +716,10 @@ impl ActivityUi {
             tl_agents: HashSet::new(),
             send_feedback: None,
             last_view_sig: 0,
-            queue_open: false,
+            waiting_grace: RefCell::default(),
+            wait_open: HashSet::new(),
+            wait_others_open: false,
+            wait_focus: RefCell::default(),
             menu_open: false,
             prepared: None,
             list: FeedList::new(),
@@ -761,6 +783,26 @@ enum FeedRow {
     /// The streaming text of the turn in progress.
     Draft(Box<LogEntry>, Option<(String, u32)>),
     Retry(u64, RequestStatus),
+    /// The waiting area (pending-messages spec 3): the line above it, ...
+    WaitHead(&'static str),
+    /// ... other agents' requests and replies in one line, ...
+    WaitOthers(Box<OthersWaiting>),
+    /// ... and each message of the user: folded to `lines` lines, or `open` in full.
+    WaitMine {
+        msg: Box<MyWaiting>,
+        lines: usize,
+        open: bool,
+    },
+}
+
+/// A button of the waiting area, or the status strip's `대기 N ↓`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum WaitButton {
+    ToBottom,
+    Others,
+    Edit(u64),
+    Cancel(u64),
+    Whole(u64),
 }
 
 /// This frame's rows, plus what drawing them needs to know.
@@ -780,69 +822,13 @@ struct FeedRows {
     query: String,
 }
 
-/// One line of the "처리 중 / 대기" panel above the composer.
+/// One line of other agents' waiting requests and replies, under the waiting area's line for
+/// them (pending-messages spec 3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueueRow {
-    pub running: bool,
     pub who: String,
     pub preview: String,
     pub time: String,
-    /// The request, when the user sent it.
-    pub sent: Option<u64>,
-    /// The request to cancel (only unstarted requests from the user).
-    pub cancel: Option<u64>,
-}
-
-/// The item a node is working on plus its queue, as rows. `name_of` turns node ids into names.
-pub fn queue_rows(
-    current: Option<&InboxItem>,
-    inbox: &std::collections::VecDeque<InboxItem>,
-    requests: &HashMap<u64, Request>,
-    resumed: bool,
-    name_of: &dyn Fn(u64) -> String,
-) -> Vec<QueueRow> {
-    let reply = |child: u64, from: u64, content: &str, error: bool, running: bool| QueueRow {
-        running,
-        // The user's answer to a question, not a reply of an agent 0 (ask-user spec 2.1).
-        who: if requests.get(&child).is_some_and(Request::is_user_question) {
-            "사용자의 답".to_string()
-        } else {
-            format!("{} {} · 요청 #{child}", name_of(from), if error { "오류" } else { "답장" })
-        },
-        preview: preview(content, 80),
-        time: String::new(),
-        sent: None,
-        cancel: None,
-    };
-    let rows_of = |item: &InboxItem, running: bool| match item {
-        InboxItem::Request(rid) => {
-            let req = requests.get(rid);
-            vec![QueueRow {
-                running,
-                who: match req.map(|r| r.from) {
-                    Some(Party::Node(n)) => format!("{} · 요청 #{rid}", name_of(n)),
-                    _ => format!("사용자 · 요청 #{rid}"),
-                },
-                preview: req.map(|r| preview(&r.content, 80)).unwrap_or_default(),
-                time: req.map(|r| r.created_at.clone()).unwrap_or_default(),
-                sent: req.filter(|r| r.from == Party::User).map(|r| r.id),
-                cancel: (!running)
-                    .then_some(req)
-                    .flatten()
-                    .filter(|r| r.from == Party::User && r.open && r.status == RequestStatus::Open && r.pending == 0)
-                    .map(|r| r.id),
-            }]
-        }
-        InboxItem::Reply { child, from, content, error, .. } => vec![reply(*child, *from, content, *error, running)],
-        InboxItem::Replies(all) => all.iter().map(|r| reply(r.child, r.from, &r.content, r.error, running)).collect(),
-    };
-    let mut rows: Vec<QueueRow> =
-        current.iter().flat_map(|i| rows_of(i, true)).chain(inbox.iter().flat_map(|i| rows_of(i, false))).collect();
-    // After a restart the first waiting item is already being re-run: only "중지" applies to it.
-    if resumed && let Some(first) = rows.iter_mut().find(|r| !r.running) {
-        first.cancel = None;
-    }
-    rows
 }
 
 /// The newest failed or interrupted request sent to `node` that nothing newer has followed, i.e.
@@ -992,6 +978,9 @@ pub struct PrepKey {
     older_len: usize,
     older_first: Option<u64>,
     running_turn: Option<u64>,
+    /// The messages the waiting area shows instead of the log (their requests and texts):
+    /// the cards change when one starts or is edited, even with the same log (spec 8.1).
+    waiting: u64,
 }
 
 /// Cards made from a log, and their counts.
@@ -1022,7 +1011,8 @@ struct NodeSnap {
     draft: Option<LogEntry>,
     failure: Option<crate::runtime::health::FailureKind>,
     quota_retry_at_ms: Option<i64>,
-    queue: Vec<QueueRow>,
+    /// What waits at the end of the log, and how many.
+    waiting: WaitingView,
     /// Unread notices waiting for the next turn.
     notices: usize,
     retry: Option<(u64, RequestStatus)>,
@@ -1035,7 +1025,11 @@ struct StripInfo {
     timeout_min: u32,
     /// The tool call in progress.
     tool: String,
-    rows: Vec<QueueRow>,
+    /// The head word while no turn runs (`멈춤`, `한도 대기`, `재시도 대기`, `시작 대기`).
+    head: Option<&'static str>,
+    /// How many wait; `counts_only`: an older backend sent only that, so `대기 N` goes nowhere.
+    waiting: usize,
+    counts_only: bool,
     notices: usize,
 }
 
@@ -1062,9 +1056,12 @@ struct FeedParams<'a> {
     /// `[대신하기 그만]` (quota-routing spec 5.4).
     standin_band: Option<AnyElement>,
     member_chips: Option<AnyElement>,
-    /// "● 실행 중 · 대기 N" above the composer (running node or a queue).
+    /// "● 실행 중 · 대기 N ↓" above the composer (running node or a queue).
     status_strip: Option<AnyElement>,
+    /// How many wait (the composer's "queued" note only shows without any).
     queue_len: usize,
+    /// The waiting area at the end of a node's log; none in the team feed (spec 7).
+    waiting: Option<WaitingView>,
     /// The last request failed or was interrupted: offer "다시 보내기" at the end of the log.
     retry: Option<(u64, RequestStatus)>,
     /// The streaming text of the turn in progress, and whose it is.
@@ -1182,6 +1179,23 @@ impl RunningTurn {
 struct RunInfo {
     elapsed_ms: Option<u64>,
     idle_ms: u64,
+}
+
+/// A number for a text, for row signatures.
+fn text_hash(text: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// A message's time: `22:08:22 보냄 · 22:31:05 시작` for one that waited before it started
+/// (pending-messages spec 3, "시작할 때"), its one time otherwise.
+fn sent_and_started(e: &LogEntry) -> String {
+    match &e.sent_time {
+        Some(sent) if *sent != e.time => format!("{sent} 보냄 · {} 시작", e.time),
+        _ => e.time.clone(),
+    }
 }
 
 fn is_turn_summary_system(e: &LogEntry) -> bool {
@@ -1394,17 +1408,36 @@ impl GraphEditor {
         Some(super::attention::limit_band_note(block, &self.active_graph_id, id))
     }
 
-    pub(super) fn render_activity(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
-        self.log_views.begin_frame(format!("activity:{}:{id}", self.active_graph_id));
-        let key = (self.active_graph_id.clone(), id);
-        let now_ms = chrono::Local::now().timestamp_millis();
-        let query = self.act.search.active_query();
+    /// What waits at agent `id` of the graph shown (pending-messages spec 3, 4): one judgment, with
+    /// one grace, for the log, the canvas card and the overview, so all three count the same.
+    pub(super) fn waiting_at(&self, s: &crate::runtime::State, id: u64) -> WaitingView {
+        let Some(st) = s.nodes.get(&id) else { return WaitingView::default() };
         // 0 is no agent: what came from there came from the user (ask-user spec 2.1).
         let name_of = |n: u64| {
             self.graph
                 .node(n)
                 .map_or_else(|| if n == 0 { "사용자".into() } else { format!("#{n}") }, |x| x.name.clone())
         };
+        let graph = format!("{:?}/{}", self.active_machine, self.active_graph_id);
+        let wait_all = self.graph.node(id).is_some_and(|n| n.wait_all_replies);
+        waiting::waiting_view(
+            st,
+            &s.requests,
+            &graph,
+            id,
+            s.paused,
+            wait_all,
+            &mut self.act.waiting_grace.borrow_mut(),
+            std::time::Instant::now(),
+            &name_of,
+        )
+    }
+
+    pub(super) fn render_activity(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+        self.log_views.begin_frame(format!("activity:{}:{id}", self.active_graph_id));
+        let key = (self.active_graph_id.clone(), id);
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let query = self.act.search.active_query();
         let filter = self.activity_filter;
         let history_key = (self.active_machine.clone(), self.active_graph_id.clone(), id);
         let snap = {
@@ -1423,9 +1456,14 @@ impl GraphEditor {
                         }
                     }
                     let limit = self.act.limit(&key);
+                    let waiting = self.waiting_at(&s, id);
                     let older = &self.act.older.log.as_ref().unwrap().entries;
                     // Plan the visible window by reference; clone text only when its cards change.
-                    let joined = joined_entries(older, &st.log);
+                    // The user's waiting messages are drawn at the end instead (spec 3, 5).
+                    let joined: Vec<&LogEntry> = joined_entries(older, &st.log)
+                        .into_iter()
+                        .filter(|e| !waiting::hides(e, &waiting.mine))
+                        .collect();
                     let mut skip = joined.len().saturating_sub(limit);
                     // Searching reaches back to the first hit, however old.
                     if !query.is_empty()
@@ -1440,11 +1478,11 @@ impl GraphEditor {
                         skip = skip.min(at);
                     }
                     let run = (st.status == Status::Running).then(|| RunInfo {
+                        // From when it started, not when it was sent (spec 4.3).
                         elapsed_ms: st
                             .active
                             .and_then(|r| s.requests.get(&r))
-                            .filter(|r| r.created_ms > 0)
-                            .map(|r| (now_ms - r.created_ms).max(0) as u64),
+                            .and_then(|r| waiting::run_clock_ms(r.created_ms, r.started_ms, now_ms)),
                         idle_ms: st.idle_ms(),
                     });
                     let log = &joined[skip..];
@@ -1460,6 +1498,7 @@ impl GraphEditor {
                         older_len: older.len(),
                         older_first: older.first().map(|e| e.seq),
                         running_turn,
+                        waiting: waiting::mine_hash(&waiting.mine),
                     };
                     // Only a changed log (or filter) is turned into cards again.
                     let fresh = (self.act.prepared.as_ref().map(|p| &p.key) != Some(&prep_key)).then(|| {
@@ -1479,7 +1518,7 @@ impl GraphEditor {
                         draft: st.draft.clone(),
                         failure: (st.status == Status::Error).then_some(st.failure_kind).flatten(),
                         quota_retry_at_ms: st.quota_retry_at_ms,
-                        queue: queue_rows(st.current.as_ref(), &st.inbox, &s.requests, st.resumed, &name_of),
+                        waiting,
                         notices: st.notices.len(),
                         retry: retryable_request(id, s.requests.values()),
                     }
@@ -1503,7 +1542,7 @@ impl GraphEditor {
             draft,
             failure,
             quota_retry_at_ms,
-            queue,
+            waiting,
             notices,
             retry,
             working_tool,
@@ -1532,11 +1571,20 @@ impl GraphEditor {
         // composer obviously talks to the node whose panel it sits in.
         let to_name = node_meta.as_ref().map_or_else(|| "?".to_string(), |(n, _)| n.clone());
         let group_to = self.selected.and_then(|s| self.graph.group(s)).map(|g| format!("{} → {}", g.name, to_name));
-        let queue_len = queue.len();
-        let status_strip = (run.is_some() || !queue.is_empty() || notices > 0).then(|| {
-            let tool = working_tool.unwrap_or_default();
-            self.render_status_strip(id, StripInfo { run, timeout_min, tool, rows: queue, notices }, cx)
-        });
+        let queue_len = waiting.count;
+        let status_strip =
+            (run.is_some() || waiting.count > 0 || waiting.strip_head.is_some() || notices > 0).then(|| {
+                let info = StripInfo {
+                    run,
+                    timeout_min,
+                    tool: working_tool.unwrap_or_default(),
+                    head: waiting.strip_head,
+                    waiting: waiting.count,
+                    counts_only: waiting.counts_only,
+                    notices,
+                };
+                self.render_status_strip(id, info, cx)
+            });
         let params = FeedParams {
             key,
             total,
@@ -1567,6 +1615,7 @@ impl GraphEditor {
             member_chips: None,
             status_strip,
             queue_len,
+            waiting: Some(waiting),
             retry,
             draft: draft.map(|d| (d, node_meta.clone())),
             export_node: Some(id),
@@ -1576,88 +1625,38 @@ impl GraphEditor {
         self.render_feed(params, feed, cx)
     }
 
-    /// The one status line above the composer: "● 실행 중 1:53 · {last tool} · 대기 1 ▸ ■ 중지".
-    /// The idle countdown only shows from 75% of the timeout on; "대기 N ▸" opens the queue rows
-    /// (with a cancel button on requests from the user that have not started).
-    /// Unread notices add a faint "알림 N", which is all an idle node shows.
+    /// The one status line above the composer: "● 실행 중 1:53 · {last tool} · 알림 3 · 대기 2 ↓ ·
+    /// ■ 중지" (pending-messages spec 4). The idle countdown only shows from 75% of the timeout
+    /// on. Without a turn the head word says why nothing starts (`멈춤`, `한도 대기`, ...).
+    /// "대기 N ↓" goes to the waiting area at the end of the log. Unread notices add a faint
+    /// "알림 N", which is all an idle node shows.
     fn render_status_strip(&self, node: u64, info: StripInfo, cx: &mut Context<Self>) -> AnyElement {
-        let StripInfo { run, timeout_min, tool, rows, notices } = info;
-        let busy = run.is_some() || !rows.is_empty();
-        let waiting = rows.iter().filter(|r| !r.running).count();
-        let open = self.act.queue_open && !rows.is_empty();
-        let mut head = if run.is_some() { "실행 중".to_string() } else { "멈춤".to_string() };
-        if let Some(ms) = run.and_then(|r| r.elapsed_ms) {
-            head.push_str(&format!(" {}", fmt_span(ms)));
-        }
+        let StripInfo { run, timeout_min, tool, head, waiting, counts_only, notices } = info;
+        let head = match (run, head) {
+            (Some(run), _) => Some(match run.elapsed_ms {
+                Some(ms) => format!("실행 중 {}", fmt_span(ms)),
+                None => "실행 중".to_string(),
+            }),
+            (None, head) => head.map(str::to_string),
+        };
         let idle = run.map(|r| idle_state(r.idle_ms, timeout_min)).filter(|(_, warn)| *warn).map(|(text, _)| text);
-        let queue_rows = open.then(|| {
-            let rows = rows.into_iter().enumerate().map(|(i, r)| {
-                let cancel = r.cancel;
-                div()
-                    .when_some(r.sent, |d, rid| {
-                        let open = Self::open_message_menu(MessageTarget::Request(rid), cx);
-                        d.on_mouse_down(MouseButton::Right, open)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(FS_BODY_SM))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(34.))
-                            .text_color(rgb(if r.running { ACCENT } else { FAINT }))
-                            .child(if r.running { "진행" } else { "대기" }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(px(150.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(rgb(MUTED))
-                            .child(r.who),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(rgb(TEXT))
-                            .child(r.preview),
-                    )
-                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(r.time))
-                    .when_some(cancel, |d, rid| {
-                        d.child(
-                            ghost(("queue-cancel", i))
-                                .flex_none()
-                                .px_1p5()
-                                .py_0p5()
-                                .text_size(px(FS_BODY_SM))
-                                .text_color(rgb(RED))
-                                .child("취소")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_request(rid, cx))),
-                        )
-                    })
-            });
-            rows.collect::<Vec<_>>()
-        });
         let line = div()
             .flex()
             .items_center()
             .gap_2()
             .text_size(px(FS_BODY_SM))
-            .when(busy, |d| {
+            .when_some(head, |d, head| {
                 d.child(dot(if run.is_some() { ACCENT } else { FAINT }, 6.))
-                    .child(div().flex_none().text_color(rgb(MUTED)).child(head))
+                    .child(div().flex_none().whitespace_nowrap().text_color(rgb(MUTED)).child(head))
             })
+            // The tool's name gives way first when the panel is narrow (spec 4.4).
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .font_family(MONO)
                     .text_color(rgb(FAINT))
                     .when(!tool.is_empty(), |d| d.child(tool)),
@@ -1670,23 +1669,25 @@ impl GraphEditor {
                     div()
                         .id("notice-count")
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_color(rgb(FAINT))
                         .child(format!("알림 {notices}"))
                         .tooltip(tip("답장이 필요 없는 알림 · 다음 턴에 함께 전달돼요")),
                 )
             })
-            .when(waiting > 0 || open, |d| {
-                let label = if waiting > 0 { format!("대기 {waiting}") } else { "대기열".to_string() };
+            .when(waiting > 0 && counts_only, |d| {
+                // An older backend sent only the count: nothing to go to (spec 5).
+                d.child(div().flex_none().whitespace_nowrap().text_color(rgb(MUTED)).child(format!("대기 {waiting}")))
+            })
+            .when(waiting > 0 && !counts_only, |d| {
                 d.child(
-                    ghost("queue-toggle")
-                        .flex_none()
-                        .px_1p5()
-                        .py_0p5()
-                        .text_size(px(FS_BODY_SM))
+                    self.wait_button("queue-to-bottom", WaitButton::ToBottom, cx)
                         .text_color(rgb(MUTED))
-                        .child(format!("{label} {}", if open { "▾" } else { "▸" }))
+                        .child(format!("대기 {waiting} ↓"))
+                        .tooltip(tip("대기 중인 메시지로 가기 · 로그 맨 아래"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.act.queue_open = !this.act.queue_open;
+                            this.log_follow.jumped_to_bottom();
+                            this.act.list.scroll_to_bottom();
                             cx.notify();
                         })),
                 )
@@ -1695,6 +1696,7 @@ impl GraphEditor {
                 d.child(
                     ghost("working-stop")
                         .flex_none()
+                        .whitespace_nowrap()
                         .px_1p5()
                         .py_0p5()
                         .text_size(px(FS_BODY_SM))
@@ -1710,14 +1712,226 @@ impl GraphEditor {
             .flex_none()
             .px_4()
             .py_1()
-            .flex()
-            .flex_col()
-            .gap_1()
             .border_t_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
             .child(line)
-            .when_some(queue_rows, |d, rows| d.children(rows))
+            .into_any_element()
+    }
+
+    /// A small button of the waiting area: it takes the keyboard focus on a click, and Enter or
+    /// Space press it then (spec 5).
+    fn wait_button(
+        &self,
+        id: impl Into<ElementId>,
+        key: WaitButton,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focus =
+            self.act.wait_focus.borrow_mut().entry(key).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        div()
+            .id(id.into())
+            .track_focus(&focus)
+            .flex_none()
+            .whitespace_nowrap()
+            .px_1p5()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|s| s.border_color(alpha(ACCENT, 0x99)))
+            .text_size(px(FS_BODY_SM))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+    }
+
+    /// The divider and the line that says when the waiting messages start (spec 3, "머리 줄").
+    fn render_wait_head(&self, text: &'static str) -> AnyElement {
+        div()
+            .w_full()
+            .pt_1()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(div().w_full().h(px(1.)).bg(rgb(BORDER)))
+            .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child(text))
+            .into_any_element()
+    }
+
+    /// `다른 에이전트 · 요청 2 · 답장 1 ▸`, opening to one line per request or reply.
+    fn render_wait_others(&self, others: &OthersWaiting, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.act.wait_others_open;
+        let (summary, errors) = others.summary();
+        let toggle = self
+            .wait_button("wait-others", WaitButton::Others, cx)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_color(rgb(MUTED))
+            .child(summary)
+            .when_some(errors, |d, errors| d.child(div().text_color(rgb(RED)).child(format!("· {errors}"))))
+            .child(if open { "▾" } else { "▸" })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.act.wait_others_open = !this.act.wait_others_open;
+                cx.notify();
+            }));
+        let rows = open.then(|| {
+            others.rows.iter().map(|r| {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_2()
+                    .text_size(px(FS_BODY_SM))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(150.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(MUTED))
+                            .child(r.who.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(TEXT))
+                            .child(r.preview.clone()),
+                    )
+                    .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(r.time.clone()))
+            })
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .child(toggle)
+            .when_some(rows, |d, rows| d.children(rows))
+            .into_any_element()
+    }
+
+    /// One waiting message of the user (spec 3, "내 메시지"): where its bubble would be, dashed and
+    /// unfilled, `대기 중` with when it was sent, `수정` and `취소`. Folded to `lines` lines, or
+    /// `open` in full as the log shows it; pictures are `📎 이미지 N` until it opens.
+    fn render_wait_mine(
+        &self,
+        node: u64,
+        msg: &MyWaiting,
+        (lines, open): (usize, bool),
+        highlighted: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let req = msg.req;
+        let editing = self.rewriting(req);
+        let (text, images) = waiting::text_and_images(&msg.text);
+        let folds = waiting::folds(&msg.text, lines);
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(FS_BODY_SM))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child(if editing { "수정 중" } else { "대기 중" }),
+            )
+            .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(msg.sent.clone()))
+            .child(div().flex_1())
+            .child(
+                self.wait_button(("wait-edit", req), WaitButton::Edit(req), cx)
+                    .text_color(rgb(MUTED))
+                    .child("수정")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.edit_waiting(node, req, window, cx);
+                    })),
+            )
+            .child(
+                self.wait_button(("wait-cancel", req), WaitButton::Cancel(req), cx)
+                    .text_color(rgb(RED))
+                    .child("취소")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.guard_edit(cx) {
+                            this.cancel_request(req, cx);
+                        }
+                    })),
+            );
+        let body = if open {
+            div()
+                .text_size(px(FS_BODY))
+                .line_height(relative(1.55))
+                .text_color(rgb(TEXT))
+                .child(render_markdown(
+                    &format!("wait-{req}"),
+                    &msg.text,
+                    self.copied_key.as_deref(),
+                    &self.log_views,
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(FS_BODY))
+                        .line_height(relative(1.55))
+                        .text_color(rgb(TEXT))
+                        .line_clamp(lines)
+                        .child(text),
+                )
+                .when(images > 0, |d| {
+                    d.child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child(format!("📎 이미지 {images}")))
+                })
+                .into_any_element()
+        };
+        let whole = folds.then(|| {
+            self.wait_button(("wait-whole", req), WaitButton::Whole(req), cx)
+                .text_size(px(FS_META))
+                .text_color(rgb(FAINT))
+                .child(if open { "접기 ▴" } else { "전체 보기 ▾" })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if !this.act.wait_open.remove(&req) {
+                        this.act.wait_open.insert(req);
+                    }
+                    cx.notify();
+                }))
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Right, Self::open_message_menu(MessageTarget::Request(req), cx))
+                    .max_w(relative(0.88))
+                    .min_w(px(140.))
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded_xl()
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(BORDER_STRONG))
+                    .when(highlighted, |d| d.border_2().border_color(alpha(ACCENT, 0xcc)).bg(alpha(ACCENT, 0x10)))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(header)
+                    .child(body)
+                    .when_some(whole, |d, b| d.child(div().flex().justify_end().child(b))),
+            )
             .into_any_element()
     }
 
@@ -1942,6 +2156,7 @@ impl GraphEditor {
             member_chips: Some(chips),
             status_strip: None,
             queue_len: 0,
+            waiting: None,
             retry: None,
             draft: None,
             export_node: None,
@@ -1956,7 +2171,13 @@ impl GraphEditor {
         let kind = self.act.kind;
         feed.retain(|f| passes_kind(&f.item, kind));
 
-        // Search: which cards contain the query, and which one is current.
+        // The waiting area: none while nothing waits, or when an older backend sent only a count.
+        let waiting = p.waiting.take().filter(|w| !w.counts_only && w.count > 0);
+        let mine: Vec<u64> = waiting.iter().flat_map(|w| &w.mine).map(|m| m.req).collect();
+        self.act.wait_open.retain(|req| mine.contains(req));
+
+        // Search: which cards contain the query, and which one is current. The user's waiting
+        // messages come last (spec 5).
         let query = self.act.search.active_query();
         self.log_views.set_highlight(&query);
         let matches: Vec<usize> = if query.is_empty() {
@@ -1964,9 +2185,17 @@ impl GraphEditor {
         } else {
             feed.iter().enumerate().filter(|(_, f)| item_contains(&f.item, &query)).map(|(i, _)| i).collect()
         };
-        self.act.search.count = matches.len();
-        self.act.search.current = if matches.is_empty() { 0 } else { self.act.search.current % matches.len() };
+        let wait_hits: Vec<u64> = waiting
+            .iter()
+            .flat_map(|w| &w.mine)
+            .filter(|m| !query.is_empty() && m.text.to_lowercase().contains(&query))
+            .map(|m| m.req)
+            .collect();
+        let hits = matches.len() + wait_hits.len();
+        self.act.search.count = hits;
+        self.act.search.current = if hits == 0 { 0 } else { self.act.search.current % hits };
         let current_item = matches.get(self.act.search.current).copied();
+        let current_wait = self.act.search.current.checked_sub(matches.len()).and_then(|i| wait_hits.get(i)).copied();
 
         // Scrolling: follow the bottom, or jump to a search hit / a request that was clicked.
         let near_bottom = self.act.list.near_bottom();
@@ -1975,6 +2204,7 @@ impl GraphEditor {
         if !same_log {
             self.act.step_scrolls.borrow_mut().clear();
             self.act.closing_focus.borrow_mut().clear();
+            self.act.wait_focus.borrow_mut().clear();
         }
         // What the user folded during a search counts until the search closes (a new query or
         // the next hit keeps it), or another log shows.
@@ -1986,16 +2216,24 @@ impl GraphEditor {
                 .update(p.key.clone(), p.total, near_bottom, anchor, self.last_log_len == 0, |prev| (p.added)(prev));
         self.last_log_len = p.total.max(1);
         let mut jump_to: Option<usize> = None;
+        // A waiting message to go to, by its request.
+        let mut jump_wait: Option<u64> = None;
         if self.act.search.jump {
             self.act.search.jump = false;
             jump_to = current_item;
+            jump_wait = current_wait;
         }
         let focus_rid = self.act.focus_req.filter(|(node, _)| *node == p.key.1).map(|(_, rid)| rid);
         if let Some(rid) = focus_rid
             && self.act.focus_jump
         {
             self.act.focus_jump = false;
-            jump_to = feed.iter().position(|f| item_req_id(&f.item) == Some(rid)).or(jump_to);
+            // From the timeline to a request that waits: to its place in the waiting area (spec 5).
+            match feed.iter().position(|f| item_req_id(&f.item) == Some(rid)) {
+                Some(i) => (jump_to, jump_wait) = (Some(i), None),
+                None if mine.contains(&rid) => (jump_to, jump_wait) = (None, Some(rid)),
+                None => {}
+            }
         }
         let focus_edit = self.act.focus_edit.filter(|(node, _)| *node == p.key.1).map(|(_, edit)| edit);
         if let Some(edit) = focus_edit
@@ -2007,29 +2245,18 @@ impl GraphEditor {
         if let Some(i) = jump_to {
             self.reveal_item(&feed[i].item, &query);
         }
-        if !matches.is_empty() && action == FollowAction::StickToBottom {
+        if hits > 0 && action == FollowAction::StickToBottom {
             action = FollowAction::None; // do not pull the reader off a search hit
-        }
-        // A resized bottom (status strip, draft, queue rows) must not drop a reader who was following.
-        let sig = u64::from(p.status_strip.is_some())
-            | (u64::from(self.act.queue_open) << 63)
-            | ((p.draft.as_ref().map_or(0, |d| d.0.text.len()) as u64) << 1)
-            | (u64::from(p.retry.is_some()) << 62)
-            | ((p.queue_len as u64) << 40);
-        if sig != self.act.last_view_sig {
-            self.act.last_view_sig = sig;
-            if near_bottom && matches.is_empty() && action == FollowAction::None {
-                action = FollowAction::StickToBottom;
-            }
         }
         let toolbar = self.render_feed_toolbar(p.member_chips.take(), p.export_node, cx);
         let search_bar = self.act.search.open.then(|| self.render_search_bar(cx));
 
-        let mut rows: Vec<FeedRow> = Vec::with_capacity(feed.len() + 4);
+        let mut rows: Vec<FeedRow> = Vec::with_capacity(feed.len() + 4 + mine.len());
         rows.extend(p.older.take().map(FeedRow::Older));
         let lead = rows.len();
-        let no_search_hits = !query.is_empty() && matches.is_empty();
-        if feed.is_empty() || no_search_hits {
+        let no_search_hits = !query.is_empty() && hits == 0;
+        // Only waiting messages: no "아직 활동이 없어요" above them (spec 5).
+        if (feed.is_empty() && waiting.is_none()) || no_search_hits {
             let (title, hint) = if !query.is_empty() || kind != KindFilter::Any {
                 ("조건에 맞는 항목이 없어요", "검색어나 상단의 필터를 바꿔 보세요")
             } else if p.stats.work_count > 0 && self.activity_filter == ActivityFilter::ChatOnly {
@@ -2044,12 +2271,49 @@ impl GraphEditor {
         }
         rows.extend(p.draft.take().map(|(entry, meta)| FeedRow::Draft(Box::new(entry), meta)));
         rows.extend(p.retry.map(|(rid, status)| FeedRow::Retry(rid, status)));
+        // The waiting area, below everything else; filters don't hide it (spec 3, 5).
+        if let Some(w) = waiting {
+            rows.push(FeedRow::WaitHead(w.head.unwrap_or("곧 시작해요")));
+            if !w.others.rows.is_empty() {
+                rows.push(FeedRow::WaitOthers(Box::new(w.others)));
+            }
+            let lines = waiting::folded_lines(w.mine.len());
+            for msg in w.mine {
+                // A search hit in a folded message opens it (spec 5).
+                let open = self.act.wait_open.contains(&msg.req) || wait_hits.contains(&msg.req);
+                rows.push(FeedRow::WaitMine { msg: Box::new(msg), lines, open });
+            }
+        }
+        let wait_row =
+            |req: u64| rows.iter().position(|r| matches!(r, FeedRow::WaitMine { msg, .. } if msg.req == req));
+        let jump_row = jump_to.map(|i| i + lead).or_else(|| jump_wait.and_then(wait_row));
+        let current_row = current_item.map(|i| i + lead).or_else(|| current_wait.and_then(wait_row));
 
         let keys: Vec<RowKey> = rows.iter().map(|r| self.row_key(r, p.live_turn, &query)).collect();
+        // A resized bottom (status strip, draft, the waiting area) must not drop a reader who was
+        // following (spec 8.5).
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.status_strip.is_some().hash(&mut h);
+            p.draft.as_ref().map(|d| d.0.text.len()).hash(&mut h);
+            p.retry.is_some().hash(&mut h);
+            p.queue_len.hash(&mut h);
+            for key in keys.iter().filter(|k| k.id.num() >> 63 == 1) {
+                (key.id.num(), key.sig).hash(&mut h);
+            }
+            h.finish()
+        };
+        if sig != self.act.last_view_sig {
+            self.act.last_view_sig = sig;
+            if near_bottom && hits == 0 && action == FollowAction::None {
+                action = FollowAction::StickToBottom;
+            }
+        }
         self.log_views.group.set_rows(keys.iter().map(|k| k.id.num()));
         self.act.list.sync(keys, same_log);
-        match (jump_to, action) {
-            (Some(i), _) => self.act.list.scroll_to_row(i + lead),
+        match (jump_row, action) {
+            (Some(row), _) => self.act.list.scroll_to_row(row),
             (None, FollowAction::StickToBottom) => self.act.list.scroll_to_bottom(),
             (None, FollowAction::Restore(a)) => self.act.list.restore(a),
             (None, FollowAction::None) => {}
@@ -2063,7 +2327,7 @@ impl GraphEditor {
             rows,
             live_turn: p.live_turn,
             running: p.running,
-            current: current_item.map(|i| i + lead),
+            current: current_row,
             focus_rid,
             focus_edit,
             query,
@@ -2211,6 +2475,17 @@ impl GraphEditor {
             }
             FeedRow::Draft(entry, _) => (RowId::Draft, (entry.text.len() as u64, 0)),
             FeedRow::Retry(rid, _) => (RowId::Retry(*rid), (0, 0)),
+            FeedRow::WaitHead(text) => (RowId::WaitHead, (text_hash(text), 0)),
+            FeedRow::WaitOthers(others) => {
+                let (summary, errors) = others.summary();
+                let rows = if self.act.wait_others_open { others.rows.len() as u8 + 1 } else { 0 };
+                (RowId::WaitOthers, (text_hash(&(summary, errors)), rows))
+            }
+            // Its height: the text (an edit changes it), folded or open, how far, and `수정 중`.
+            FeedRow::WaitMine { msg, lines, open } => {
+                let flags = (*lines as u8).min(15) | u8::from(*open) << 4 | u8::from(self.rewriting(msg.req)) << 5;
+                (RowId::WaitMine(msg.req), (text_hash(&msg.text), flags))
+            }
         };
         RowKey { id, sig }
     }
@@ -2243,6 +2518,12 @@ impl GraphEditor {
             }
             FeedRow::Draft(entry, meta) => this.render_draft_card(entry, meta.as_ref(), cx),
             FeedRow::Retry(rid, status) => this.render_retry_row(*rid, *status, cx),
+            FeedRow::WaitHead(text) => this.render_wait_head(text),
+            FeedRow::WaitOthers(others) => this.render_wait_others(others, cx),
+            FeedRow::WaitMine { msg, lines, open } => {
+                let highlighted = feed.current == Some(ix) || feed.focus_rid == Some(msg.req);
+                this.render_wait_mine(feed.key.1, msg, (*lines, *open), highlighted, cx)
+            }
         };
         div().w_full().min_w_0().px_4().when(ix == 0, |d| d.pt_4()).pb_3().child(el).into_any_element()
     }
@@ -3218,7 +3499,7 @@ impl GraphEditor {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(time(entry.time.clone()))
+                                .child(time(sent_and_started(entry)))
                                 .child(div().flex_1())
                                 .child(copy(raw_text, cx)),
                         )
@@ -3469,7 +3750,7 @@ impl GraphEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::FoldMark;
+    use crate::runtime::{FoldMark, Party};
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq, ..Default::default() }
@@ -3981,34 +4262,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_rows_list_running_then_waiting_and_only_user_requests_cancel() {
-        let mut reqs = HashMap::new();
-        reqs.insert(1, req(1, Party::User, 5, RequestStatus::Open, true, "지금 하는 일"));
-        reqs.insert(2, req(2, Party::User, 5, RequestStatus::Open, true, "다음 일"));
-        reqs.insert(3, req(3, Party::Node(9), 5, RequestStatus::Open, true, "동료의 요청"));
-        let inbox = std::collections::VecDeque::from(vec![
-            InboxItem::Request(2),
-            InboxItem::Request(3),
-            InboxItem::Reply { child: 7, from: 9, content: "끝났어요".into(), error: false, notice: false },
-        ]);
-        let rows = queue_rows(Some(&InboxItem::Request(1)), &inbox, &reqs, false, &|n| format!("n{n}"));
-        // A request that waits for child replies, or the first item after a restart, cannot be cancelled.
-        reqs.get_mut(&2).unwrap().pending = 1;
-        let blocked = queue_rows(Some(&InboxItem::Request(1)), &inbox, &reqs, false, &|n| format!("n{n}"));
-        assert_eq!(blocked[1].cancel, None);
-        reqs.get_mut(&2).unwrap().pending = 0;
-        let resumed = queue_rows(None, &inbox, &reqs, true, &|n| format!("n{n}"));
-        assert_eq!(resumed[0].cancel, None);
-        assert_eq!(rows.len(), 4);
-        assert!(rows[0].running && rows[0].cancel.is_none()); // started: use stop instead
-        assert_eq!(rows[1].cancel, Some(2));
-        assert_eq!(rows.iter().map(|r| r.sent).collect::<Vec<_>>(), [Some(1), Some(2), None, None]);
-        assert_eq!(rows[2].cancel, None); // a peer's request is not the user's to cancel
-        assert_eq!(rows[2].who, "n9 · 요청 #3");
-        assert!(rows[3].who.contains("답장") && rows[3].cancel.is_none());
-    }
-
-    #[test]
     fn retry_applies_only_to_the_last_request_when_it_failed() {
         let failed = req(4, Party::User, 5, RequestStatus::Error, false, "x");
         let older_ok = req(3, Party::User, 5, RequestStatus::Answered, false, "x");
@@ -4174,6 +4427,49 @@ mod tests {
         ]
     }
 
+    /// U3: a message that came in during a turn and waits is drawn in the waiting area, not in the
+    /// log: the turn and its closing text fold as if it had not come (pending-messages spec 5).
+    #[test]
+    fn u3_a_waiting_message_does_not_cut_the_turn_it_came_in() {
+        let spread = |mut e: LogEntry| {
+            e.seq *= 10;
+            e
+        };
+        let without: Vec<LogEntry> = answered_then("정리했어요").into_iter().map(spread).collect();
+        let mut with = without.clone();
+        let message = LogEntry { req_id: Some(9), turn_id: Some(1), ..mk(35, LogKind::UserIn, "다음 일") };
+        with.insert(3, message);
+        let mine = [waiting::MyWaiting { req: 9, text: "다음 일".into(), sent: "12:00:00".into(), created_ms: 1 }];
+        let shown: Vec<LogEntry> = with.iter().filter(|e| !waiting::hides(e, &mine)).cloned().collect();
+        assert_eq!(fold_marks(&shown, None), fold_marks(&without, None));
+        let (cards, _) = prepare_activity_items(&shown, ActivityFilter::All, None);
+        assert!(
+            !cards
+                .iter()
+                .any(|c| matches!(c, ActivityItem::Message(e) if e.kind == LogKind::UserIn && e.req_id == Some(9)))
+        );
+        // An older entry without its request is found by its text and time.
+        let old = LogEntry { req_id: None, ms: 1, ..mk(35, LogKind::UserIn, "다음 일") };
+        assert!(waiting::hides(&old, &mine));
+        assert!(!waiting::hides(&LogEntry { ms: 900_000, ..old }, &mine), "the same words, sent another time");
+    }
+
+    /// U16: an answer to a working agent's question isn't "queued as request #31".
+    #[test]
+    fn u16_a_chat_answer_says_it_answered_not_that_it_queued() {
+        assert_eq!(queued_note(31, true, &[31]).as_deref(), Some("질문에 답했어요. 지금 작업이 끝나면 이어서 해요"));
+        assert_eq!(queued_note(31, false, &[31]), None);
+        assert_eq!(queued_note(7, true, &[]).as_deref(), Some("대기열 · 요청 #7 — 앞선 작업이 끝나면 처리돼요"));
+        assert_eq!(queued_note(7, false, &[]), None);
+    }
+
+    #[test]
+    fn a_message_that_waited_says_when_it_was_sent_and_when_it_started() {
+        let started = LogEntry { time: "22:31:05".into(), sent_time: Some("22:08:22".into()), ..Default::default() };
+        assert_eq!(sent_and_started(&started), "22:08:22 보냄 · 22:31:05 시작");
+        assert_eq!(sent_and_started(&LogEntry { sent_time: None, ..started.clone() }), "22:31:05");
+    }
+
     /// The folds the cards show, as `fold_marks` names them.
     fn shown_folds(items: &[ActivityItem], log: &[LogEntry]) -> Vec<FoldMark> {
         let mut marks = Vec::new();
@@ -4255,6 +4551,7 @@ mod tests {
             older_len: 0,
             older_first: None,
             running_turn,
+            waiting: 0,
         };
         assert_ne!(key(Some(1)), key(None));
         // A machine's mirror doesn't know the turn's number: its newest turn in the log runs.

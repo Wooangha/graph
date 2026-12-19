@@ -728,12 +728,21 @@ impl GraphEditor {
             let Some(n) = self.graph.node(id) else { continue };
             let (live_line, idle_warn) = match st.status {
                 Status::Running => {
+                    // From when it started, not when it was sent (pending-messages spec 4.3).
                     let active_created_ms = st
                         .active
-                        .and_then(|rid| s.requests.get(&rid).map(|r| r.created_ms))
+                        .and_then(|rid| s.requests.get(&rid))
+                        .map(|r| super::activity::waiting::clock_start(r.created_ms, r.started_ms))
                         .or_else(|| newest_open.get(&id).copied());
-                    let (left, right, color, warn) =
-                        running_card_telemetry(&st.log, active_created_ms, now_ms, st.idle_ms(), n.timeout_min);
+                    let waiting = super::activity::waiting::waiting_user_requests(st, &s.requests);
+                    let (left, right, color, warn) = running_card_telemetry(
+                        &st.log,
+                        &waiting,
+                        active_created_ms,
+                        now_ms,
+                        st.idle_ms(),
+                        n.timeout_min,
+                    );
                     (Some((left, right, color)), warn)
                 }
                 Status::Waiting => {
@@ -762,7 +771,9 @@ impl GraphEditor {
                 None => live_line,
             };
             let asks = asked.contains_key(&id);
-            live.cards.insert(id, CardLive { status: st.status, queued: st.queued(), live_line, idle_warn, asks });
+            // The same count as the log's `대기 N ↓` and the overview (pending-messages spec 4.1).
+            let queued = self.waiting_at(&s, id).count;
+            live.cards.insert(id, CardLive { status: st.status, queued, live_line, idle_warn, asks });
         }
         live
     }
@@ -1753,9 +1764,11 @@ fn format_idle_short(idle_ms: u64) -> String {
     if secs < 60 { format!("{secs}초") } else { format!("{}분", secs / 60) }
 }
 
-pub(super) fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
+pub(super) fn latest_turn_activity(log: &[LogEntry], waiting: &HashSet<u64>) -> Option<String> {
     for e in log.iter().rev() {
         match e.kind {
+            // A message that came in during the turn and waits: the turn goes on (spec 8.4).
+            LogKind::UserIn if e.req_id.is_some_and(|id| waiting.contains(&id)) => {}
             LogKind::Tool | LogKind::SendOut => {
                 let line = if e.kind == LogKind::Tool { super::activity::step_title(e).0 } else { e.text.clone() };
                 let s = preview(&line, 24);
@@ -1780,6 +1793,7 @@ pub(super) fn latest_turn_activity(log: &[LogEntry]) -> Option<String> {
 /// Turns amber and highlights silent time once `idle_ms` reaches 75% of `timeout_min`.
 fn running_card_telemetry(
     log: &[LogEntry],
+    waiting: &HashSet<u64>,
     active_created_ms: Option<i64>,
     now_ms: i64,
     idle_ms: u64,
@@ -1799,7 +1813,7 @@ fn running_card_telemetry(
     if idle_ms >= 60_000 {
         return (format!("⚙ {silent}"), elapsed, ACCENT, false);
     }
-    let summary = latest_turn_activity(log).unwrap_or_else(|| "작업 중".to_string());
+    let summary = latest_turn_activity(log, waiting).unwrap_or_else(|| "작업 중".to_string());
     (format!("⚙ {summary}"), elapsed, ACCENT, false)
 }
 
@@ -1917,9 +1931,16 @@ mod tests {
         let log = vec![entry(LogKind::Tool, "old_tool(prev.rs)"), entry(LogKind::UserIn, "new turn")];
         // Does not leak stale tool from the previous turn.
         assert_eq!(
-            running_card_telemetry(&log, Some(10_000), 22_000, 5_000, 30),
+            running_card_telemetry(&log, &HashSet::new(), Some(10_000), 22_000, 5_000, 30),
             ("⚙ 작업 중".into(), Some(format_duration_ms(12_000)), ACCENT, false)
         );
+        // A message that came in during the turn and waits doesn't hide what the turn does
+        // (pending-messages spec 8.4, U12).
+        let mut waits = entry(LogKind::UserIn, "next, please");
+        waits.req_id = Some(7);
+        let during = vec![entry(LogKind::UserIn, "this turn"), entry(LogKind::Tool, "read_file(canvas.rs)"), waits];
+        assert_eq!(latest_turn_activity(&during, &HashSet::from([7])).as_deref(), Some("read_file(canvas.rs)"));
+        assert_eq!(latest_turn_activity(&during, &HashSet::new()), None);
 
         let log2 = vec![
             entry(LogKind::UserIn, "new turn"),
@@ -1927,13 +1948,13 @@ mod tests {
             entry(LogKind::Tool, "read_file(canvas.rs)"),
         ];
         assert_eq!(
-            running_card_telemetry(&log2, Some(10_000), 34_000, 10_000, 30),
+            running_card_telemetry(&log2, &HashSet::new(), Some(10_000), 34_000, 10_000, 30),
             ("⚙ read_file(canvas.rs)".into(), Some(format_duration_ms(24_000)), ACCENT, false)
         );
 
         let log3 = vec![entry(LogKind::RequestIn, "req"), entry(LogKind::Thinking, "계획 세우는 중")];
         assert_eq!(
-            running_card_telemetry(&log3, Some(1_000), 66_000, 15_000, 30),
+            running_card_telemetry(&log3, &HashSet::new(), Some(1_000), 66_000, 15_000, 30),
             ("⚙ 생각: 계획 세우는 중".into(), Some(format_duration_ms(65_000)), ACCENT, false)
         );
     }
@@ -1941,7 +1962,8 @@ mod tests {
     #[test]
     fn running_telemetry_shows_silent_countdown_and_turns_amber_at_75_percent() {
         // 12 min / 30 min (40%) -> silent countdown, still accent.
-        let (left, right, color, warn) = running_card_telemetry(&[], Some(0), 720_000, 12 * 60_000, 30);
+        let (left, right, color, warn) =
+            running_card_telemetry(&[], &HashSet::new(), Some(0), 720_000, 12 * 60_000, 30);
         assert_eq!(left, "⚙ 출력 없음 12분 / 30분");
         assert_eq!(right, None);
         assert_eq!(color, ACCENT);
@@ -1951,7 +1973,8 @@ mod tests {
         assert!(!is_idle_warning(22 * 60_000 + 29_999, 30));
         assert!(is_idle_warning(22 * 60_000 + 30_000, 30));
 
-        let (left, right, color, warn) = running_card_telemetry(&[], Some(1_000), 1_000 + 23 * 60_000, 23 * 60_000, 30);
+        let (left, right, color, warn) =
+            running_card_telemetry(&[], &HashSet::new(), Some(1_000), 1_000 + 23 * 60_000, 23 * 60_000, 30);
         assert_eq!(left, "⚠ 출력 없음 23분 / 30분");
         assert_eq!(right, Some(format_duration_ms(23 * 60_000)));
         assert_eq!(color, AMBER);
@@ -1961,7 +1984,7 @@ mod tests {
         assert!(!is_idle_warning(44_999, 1));
         assert!(is_idle_warning(45_000, 1));
         assert!(is_idle_warning(45_000, 0));
-        let (left, _, color, warn) = running_card_telemetry(&[], Some(1_000), 46_000, 45_000, 1);
+        let (left, _, color, warn) = running_card_telemetry(&[], &HashSet::new(), Some(1_000), 46_000, 45_000, 1);
         assert_eq!(left, "⚠ 출력 없음 45초 / 1분");
         assert_eq!(color, AMBER);
         assert!(warn);
@@ -1970,7 +1993,7 @@ mod tests {
         let unlimited = crate::model::UNLIMITED;
         assert!(!is_idle_warning(10_000 * 60_000, unlimited));
         let (left, _, color, warn) =
-            running_card_telemetry(&[], Some(1_000), 1_000 + 90 * 60_000, 90 * 60_000, unlimited);
+            running_card_telemetry(&[], &HashSet::new(), Some(1_000), 1_000 + 90 * 60_000, 90 * 60_000, unlimited);
         assert_eq!(left, "⚙ 출력 없음 90분");
         assert_eq!(color, ACCENT);
         assert!(!warn);

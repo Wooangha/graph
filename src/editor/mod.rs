@@ -729,6 +729,9 @@ impl GraphEditor {
             self.fit_view(cx);
         }
         let mut changed = self.toasts.expire(std::time::Instant::now());
+        // A message's second of grace is over: it shows as waiting now, with nothing else changed
+        // (pending-messages spec 3, 8.5).
+        changed |= self.act.waiting_grace.borrow_mut().ripen(std::time::Instant::now());
         changed |= self.clear_watched_attention();
 
         let active_v = self.runtime.version();
@@ -1892,9 +1895,7 @@ impl GraphEditor {
                     let message = crate::attachments::compose_message_with_images(&text, &images);
                     match edits {
                         Some(rid) => runtime.edit_queued(rid, message).map(|()| None),
-                        None => runtime.chat_message(id, message, intent).map(|r| {
-                            Some(crate::runtime::MessageReceipt { request_id: r.request_id, queued: r.queued })
-                        }),
+                        None => runtime.chat_message(id, message, intent).map(Some),
                     }
                 })
                 .await;
@@ -1927,11 +1928,11 @@ impl GraphEditor {
                         if let Some(rid) = edits {
                             this.notice(format!("대기 중인 요청 #{rid}을(를) 고쳤어요."));
                         }
-                        let queued = receipt.filter(|r| r.queued);
-                        this.act.send_feedback = queued.map(|receipt| activity::SendFeedback {
+                        let note = receipt.and_then(|r| activity::queued_note(r.request_id, r.queued, &r.answered));
+                        this.act.send_feedback = note.map(|message| activity::SendFeedback {
                             key,
                             error: false,
-                            message: format!("대기열 · 요청 #{} — 앞선 작업이 끝나면 처리돼요", receipt.request_id),
+                            message,
                             text: String::new(),
                         });
                         if here {

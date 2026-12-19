@@ -3,7 +3,7 @@
 아직 처리를 시작하지 않은 메시지를 활동 로그 맨 아래에 모아 두고, 처리를 시작하면 그 자리로 옮기는 약속이다.
 
 상태: 확정 (2026-12-14). 2026-12-20에 지금 코드(main 2a03116, 0.3.4)와 다시 맞췄다(head 요청 395, design-check 대조 396).
-구현 상태: **1단계 완료**(815a0ee, `src/runtime/pending.rs`, 시험 `src/runtime/pending_tests.rs` R1–R7). 2·3·4단계(화면)는 남음.
+구현 상태: **1단계 완료**(815a0ee, `src/runtime/pending.rs`, 시험 `src/runtime/pending_tests.rs` R1–R7). **2단계 구현**(브랜치 `pending-stage2`: 대기 구역과 상태 줄 `src/editor/activity.rs`, 판정 `src/editor/activity/waiting.rs`, R6a·U3·U4·U7·U8·U9·U13·U14·U15·U16 자동 시험; 손 확인은 남음). 3·4단계는 남음.
 표시: [추정] 시험하지 않은 판단.
 
 ## 0. 결정과 단계
@@ -15,7 +15,7 @@
 | 단계 | 내용 | 주로 고치는 곳 | 상태 |
 |---|---|---|---|
 | 1 | 시작한 자리에 기록 (2절), 내보내기 수정(8절 6항) | `runtime/pending.rs`, `runtime/mod.rs`, `scheduler.rs`, `editor/activity.rs`의 `whole_log` | 완료(815a0ee) |
-| 2 | 로그 끝의 대기 구역과 상태 줄 (3~5절), 대기 판정의 두 보완(1절 끝) | `runtime/pending.rs`(`waiting_inbox`), `editor/activity.rs`, `editor/activity/feed_list.rs`, `editor/message_menu.rs`, `editor/canvas.rs`, `editor/sidebar.rs` | 남음 |
+| 2 | 로그 끝의 대기 구역과 상태 줄 (3~5절), 대기 판정의 두 보완(1절 끝) | `runtime/pending.rs`(`waiting_inbox`), `editor/activity.rs`, `editor/activity/waiting.rs`, `editor/activity/feed_list.rs`, `editor/message_menu.rs`, `editor/canvas.rs`, `editor/sidebar.rs` | 구현(`pending-stage2`), 손 확인 남음 |
 | 3 | 응답 대기 표시 (6절) | `editor/activity.rs` | 남음 |
 | 4 | 팀 로그 (7절) | `editor/activity.rs` | 남음 |
 
@@ -217,7 +217,7 @@
 - [x] R5. `sent_time`이 없는 옛 로그를 읽고 저장할 수 있다.
 - [x] R6. 시작한 것과 대기인 것이 맞게 나뉜다(1절의 경우들).
 - [x] R7. 내보내기와 대기 메시지 고치기.
-- [ ] R6a(2단계에서 더함, 자동). `waiting_inbox` 보완:
+- [x] R6a(2단계에서 더함, 자동, `pending_tests.rs`). `waiting_inbox` 보완:
   - 상태 알림만 있는 `inbox`는 대기 0이다(지금도 통과해야 함).
   - 사용자 질문 둘 중 하나에 답해 받아 둔 답이 `inbox`에 있으면 대기 0이다. 둘 다 답해 일하는 중인 에이전트의 `inbox`에 답이 있어도 대기 0이다.
   - 공유 한도 막힘으로 턴 없이 붙잡힌(`held_by_block`) 에이전트의 요청은 대기이고, 옛 파일 불러오기에서도 시작한 것으로 채우지 않는다.
