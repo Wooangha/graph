@@ -387,6 +387,7 @@ fn codex_dated_reset_ignores_five_hour_cache_in_the_turn_pipeline() {
             label: crate::quota::window_label(300),
             used_percent: 100.,
             resets_at: Some(now + 3600),
+            minutes: None,
         }],
         ..Default::default()
     };
@@ -407,12 +408,14 @@ fn codex_unexhausted_windows_use_backoff_in_the_turn_pipeline() {
             label: crate::quota::window_label(10080),
             used_percent: weekly,
             resets_at: Some(now + 96 * 3600),
+            minutes: None,
         }];
         if let Some(percent) = short {
             windows.push(crate::quota::LimitWindow {
                 label: crate::quota::window_label(300),
                 used_percent: percent,
                 resets_at: Some(now + 3600),
+                minutes: None,
             });
         }
         rt.user_message(node, "task".into()).unwrap();

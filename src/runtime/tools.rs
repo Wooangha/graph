@@ -106,6 +106,7 @@ impl AgentRuntime {
             })
             .collect();
         let mut result = json!({ "peers": peers, "runtimes": limit_notice::runtimes_json(&s, now_ms) });
+        crate::quota_ahead::refresh_if_old();
         if s.graph.node(node).is_some_and(|node| node.allow_spawn) {
             result["creation_limits"] = json!(s.creation_limits());
         }

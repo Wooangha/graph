@@ -14,6 +14,7 @@ mod model;
 #[cfg(feature = "gui")]
 mod pty;
 mod quota;
+mod quota_ahead;
 mod release;
 mod remote;
 mod runtime;

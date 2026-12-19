@@ -19,6 +19,10 @@ pub struct LimitWindow {
     pub used_percent: f64,
     /// Unix seconds.
     pub resets_at: Option<i64>,
+    /// How long the window is (300: five hours, 10080: a week), where the CLI says; readings saved
+    /// before it was kept have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,6 +54,23 @@ pub struct ClaudeRejection {
 
 pub fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// How long a window named by [`window_label`] is: "5시간", "주간" (also after a group name, as
+/// in "Gemini · 주간" or "주간 · Opus"), "3일", "2시간".
+pub fn window_minutes_of_label(label: &str) -> Option<u64> {
+    label.split(" · ").find_map(|part| match part.trim() {
+        "주간" => Some(10080),
+        p => {
+            let (n, unit) = p.split_at(p.find(|c: char| !c.is_ascii_digit())?);
+            let n: u64 = n.parse().ok()?;
+            match unit {
+                "시간" => Some(n * 60),
+                "일" => Some(n * 1440),
+                _ => None,
+            }
+        }
+    })
 }
 
 /// "5시간", "주간", or a plain duration for other window lengths.
@@ -502,7 +523,12 @@ pub(crate) fn quota_retry_plan(
                 QuotaInfo::Missing(_) => None,
             })
         }
-        crate::model::Runtime::Agy => None,
+        // `agy usage` is too slow to ask here: the backend's latest reading, and a fresh one for
+        // the next try (spec 8).
+        crate::model::Runtime::Agy => {
+            crate::quota_ahead::refresh_if_old();
+            crate::quota_ahead::reading(crate::model::Runtime::Agy).map(|(q, _)| q)
+        }
     })
 }
 
@@ -710,6 +736,7 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
                 label: w["window_minutes"].as_u64().map_or_else(|| (*k).to_string(), window_label),
                 used_percent: used,
                 resets_at: w["resets_at"].as_i64(),
+                minutes: w["window_minutes"].as_u64(),
             })
         })
         .collect();
@@ -736,6 +763,7 @@ pub fn parse_codex_live_rate_limits(result: &Value) -> Option<AccountQuota> {
                 label: w["windowDurationMins"].as_u64().map_or_else(|| (*k).to_string(), window_label),
                 used_percent: used,
                 resets_at: w["resetsAt"].as_i64(),
+                minutes: w["windowDurationMins"].as_u64(),
             })
         })
         .collect();
@@ -861,6 +889,14 @@ fn claude_window_label(key: &str) -> String {
     }
 }
 
+fn claude_window_minutes(key: &str) -> Option<u64> {
+    match key {
+        "five_hour" => Some(300),
+        k if k.starts_with("seven_day") => Some(10080),
+        _ => None,
+    }
+}
+
 /// Parses the `rate_limit_info` of a Claude stream `rate_limit_event`.
 pub fn parse_claude_rate_limit(info: &Value) -> Option<AccountQuota> {
     let mut windows: Vec<LimitWindow> = info["unifiedWindows"]
@@ -872,6 +908,7 @@ pub fn parse_claude_rate_limit(info: &Value) -> Option<AccountQuota> {
                 label: claude_window_label(k),
                 used_percent: w["utilization"].as_f64()? * 100.,
                 resets_at: w["resetsAt"].as_i64(),
+                minutes: claude_window_minutes(k),
             })
         })
         .collect();
@@ -882,6 +919,7 @@ pub fn parse_claude_rate_limit(info: &Value) -> Option<AccountQuota> {
             label: claude_window_label(kind),
             used_percent: u * 100.,
             resets_at: info["resetsAt"].as_i64(),
+            minutes: claude_window_minutes(kind),
         });
     }
     if windows.is_empty() {
@@ -957,8 +995,10 @@ fn agy_window_label(name: &str) -> String {
 }
 
 fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<&str>) -> LimitWindow {
+    let label = agy_window_label(window);
     LimitWindow {
-        label: format!("{} · {}", group.trim(), agy_window_label(window)),
+        minutes: window_minutes_of_label(&label),
+        label: format!("{} · {}", group.trim(), label),
         used_percent: ((1. - remaining_fraction) * 100.).clamp(0., 100.),
         resets_at: reset
             .filter(|r| !r.trim().is_empty())
@@ -1097,6 +1137,8 @@ pub fn read_snapshot_with(locate: &dyn Fn(crate::model::Runtime) -> Option<PathB
     let agy = std::thread::spawn(move || read_agy(agy_cli));
     let codex = read_codex(codex_cli);
     let agy = agy.join().unwrap_or_else(|_| QuotaInfo::Missing("agy usage 조회 중 오류가 났어요.".into()));
+    crate::quota_ahead::remember(crate::model::Runtime::CodexCli, &codex);
+    crate::quota_ahead::remember(crate::model::Runtime::Agy, &agy);
     Snapshot { codex, agy, checked_at: now_secs() }
 }
 
@@ -1173,8 +1215,8 @@ mod tests {
         assert_eq!(
             q.windows,
             vec![
-                LimitWindow { label: "5시간".into(), used_percent: 5.0, resets_at: Some(1000) },
-                LimitWindow { label: "주간".into(), used_percent: 1.0, resets_at: Some(2000) },
+                LimitWindow { label: "5시간".into(), used_percent: 5.0, resets_at: Some(1000), minutes: Some(300) },
+                LimitWindow { label: "주간".into(), used_percent: 1.0, resets_at: Some(2000), minutes: Some(10080) },
             ]
         );
         assert!(parse_codex_rate_limits(&json!(null)).is_none());
@@ -1385,6 +1427,7 @@ mod tests {
                     label: label.into(),
                     used_percent: 100.,
                     resets_at: Some(now + seconds),
+                    minutes: None,
                 })
                 .into(),
             ..Default::default()
@@ -1598,8 +1641,18 @@ mod tests {
             );
             let quota = AccountQuota {
                 windows: vec![
-                    LimitWindow { label: window_label(300), used_percent: 100., resets_at: Some(now - 1) },
-                    LimitWindow { label: window_label(10080), used_percent: 100., resets_at: Some(now + 4 * 86400) },
+                    LimitWindow {
+                        label: window_label(300),
+                        used_percent: 100.,
+                        resets_at: Some(now - 1),
+                        minutes: None,
+                    },
+                    LimitWindow {
+                        label: window_label(10080),
+                        used_percent: 100.,
+                        resets_at: Some(now + 4 * 86400),
+                        minutes: None,
+                    },
                 ],
                 ..Default::default()
             };
@@ -1617,6 +1670,7 @@ mod tests {
                 label: window_label(300),
                 used_percent: 100.,
                 resets_at: Some(now + 9 * 3600),
+                minutes: None,
             }],
             ..Default::default()
         };
@@ -1648,8 +1702,18 @@ mod tests {
         let now = local_time(2026, 12, 15, 9, 0, 0);
         let quota = AccountQuota {
             windows: vec![
-                LimitWindow { label: window_label(300), used_percent: 100., resets_at: Some(now - 10 * 3600) },
-                LimitWindow { label: window_label(10080), used_percent: 96., resets_at: Some(now + 4 * 86400) },
+                LimitWindow {
+                    label: window_label(300),
+                    used_percent: 100.,
+                    resets_at: Some(now - 10 * 3600),
+                    minutes: None,
+                },
+                LimitWindow {
+                    label: window_label(10080),
+                    used_percent: 96.,
+                    resets_at: Some(now + 4 * 86400),
+                    minutes: None,
+                },
             ],
             ..Default::default()
         };
@@ -1666,7 +1730,12 @@ mod tests {
         }
         let reset = local_time(2026, 12, 15, 20, 59, 0);
         let quota = AccountQuota {
-            windows: vec![LimitWindow { label: window_label(300), used_percent: 100., resets_at: Some(reset) }],
+            windows: vec![LimitWindow {
+                label: window_label(300),
+                used_percent: 100.,
+                resets_at: Some(reset),
+                minutes: None,
+            }],
             ..Default::default()
         };
         for now in [reset + 19, reset + 2 * 3600] {
@@ -1691,6 +1760,7 @@ mod tests {
                         label: window_label(10080),
                         used_percent: 100.,
                         resets_at: Some(reset),
+                        minutes: None,
                     }],
                     ..Default::default()
                 };
@@ -1724,6 +1794,7 @@ mod tests {
                 label: window_label(10080),
                 used_percent: 50.,
                 resets_at: Some(now + 96 * 3600),
+                minutes: None,
             }],
             ..Default::default()
         };
@@ -1736,8 +1807,13 @@ mod tests {
         let now = 1_797_000_000;
         let codex = AccountQuota {
             windows: vec![
-                LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600) },
-                LimitWindow { label: window_label(10080), used_percent: 100., resets_at: Some(now + 3 * 86400) },
+                LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600), minutes: None },
+                LimitWindow {
+                    label: window_label(10080),
+                    used_percent: 100.,
+                    resets_at: Some(now + 3 * 86400),
+                    minutes: None,
+                },
             ],
             ..Default::default()
         };

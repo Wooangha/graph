@@ -39,8 +39,13 @@ fn runtime(blocks: &Arc<RuntimeBlocks>, graph: &str, agents: &[(&str, Runtime, &
 fn weekly_used_up(now: i64) -> AccountQuota {
     AccountQuota {
         windows: vec![
-            LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600) },
-            LimitWindow { label: window_label(10080), used_percent: 100., resets_at: Some(now + 3 * 86400) },
+            LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600), minutes: None },
+            LimitWindow {
+                label: window_label(10080),
+                used_percent: 100.,
+                resets_at: Some(now + 3 * 86400),
+                minutes: None,
+            },
         ],
         ..Default::default()
     }

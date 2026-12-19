@@ -137,8 +137,13 @@ fn rfc3339(ms: i64) -> String {
 fn weekly_used_up(now: i64) -> AccountQuota {
     AccountQuota {
         windows: vec![
-            LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600) },
-            LimitWindow { label: window_label(10080), used_percent: 100., resets_at: Some(now + 3 * 86400) },
+            LimitWindow { label: window_label(300), used_percent: 20., resets_at: Some(now + 3600), minutes: None },
+            LimitWindow {
+                label: window_label(10080),
+                used_percent: 100.,
+                resets_at: Some(now + 3 * 86400),
+                minutes: None,
+            },
         ],
         ..Default::default()
     }
@@ -193,6 +198,27 @@ fn list_peers_shows_a_limit_only_on_peers_a_limit_keeps_from_working() {
     assert_eq!(out["runtimes"], json!({}));
     let core = out["peers"].as_array().unwrap().iter().find(|p| p["name"] == "dev-core").unwrap().clone();
     assert!(core.get("limit").is_none());
+
+    // Quota-routing spec 6: how much of the week each account used, beside a block or alone.
+    let now = chrono::Utc::now().timestamp();
+    let week = LimitWindow {
+        label: window_label(10080),
+        used_percent: 82.,
+        resets_at: Some(now + 2 * 86_400),
+        minutes: Some(10080),
+    };
+    let reading = AccountQuota { windows: vec![week], observed_at: Some(now), ..Default::default() };
+    crate::quota_ahead::remember(Runtime::CodexCli, &crate::quota::QuotaInfo::Available(reading));
+    assert_eq!(
+        t.rt.tool_list_peers(t.lead, false)["runtimes"],
+        json!({ "codex": { "weekly_used": 82, "runs_out_before_reset": true } })
+    );
+    t.block_codex(reset, 0);
+    assert_eq!(
+        t.rt.tool_list_peers(t.lead, false)["runtimes"],
+        json!({ "codex": { "blocked_until": rfc3339(reset), "window": "weekly", "weekly_used": 82,
+                           "runs_out_before_reset": true } })
+    );
 }
 
 /// A block whose time has passed is only kept for its probe: agents, `/api/graphs` and the app
@@ -852,7 +878,7 @@ fn the_system_prompt_tells_agents_about_usage_limits() {
     let s = t.rt.lock();
     let text = s.system_text(s.graph.node(t.lead).unwrap());
     assert!(text.contains(
-        "- Usage limits: list_peers shows a \"limit\" on a peer that can't work until a given time. Don't send new work there unless it can wait. If something you sent is stuck behind a limit, you get a turn saying so: wait, or cancel_request and give the work to another peer that can do it.\n"
+        "- Usage limits: list_peers shows a \"limit\" on a peer that can't work until a given time. Don't send new work there unless it can wait. If something you sent is stuck behind a limit, you get a turn saying so: wait, or cancel_request and give the work to another peer that can do it. If a runtime is close to its weekly limit (runs_out_before_reset), prefer peers on another runtime for work any of them can do.\n"
     ));
     assert!(text.contains(
         "Use include_archived=true when you need retired peers. A peer with \"limit\" can't work until then; prefer another peer for new work, or ask the user.\n"
