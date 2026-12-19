@@ -754,7 +754,9 @@ fn notes_say_when_a_change_reaches_the_agent() {
     );
     assert_eq!(
         notes(json!({"op": "update_agent", "agent": "cx", "description": "r"})),
-        json!(["cx is a codex agent: the new description applies from its next new session, which the user can start"])
+        json!([
+            "cx is a codex agent: its session is told the new description when its next turn starts; the user can also start a new session"
+        ])
     );
     assert_eq!(
         notes(json!({"op": "update_agent", "agent": "ag", "effort": ""})),

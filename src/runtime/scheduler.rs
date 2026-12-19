@@ -42,6 +42,10 @@ pub(super) struct TurnJob {
     pub(super) mcp_url: String,
     pub(super) system: String,
     pub(super) prompt: String,
+    /// `[your setup changed] …` when the agent's name, role or instructions changed since its
+    /// session was last told (graph-edit spec 4.1). Only a session that doesn't read the system
+    /// prompt every turn is given it: see `with_setup_note`.
+    pub(super) setup_note: Option<String>,
     /// The CLI to start instead of the one found on PATH (tests use a stand-in).
     pub(super) program: Option<PathBuf>,
     /// Which of the node's turns this is (see `NodeState::turn_seq`).
@@ -49,6 +53,15 @@ pub(super) struct TurnJob {
 }
 
 impl TurnJob {
+    /// `prompt` after the setup note, for a session that read its system prompt only when it
+    /// began (Codex, Antigravity, `claude.cmd`). A session's first turn has it all already.
+    pub(super) fn with_setup_note(&self, prompt: String) -> String {
+        match &self.setup_note {
+            Some(note) if !self.first_turn => format!("{note}\n\n{prompt}"),
+            _ => prompt,
+        }
+    }
+
     /// Resolve paths before starting a child process, whose working directory may differ.
     pub(super) fn image_paths(&self) -> Vec<PathBuf> {
         crate::attachments::extract_image_paths(&self.prompt)
@@ -749,11 +762,15 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
 
     let sent = std::mem::take(&mut n.sent_notices);
     let peers_before = n.peers_before.take();
+    let setup_before = n.setup_before.take();
     if killed.is_none() && out.error.is_some() {
         // The agent may never have read them.
         n.notices.splice(0..0, sent);
         if peers_before.is_some() {
             n.peers_seen = peers_before;
+        }
+        if setup_before.is_some() {
+            n.setup_seen = setup_before;
         }
     }
 
@@ -1568,6 +1585,44 @@ fn peer_changes(s: &mut State, id: u64) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// A hash of what a session is told about its agent in the system prompt: name, role and
+/// instructions. FNV-1a, so a saved value means the same in the next version.
+pub(super) fn setup_hash(node: &AgentNode) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [node.name.trim(), "\u{0}", node.description.trim(), "\u{0}", node.system_prompt.as_str()] {
+        for b in part.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// What changed in `id`'s name, role or instructions since its session was told, as the block
+/// its next turn starts with, and marks it told (graph-edit spec 4.1). `None` for a new session,
+/// which reads it all in the system prompt, and for an older save, which keeps no value: that is
+/// taken as told.
+fn setup_change(s: &mut State, id: u64, node: &AgentNode) -> Option<String> {
+    let now = setup_hash(node);
+    let n = s.nodes.get_mut(&id)?;
+    let before = n.setup_seen.replace(now)?;
+    if before == now || !n.first_turn_done {
+        return None;
+    }
+    n.setup_before = Some(before);
+    let nonce = turn_nonce();
+    let role = node.description.trim();
+    let mut text = format!("You are now \"{}\".", node.name.trim());
+    if !role.is_empty() {
+        text.push_str(&format!(" Role: {role}"));
+    }
+    let instructions = node.system_prompt.trim();
+    let instructions = if instructions.is_empty() { "(no instructions of your own now)" } else { instructions };
+    Some(format!(
+        "[your setup changed] since your last turn · #{nonce}\n{text}\nYour instructions now replace the earlier ones:\n{instructions}\n--- end #{nonce}"
+    ))
+}
+
 /// The prompt for `item`, after the notices waiting for `id`, which this turn uses up.
 pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (Option<ReqId>, String) {
     let nonce = turn_nonce();
@@ -1803,9 +1858,12 @@ fn begin_turn(
     n.held_by_block = false;
     n.last_activity = now;
 
+    let setup_note = setup_change(s, id, &node_cfg);
+    let n = s.nodes.get_mut(&id).unwrap();
     #[cfg(test)]
     let launcher = test_launcher(&node_cfg.name);
     TurnJob {
+        setup_note,
         node: node_cfg,
         workdir,
         session: n.session_id.clone(),

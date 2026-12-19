@@ -214,6 +214,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     let mut queues = HashMap::new();
     let mut notices = HashMap::new();
     let mut peers_seen = HashMap::new();
+    let mut setup_seen = HashMap::new();
     let mut usage = HashMap::new();
     let mut claude_cost = HashMap::new();
     let mut dropped_entries = HashMap::new();
@@ -235,6 +236,9 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             // A turn cut off here runs again, so what it announced counts as not yet said.
             if let Some(peers) = st.peers_before.as_ref().or(st.peers_seen.as_ref()) {
                 peers_seen.insert(n.id, peers.clone());
+            }
+            if let Some(setup) = st.setup_before.or(st.setup_seen) {
+                setup_seen.insert(n.id, setup);
             }
             let unread = st.unread_notices();
             if !unread.is_empty() {
@@ -272,6 +276,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
         queues,
         notices,
         peers_seen,
+        setup_seen,
         total_turns: s.total_turns,
         group_turns: s.group_turns.clone(),
         total_usage: s.total_usage,
