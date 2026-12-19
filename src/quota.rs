@@ -511,6 +511,19 @@ pub(crate) fn quota_retry_plan(
     prior_retries: u32,
     rejection: Option<&ClaudeRejection>,
 ) -> QuotaRetry {
+    quota_retry_plan_for(runtime, "", error_text, now_secs, prior_retries, rejection)
+}
+
+/// [`quota_retry_plan`] for an agent that runs `model` ("" when not known): Antigravity's limits
+/// are per model group, and only the group of the model tells when it resets.
+pub(crate) fn quota_retry_plan_for(
+    runtime: crate::model::Runtime,
+    model: &str,
+    error_text: &str,
+    now_secs: i64,
+    prior_retries: u32,
+    rejection: Option<&ClaudeRejection>,
+) -> QuotaRetry {
     quota_retry_plan_with(runtime, error_text, now_secs, prior_retries, rejection, || match runtime {
         crate::model::Runtime::ClaudeCli => claude_quota_latest(),
         crate::model::Runtime::CodexCli => {
@@ -527,7 +540,9 @@ pub(crate) fn quota_retry_plan(
         // the next try (spec 8).
         crate::model::Runtime::Agy => {
             crate::quota_ahead::refresh_if_old();
-            crate::quota_ahead::reading(crate::model::Runtime::Agy).map(|(q, _)| q)
+            let (mut q, _) = crate::quota_ahead::reading(crate::model::Runtime::Agy)?;
+            q.windows.retain(|w| crate::quota_ahead::agy_group_runs(&w.label, model));
+            Some(q)
         }
     })
 }
@@ -963,6 +978,12 @@ pub fn claude_quota_latest() -> Option<AccountQuota> {
     }
     let bytes = std::fs::read(claude_quota_file()).ok()?;
     serde_json::from_slice::<AccountQuota>(&bytes).ok()
+}
+
+/// The latest Claude reading this process has in memory, without reading the file.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn claude_quota_in_memory() -> Option<AccountQuota> {
+    CLAUDE_LATEST.lock().ok().and_then(|slot| slot.clone())
 }
 
 /// Updates the in-process cache from a backend's `/api/quota/claude` response.

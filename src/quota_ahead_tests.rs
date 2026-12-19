@@ -173,34 +173,63 @@ fn list_peers_gets_the_weekly_use_and_how_old_it_is() {
 }
 
 #[test]
-fn an_antigravity_limit_without_a_time_waits_for_the_reset_agy_usage_gave() {
+fn an_antigravity_limit_without_a_time_waits_for_the_reset_of_its_model_group() {
     let now = crate::quota::now_secs();
     let text = "RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.";
-    let before = crate::quota::quota_retry_plan(Runtime::Agy, text, now, 0, None);
-    assert!(before.backoff, "nothing known yet");
+    let plan = |model: &str| crate::quota::quota_retry_plan_for(Runtime::Agy, model, text, now, 0, None);
+    assert!(plan("gemini-3-pro").backoff, "nothing known yet");
     let reset = now + 3 * HOUR;
+    let other_reset = now + 5 * DAY;
+    let week = |label: &str, used: f64, resets_at: i64| LimitWindow {
+        label: label.into(),
+        used_percent: used,
+        resets_at: Some(resets_at),
+        minutes: Some(WEEK_MINUTES),
+    };
     remember(
         Runtime::Agy,
         &QuotaInfo::Available(AccountQuota {
             windows: vec![
                 LimitWindow {
-                    label: "Gemini · 5시간".into(),
+                    label: "Gemini Models · 5시간".into(),
                     used_percent: 40.,
                     resets_at: Some(now + HOUR),
                     minutes: Some(300),
                 },
-                LimitWindow {
-                    label: "Gemini · 주간".into(),
-                    used_percent: 100.,
-                    resets_at: Some(reset),
-                    minutes: Some(WEEK_MINUTES),
-                },
+                week("Gemini Models · 주간", 100., reset),
+                week("Claude and GPT models · 주간", 100., other_reset),
             ],
             ..Default::default()
         }),
     );
-    let plan = crate::quota::quota_retry_plan(Runtime::Agy, text, now, 0, None);
-    assert!(!plan.backoff);
-    assert_eq!(plan.reset_secs, reset);
-    assert!(plan.at_secs >= reset && plan.at_secs - reset < 5 * 60, "a little after the reset");
+    let gemini = plan("gemini-3-pro");
+    assert!(!gemini.backoff);
+    assert_eq!(gemini.reset_secs, reset);
+    assert!(gemini.at_secs >= reset && gemini.at_secs - reset < 5 * 60, "a little after the reset");
+    assert_eq!(plan("claude-sonnet-5").reset_secs, other_reset, "its own group's, though later");
+    assert!(plan("").backoff, "without the model the group isn't known");
+    assert!(crate::quota::quota_retry_plan(Runtime::Agy, text, now, 0, None).backoff);
+
+    // Another group ran out; this one has room: a short wait, not that group's days.
+    remember(
+        Runtime::Agy,
+        &QuotaInfo::Available(AccountQuota {
+            windows: vec![
+                week("Gemini Models · 주간", 30., reset),
+                week("Claude and GPT models · 주간", 100., other_reset),
+            ],
+            ..Default::default()
+        }),
+    );
+    assert!(plan("gemini-3-pro").backoff);
+}
+
+#[test]
+fn an_antigravity_group_is_known_by_its_models_family() {
+    assert!(agy_group_runs("Gemini Models · 주간", "Gemini-3-Pro"));
+    assert!(agy_group_runs("Claude and GPT models · 5시간", "gpt-oss-120b"));
+    assert!(agy_group_runs("Claude and GPT models · 5시간", "claude-opus-5"));
+    assert!(!agy_group_runs("Claude and GPT models · 5시간", "gemini-3-flash"));
+    assert!(!agy_group_runs("Gemini Models · 주간", ""));
+    assert!(!agy_group_runs("Other · 주간", "some-model"));
 }

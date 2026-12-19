@@ -2156,6 +2156,9 @@ pub(super) struct QuotaView {
     pub claude: Option<crate::quota::QuotaInfo>,
     /// Unix seconds.
     pub checked_at: i64,
+    /// When this PC got it (unix seconds, this PC's clock): how old it is, whatever the
+    /// machine's clock says.
+    pub received_at: i64,
     /// A remote machine whose backend can't tell (no `/api/quota`): Codex and Antigravity are
     /// this PC's.
     pub this_pc: bool,
@@ -2189,6 +2192,7 @@ fn quota_view(
                 agy: q.agy,
                 claude: Some(q.claude),
                 checked_at: q.checked_at,
+                received_at: chrono::Utc::now().timestamp(),
                 this_pc: false,
             },
             Err(e) => {
@@ -2199,13 +2203,22 @@ fn quota_view(
                     agy: failed.clone(),
                     claude: Some(failed),
                     checked_at: chrono::Utc::now().timestamp(),
+                    received_at: chrono::Utc::now().timestamp(),
                     this_pc: false,
                 }
             }
         };
     }
     let here = read_here();
-    QuotaView { machine, codex: here.codex, agy: here.agy, claude: None, checked_at: here.checked_at, this_pc: remote }
+    QuotaView {
+        machine,
+        codex: here.codex,
+        agy: here.agy,
+        claude: None,
+        checked_at: here.checked_at,
+        received_at: chrono::Utc::now().timestamp(),
+        this_pc: remote,
+    }
 }
 
 fn backend_key_of(b: &Backend) -> String {
@@ -2398,6 +2411,8 @@ mod tests {
         // A new backend on the remote machine: its accounts, not this PC's.
         let v = quota_view(remote.clone(), true, Some(Ok(theirs.clone())), || panic!("this PC is not read"));
         assert!(!v.this_pc && v.machine == remote && v.checked_at == 7);
+        // Its clock may be far behind: how old the check is goes by when it came here.
+        assert!(chrono::Utc::now().timestamp() - v.received_at < 60);
         assert!(matches!(&v.codex, QuotaInfo::Available(q) if q.plan.as_deref() == Some("pro")));
         assert_eq!(v.claude, Some(QuotaInfo::Missing("no turn yet".into())));
         // An older one (no `/api/quota`): as before, and the card says whose values they are.
