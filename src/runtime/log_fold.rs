@@ -56,10 +56,14 @@ fn is_work(kind: LogKind) -> bool {
     matches!(kind, LogKind::Thinking | LogKind::Tool | LogKind::ToolResult)
 }
 
+/// The lines of a run of steps and texts, each with the kind the app gives it: a failed tool call
+/// logged as an `Error` is a `ToolResult` there.
+type Run<'a> = Vec<(LogKind, &'a LogEntry)>;
+
 /// Whether the `Error` line `log[i]` is a failed tool call of a log written before those were
 /// results (the app shows it as a step of the turn).
-fn is_tool_failure(log: &[LogEntry], i: usize, run: &[&LogEntry]) -> bool {
-    let count = |kind| run.iter().filter(|e| e.kind == kind).count();
+fn is_tool_failure(log: &[LogEntry], i: usize, run: &Run) -> bool {
+    let count = |kind| run.iter().filter(|(k, _)| *k == kind).count();
     log[i].peer.is_none()
         && !log[i].text.starts_with('■')
         && count(LogKind::Tool) > count(LogKind::ToolResult)
@@ -72,12 +76,12 @@ fn is_tool_failure(log: &[LogEntry], i: usize, run: &[&LogEntry]) -> bool {
 /// Whether a tool result goes back to a call above the line that cut the steps it ran in (a
 /// `reply_message` call is cut by the answer it logs): then it isn't a step after the lines
 /// that follow the cut.
-fn joins_earlier(log: &[LogEntry], i: usize, run: &[&LogEntry], earlier_steps: bool) -> bool {
+fn joins_earlier(log: &[LogEntry], i: usize, run: &Run, earlier_steps: bool) -> bool {
     let result = &log[i];
     match &result.call_id {
         Some(id) => {
             let is_call = |e: &&LogEntry| e.kind == LogKind::Tool && e.call_id.as_ref() == Some(id);
-            !run.iter().any(is_call) && log[..i].iter().any(|e| is_call(&e))
+            !run.iter().any(|(_, e)| is_call(e)) && log[..i].iter().any(|e| is_call(&e))
         }
         None => run.is_empty() && earlier_steps,
     }
@@ -108,15 +112,15 @@ pub fn fold_marks(log: &[LogEntry], running_turn: Option<u64>) -> Vec<FoldMark> 
     let mut answers: Vec<Vec<usize>> = Vec::new();
     let mut delivered: Vec<FoldMark> = Vec::new();
     let mut last_text: Option<usize> = None;
-    let mut run: Vec<&LogEntry> = Vec::new();
+    let mut run: Run = Vec::new();
     let mut run_at: Vec<usize> = Vec::new();
     let mut earlier_steps = false;
-    let flush = |run: &mut Vec<&LogEntry>,
+    let flush = |run: &mut Run,
                  run_at: &mut Vec<usize>,
                  answers: &mut Vec<Vec<usize>>,
                  last_text: &mut Option<usize>,
                  earlier_steps: &mut bool| {
-        let start = run.iter().rposition(|e| is_work(e.kind)).map_or(0, |w| w + 1);
+        let start = run.iter().rposition(|(kind, _)| is_work(*kind)).map_or(0, |w| w + 1);
         *earlier_steps |= start > 0;
         let texts = run_at.split_off(start);
         run.clear();
@@ -128,7 +132,7 @@ pub fn fold_marks(log: &[LogEntry], running_turn: Option<u64>) -> Vec<FoldMark> 
     };
     for (i, e) in log.iter().enumerate() {
         if e.kind == LogKind::Error && is_tool_failure(log, i, &run) {
-            run.push(e);
+            run.push((LogKind::ToolResult, e));
             run_at.push(usize::MAX);
             continue;
         }
@@ -136,12 +140,12 @@ pub fn fold_marks(log: &[LogEntry], running_turn: Option<u64>) -> Vec<FoldMark> 
             if e.kind == LogKind::ToolResult && joins_earlier(log, i, &run, earlier_steps) {
                 continue;
             }
-            run.push(e);
+            run.push((e.kind, e));
             run_at.push(usize::MAX);
             continue;
         }
         if e.kind == LogKind::Assistant {
-            run.push(e);
+            run.push((e.kind, e));
             run_at.push(i);
             continue;
         }
