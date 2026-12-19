@@ -22,7 +22,7 @@ use crate::runtime::{Ask, AskOutcome, MessageIntent};
 use crate::text_input::{Changed, Submit, TextInput};
 
 use super::GraphEditor;
-use super::components::{dot, ghost, tip};
+use super::components::{OneLine, dot, ghost, tip};
 use super::markdown::{MarkdownTextCache, render_markdown};
 use super::palette::{FocusTarget, pretty_key};
 use super::theme::{
@@ -984,9 +984,19 @@ impl GraphEditor {
                 .into_any_element();
             let unread = view.replies.iter().any(|r| !r.read);
             sections.push(section("답장".into(), unread.then_some(all_read)).into_any_element());
+            // One column without the panel's gap: 6px above and below each reply and a line
+            // between them, none above the first (4.5).
+            let mut rows = Vec::with_capacity(view.replies.len());
             for (i, r) in view.replies.iter().enumerate() {
-                sections.push(self.render_reply_row(i, r, width, cx));
+                rows.push(
+                    div()
+                        .px_1()
+                        .py(px(6.))
+                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                        .child(self.render_reply_row(i, r, width, cx)),
+                );
             }
+            sections.push(div().flex().flex_col().children(rows).into_any_element());
         }
         let empty = sections.is_empty().then(|| {
             div()
@@ -1459,13 +1469,17 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    /// A reply: who, where, when, and its first three lines; opened in place with the whole text
-    /// in markdown and `이어서 요청하기` (4.5). `기본값으로 정함` has `[바꾸기]`.
+    /// A reply: who, where, when, and two lines of its text without markdown; opened in place
+    /// with the whole text in markdown and `이어서 요청하기` (4.5 "접힌 답장"). `기본값으로 정함`
+    /// has `[바꾸기]`.
     fn render_reply_row(&self, i: usize, r: &ViewReply, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let key = reply_key(r);
         let reply = &r.reply;
         let expanded = self.inbox.expanded.contains(&key);
         let node = reply.node;
+        let folded = reply.kind != ReplyKind::Default && !expanded;
+        // The name, the place, the time: the place gives way first (its basis is 0), then the
+        // name; the time and the arrow never do.
         let head = div()
             .flex()
             .items_center()
@@ -1473,15 +1487,22 @@ impl GraphEditor {
             .text_size(px(FS_BODY_SM))
             .child(if r.read { div().flex_none().w(px(6.5)) } else { dot(ACCENT, 6.5) })
             .child(
-                div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(rgb(TEXT)).child(format!(
-                    "{} · {} · {}",
-                    display_name(&reply.name),
-                    r.place,
-                    age(reply.finished_ms)
-                )),
-            );
-        let mut el =
-            div().id(("inbox-reply", i)).flex().flex_col().gap_1().px_1().py_0p5().when(r.read, |d| d.opacity(0.65));
+                div()
+                    .min_w_0()
+                    .one_line()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT))
+                    .child(display_name(&reply.name)),
+            )
+            .child(div().flex_1().min_w_0().one_line().text_color(rgb(MUTED)).child(r.place.clone()))
+            .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(age(reply.finished_ms)));
+        let mut el = div()
+            .id(("inbox-reply", i))
+            .flex()
+            .flex_col()
+            .when(folded, |d| d.gap(px(2.)))
+            .when(!folded, |d| d.gap_1())
+            .when(r.read, |d| d.opacity(0.65));
         if reply.kind == ReplyKind::Default {
             let ask = reply.ask.clone().unwrap_or_default();
             let default = ask.default.clone().unwrap_or_default();
@@ -1548,25 +1569,26 @@ impl GraphEditor {
                         this.inbox_open_agent(&machine, graph.clone(), node, false, cx);
                         return;
                     }
-                    if !this.inbox.expanded.remove(&toggle_key) {
-                        this.inbox.expanded.insert(toggle_key.clone());
-                        this.inbox_mark_read(&toggle_key, node, cx);
-                        if truncated && !this.inbox.full.contains_key(&toggle_key) {
-                            this.fetch_full_reply(toggle_key.clone(), cx);
-                        }
-                    }
-                    cx.notify();
+                    this.toggle_reply(&toggle_key, node, truncated, cx);
                 })),
         );
         if !expanded {
             if !older {
+                // Two lines at the real width, the second ending in `…` when there is more.
+                let toggle_key = key.clone();
                 el = el.child(
                     div()
+                        .id(("inbox-reply-glance", i))
+                        .cursor_pointer()
                         .pl_3()
                         .text_size(px(FS_BODY_SM))
                         .line_height(relative(1.45))
                         .text_color(rgb(MUTED))
-                        .child(view::reply_lines(&plain_text(&reply.preview), 3)),
+                        .at_most_lines(2)
+                        .child(view::reply_glance(&reply.preview, truncated))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toggle_reply(&toggle_key, node, truncated, cx);
+                        })),
                 );
             }
             return el.into_any_element();
@@ -1605,6 +1627,18 @@ impl GraphEditor {
                 }),
             )))
             .into_any_element()
+    }
+
+    /// Opens a reply in place, which reads it, or folds it again (4.5).
+    fn toggle_reply(&mut self, key: &QuestionKey, node: u64, truncated: bool, cx: &mut Context<Self>) {
+        if !self.inbox.expanded.remove(key) {
+            self.inbox.expanded.insert(key.clone());
+            self.inbox_mark_read(key, node, cx);
+            if truncated && !self.inbox.full.contains_key(key) {
+                self.fetch_full_reply(key.clone(), cx);
+            }
+        }
+        cx.notify();
     }
 
     fn fetch_full_reply(&mut self, key: QuestionKey, cx: &mut Context<Self>) {
@@ -1930,5 +1964,65 @@ mod tests {
     #[test]
     fn one_line_of_an_agent_s_words_is_plain() {
         assert_eq!(display_line("**파일**\n이름\u{202e}"), "**파일** 이름");
+    }
+
+    /// Spec 4.5 "보이는 모양", 10: a folded reply's two lines, as gpui's text element lays out
+    /// `text_ellipsis().line_clamp(2)` (`elements/text.rs`: `truncate_wrapped_line`, then
+    /// `shape_text` clamped to two lines), with this PC's real fonts. The cut text ends in `…`
+    /// and really wraps in two lines at that width: a third line would be dropped by the clamp
+    /// and take the `…` with it. Linux only: there the text system can be had without a window.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_glance_fits_two_lines_and_its_second_ends_in_an_ellipsis() {
+        use std::sync::Arc;
+
+        use gpui::{TextRun, TextSystem, TruncateFrom, WindowTextSystem, font, hsla};
+
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window = WindowTextSystem::new(text_system.clone());
+        let size = px(FS_BODY_SM);
+        let long = view::reply_glance(
+            "## 이름 바꾸기 시험\n\nWindows에서 `wovi.exe`를 켜 둔 채로 이름을 바꾸는 시험을 부탁했어요.\n\n\
+             보내 주신 결과:\n**모두 통과**였어요.\n실행 중인 앱이 자기 이름을 바꿀 수 있었고, 새 복사본도 \
+             *20초 안에* 켜졌어요.\n- 그래서 계획한 방식 그대로 업데이트를 넣을게요.\n- release_notes_draft.md",
+            true,
+        );
+        for family in [super::super::theme::UI_FONT, "Noto Sans CJK KR", "DejaVu Sans"] {
+            let font = font(family);
+            let runs = |len: usize| {
+                vec![TextRun {
+                    len,
+                    font: font.clone(),
+                    color: hsla(0., 0., 0., 1.),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+            let lines = |text: &SharedString, width| {
+                let shaped = window.shape_text(text.clone(), size, &runs(text.len()), Some(width), None).unwrap();
+                shaped.iter().map(|l| l.wrap_boundaries.len() + 1).sum::<usize>()
+            };
+            let text: SharedString = long.clone().into();
+            // The inbox panel is 320–420px; the text has 44px less (paddings and `pl_3`).
+            for w in (200..=420).step_by(4) {
+                let width = px(w as f32);
+                assert!(lines(&text, width) > 2, "{family} {w}: long enough to be cut");
+                let mut wrapper = text_system.line_wrapper(font.clone(), size);
+                let all = runs(text.len());
+                let (cut, cut_runs) =
+                    wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &all, TruncateFrom::End);
+                assert!(cut.ends_with('…') && cut.len() < text.len(), "{family} {w}: {cut}");
+                assert_eq!(cut_runs.iter().map(|r| r.len).sum::<usize>(), cut.len());
+                assert_eq!(lines(&cut, width), 2, "{family} {w}: {cut}");
+            }
+            // One that fits is left alone: no `…` of gpui's.
+            let short: SharedString = view::reply_glance("**짧은** 답장이에요.", false).into();
+            let mut wrapper = text_system.line_wrapper(font.clone(), size);
+            let (same, _) =
+                wrapper.truncate_wrapped_line(short.clone(), px(276.), 2, "…", &runs(short.len()), TruncateFrom::End);
+            assert_eq!(same, short, "{family}");
+        }
     }
 }

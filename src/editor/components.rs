@@ -126,7 +126,13 @@ pub fn meta_text(s: impl Into<SharedString>) -> gpui::Div {
 /// clamping wrapped text to one line measures again at the real width.
 pub trait OneLine: Styled + Sized {
     fn one_line(self) -> Self {
-        let mut el = self.whitespace_normal().text_ellipsis().line_clamp(1);
+        self.at_most_lines(1)
+    }
+
+    /// Wrapped text of at most `lines` lines at the real width; the last ends in "…" when the
+    /// text goes on (gpui's `LineWrapper::truncate_wrapped_line`).
+    fn at_most_lines(self, lines: usize) -> Self {
+        let mut el = self.whitespace_normal().text_ellipsis().line_clamp(lines);
         el.style().overflow.x = Some(gpui::Overflow::Hidden);
         el.style().overflow.y = Some(gpui::Overflow::Hidden);
         el

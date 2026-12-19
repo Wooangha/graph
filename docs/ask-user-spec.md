@@ -1,7 +1,7 @@
 # 질문과 수신함 규약
 
 > 상태: 확정(2026-12-17). design-check 대조, qa-lead 검토 두 번(조건부 통과) 반영.
-> 구현 상태(2026-12-19, main af26209): 1단계 완료(39a300e). 2단계 백엔드 완료(`/api/inbox`, `inbox_rev`, `started_ms`, `GET /api/g/{g}/request/{id}`, 답하기 응답의 `paused`, 노드의 `waiting_for_user`, 앱 쪽 순수 함수 `src/inbox.rs`·`src/inbox/view.rs`). 3단계 웹 화면 완료. 남은 것은 2단계 화면(A팀)뿐이다. 구현하며 정한 것은 10절 끝의 "1단계 구현 결정"과 "2·3단계 구현 결정"에 모았다
+> 구현 상태(2026-12-19, main af26209): 1단계 완료(39a300e). 2단계 백엔드 완료(`/api/inbox`, `inbox_rev`, `started_ms`, `GET /api/g/{g}/request/{id}`, 답하기 응답의 `paused`, 노드의 `waiting_for_user`, 앱 쪽 순수 함수 `src/inbox.rs`·`src/inbox/view.rs`). 3단계 웹 화면 완료. 남은 것은 2단계 화면(A팀)뿐이다. 2단계 보완(접힌 답장, head 요청 400)은 구현했다(2026-12-20, 브랜치 `inbox-reply-glance`). 구현하며 정한 것은 10절 끝의 "1단계 구현 결정"과 "2·3단계 구현 결정"에 모았다
 > 대상: 에이전트가 요청을 닫지 않고 묻는 방법, 사용자가 질문·답장·오류를 한곳에서 보고 답하는 화면
 > 표시: `[추정]`은 시험하지 않은 수치나 판단
 
@@ -362,12 +362,12 @@ Request 30 is still open: continue it and answer it when you are done. The answe
 | 코드 블록(``` 나 `~~~`로 둘러싼 것, 닫히지 않은 것 포함) | 블록 전체를 `(코드 N줄)` 하나로 |
 
 3. 줄 안에서 바꾼다.
-   - `**굵게**` `__굵게__` `*기울임*` `_기울임_` `~~지움~~` → 안의 글. `_`와 `*`는 낱말 경계에서 짝이 맞을 때만 걷는다. `file_name_here`, `2*3*4`, 홀로 있는 `*`는 그대로 둔다.
+   - `**굵게**` `__굵게__` `*기울임*` `_기울임_` `~~지움~~` → 안의 글. `_`와 `*`는 낱말 경계에서 짝이 맞을 때만 걷는다. `file_name_here`, `2*3*4`, 홀로 있는 `*`는 그대로 둔다. `**`와 `~~`는 낱말에 붙어도 걷는다(`**결론**은` → `결론은`). `__`는 `_`처럼 낱말 경계에서만.
    - `` `코드` `` → 안의 글(백틱만 뺀다).
    - `[글](주소)` → `글`. `![설명](주소)` → `(그림)`. `<https://…>` → `https://…`. 맨 주소는 그대로다.
    - `\*`처럼 이스케이프한 글자는 `*`로.
 4. 빈 줄을 빼고 한 문단으로 잇는다. 앞 조각이 `.` `?` `!` `…` `:` `。`나 `)`로 끝나면 띄어쓰기 하나로, 아니면 ` · `로 잇는다(목록 줄은 늘 ` · `). 연이은 공백은 하나로 줄인다.
-5. `truncated`(백엔드가 200자에서 잘랐음)이면 마지막 낱말을 버린다. 끝에서 20자 안에 공백이 있으면 그 공백까지 버리고, 없으면 그대로 둔다 [추정]. 끝에 남은 ` ·`, `,`, 공백을 지우고 `…`를 붙인다. 잘리지 않았으면 `…`를 붙이지 않는다.
+5. `truncated`(백엔드가 200자에서 잘랐음)이면 마지막 낱말을 버린다. 끝에서 20자 안에 공백이 있으면 그 공백까지 버리고, 없으면 그대로 둔다 [추정]. 끝에 남은 ` ·`, `,`, 공백을 지우고 `…`를 붙인다. 잘리지 않았으면 `…`를 붙이지 않는다. 닫히지 않은 코드 블록 안에서 잘렸으면 버릴 낱말이 없다(`(코드 N줄)…`).
 6. 결과가 비면 `빈 답장이에요`.
 
 예(캡처의 두 답장):
@@ -547,6 +547,8 @@ Request 30 is still open: continue it and answer it when you are done. The answe
 
 4.5절 "접힌 답장". `src/inbox/view.rs`(`reply_glance`), `src/editor/inbox_ui.rs`(`render_reply_row`).
 
+> 구현(2026-12-20, 브랜치 `inbox-reply-glance`): 자 1·2는 돌렸다(`view.rs`의 `a_glance_*`·`a_cut_glance_*`·`the_two_replies_of_the_capture_*`, `reply_lines`는 지움). 두 줄 자르기는 `inbox_ui.rs`의 `a_long_glance_fits_two_lines_*`(리눅스)로 봤다. 손 3~6은 아직이다.
+
 1. 자: `reply_glance` 표 시험.
    - 제목, 목록(할 일 포함), 번호 목록, 인용, 가로줄, 표, 코드 블록(닫힌 것, 닫히지 않은 것)이 4.5절 표대로 바뀐다.
    - 굵게, 기울임, 지움, 인라인 코드, 링크, 그림, `<주소>`, 이스케이프가 걷힌다. `file_name_here`, `2*3*4`, 홀로 있는 `*`, 맨 주소는 그대로다.
@@ -601,5 +603,7 @@ Request 30 is still open: continue it and answer it when you are done. The answe
   - 그래프 diff로 보관하면 따로 묻는 질문을 `물은 에이전트를 보관했어요`로 닫는다(2.2절).
   - 이름 규칙(5절 2). [그래프 편집 규약](graph-edit-mcp-spec.md) 규칙 5의 이름 상한도 40자로 맞췄다.
   - `src/inbox.rs`(`NAME_CHARS`, `name_problem`, `clean_name`, `display_name`, `plain_text`), `model.rs`(`validate_name`, `is_reserved`), `runtime/mod.rs`(보관 때 질문 닫기)를 읽고 맞췄다. 시험은 돌리지 않았다.
-- 접힌 답장 미리보기(head 요청 400, 2026-12-20). 사용자가 "가독성"을 짚은 캡처(Mac 0.3.4)를 보고 정했다. `inbox_ui.rs`의 `render_reply_row`, `inbox/view.rs`의 `reply_lines`, `inbox.rs`의 `plain_text`·`PREVIEW_CHARS`, `daemon/inbox.rs`의 미리보기 자르기, `theme.rs`의 글자 크기와 색, `components.rs`의 `one_line`을 읽었다. 두 줄, 여백 수치, 20자는 [추정]. `line_clamp(2)`가 여러 줄에서 `…`를 맞게 그리는지는 구현 뒤에 본다.
+- 접힌 답장 미리보기(head 요청 400, 2026-12-20). 사용자가 "가독성"을 짚은 캡처(Mac 0.3.4)를 보고 정했다. `inbox_ui.rs`의 `render_reply_row`, `inbox/view.rs`의 `reply_lines`, `inbox.rs`의 `plain_text`·`PREVIEW_CHARS`, `daemon/inbox.rs`의 미리보기 자르기, `theme.rs`의 글자 크기와 색, `components.rs`의 `one_line`을 읽었다. 두 줄, 여백 수치, 20자는 [추정].
+  - 구현 뒤(2026-12-20): gpui 0.3.0은 `line_clamp`가 2 이상이면 `LineWrapper::truncate_wrapped_line`(`text_system/line_wrapper.rs:364`)으로 줄바꿈을 따라가며 마지막 줄에서 `…`가 들어갈 자리까지 자른다(`elements/text.rs:714`). 그 뒤 `shape_text`가 실제 모양으로 다시 감고 두 줄에서 멈춘다(`text_system/line_layout.rs:453`). 그래서 자른 글이 실제로 셋째 줄로 넘치면 `…`가 잘려 보이지 않을 수 있다. 이 PC의 실제 글꼴(Malgun Gothic 대신 쓰는 것, Noto Sans CJK KR, DejaVu Sans)로 폭 200~420px, 4px마다 재 보니 늘 두 줄이고 끝이 `…`였다(`a_long_glance_fits_two_lines_and_its_second_ends_in_an_ellipsis`). 우회는 넣지 않았다. Mac·Windows 글꼴로는 재지 못했다(창 없이 글자 체계를 만드는 길이 리눅스에만 있다). 손 5에서 본다.
+  - 구현하며 정한 것: `**`·`~~`는 낱말에 붙어도 걷고(한국어 조사), 닫히지 않은 코드 블록에서 잘린 글은 낱말을 버리지 않는다(4.5절 3, 5). 머리 줄의 이름은 장소가 0이 된 뒤에만 준다(장소의 기준 폭이 0). 답장들은 판의 `gap_2` 없이 한 열에 두어 사이가 위아래 6px과 선 1px이다.
 - 확인하지 못함: 구현이 없어 8절의 시험은 아직 돌리지 않았다. Claude `-p` 실행에 `AskUserQuestion`이 보이는지, 모델이 안내만으로 `ask`를 쓰는지, 화면 배치와 키보드는 구현 뒤에 본다.

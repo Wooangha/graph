@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{InboxQuestion, InboxReply, InboxResponse, PREVIEW_CHARS, ReplyKind, display_name, plain_text, shorten};
+use super::{InboxQuestion, InboxReply, InboxResponse, ReplyKind, display_name, plain_text};
 
 /// What the app last read from one machine.
 #[derive(Clone, Copy, Debug)]
@@ -258,10 +258,331 @@ pub fn keep_order<K: Clone + Eq + std::hash::Hash>(shown: &[K], now: &[K]) -> Ve
     out
 }
 
-/// A reply's first lines for its row (spec 4.5: "앞 세 줄").
-pub fn reply_lines(preview: &str, lines: usize) -> String {
-    let text: Vec<&str> = preview.lines().filter(|l| !l.trim().is_empty()).take(lines).collect();
-    shorten(&text.join("\n"), PREVIEW_CHARS)
+/// A folded reply's text (spec 4.5 "접힌 답장"): the preview as one paragraph to read, without
+/// the marks of its markdown. `truncated`: the backend cut the reply at `PREVIEW_CHARS`, so its
+/// last word is likely cut too; it goes, and `…` says there is more. The row clamps it to two
+/// lines by its real width.
+pub fn reply_glance(preview: &str, truncated: bool) -> String {
+    let text = plain_text(preview);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut lines = text.lines();
+    // The preview ends inside a code block: the cut is in the code, not in a word that shows.
+    let mut ends_in_code = false;
+    while let Some(line) = lines.next() {
+        if let Some((mark, len)) = fence(line) {
+            let mut count = 0;
+            let mut closed = false;
+            for inner in lines.by_ref() {
+                if fence(inner).is_some_and(|(m, l)| m == mark && l >= len && inner.trim().chars().all(|c| c == mark)) {
+                    closed = true;
+                    break;
+                }
+                count += 1;
+            }
+            ends_in_code = !closed;
+            pieces.push(Piece { text: format!("(코드 {count}줄)"), list: false });
+            continue;
+        }
+        ends_in_code = false;
+        if let Some(piece) = line_piece(line) {
+            pieces.push(piece);
+        }
+    }
+    let mut out = String::new();
+    for piece in pieces {
+        let text = piece.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let sentence = out.ends_with(['.', '?', '!', '…', ':', '。', ')']);
+            out.push_str(if sentence && !piece.list { " " } else { " · " });
+        }
+        out.push_str(&text);
+    }
+    if out.is_empty() {
+        return "빈 답장이에요".into();
+    }
+    if truncated {
+        if !ends_in_code {
+            let chars: Vec<char> = out.chars().collect();
+            let from = chars.len().saturating_sub(GLANCE_WORD);
+            if let Some(space) = chars[from..].iter().rposition(|c| *c == ' ') {
+                out = chars[..from + space].iter().collect();
+            }
+        }
+        let kept = out.trim_end_matches([' ', '·', ',']).len();
+        out.truncate(kept);
+        out.push('…');
+    }
+    out
+}
+
+/// How far from the end a truncated glance looks for the space before its cut word (spec 4.5,
+/// [추정]): a longer word stays whole.
+const GLANCE_WORD: usize = 20;
+
+/// One line of a reply in its glance. `list`: an item of a list, always joined with ` · `.
+struct Piece {
+    text: String,
+    list: bool,
+}
+
+/// A code fence (```` ``` ```` or `~~~`, three or more): its mark and length.
+fn fence(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let mark = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = t.chars().take_while(|c| *c == mark).count();
+    (len >= 3).then_some((mark, len))
+}
+
+/// A line as the glance has it (spec 4.5 step 2); `None` for a line that is left out.
+fn line_piece(line: &str) -> Option<Piece> {
+    let t = line.trim();
+    if t.is_empty() || is_rule(t) {
+        return None;
+    }
+    if t.starts_with('|') {
+        if t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && t.contains('-') {
+            return None;
+        }
+        let cells: Vec<String> =
+            table_cells(t).iter().map(|c| inline(c.trim())).filter(|c| !c.trim().is_empty()).collect();
+        return Some(Piece { text: cells.join(" · "), list: false });
+    }
+    if let Some(rest) = t.strip_prefix('>') {
+        return line_piece(rest);
+    }
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && (t.len() == hashes || t[hashes..].starts_with(' ')) {
+        let mut rest = t[hashes..].trim();
+        let open = rest.trim_end_matches('#');
+        if open.is_empty() || open.ends_with(' ') {
+            rest = open.trim_end();
+        }
+        return Some(Piece { text: inline(rest), list: false });
+    }
+    if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")) {
+        let rest = rest.trim_start();
+        let rest = ["[ ] ", "[x] ", "[X] "].iter().find_map(|task| rest.strip_prefix(task)).unwrap_or(rest);
+        return Some(Piece { text: inline(rest), list: true });
+    }
+    Some(Piece { text: inline(t), list: false })
+}
+
+/// `---`, `***`, `___` (three or more of one, spaces between allowed).
+fn is_rule(t: &str) -> bool {
+    let mut marks = t.chars().filter(|c| *c != ' ');
+    let Some(mark) = marks.next().filter(|c| matches!(c, '-' | '*' | '_')) else { return false };
+    let mut count = 1;
+    for c in marks {
+        if c != mark {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// A table row's cells; an escaped `\|` stays in its cell.
+fn table_cells(row: &str) -> Vec<String> {
+    let mut cells = vec![String::new()];
+    let mut chars = row.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cells.last_mut().unwrap().push('\\');
+                cells.last_mut().unwrap().push(chars.next().unwrap());
+            }
+            '|' => cells.push(String::new()),
+            c => cells.last_mut().unwrap().push(c),
+        }
+    }
+    cells
+}
+
+/// A character of a line on its way to the glance. `literal`: it came from code, an address or
+/// an escape, so it is never a mark of emphasis.
+#[derive(Clone, Copy)]
+struct Tok {
+    c: char,
+    literal: bool,
+}
+
+/// A line without its inline marks (spec 4.5 step 3).
+fn inline(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    emphasis(&scan(&chars))
+}
+
+fn starts_with_at(chars: &[char], at: usize, word: &str) -> bool {
+    word.chars().enumerate().all(|(k, w)| chars.get(at + k) == Some(&w))
+}
+
+/// Escapes, code, links, pictures and addresses: what is left of them, marked literal where it
+/// must keep its `*` and `_`.
+fn scan(chars: &[char]) -> Vec<Tok> {
+    let literal = |s: &str| s.chars().map(|c| Tok { c, literal: true }).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()) {
+            out.push(Tok { c: chars[i + 1], literal: true });
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            let run = chars[i..].iter().take_while(|c| **c == '`').count();
+            let mut j = i + run;
+            let close = loop {
+                if j >= chars.len() {
+                    break None;
+                }
+                if chars[j] == '`' {
+                    let other = chars[j..].iter().take_while(|c| **c == '`').count();
+                    if other == run {
+                        break Some(j);
+                    }
+                    j += other;
+                } else {
+                    j += 1;
+                }
+            };
+            match close {
+                Some(j) => {
+                    let mut code: String = chars[i + run..j].iter().collect();
+                    if code.len() > 2 && code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty() {
+                        code = code[1..code.len() - 1].to_string();
+                    }
+                    out.extend(literal(&code));
+                    i = j + run;
+                }
+                None => {
+                    out.extend(literal(&"`".repeat(run)));
+                    i += run;
+                }
+            }
+            continue;
+        }
+        if c == '!'
+            && chars.get(i + 1) == Some(&'[')
+            && let Some((_, end)) = link_at(chars, i + 1)
+        {
+            out.extend(literal("(그림)"));
+            i = end + 1;
+            continue;
+        }
+        if c == '['
+            && let Some((text_end, end)) = link_at(chars, i)
+        {
+            out.extend(scan(&chars[i + 1..text_end]));
+            i = end + 1;
+            continue;
+        }
+        if c == '<'
+            && ["https://", "http://", "mailto:"].iter().any(|s| starts_with_at(chars, i + 1, s))
+            && let Some(close) = chars[i + 1..].iter().position(|c| *c == '>' || c.is_whitespace() || *c == '<')
+            && chars[i + 1 + close] == '>'
+        {
+            out.extend(chars[i + 1..i + 1 + close].iter().map(|&c| Tok { c, literal: true }));
+            i += close + 2;
+            continue;
+        }
+        if (i == 0 || !chars[i - 1].is_alphanumeric())
+            && ["https://", "http://"].iter().any(|s| starts_with_at(chars, i, s))
+        {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                out.push(Tok { c: chars[i], literal: true });
+                i += 1;
+            }
+            continue;
+        }
+        out.push(Tok { c, literal: false });
+        i += 1;
+    }
+    out
+}
+
+/// `[text](address)` at `open` (its `[`): where the text ends (its `]`) and where the link does
+/// (its `)`).
+fn link_at(chars: &[char], open: usize) -> Option<(usize, usize)> {
+    let mut depth = 0;
+    let mut i = open;
+    let text_end = loop {
+        match chars.get(i)? {
+            '\\' => i += 1,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    };
+    if chars.get(text_end + 1) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 0;
+    let mut i = text_end + 1;
+    loop {
+        match chars.get(i)? {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((text_end, i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// `**`, `__`, `*`, `_` and `~~` that pair up go; their text stays. `_`, `__` and a single `*`
+/// pair only on a word's edges, so `file_name_here` and `2*3*4` keep theirs; `**` and `~~` may
+/// touch a word (`**결론**은`). A mark that pairs with none stays.
+fn emphasis(toks: &[Tok]) -> String {
+    let n = toks.len();
+    let mut gone = vec![false; n];
+    let mark = |k: usize| (!toks[k].literal && matches!(toks[k].c, '*' | '_' | '~')).then_some(toks[k].c);
+    let before = |gone: &[bool], k: usize| (0..k).rev().find(|j| !gone[*j]).map(|j| toks[j].c);
+    let after = |gone: &[bool], k: usize| (k..n).find(|j| !gone[*j]).map(|j| toks[j].c);
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let mut i = 0;
+    while i < n {
+        let Some(c) = mark(i).filter(|_| !gone[i]) else {
+            i += 1;
+            continue;
+        };
+        let double = i + 1 < n && !gone[i + 1] && mark(i + 1) == Some(c);
+        let len = if double { 2 } else { 1 };
+        // Whether this mark has to sit on a word's edge.
+        let edge = c == '_' || !double;
+        if c == '~' && !double {
+            i += 1;
+            continue;
+        }
+        let opens = !space(after(&gone, i + len)) && !(edge && word(before(&gone, i)));
+        let run = |k: usize| k < n && !gone[k] && mark(k) == Some(c);
+        let closes = |k: usize| {
+            let fits = if double { run(k) && run(k + 1) } else { run(k) && !run(k + 1) && !run(k - 1) };
+            fits && !space(before(&gone, k)) && !(edge && word(after(&gone, k + len)))
+        };
+        let closer = if opens { (i + len + 1..n).find(|&k| closes(k)) } else { None };
+        if let Some(k) = closer {
+            for j in (i..i + len).chain(k..k + len) {
+                gone[j] = true;
+            }
+        }
+        i += len;
+    }
+    toks.iter().zip(&gone).filter(|(_, g)| !**g).map(|(t, _)| t.c).collect()
 }
 
 /// The graph ids `ReadMarks::observe` may take in now. `inbox_current`: the inbox in hand was
@@ -634,8 +955,181 @@ mod tests {
         assert!(!read.has_graph("m", "g1"));
     }
 
+    /// Stage 2 addition test 1 (spec 4.5 "접힌 답장", step 2): each kind of line.
     #[test]
-    fn a_replys_row_has_its_first_three_lines() {
-        assert_eq!(reply_lines("하나\n\n둘\n셋\n넷", 3), "하나\n둘\n셋");
+    fn a_glance_takes_each_kind_of_line_as_the_table_says() {
+        for (preview, glance) in [
+            // Headings: the text without its marks.
+            ("# 하나", "하나"),
+            ("###### 여섯", "여섯"),
+            ("## 닫는 표시 ##", "닫는 표시"),
+            ("## C#", "C#"),
+            ("#태그", "#태그"),
+            ("####### 일곱", "####### 일곱"),
+            // Lists and tasks: always after ` · `, never first.
+            ("- 하나", "하나"),
+            ("끝났어요.\n- 하나\n* 둘\n+ 셋", "끝났어요. · 하나 · 둘 · 셋"),
+            ("할 일:\n- [ ] 남은 것\n- [x] 한 것\n- [X] 또 한 것", "할 일: · 남은 것 · 한 것 · 또 한 것"),
+            ("  - 안쪽 목록", "안쪽 목록"),
+            // Numbered lists stay as they are.
+            ("순서:\n1. 빌드\n2. 올리기", "순서: 1. 빌드 · 2. 올리기"),
+            // Quotes: the text without its marks.
+            ("> 인용한 말", "인용한 말"),
+            ("> > 겹친 인용", "겹친 인용"),
+            (">\n> 빈 인용 줄 뒤", "빈 인용 줄 뒤"),
+            // Rules and a table's separator row go.
+            ("위\n---\n***\n___\n- - -\n아래", "위 · 아래"),
+            ("| 이름 | 값 |\n|---|:---:|\n| a | 1 |", "이름 · 값 · a · 1"),
+            ("| 빈 칸 | | 뒤 |", "빈 칸 · 뒤"),
+            ("| a \\| b | c |", "a | b · c"),
+            // A code block, closed or not, is one `(코드 N줄)`.
+            ("예:\n```rust\nlet a = 1;\nlet b = 2;\n```\n끝", "예: (코드 2줄) 끝"),
+            ("~~~\n한 줄\n~~~\n뒤", "(코드 1줄) 뒤"),
+            ("````\n```\n안\n```\n````", "(코드 3줄)"),
+            ("코드:\n```sh\ncargo test\n- 목록 아님\n# 제목 아님", "코드: (코드 3줄)"),
+            ("```\n```", "(코드 0줄)"),
+        ] {
+            assert_eq!(reply_glance(preview, false), glance, "{preview:?}");
+        }
+    }
+
+    /// Stage 2 addition test 1 (spec 4.5 step 3): marks inside a line go; what only looks like
+    /// one stays.
+    #[test]
+    fn a_glance_drops_inline_marks_and_keeps_what_only_looks_like_them() {
+        for (preview, glance) in [
+            ("**굵게**", "굵게"),
+            ("__굵게__", "굵게"),
+            ("*기울임*", "기울임"),
+            ("_기울임_", "기울임"),
+            ("~~지움~~", "지움"),
+            ("**결론**은 통과예요", "결론은 통과예요"),
+            ("***둘 다***", "둘 다"),
+            ("*바깥 **안쪽** 끝*", "바깥 안쪽 끝"),
+            ("(*괄호 안*)", "(괄호 안)"),
+            ("`코드`", "코드"),
+            ("`` a`b ``", "a`b"),
+            ("`**그대로**`", "**그대로**"),
+            ("`닫히지 않은", "`닫히지 않은"),
+            ("[문서](https://docs.example.com/a_b)", "문서"),
+            ("[**굵은** 링크](https://x.test)", "굵은 링크"),
+            ("[괄호 (주소)](https://x.test/a_(b))", "괄호 (주소)"),
+            ("![화면](shot.png) 보세요", "(그림) 보세요"),
+            ("<https://example.com/a_b_c>", "https://example.com/a_b_c"),
+            ("https://example.com/_a_ 그대로", "https://example.com/_a_ 그대로"),
+            ("\\*별\\* \\_밑줄\\_ \\# \\`", "*별* _밑줄_ # `"),
+            ("\\가", "\\가"),
+            // Kept as they are.
+            ("file_name_here", "file_name_here"),
+            ("2*3*4", "2*3*4"),
+            ("a * b", "a * b"),
+            ("*홀로", "*홀로"),
+            ("값_", "값_"),
+            ("[대괄호]만", "[대괄호]만"),
+            ("~물결~", "~물결~"),
+            ("<b>태그</b>", "<b>태그</b>"),
+        ] {
+            assert_eq!(reply_glance(preview, false), glance, "{preview:?}");
+        }
+    }
+
+    /// Stage 2 addition test 1 (spec 4.5 step 4): one paragraph; after the end of a sentence a
+    /// space, else ` · `; a list always after ` · `; blank lines and runs of spaces go.
+    #[test]
+    fn a_glance_joins_its_lines_into_one_paragraph() {
+        for (preview, glance) in [
+            ("끝.\n다음", "끝. 다음"),
+            ("왜?\n다음", "왜? 다음"),
+            ("좋아요!\n다음", "좋아요! 다음"),
+            ("그리고…\n다음", "그리고… 다음"),
+            ("결과:\n다음", "결과: 다음"),
+            ("끝。\n다음", "끝。 다음"),
+            ("(참고)\n다음", "(참고) 다음"),
+            ("제목\n다음", "제목 · 다음"),
+            ("쉼표,\n다음", "쉼표, · 다음"),
+            ("끝.\n- 목록", "끝. · 목록"),
+            ("하나\n\n\n둘", "하나 · 둘"),
+            ("  여러   칸의    공백  ", "여러 칸의 공백"),
+            ("**굵게.**\n다음", "굵게. 다음"),
+        ] {
+            assert_eq!(reply_glance(preview, false), glance, "{preview:?}");
+        }
+    }
+
+    /// Stage 2 addition test 1 (spec 4.5 step 5): a cut preview loses its last word and ends in
+    /// `…`; a whole one has no `…`.
+    #[test]
+    fn a_cut_glance_drops_its_last_word_and_ends_in_an_ellipsis() {
+        for (preview, truncated, glance) in [
+            ("모두 통과였어요. 그래서 계획한 방식 그", true, "모두 통과였어요. 그래서 계획한 방식…"),
+            ("모두 통과였어요. 그래서 계획한 방식 그", false, "모두 통과였어요. 그래서 계획한 방식 그"),
+            ("끝까지 온 글이에요.", false, "끝까지 온 글이에요."),
+            // What is left at the end: ` ·`, `,` and spaces go before the `…`.
+            ("하나\n둘", true, "하나…"),
+            ("사과, 배", true, "사과…"),
+            ("- 하나\n- 둘", true, "하나…"),
+            // No space in the last 20 characters: the long word stays whole.
+            ("주소는 abcdefghijklmnopqrstuvwxyz", true, "주소는 abcdefghijklmnopqrstuvwxyz…"),
+            ("가나다라마바사아자차카타파하가나다라마바사", true, "가나다라마바사아자차카타파하가나다라마바사…"),
+            // A space just inside the last 20.
+            ("앞 abcdefghijklmnopqrs", true, "앞…"),
+            ("앞 abcdefghijklmnopqrst", true, "앞 abcdefghijklmnopqrst…"),
+            // Cut inside a code block: the code is already one piece; nothing more goes.
+            ("예:\n```\nlet a = 1;\nlet b", true, "예: (코드 2줄)…"),
+        ] {
+            assert_eq!(reply_glance(preview, truncated), glance, "{preview:?} {truncated}");
+        }
+    }
+
+    /// Stage 2 addition test 1 (spec 4.5 step 1, 5.2): direction and zero-width characters go
+    /// before anything else; an empty reply says so.
+    #[test]
+    fn a_glance_has_no_hidden_characters_and_an_empty_one_says_so() {
+        let written = "**굵\u{200B}게**\u{202E}txt.exe\u{2066} 끝\u{FEFF}\u{200D}\r\n- 목\u{2060}록\u{7}";
+        assert_eq!(reply_glance(written, false), "굵게txt.exe 끝 · 목록");
+        // A zero-width character doesn't keep a mark from pairing.
+        assert_eq!(reply_glance("*\u{200B}기울임*", false), "기울임");
+        for empty in ["", "   ", "\n\n", "---", "\u{200B}\u{202E}", "|---|---|", "> "] {
+            assert_eq!(reply_glance(empty, false), "빈 답장이에요", "{empty:?}");
+            assert_eq!(reply_glance(empty, true), "빈 답장이에요", "{empty:?}");
+        }
+    }
+
+    /// Stage 2 addition test 1 (spec 4.5 "예"): the two replies of the capture read as written.
+    #[test]
+    fn the_two_replies_of_the_capture_read_as_the_spec_writes_them() {
+        let release = "**0.3.4 릴리스**를 냈고, 이 PC 백엔드도 `0.3.4`로 다시 켜져 정상으로 돌고 있어요.\n\n\
+                       ## 0.3.4\n\n\
+                       - 릴리스 빌드가 성공해서 Mac·Windows 앱 zip과 헤드리스 실행 파일까지 **8개 파일**이 올라갔어요.\n\n\
+                       릴리스 노트도 정리했어요.\n";
+        assert!(release.chars().count() <= crate::inbox::PREVIEW_CHARS, "whole: not cut");
+        assert_eq!(
+            reply_glance(release, false),
+            "0.3.4 릴리스를 냈고, 이 PC 백엔드도 0.3.4로 다시 켜져 정상으로 돌고 있어요. 0.3.4 · 릴리스 빌드가 \
+             성공해서 Mac·Windows 앱 zip과 헤드리스 실행 파일까지 8개 파일이 올라갔어요. 릴리스 노트도 정리했어요."
+        );
+
+        // Cut as the backend cuts it (`daemon/inbox.rs`): the first `PREVIEW_CHARS` characters.
+        let rename = "## 이름 바꾸기 시험\n\n\
+                      Windows에서 `wovi.exe`를 켜 둔 채로 이름을 바꾸는 시험을 부탁했어요.\n\n\
+                      ```powershell\nRename-Item wovi.exe wovi-old.exe\n```\n\n\
+                      보내 주신 결과:\n**모두 통과**였어요.\n\
+                      실행 중인 앱이 자기 이름을 바꿀 수 있었고, 새 복사본도 *20초 안에* 켜졌어요.\n\
+                      그래서 계획한 방식 그대로 업데이트를 넣을게요.\n";
+        let preview: String = rename.chars().take(crate::inbox::PREVIEW_CHARS).collect();
+        let truncated = rename.chars().count() > crate::inbox::PREVIEW_CHARS;
+        assert!(truncated && preview.ends_with("계획한 방식 그"), "{preview:?}");
+        let glance = reply_glance(&preview, truncated);
+        assert_eq!(
+            glance,
+            "이름 바꾸기 시험 · Windows에서 wovi.exe를 켜 둔 채로 이름을 바꾸는 시험을 부탁했어요. (코드 1줄) \
+             보내 주신 결과: 모두 통과였어요. 실행 중인 앱이 자기 이름을 바꿀 수 있었고, 새 복사본도 20초 안에 \
+             켜졌어요. 그래서 계획한 방식…"
+        );
+        // The spec writes its start short (`…`): the rest is exactly as written.
+        assert!(glance.ends_with(
+            " 보내 주신 결과: 모두 통과였어요. 실행 중인 앱이 자기 이름을 바꿀 수 있었고, 새 복사본도 20초 안에 \
+             켜졌어요. 그래서 계획한 방식…"
+        ));
     }
 }
