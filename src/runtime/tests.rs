@@ -2996,10 +2996,13 @@ fn pruning_takes_whole_finished_trees_oldest_first() {
     // The oldest tree still has an open question somewhere below.
     let open = s.new_request(Party::Node(2), 3, "deeper".into(), None);
     s.requests.get_mut(&open).unwrap().parent = Some(trees[0].1);
-    assert!(!s.prune_closed_requests(8));
-    assert!(s.prune_closed_requests(5));
+    let newer = newer_inbox_replies(&mut s);
+    assert!(!s.prune_closed_requests(8 + newer.len()));
+    assert!(s.prune_closed_requests(5 + newer.len()));
     let left: std::collections::BTreeSet<u64> = s.requests.keys().copied().collect();
-    assert_eq!(left, [trees[0].0, trees[0].1, trees[3].0, trees[3].1, open].into());
+    let mut kept: std::collections::BTreeSet<u64> = [trees[0].0, trees[0].1, trees[3].0, trees[3].1, open].into();
+    kept.extend(newer);
+    assert_eq!(left, kept);
 }
 
 #[test]
@@ -3016,6 +3019,7 @@ fn a_queued_reply_keeps_its_whole_request_tree() {
         s.nodes.get_mut(&id).unwrap().inbox.retain(|i| i.reply_child().is_some());
     }
     let other = finished_tree_after(&mut s);
+    newer_inbox_replies(&mut s);
     assert!(s.prune_closed_requests(0));
     assert!(s.requests.contains_key(&root) && s.requests.contains_key(&child));
     assert!(!s.requests.contains_key(&other));
@@ -3031,7 +3035,24 @@ fn a_queued_reply_keeps_its_whole_request_tree() {
     assert!(s.requests.contains_key(&root));
     s.nodes.get_mut(&1).unwrap().inbox.clear();
     assert!(s.prune_closed_requests(0));
-    assert!(s.requests.is_empty());
+    assert!(!s.requests.contains_key(&root) && !s.requests.contains_key(&child));
+}
+
+#[test]
+fn pruning_keeps_the_latest_replies_of_the_inbox() {
+    let mut s = state();
+    let replies = newer_inbox_replies(&mut s);
+    assert!(!s.prune_closed_requests(0));
+    let next = finished_tree_after(&mut s);
+    assert!(s.prune_closed_requests(0));
+    assert!(!s.requests.contains_key(&replies[0]));
+    assert!(replies[1..].iter().chain([&next]).all(|id| s.requests.contains_key(id)));
+}
+
+/// The latest replies the user's inbox shows stay through pruning (ask-user spec 2.2); this
+/// makes as many newer ones, so the requests made before can go.
+fn newer_inbox_replies(s: &mut State) -> Vec<u64> {
+    (0..super::saving::INBOX_REPLIES).map(|_| finished_tree_after(s)).collect()
 }
 
 /// A finished request to node 3, leaving the other queues alone.
@@ -3047,6 +3068,7 @@ fn a_late_reply_to_a_pruned_request_is_logged() {
     let rt = offline(Graph::default());
     *rt.lock() = state();
     let (_, child) = finished_tree(&mut rt.lock());
+    newer_inbox_replies(&mut rt.lock());
     assert!(rt.lock().prune_closed_requests(0));
     let error = rt.tool_reply(2, child, "늦었지만 답").unwrap_err();
     assert!(error.contains("closed long ago"), "{error}");

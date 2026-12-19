@@ -53,7 +53,8 @@ fn waits_only_for(s: &State, now_ms: i64, limits: bool) -> bool {
     }
     let mut covered: HashSet<ReqId> = HashSet::new();
     // A default question waits for nothing; its request is covered only by what else it waits for.
-    covered.extend(s.requests.values().filter(|r| r.open && r.is_user_question() && !r.is_open_user_wait()).map(|r| r.id));
+    covered
+        .extend(s.requests.values().filter(|r| r.open && r.is_user_question() && !r.is_open_user_wait()).map(|r| r.id));
     let starts = s.requests.values().filter(|r| r.open && outside.contains(&r.to)).map(|r| r.id).chain(questions);
     for start in starts {
         let mut at = Some(start);
