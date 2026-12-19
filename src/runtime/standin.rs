@@ -247,6 +247,13 @@ pub struct StandinBlock {
     pub scope: QuotaScope,
     /// When it resets (Unix ms), as known when the run began.
     pub reset_ms: i64,
+    /// Which limit it is (5 hours, weekly), for the lines that name it.
+    #[serde(default)]
+    pub window: crate::quota::QuotaWindow,
+    /// It was a block shared by the account's agents: it is over when the block goes, even
+    /// before `reset_ms`. Else it is the agent's own wait, over at `reset_ms`.
+    #[serde(default)]
+    pub shared: bool,
 }
 
 /// An agent running on another CLI while its own is held back (5.3). Kept in the node's state
@@ -264,6 +271,9 @@ pub struct Standin {
     /// The requests it worked on, oldest first.
     #[serde(default)]
     pub requests: Vec<ReqId>,
+    /// Its first turn was given the handover text (5.3); a failed turn gives it again.
+    #[serde(default)]
+    pub handed_over: bool,
     /// Claude's cost baseline for the stand-in session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cost: Option<ClaudeCostBaseline>,

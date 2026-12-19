@@ -619,6 +619,21 @@ pub struct NodeState {
     /// Requests whose held replies go once even though the request still waits: a deadline found
     /// only questions to the user left to wait for (ask-user spec 2.4).
     pub(super) release_held: Vec<ReqId>,
+    /// Another CLI runs this agent while a usage limit holds its own back (quota-routing spec 5.3).
+    pub standin: Option<super::standin::Standin>,
+    /// Turns and usage by the CLI that ran them (5.3 `usage_by_runtime`).
+    pub usage_by_runtime: HashMap<crate::model::Runtime, super::standin::RuntimeUsage>,
+    /// What the agent's own CLI is told at its next turn after a stand-in run (5.3).
+    pub standin_return: Option<String>,
+    /// The running turn runs on the stand-in CLI: its session and cost go to `standin`.
+    pub(super) turn_standin: bool,
+    /// What the running turn was told once; a failed turn tells it again.
+    pub(super) turn_note: Option<super::standin_engine::TurnNote>,
+    /// The user stopped the stand-in run of this limit: it is not started again on its own
+    /// until the agent's own CLI ran a turn.
+    pub(super) standin_declined: bool,
+    /// Its stand-in run's limit is over: the next turn takes the run's own work first.
+    pub(super) standin_finishing: bool,
 }
 
 impl NodeState {
@@ -680,6 +695,13 @@ impl NodeState {
             mirror_queued: 0,
             refused_replies: (0, Vec::new()),
             release_held: Vec::new(),
+            standin: None,
+            usage_by_runtime: HashMap::new(),
+            standin_return: None,
+            turn_standin: false,
+            turn_note: None,
+            standin_declined: false,
+            standin_finishing: false,
         }
     }
 

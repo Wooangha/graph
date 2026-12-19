@@ -277,10 +277,23 @@ impl AgentRuntime {
     }
 
     pub fn tool_spawn_node(&self, parent: u64, args: &Value) -> Result<Value, String> {
-        let spec = new_agent_spec(args)?;
+        let mut spec = new_agent_spec(args)?;
         let mut s = self.lock();
+        // On a stand-in run a child gets the CLI that runs, not the one held back (quota-routing
+        // spec 5.3).
+        let standin = s.nodes.get(&parent).and_then(|n| n.standin.as_ref()).map(|st| st.runtime);
+        let inherited = match (spec.runtime, standin, s.graph.node(parent)) {
+            (None, Some(on), Some(own)) => {
+                spec.runtime = Some(on);
+                Some((on, own.runtime))
+            }
+            _ => None,
+        };
         let child_id = s.change_graph(ChangeSource::agent(parent), |graph| graph.spawn_child(parent, spec))?;
         let child = s.graph.node(child_id).unwrap().clone();
+        if let Some((on, own)) = inherited {
+            s.log(parent, LogKind::System, super::standin_engine::child_line(&child.name, on, own));
+        }
         let parent_name = s.name(parent);
         s.nodes
             .get_mut(&child_id)

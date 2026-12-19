@@ -46,6 +46,8 @@ mod scheduler;
 mod slots;
 mod standin;
 pub use standin::ReadySource;
+mod standin_engine;
+pub use standin::{RuntimeUsage, Standin};
 mod state;
 #[cfg(any(feature = "gui", test))]
 mod timeline;
@@ -89,6 +91,8 @@ mod save_guard_tests;
 mod save_tests;
 #[cfg(test)]
 mod setup_notice_tests;
+#[cfg(test)]
+mod standin_engine_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -548,6 +552,9 @@ impl AgentRuntime {
             st.notices = project.notices.get(&n.id).cloned().unwrap_or_default();
             st.peers_seen = project.peers_seen.get(&n.id).cloned();
             st.setup_seen = project.setup_seen.get(&n.id).copied();
+            st.standin = project.standin.get(&n.id).cloned();
+            st.usage_by_runtime = project.usage_by_runtime.get(&n.id).cloned().unwrap_or_default();
+            st.standin_return = project.standin_return.get(&n.id).cloned();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
                     st.resumed = q.resumed || (q.quota_retry_at_ms.is_some() && !q.held_by_block);
@@ -899,6 +906,11 @@ impl AgentRuntime {
             n.session_id = None;
             n.claude_cost = None;
             n.first_turn_done = false;
+            if let Some(st) = n.standin.as_mut() {
+                st.session_id = None;
+                st.claude_cost = None;
+                st.handed_over = false;
+            }
             n.push_log(LogKind::System, "세션을 초기화했어요. 다음 턴은 새 대화로 시작해요.");
         }
         drop(s);
@@ -916,6 +928,11 @@ impl AgentRuntime {
             n.session_id = None;
             n.claude_cost = None;
             n.first_turn_done = false;
+            if let Some(st) = n.standin.as_mut() {
+                st.session_id = None;
+                st.claude_cost = None;
+                st.handed_over = false;
+            }
             n.push_log(LogKind::System, "모든 세션을 초기화했어요.");
         }
         drop(s);
