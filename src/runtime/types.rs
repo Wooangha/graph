@@ -646,6 +646,11 @@ impl NodeState {
         let seq = self.log_next_seq();
         self.next_seq = seq.saturating_add(1);
         let now = chrono::Local::now();
+        let turn_id = meta.turn_id.or_else(|| self.running_turn());
+        // The first line of the running turn names its request too (reply-rules spec 5.2): a
+        // user's message that waited for no other line keeps its arrival line, of no turn.
+        let first_of_turn =
+            turn_id.is_some() && turn_id == self.running_turn() && self.log.last().is_none_or(|e| e.turn_id != turn_id);
         self.log.push(LogEntry {
             time: now.format("%H:%M:%S").to_string(),
             ms: now.timestamp_millis().max(0) as u64,
@@ -658,8 +663,8 @@ impl NodeState {
             tool_name: meta.tool_name,
             call_id: meta.call_id,
             note: meta.note,
-            turn_id: meta.turn_id.or_else(|| self.running_turn()),
-            turn_req: meta.turn_req,
+            turn_id,
+            turn_req: meta.turn_req.or(self.active.filter(|_| first_of_turn)),
             usage: meta.usage,
             details: meta.details,
             graph_edit: meta.graph_edit,

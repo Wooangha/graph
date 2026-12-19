@@ -658,12 +658,16 @@ pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutc
 }
 
 pub(super) fn finish_turn_locked_at(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
-    let Some(first) = s.nodes.get(&id).map(NodeState::log_next_seq) else { return false };
+    let Some((first, active)) = s.nodes.get(&id).map(|n| (n.log_next_seq(), n.active)) else { return false };
     let finished = end_turn(s, id, seq, out, now_secs);
     if finished && let Some(n) = s.nodes.get_mut(&id) {
-        // The node is no longer running, but its closing lines still belong to this turn.
+        // The node is no longer running, but its closing lines still belong to this turn, and
+        // to the request it worked on (reply-rules spec 5.2).
         for e in n.log.iter_mut().rev().take_while(|e| e.seq >= first) {
             e.turn_id.get_or_insert(seq);
+            if e.turn_req.is_none() {
+                e.turn_req = active;
+            }
         }
     }
     finished
@@ -1500,7 +1504,7 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                 s.record_user_request(*r, turn_id, false);
             }
             if req.from != Party::User {
-                let meta = LogMeta { turn_id, ..LogMeta::message(*r, &sender) };
+                let meta = LogMeta { turn_id, turn_req: Some(*r), ..LogMeta::message(*r, &sender) };
                 s.log_with(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content), meta);
             }
             let prompt = format!(
@@ -1532,7 +1536,7 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     id,
                     if *error { LogKind::Error } else { LogKind::ReplyIn },
                     format!("← {who} 답장 (req {child}): {content}"),
-                    LogMeta { turn_id, ..LogMeta::message(*child, &who) },
+                    LogMeta { turn_id, turn_req: parent, ..LogMeta::message(*child, &who) },
                 );
                 let tag = if *error { "error for" } else { "reply to" };
                 prompt.push_str(&format!(
@@ -1579,7 +1583,7 @@ fn finish_prompt(s: &mut State, id: u64, r: ReqId, turn_id: Option<u64>) -> Stri
         [] => String::new(),
         ids => format!(" (you cancelled {})", ids.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ")),
     };
-    let meta = LogMeta { turn_id, req_id: Some(r), ..LogMeta::default() };
+    let meta = LogMeta { turn_id, req_id: Some(r), turn_req: Some(r), ..LogMeta::default() };
     s.log_with(id, LogKind::System, format!("req {r}: 더 기다릴 답장이 없어서 마무리하는 턴이에요"), meta);
     format!(
         "Request {r} waits for nothing now{why}. Finish it: answer once with reply_message(request_id={r}) or end your turn with the answer as your final message."

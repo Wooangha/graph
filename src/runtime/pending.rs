@@ -68,7 +68,13 @@ impl State {
         node.push_log_with(
             LogKind::UserIn,
             req.content,
-            LogMeta { req_id: Some(request), sent_time: Some(req.created_at), turn_id: turn, ..Default::default() },
+            LogMeta {
+                req_id: Some(request),
+                sent_time: Some(req.created_at),
+                turn_id: turn,
+                turn_req: turn.and(Some(request)),
+                ..Default::default()
+            },
         );
         // A queued message can leave while another turn is running; it belongs to no turn.
         node.log.last_mut().unwrap().turn_id = turn;
