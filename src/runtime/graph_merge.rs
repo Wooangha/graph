@@ -2,11 +2,63 @@
 //! (docs/graph-edit-mcp-spec.md §5.3): saves that are lists of diffs, and the old shape of the
 //! whole graph plus the revision it was based on.
 
-use super::graph_change::{Renumbering, SaveResult};
+use std::collections::HashSet;
+
+use super::graph_change::{GraphChange, Renumbering, SaveResult};
 use super::{AgentRuntime, ChangeSource, State};
 use crate::graph_diff::{ApplyReport, GraphDiff};
-use crate::model::Graph;
+use crate::model::{Edge, Graph};
 use serde_json::Value;
+
+/// The file in a graph's log folder that keeps what the user's saves deleted, across restarts.
+pub const SAVE_DELETIONS_FILE: &str = "graph-saves.log";
+
+/// One diff an editor saved.
+#[derive(Clone, Debug)]
+pub struct EditorChange {
+    pub save_id: String,
+    pub diff: GraphDiff,
+    /// The revision of the graph the editor changed (editors before 0.3.3 don't say).
+    pub base_rev: Option<u64>,
+}
+
+/// Who a save came from, as far as it says, for the record of what it deleted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SaveFrom<'a> {
+    pub save_id: Option<&'a str>,
+    /// The app and its version, from newer editors.
+    pub client: Option<&'a str>,
+}
+
+/// The editor session a save id belongs to: "{session}-{n}".
+fn session_of(save_id: &str) -> &str {
+    save_id.rsplit_once('-').map_or(save_id, |(session, _)| session)
+}
+
+/// One line for each agent, group and edge `diff` deleted; `after` is the graph it left.
+fn deletion_lines(diff: &GraphDiff, after: &Graph) -> Vec<String> {
+    let deleted_name = |id: u64| {
+        diff.node_changes().iter().find(|(i, ..)| *i == id).and_then(|(_, b, _)| b.as_ref()).map(|n| n.name.clone())
+    };
+    let name = |id: u64| deleted_name(id).or_else(|| after.node(id).map(|n| n.name.clone())).unwrap_or_default();
+    let mut lines = Vec::new();
+    for (id, b, a) in diff.node_changes() {
+        if let (Some(b), None) = (b, a) {
+            lines.push(format!("에이전트 '{}' ({id})", b.name));
+        }
+    }
+    for (id, b, a) in diff.group_changes() {
+        if let (Some(b), None) = (b, a) {
+            lines.push(format!("그룹 '{}' ({id})", b.name));
+        }
+    }
+    for (e, b, a) in diff.edge_changes() {
+        if *b && !*a {
+            lines.push(format!("선 {} → {} ({} → {})", name(e.from), name(e.to), e.from, e.to));
+        }
+    }
+    lines
+}
 
 /// Ids and watermarks past this are refused: nobody makes that many, and `next_id` adds one.
 const MAX_ID: u64 = 1 << 48;
@@ -152,6 +204,69 @@ impl State {
         self.graph_history.entries().iter().find(|e| e.diff.adds(id)).map_or(self.graph_rev, |e| e.rev)
     }
 
+    /// Leaves out of `diff`, made by an editor on the graph at revision `base`, the deletions of
+    /// what someone else made after that: agents, an app, another editor session. When the history
+    /// doesn't reach back to `base` (a restart, many changes) nothing tells those apart, and no
+    /// deletion stays. Returns how many were left out.
+    fn keep_what_others_made(&self, diff: &mut GraphDiff, base: u64, save_id: &str) -> usize {
+        let before = diff.removals();
+        if base > self.graph_rev || self.graph_history.is_too_old(base) {
+            diff.drop_deletes();
+            return before.saturating_sub(diff.removals());
+        }
+        let own = |c: &GraphChange| {
+            c.source.editor_save && c.source.save_id.as_deref().is_some_and(|id| session_of(id) == session_of(save_id))
+        };
+        let others: Vec<&GraphChange> =
+            self.graph_history.entries().iter().filter(|c| c.rev > base && !own(c)).collect();
+        let made: HashSet<u64> = others.iter().flat_map(|c| c.diff.added_ids()).collect();
+        let edges: HashSet<Edge> = others
+            .iter()
+            .flat_map(|c| c.diff.edge_changes().iter().filter(|(_, b, a)| !*b && *a).map(|(e, ..)| *e))
+            .collect();
+        diff.forget_unknown(|id| made.contains(&id));
+        diff.forget_edges(|e| edges.contains(e));
+        before.saturating_sub(diff.removals())
+    }
+
+    /// Writes down, in the backend's log and the graph's own record, each agent, group and edge
+    /// the user's save that made the newest change deleted.
+    fn record_deletions(&self, rev_before: u64, from: SaveFrom<'_>) {
+        if self.graph_rev == rev_before {
+            return;
+        }
+        let Some(change) = self.graph_history.entries().back().filter(|c| c.source.editor_save) else { return };
+        let lines = deletion_lines(&change.diff, &self.graph);
+        if lines.is_empty() {
+            return;
+        }
+        let who = format!(
+            "rev {} · save_id {} · {}",
+            self.graph_rev,
+            from.save_id.unwrap_or("없음(통째 저장)"),
+            from.client.unwrap_or("0.3.2 이전 앱"),
+        );
+        let lines: Vec<String> = lines.iter().map(|item| format!("사용자 저장이 지웠어요: {item} · {who}")).collect();
+        for line in &lines {
+            crate::daemon_log::line(line);
+        }
+        if let Some(dir) = &self.saving.log_dir {
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let text: String = lines.iter().map(|l| format!("{now} {l}\n")).collect();
+            let written = std::fs::create_dir_all(dir).and_then(|_| {
+                use std::io::Write as _;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join(SAVE_DELETIONS_FILE))
+                    .and_then(|mut f| f.write_all(text.as_bytes()))
+            });
+            if let Err(e) = written {
+                crate::daemon_log::line(&format!("저장 기록을 남기지 못했어요 ({}): {e}", dir.display()));
+            }
+        }
+    }
+
     fn result_of(&self, save_id: &str, applied: Result<ApplyReport, String>) -> SaveResult {
         let mut result = SaveResult { save_id: save_id.to_string(), rev: self.graph_rev, ..Default::default() };
         match applied {
@@ -168,13 +283,18 @@ impl State {
     }
 
     /// Applies one diff an editor saved. A save that was already applied is answered again, not
-    /// applied again.
-    pub(super) fn save_diff(&mut self, save_id: &str, diff: &GraphDiff) -> SaveResult {
+    /// applied again. With the revision it was made on, it deletes nothing that someone else
+    /// made after that.
+    pub(super) fn save_diff(&mut self, change: &EditorChange, client: Option<&str>) -> SaveResult {
+        let save_id = change.save_id.as_str();
         if !save_id.is_empty()
             && let Some(done) = self.graph_history.save(save_id)
         {
             return done.clone();
         }
+        let mut diff = change.diff.clone();
+        let kept = change.base_rev.map_or(0, |base| self.keep_what_others_made(&mut diff, base, save_id));
+        let rev_before = self.graph_rev;
         let applied = if diff.max_id() >= MAX_ID {
             Err("번호가 너무 커요".to_string())
         } else {
@@ -184,7 +304,13 @@ impl State {
             };
             self.change_graph(source, |g| diff.apply_checked(g))
         };
-        let result = self.result_of(save_id, applied);
+        if applied.is_ok() {
+            self.record_deletions(rev_before, SaveFrom { save_id: Some(save_id).filter(|id| !id.is_empty()), client });
+        }
+        let mut result = self.result_of(save_id, applied);
+        if result.ok {
+            result.kept = kept;
+        }
         if !save_id.is_empty() {
             self.graph_history.remember_save(result.clone());
         }
@@ -255,7 +381,9 @@ impl State {
         let Some(diff) = diff.filter(|d| !d.is_empty()) else {
             return Ok(self.result_of("", Ok(ApplyReport::default())));
         };
+        let rev_before = self.graph_rev;
         let applied = self.change_graph(ChangeSource::user_save(), |g| diff.apply_checked(g))?;
+        self.record_deletions(rev_before, SaveFrom::default());
         for r in renumbered {
             self.graph_history.remember_renumbering(r);
         }
@@ -265,17 +393,32 @@ impl State {
 
 impl AgentRuntime {
     /// Applies the diffs an editor saved, in order. Each is applied or refused on its own.
-    pub(crate) fn apply_editor_changes(&self, changes: &[(String, GraphDiff)]) -> anyhow::Result<EditorSave> {
+    pub(crate) fn apply_editor_changes(
+        &self,
+        changes: &[EditorChange],
+        client: Option<&str>,
+    ) -> anyhow::Result<EditorSave> {
         anyhow::ensure!(self.remote.is_none(), "editor graph updates must be handled by the backend");
         let mut s = self.lock();
         let before = s.graph_rev;
-        let results: Vec<SaveResult> = changes.iter().map(|(id, diff)| s.save_diff(id, diff)).collect();
+        let results: Vec<SaveResult> = changes.iter().map(|c| s.save_diff(c, client)).collect();
         let out = EditorSave { graph: s.graph.clone(), rev: s.graph_rev, results };
         drop(s);
         if out.rev != before {
             self.bump();
         }
         Ok(out)
+    }
+
+    /// [`Self::apply_editor_changes`] for diffs that don't say what they were made on, as editors
+    /// before 0.3.3 sent them.
+    #[cfg(test)]
+    pub(crate) fn apply_editor_diffs(&self, changes: &[(String, GraphDiff)]) -> anyhow::Result<EditorSave> {
+        let changes: Vec<EditorChange> = changes
+            .iter()
+            .map(|(save_id, diff)| EditorChange { save_id: save_id.clone(), diff: diff.clone(), base_rev: None })
+            .collect();
+        self.apply_editor_changes(&changes, None)
     }
 
     /// Applies a graph an old editor sent that was based on revision `seen`.

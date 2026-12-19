@@ -67,8 +67,16 @@ pub struct SaveResult {
     /// New agents or groups left out: their number is something else's now.
     #[serde(default)]
     pub left_out: usize,
+    /// Deletions left out: of agents, groups, edges or members that someone else made after the
+    /// graph the editor changed, or that can't be told apart from those (a restart since).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kept: usize,
     /// The graph's revision after this save.
     pub rev: u64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A number an old editor made up for something new that an agent had already made under it.

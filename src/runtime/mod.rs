@@ -22,7 +22,7 @@ pub use limit_notice::{LONG_BLOCK_MS, waits_long};
 mod graph_edit;
 mod graph_edits;
 mod graph_merge;
-pub(crate) use graph_merge::{RESERVED_IDS, Received};
+pub(crate) use graph_merge::{EditorChange, RESERVED_IDS, Received};
 pub mod cli_jobs;
 pub mod defaults;
 mod defaults_read;
@@ -314,7 +314,7 @@ impl AgentRuntime {
         if s.graph_rev != *seen_rev || self.remote.as_ref().is_some_and(|b| b.editor_is_behind()) {
             *seen_rev = s.graph_rev;
             if let Some(b) = &self.remote {
-                b.note_editor_view(&s.graph);
+                b.note_editor_view(&s.graph, s.graph_rev);
             }
             Some(s.graph.clone())
         } else {

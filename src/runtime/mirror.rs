@@ -75,6 +75,9 @@ const POOL_LOW: usize = 20;
 struct Pending {
     save_id: String,
     diff: GraphDiff,
+    /// The backend's revision of the graph the editor changed: the backend keeps what someone
+    /// else made after it.
+    base_rev: u64,
     /// Went out at least once (the answer may have been lost on the way) or a newer graph came
     /// in meanwhile: no longer joined with later typing, so what the backend may have applied
     /// stays what this save is.
@@ -92,6 +95,8 @@ struct Edits {
     /// graph on screen may have moved on meanwhile (an agent made something): the editor's edit is
     /// then applied to that, and does not undo it.
     view: Option<Graph>,
+    /// The backend's revision of `view`.
+    view_rev: u64,
     pending: VecDeque<Pending>,
     /// What the user should be told about how the backend took their saves.
     notes: Vec<String>,
@@ -111,6 +116,11 @@ impl Edits {
         }
         g
     }
+}
+
+/// The app as it names itself to a backend, for the record of what its saves deleted.
+fn client_name() -> String {
+    format!("Wovi {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS)
 }
 
 /// Where a mirror forwards its actions.
@@ -227,9 +237,10 @@ impl Binding {
     }
 
     /// The editor took `graph` (the one on screen) as its own.
-    pub(super) fn note_editor_view(&self, graph: &Graph) {
+    pub(super) fn note_editor_view(&self, graph: &Graph, rev: u64) {
         let mut e = self.edits.lock().unwrap_or_else(|e| e.into_inner());
         e.view = Some(graph.clone());
+        e.view_rev = rev;
         e.refused = false;
     }
 
@@ -576,8 +587,13 @@ impl AgentRuntime {
     pub(super) fn push_graph(&self, b: &Binding, graph: &mut Graph, _seen_rev: &mut u64) {
         let mut s = self.lock();
         let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
-        let before = e.view.take().unwrap_or_else(|| s.graph.clone());
+        let (before, base_rev) = match e.view.take() {
+            Some(view) => (view, e.view_rev),
+            None => (s.graph.clone(), s.graph_rev),
+        };
+        // The editor's graph is the view now; what it was based on stays.
         e.view = Some(graph.clone());
+        e.view_rev = base_rev;
         let Some(diff) = GraphDiff::between(&before, graph) else { return };
         let low = {
             for id in diff.added_ids() {
@@ -591,12 +607,13 @@ impl AgentRuntime {
             if joins {
                 let last = e.pending.pop_back().expect("checked");
                 if let Some(joined) = last.diff.then(diff) {
-                    e.pending.push_back(Pending { save_id: last.save_id, diff: joined, closed: false });
+                    let base_rev = last.base_rev.min(base_rev);
+                    e.pending.push_back(Pending { save_id: last.save_id, diff: joined, base_rev, closed: false });
                 }
             } else {
                 e.saves += 1;
                 let save_id = format!("{}-{}", b.session, e.saves);
-                e.pending.push_back(Pending { save_id, diff, closed: false });
+                e.pending.push_back(Pending { save_id, diff, base_rev, closed: false });
             }
             s.graph = e.visible();
             b.new_backend.load(Ordering::Relaxed) && e.pool.len() < POOL_LOW
@@ -615,7 +632,7 @@ impl AgentRuntime {
     pub fn editor_graph(&self) -> (Graph, u64) {
         let s = self.lock();
         if let Some(b) = &self.remote {
-            b.note_editor_view(&s.graph);
+            b.note_editor_view(&s.graph, s.graph_rev);
         }
         (s.graph.clone(), s.graph_rev)
     }
@@ -638,7 +655,7 @@ impl AgentRuntime {
         let new = b.new_backend.load(Ordering::Relaxed);
         let (batch, body) = {
             let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
-            let mut batch: Vec<(String, GraphDiff)> = Vec::new();
+            let mut batch: Vec<(String, GraphDiff, u64)> = Vec::new();
             let mut bytes = 0;
             for p in e.pending.iter_mut() {
                 let size = serde_json::to_vec(&p.diff).map_or(0, |v| v.len());
@@ -647,19 +664,22 @@ impl AgentRuntime {
                 }
                 bytes += size;
                 p.closed = true;
-                batch.push((p.save_id.clone(), p.diff.clone()));
+                batch.push((p.save_id.clone(), p.diff.clone(), p.base_rev));
             }
             if batch.is_empty() {
                 return false;
             }
             let body = if new {
-                let list: Vec<Value> = batch.iter().map(|(id, diff)| json!({ "save_id": id, "diff": diff })).collect();
-                json!({ "changes": list })
+                let list: Vec<Value> = batch
+                    .iter()
+                    .map(|(id, diff, base_rev)| json!({ "save_id": id, "diff": diff, "base_rev": base_rev }))
+                    .collect();
+                json!({ "changes": list, "client": client_name() })
             } else {
                 // A backend of 0.3.0 or older: the graph it sent last with these diffs applied,
                 // and that graph's revision.
                 let mut g = e.base.clone();
-                for (_, diff) in &batch {
+                for (_, diff, _) in &batch {
                     diff.apply(&mut g);
                 }
                 json!({ "graph": g, "seen_rev": e.base_rev })
@@ -667,7 +687,7 @@ impl AgentRuntime {
             (batch, body)
         };
         let answered = |s: &mut State, e: &mut Edits| {
-            let ids: Vec<&str> = batch.iter().map(|(id, _)| id.as_str()).collect();
+            let ids: Vec<&str> = batch.iter().map(|(id, ..)| id.as_str()).collect();
             e.pending.retain(|p| !ids.contains(&p.save_id.as_str()));
             s.graph = e.visible();
         };
@@ -679,7 +699,7 @@ impl AgentRuntime {
                 let mut s = self.lock();
                 let mut e = b.edits.lock().unwrap_or_else(|e| e.into_inner());
                 if new {
-                    for (id, _) in &batch {
+                    for (id, ..) in &batch {
                         let r = v["results"].as_array().and_then(|rs| rs.iter().find(|r| r["save_id"] == id.as_str()));
                         let Some(r) = r else { continue };
                         if r["ok"].as_bool() == Some(false) {
@@ -699,6 +719,11 @@ impl AgentRuntime {
                         }
                         if let Some(n) = r["left_out"].as_u64().filter(|n| *n > 0) {
                             e.notes.push(format!("그 사이 같은 번호가 쓰여서 새로 만든 항목 {n}개를 넣지 못했어요"));
+                        }
+                        if let Some(n) = r["kept"].as_u64().filter(|n| *n > 0) {
+                            e.notes.push(format!(
+                                "그 사이 다른 쪽이 만들었거나 백엔드가 다시 시작해서, 지우려던 항목 {n}개는 지우지 않았어요"
+                            ));
                         }
                     }
                 }
@@ -1304,6 +1329,7 @@ mod tests {
         old.edits.lock().unwrap().pending.push_back(Pending {
             save_id: "old-1".into(),
             diff: GraphDiff::between(&graph("a"), &graph("edit")).unwrap(),
+            base_rev: 0,
             closed: true,
         });
         new.post("/node/2/reset", json!({}));
@@ -1645,7 +1671,7 @@ mod tests {
             (e.pending[0].save_id.clone(), e.pending[0].diff.clone())
         };
         // It reaches the backend (the answer is "lost"), then the client sends it again.
-        live.backend.apply_editor_changes(&[(save_id, diff)]).unwrap();
+        live.backend.apply_editor_diffs(&[(save_id, diff)]).unwrap();
         assert_eq!(live.stored().nodes.len(), 3);
         live.sent();
         assert_eq!(live.stored().nodes.len(), 3, "answered again, not applied again");
