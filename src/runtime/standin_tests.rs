@@ -125,6 +125,7 @@ fn install_login_block_and_the_agents_own_setting_come_first() {
     for (why, text) in [
         (Refusal::NotInstalled, "Claude로 대신할 수 없어요: 설치되지 않았어요"),
         (Refusal::LoginNeeded, "Claude로 대신할 수 없어요: 로그인이 필요해요"),
+        (Refusal::Checking, "Claude로 대신할 수 없어요: 실행 환경을 점검하고 있어요"),
         (Refusal::Blocked, "Claude로 대신할 수 없어요: Claude도 한도에 걸렸어요"),
         (Refusal::OptedOut, "Claude로 대신할 수 없어요: 이 에이전트는 대신하지 않도록 설정돼 있어요"),
     ] {

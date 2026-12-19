@@ -100,16 +100,23 @@ pub enum Refusal {
     Guards,
 }
 
+/// The fixed reasons of 5.4 (`… 대신할 수 없어요: {까닭}`); the other two name the CLI.
+pub const NOT_INSTALLED: &str = "설치되지 않았어요";
+pub const LOGIN_NEEDED: &str = "로그인이 필요해요";
+/// The backend's CLI check has not finished (it just started): tried again at the next chance.
+pub const CHECKING: &str = "실행 환경을 점검하고 있어요";
+pub const OPTED_OUT: &str = "이 에이전트는 대신하지 않도록 설정돼 있어요";
+
 impl Refusal {
     /// The reason after `{target}로 대신할 수 없어요: ` (5.4). The CLIs' names end in a vowel
     /// as read in Korean: 로 and 가.
     pub fn reason(self, target: Runtime) -> String {
         match self {
-            Refusal::NotInstalled => "설치되지 않았어요".into(),
-            Refusal::LoginNeeded => "로그인이 필요해요".into(),
-            Refusal::Checking => "실행 환경을 점검하고 있어요".into(),
+            Refusal::NotInstalled => NOT_INSTALLED.into(),
+            Refusal::LoginNeeded => LOGIN_NEEDED.into(),
+            Refusal::Checking => CHECKING.into(),
             Refusal::Blocked => format!("{}도 한도에 걸렸어요", target.label()),
-            Refusal::OptedOut => "이 에이전트는 대신하지 않도록 설정돼 있어요".into(),
+            Refusal::OptedOut => OPTED_OUT.into(),
             Refusal::Guards => format!("이 에이전트의 꺼진 권한을 {}가 지키지 못해요", target.label()),
         }
     }
