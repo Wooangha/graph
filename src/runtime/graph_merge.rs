@@ -31,6 +31,8 @@ pub struct SaveFrom<'a> {
     pub save_id: Option<&'a str>,
     /// The app and its version, from newer editors.
     pub client: Option<&'a str>,
+    /// The whole graph of an editor before 0.3.1, which has no save id; else a diff.
+    pub whole: bool,
 }
 
 /// The editor session a save id belongs to: "{session}-{n}".
@@ -284,7 +286,11 @@ impl State {
         let who = format!(
             "rev {} · save_id {} · {}",
             self.graph_rev,
-            from.save_id.map_or("없음(통째 저장)".into(), |id| one_line(id, SAVE_ID_CHARS)),
+            match (from.save_id, from.whole) {
+                (Some(id), _) => one_line(id, SAVE_ID_CHARS),
+                (None, true) => "없음(통째 저장)".into(),
+                (None, false) => "없음".into(),
+            },
             from.client.map_or("0.3.2 이전 앱".into(), |c| one_line(c, CLIENT_CHARS)),
         );
         deletion_lines(&change.diff, &self.graph)
@@ -337,7 +343,7 @@ impl State {
             self.change_graph(source, |g| diff.apply_checked(g))
         };
         if applied.is_ok() {
-            let from = SaveFrom { save_id: Some(save_id).filter(|id| !id.is_empty()), client };
+            let from = SaveFrom { save_id: Some(save_id).filter(|id| !id.is_empty()), client, whole: false };
             record.extend(self.deletion_record(rev_before, from));
         }
         let mut result = self.result_of(save_id, applied);
@@ -422,7 +428,7 @@ impl State {
         };
         let rev_before = self.graph_rev;
         let applied = self.change_graph(ChangeSource::user_save(), |g| diff.apply_checked(g))?;
-        record.extend(self.deletion_record(rev_before, SaveFrom::default()));
+        record.extend(self.deletion_record(rev_before, SaveFrom { whole: true, ..SaveFrom::default() }));
         for r in renumbered {
             self.graph_history.remember_renumbering(r);
         }
