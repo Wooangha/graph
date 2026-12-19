@@ -3,7 +3,7 @@
 에이전트가 MCP 도구로 자기 그래프를 읽고 고치게 하는 약속이다. 사용자와 에이전트의 변경이 서로를 지우지 않게 하는 저장 규칙도 여기서 정한다.
 
 상태: 확정 (2026-12-16, design-check 대조와 qa-lead 검토 반영). 2.1절의 기본값은 head가 "꺼짐"으로 정했다(2026-12-19). 네 단계로 낸다(9절).
-구현 상태(2026-12-19, main 54a0e90): 1단계 완료. 2단계(백엔드와 화면) 완료. 3·4단계는 남음.
+구현 상태(2026-12-19, main 3431345): 1단계 완료. 2단계(백엔드와 화면) 완료. 3단계 완료. 4단계는 남음.
 표시: [추정] 시험하지 않은 판단. 명령과 폴더 이름은 [Wovi 이름 규약](wovi-rename-spec.md)에 따라 곧 바뀐다.
 
 ## 1. 범위
@@ -232,18 +232,32 @@
 
 ### 4.1 이어지는 세션에 지시사항 전하기 (3단계)
 
-Claude는 매 턴 시스템 프롬프트를 새로 받는다. Codex와 Antigravity, Windows의 `claude.cmd`는 세션의 첫 턴에만 받는다. 이 단계 전에는 `notes`로 알린다: `dev-ui is a codex agent: the new system_prompt applies from its next new session, which the user can start`. 이 단계부터는 다음 턴의 글 앞에 한 번 붙인다.
+Claude는 매 턴 시스템 프롬프트를 새로 받는다. Codex와 Antigravity, Windows의 `claude.cmd`는 세션의 첫 턴에만 받는다. 그래서 다음 턴의 글 앞에 한 번 붙인다(`setup_change`, `with_setup_note`, `src/runtime/scheduler.rs`).
 
 ```
 [your setup changed] since your last turn · #nonce
 You are now "dev-ui". Role: …
+Your instructions now replace the earlier ones:
 <바뀐 지시사항 전문>
 --- end #nonce
 ```
 
-- `peers_seen`처럼 노드마다 마지막으로 전한 이름·역할·지시사항의 해시(`setup_seen`)를 저장하고, 다를 때만 붙인다. 턴이 실패하면 `peers_seen`과 같이 앞의 값으로 되돌려 다음 턴에 다시 전한다.
-- 값이 없는 옛 저장 파일에서는 지금 값을 적고 붙이지 않는다. 새 세션의 첫 턴에도 붙이지 않는다. Claude는 `claude.cmd`로 실행할 때만 붙인다(`is_batch`).
-- 사용자가 화면에서 바꾼 것도 같은 길로 전한다. 화면의 "이름·역할·지시사항은 다음 새 세션부터 적용돼요"는 "다음 턴에 바뀐 내용을 알려줘요"로 바꾼다. `지금 새 세션` 버튼은 남긴다.
+- 역할이 비어 있으면 `Role: …`를 빼고 `You are now "dev-ui".`만 쓴다. 지시사항이 비어 있으면 전문 자리에 `(no instructions of your own now)`를 쓴다. 이 줄이 없으면 모델이 앞의 지시사항을 계속 따를 수 있다.
+- **해시**: 이름(앞뒤 공백 뺌), 역할(앞뒤 공백 뺌), 지시사항만 FNV-1a 64로 계산한다(`setup_hash`). 모델, 권한 등 다른 칸은 넣지 않는다. 값은 `Project.setup_seen`에 노드마다 저장한다. 다음 버전에서도 같은 값이 나오도록 표준 해시를 쓴다.
+- 다를 때만 붙이고, 붙이면서 `setup_seen`을 새 값으로 바꾸고 앞의 값을 `setup_before`에 둔다. 턴이 실패하면 `peers_seen`과 같이 `setup_before`로 되돌려 다음 턴에 다시 전한다.
+- **저장할 때는 `setup_before.or(setup_seen)`을 적는다.** 백엔드 종료로 끊긴 턴은 끝나지 않았으므로 아직 전하지 않은 것으로 본다. 그래서 재시작 뒤 다음 턴에 다시 알린다. 끝난 턴의 것은 다시 알리지 않는다.
+- **붙이는 곳**(실행 환경마다):
+
+| 실행 환경 | 붙이는 턴 |
+|---|---|
+| Codex | 세션의 첫 턴이 아닐 때 |
+| Antigravity(acp) | 시스템 프롬프트를 싣지 않는 턴(이어지는 세션) |
+| Windows `claude.cmd` | 세션의 첫 턴이 아닐 때 |
+| 일반 Claude | 붙이지 않는다. 매 턴 시스템 프롬프트를 새로 받으므로 `setup_seen`만 지금 값으로 갱신한다 |
+
+- 값이 없는 옛 저장 파일에서는 지금 값을 적고 붙이지 않는다. 새 세션의 첫 턴에도 붙이지 않는다(그 턴의 시스템 프롬프트에 다 들어 있다).
+- `edit_graph`의 `notes`: 이름·역할·지시사항을 바꾼 대상이 위 표의 붙이는 실행 환경이면 `{name} is a {rt} agent: its session is told the new {fields} when its next turn starts; the user can also start a new session`을 준다.
+- 사용자가 화면에서 바꾼 것도 같은 길로 전한다. 화면 문구는 `다음 턴에 바뀐 내용을 알려줘요`다(sidebar.rs). `지금 새 세션` 버튼은 남긴다.
 - 앞의 지시사항이 대화에 남아 있으므로 모델이 새것을 늘 따르는지는 [추정]이다.
 
 ## 5. 변경이 서로를 지우지 않게 하기
@@ -528,7 +542,7 @@ You are now "dev-ui". Role: …
 
 4.1절. 사용자의 편집에도 쓰이는 별도 기능이라 따로 낸다. 2단계보다 먼저 내도 된다.
 
-- 자동 시험: Codex와 Antigravity의 다음 턴에 `[your setup changed]`가 한 번만 붙는다. 일반 Claude와 새 세션에는 붙지 않고 `claude.cmd`에는 붙는다. 실패한 턴 뒤에는 다시 붙는다. 재시작 뒤에는 다시 붙지 않는다.
+- 자동 시험: Codex와 Antigravity의 다음 턴에 `[your setup changed]`가 한 번만 붙는다. 일반 Claude와 새 세션에는 붙지 않고 `claude.cmd`에는 붙는다. 실패한 턴 뒤에는 다시 붙는다. 끝난 턴 뒤 재시작하면 다시 붙지 않고, 백엔드 종료로 끊긴 턴 뒤 재시작하면 다시 붙는다. 지시사항을 비우면 `(no instructions of your own now)`가 들어간다. 해시는 이름·역할·지시사항 말고 다른 칸을 바꿔도 같다.
 - 손 확인: Codex와 Antigravity 에이전트의 지시사항을 바꾸고, 세션을 바꾸지 않은 다음 턴에 새 지시사항을 따르는지 본다.
 
 ### 4단계: 그룹 편집
@@ -541,6 +555,7 @@ You are now "dev-ui". Role: …
 - design-check가 코드와 대조했다(2026-12-16). 5.1절의 네 문제는 코드의 순서를 따라가면 모두 일어난다. 짚어 준 것(권한을 빌리는 길 세 가지, 되돌아온 저장, 대기함의 답장, Antigravity의 생각 강도, 그래프의 최상위 칸, 문서 절 번호 등)을 반영했다.
 - qa-lead 1차 검토(2026-12-16): 조건부 통과. 작업 폴더 사본에서 실제 `GraphDiff`와 런타임 함수로 시험해, 차이를 하나로 합치면 변경이 사라지는 순서 네 가지, 번호를 바꾼 저장의 재전송, 재시작 뒤의 `rev`, 자기 역할 바꾸기, 강한 에이전트로 거슬러 올라가는 길을 찾았다. 이를 반영해 2.2절, 5.2절, 5.3절, 6.3절, 9절을 고쳤다.
 - qa-lead 2차 검토(2026-12-16): 조건부 통과, 재검토 불필요. 남은 다섯 가지와 권고, 더할 시험을 모두 반영했다. 규칙 2는 무작위 그래프에서 허용된 변경을 거듭 적용해도(적용 41,109건) 이어진 강한 에이전트가 새로 늘어나지 않았다. 저장 규칙은 규약의 글을 작은 함수로 옮겨 시험한 것이다.
+- head 요청 373(2026-12-19): 3단계(main 3431345)에 맞춰 4.1절(블록 모양, 해시와 저장, 실행 환경마다 붙이는 곳, `notes` 문구, 화면 문구)과 9절 3단계 시험을 고쳤다. `scheduler.rs`(`setup_hash`, `setup_change`, `with_setup_note`), `saving.rs`, `graph_edit.rs`를 읽고 맞췄다.
 - head 요청 350(2026-12-19): A팀 graph-edit-ui-2(main 54a0e90)에 맞춰 5.4절(칸 알림에 이름을 대는 조건), 6.3절(`보기`의 이전 기록 불러오기와 두 문구, 새 에이전트 알림의 `rev` 기준, 되돌리기 실패 문장, 다시 연결 뒤 흐림), 7절(`graph_edit_kind`)과 상태 줄을 고쳤다. `graph_edit_ui.rs`, `graph_edits.rs`, `types.rs`, `activity/history.rs`를 읽고 맞췄다.
 - head 요청 343(2026-12-19): 2.1절 기본값을 "꺼짐"으로 확정하고 붙여넣기 규칙(2b4dded)을 적었다. qa 193의 남은 네 가지(예약 번호와 옛 화면의 삭제, 기록 없을 때 번호 겹침, 칸 단위 차이와 기록 크기 상한, 시험 3의 범위)와 요청 172(예약 번호가 모자랄 때)를 지금 코드(`graph_merge.rs`, `graph_diff.rs`, `graph_change.rs`, `mirror.rs`의 `reserve_ids`·`fill_id_pool`·`hand_over`, `model.rs`의 `next_id`)를 읽고 맞췄다. 요청 172는 "막는다"에서 "다음 빈 번호를 쓰고 겹치면 그 항목만 뺀다"로 바꿨다.
 - head 요청 341(2026-12-19): B팀 save-guard(main b4a75f0)에 맞춰 5.3절(`base_rev`, `client`, `kept`, 저장이 지운 것의 기록)과 9절 1단계 시험 13~17을 더했다. `graph_merge.rs`, `mirror.rs`의 `push_graph`, `routes.rs`의 `PUT /graph`를 읽고 썼다.
