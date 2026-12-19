@@ -685,7 +685,7 @@ impl Hub {
                     "error_nodes": error_nodes,
                     "answered": answered,
                     "open_requests": open_requests,
-                    "questions": asked.len(),
+                    "questions": s.open_user_questions(),
                     "question_nodes": question_nodes,
                     "queued": queued,
                     "paused": s.paused,

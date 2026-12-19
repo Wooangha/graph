@@ -1828,7 +1828,11 @@ impl GraphEditor {
                     let message = crate::attachments::compose_message_with_images(&text, &images);
                     match edits {
                         Some(rid) => runtime.edit_queued(rid, message).map(|()| None),
-                        None => runtime.user_message(id, message).map(Some),
+                        // The chat box may answer the agent's open questions (ask-user spec 4.6);
+                        // without the band of stage 2 the backend's rule decides.
+                        None => runtime.chat_message(id, message, crate::runtime::MessageIntent::Auto).map(|r| {
+                            Some(crate::runtime::MessageReceipt { request_id: r.request_id, queued: r.queued })
+                        }),
                     }
                 })
                 .await;

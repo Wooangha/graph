@@ -1330,6 +1330,129 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `boss` handles a request of the user (`parent`) and asks the user question `q` about it:
+    /// what `ask` leaves behind, made directly so no turn runs.
+    fn boss_asks(f: &Fixture, parent: u64, q: u64, options: &[&str]) {
+        use crate::runtime::{Ask, AskOption, Party, Request, RequestStatus};
+        let mut s = f.rt.lock();
+        let open = |id, from, to, pending, parent, ask| Request {
+            id,
+            from,
+            to,
+            pending,
+            parent,
+            open: true,
+            status: RequestStatus::Open,
+            content: format!("요청 {id}"),
+            ask,
+            ..Default::default()
+        };
+        if !s.requests.contains_key(&parent) {
+            s.requests.insert(parent, open(parent, Party::User, f.node, 0, None, None));
+        }
+        let ask = Ask {
+            to_user: true,
+            question: format!("질문 {q}?"),
+            options: options.iter().map(|l| AskOption { label: l.to_string(), detail: String::new() }).collect(),
+            ..Default::default()
+        };
+        s.requests.insert(q, open(q, Party::Node(f.node), 0, 0, Some(parent), Some(ask)));
+        s.requests.get_mut(&parent).unwrap().pending += 1;
+        s.nodes.get_mut(&f.node).unwrap().status = crate::runtime::Status::Waiting;
+    }
+
+    fn question(f: &Fixture, q: u64) -> crate::runtime::Request {
+        f.rt.lock().requests[&q].clone()
+    }
+
+    #[test]
+    fn the_user_answers_a_question_once_and_a_closed_one_says_why_and_how() {
+        let f = fixture();
+        let c = client(&f);
+        let gid = f.hub.active().unwrap().id.clone();
+        boss_asks(&f, 900, 901, &["장바구니", "최근 주문"]);
+        let answer = |q: u64, body: Value| c.call("POST", &format!("/api/g/{gid}/question/{q}/answer"), Some(&body));
+        // /api/graphs counts it and says who asks.
+        let graphs = c.call("GET", "/api/graphs", None).unwrap();
+        let status = &graphs["status"][&gid];
+        assert_eq!(status["questions"], 1, "{graphs}");
+        assert_eq!(status["question_nodes"], json!([{ "id": f.node, "name": "boss", "request": 901 }]));
+        // An unknown choice, nothing at all, an unknown question.
+        assert!(answer(901, json!({ "choice": "없는 것" })).unwrap_err().to_string().contains("400"));
+        assert!(answer(901, json!({})).unwrap_err().to_string().contains("400"));
+        assert!(answer(999, json!({ "text": "응" })).unwrap_err().to_string().contains("404"));
+        // The answer closes it; the same answer again (a lost response) succeeds.
+        let body = json!({ "choice": "장바구니", "text": "첫 줄에 오류를 두세요" });
+        assert_eq!(answer(901, body.clone()).unwrap()["ok"], true);
+        let q = question(&f, 901);
+        assert!(!q.open);
+        assert!(matches!(
+            q.ask.unwrap().outcome,
+            Some(crate::runtime::AskOutcome::Answered { choice: Some(ref c), .. }) if c == "장바구니"
+        ));
+        assert_eq!(answer(901, body).unwrap()["ok"], true);
+        // Another answer is 409 with the one it got.
+        let err = answer(901, json!({ "choice": "최근 주문" })).unwrap_err().to_string();
+        assert!(err.contains("409") && err.contains("앞의 답: 장바구니 · 첫 줄에 오류를 두세요"), "{err}");
+        assert_eq!(c.call("GET", "/api/graphs", None).unwrap()["status"][&gid]["questions"], 0);
+        // "알아서 해 주세요".
+        boss_asks(&f, 900, 902, &[]);
+        assert_eq!(answer(902, json!({ "delegate": true })).unwrap()["ok"], true);
+        assert_eq!(question(&f, 902).ask.unwrap().outcome, Some(crate::runtime::AskOutcome::Delegated));
+    }
+
+    #[test]
+    fn a_chat_message_answers_the_open_questions_unless_it_says_it_is_a_new_request() {
+        let f = fixture();
+        let c = client(&f);
+        let message = |body: Value| c.call("POST", &format!("/api/node/{}/message", f.node), Some(&body));
+        // A new request, though a question is open: the question stays.
+        boss_asks(&f, 900, 901, &[]);
+        let fresh = message(json!({ "content": "다른 일", "new_request": true })).unwrap();
+        assert!(fresh["answered"].as_array().unwrap().is_empty());
+        assert!(question(&f, 901).open);
+        let new_id = fresh["request_id"].as_u64().unwrap();
+        assert!(!f.rt.lock().requests[&new_id].is_user_question());
+        // Without either field (an older app, the web console), the chat answers it; the answer
+        // reads as the receipt older apps know.
+        let got = message(json!({ "content": "장바구니로 해" })).unwrap();
+        assert_eq!(got["answered"], json!([901]));
+        assert_eq!(got["request_id"], 901);
+        let receipt: crate::runtime::MessageReceipt = serde_json::from_value(got).unwrap();
+        assert_eq!(receipt.request_id, 901);
+        assert!(!question(&f, 901).open);
+        // `answer_to` a closed question is 409 and not sent; the same words again succeed.
+        let again = message(json!({ "content": "장바구니로 해", "answer_to": [901] })).unwrap();
+        assert_eq!(again["answered"], json!([901]));
+        let err = message(json!({ "content": "아니 최근 주문", "answer_to": [901] })).unwrap_err().to_string();
+        assert!(err.contains("409") && err.contains("앞의 답: 장바구니로 해"), "{err}");
+        let requests = f.rt.lock().requests.len();
+        assert!(message(json!({ "content": "x", "answer_to": ["a"] })).unwrap_err().to_string().contains("400"));
+        assert_eq!(f.rt.lock().requests.len(), requests, "nothing was sent");
+        // The app's way of sending a new request says so, and the mirror's chat box answers.
+        boss_asks(&f, 900, 902, &[]);
+        let mirror = AgentRuntime::attach(client(&f), &f.hub.active().unwrap().id).unwrap();
+        let fresh = mirror.user_message(f.node, "또 다른 일".into()).unwrap();
+        assert_ne!(fresh.request_id, 902);
+        assert!(question(&f, 902).open, "a resend or a retry is never an answer");
+        let chat = mirror.chat_message(f.node, "그대로 해".into(), crate::runtime::MessageIntent::Auto).unwrap();
+        assert_eq!(chat.answered, vec![902]);
+        let closed =
+            mirror.chat_message(f.node, "바꿔".into(), crate::runtime::MessageIntent::AnswerTo(vec![902])).unwrap_err();
+        assert!(closed.downcast_ref::<crate::runtime::QuestionClosed>().is_some(), "{closed:#}");
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn the_timeline_state_names_the_user_not_agent_zero() {
+        let f = fixture();
+        boss_asks(&f, 900, 901, &[]);
+        let state = client(&f).call("GET", "/api/state", None).unwrap();
+        let q = state["requests"].as_array().unwrap().iter().find(|r| r["id"] == 901).unwrap().clone();
+        assert_eq!(q["to_name"], "사용자");
+        assert!(!state.to_string().contains("#0"), "{state}");
+    }
+
     #[test]
     fn stop_releases_port_and_thread() {
         let f = fixture();

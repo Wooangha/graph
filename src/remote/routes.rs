@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::runtime::cli_jobs::JobKind;
+use crate::runtime::{AnswerError, AskOutcome, MessageIntent, QuestionClosed, UserAnswer};
 
 pub(super) type ApiResult = Result<Value, (u16, String)>;
 
@@ -154,6 +155,7 @@ pub(super) fn route<'a>(
         // while there is `more`.
         (Get, ["api", "node", id, "full_log"]) => full_log_response(&loaded, parse_id(id)?, query),
         (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
+        (Post, ["api", "question", id, "answer"]) => answer_question(rt, parse_id(id)?, body),
         (Post, ["api", "request", id, "retry"]) => {
             let receipt = rt.retry_request(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
             Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
@@ -633,7 +635,8 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
                 Party::User => None,
                 Party::Node(id) => Some(id),
             });
-            v["to_name"] = json!(name_of(Party::Node(r.to)));
+            // A question to the user goes to `사용자`, never `#0` (ask-user spec 2.1).
+            v["to_name"] = json!(s.request_to_name(r));
             v
         })
         .collect();
@@ -724,8 +727,26 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
             if content.trim().is_empty() {
                 return Err(api_err(400, "메시지를 입력해 주세요"));
             }
-            let receipt = rt.user_message(id, content.to_string()).map_err(|e| api_err(409, e.to_string()))?;
-            Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+            // The chat box: the answer to the agent's open questions, or a new request
+            // (docs/ask-user-spec.md 4.6). Without either field, the rule decides.
+            let intent = if body["new_request"] == true {
+                MessageIntent::NewRequest
+            } else if let Some(ids) = body["answer_to"].as_array() {
+                let ids: Option<Vec<u64>> = ids.iter().map(Value::as_u64).collect();
+                MessageIntent::AnswerTo(ids.ok_or_else(|| api_err(400, "`answer_to` is a list of question ids"))?)
+            } else {
+                MessageIntent::Auto
+            };
+            let receipt = rt.chat_message(id, content.to_string(), intent).map_err(|e| match e.downcast_ref() {
+                Some(closed @ QuestionClosed { .. }) => api_err(409, closed_message(closed)),
+                None => api_err(409, e.to_string()),
+            })?;
+            Ok(json!({
+                "ok": true,
+                "request_id": receipt.request_id,
+                "queued": receipt.queued,
+                "answered": receipt.answered,
+            }))
         }
         "stop" => {
             rt.stop_node(id);
@@ -749,6 +770,36 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
             Ok(json!({ "ok": true, "archived": archived }))
         }
         other => Err(api_err(404, format!("unknown action {other:?}"))),
+    }
+}
+
+/// `POST /question/{id}/answer`: `{choice?, text?}` or `{delegate: true}`. A question closed
+/// already is 409 with why and how; the same answer again succeeds.
+fn answer_question(rt: &AgentRuntime, question: u64, body: &Value) -> ApiResult {
+    let answer: UserAnswer =
+        serde_json::from_value(body.clone()).map_err(|e| api_err(400, format!("invalid answer: {e}")))?;
+    match rt.answer_question(question, answer) {
+        Ok(()) => Ok(json!({ "ok": true, "question_id": question })),
+        Err(AnswerError::NotFound) => Err(api_err(404, format!("질문이 없어요 (#{question})"))),
+        Err(AnswerError::Invalid(why)) => Err(api_err(400, why)),
+        Err(AnswerError::Closed { reason, outcome }) => {
+            Err(api_err(409, closed_message(&QuestionClosed { question, reason, outcome })))
+        }
+    }
+}
+
+/// The 409 for a closed question: why, and the answer it got if any (docs/ask-user-spec.md 3).
+fn closed_message(closed: &QuestionClosed) -> String {
+    let answer = match &closed.outcome {
+        Some(AskOutcome::Answered { choice, text, .. }) => {
+            [choice.as_deref(), text.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        }
+        Some(AskOutcome::Delegated) => "알아서 해 주세요".into(),
+        _ => String::new(),
+    };
+    match answer.is_empty() {
+        true => format!("질문이 이미 닫혔어요 (#{}): {}", closed.question, closed.reason),
+        false => format!("질문이 이미 닫혔어요 (#{}): {} · 앞의 답: {answer}", closed.question, closed.reason),
     }
 }
 
