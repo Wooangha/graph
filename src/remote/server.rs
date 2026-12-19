@@ -488,6 +488,8 @@ async function api(method,path,body){
 async function act(method,path,body,ok){try{await api(method,path,body);if(ok)toast(ok);poll();}catch(e){if(e.message!=="401")toast("실패: "+e.message);}}
 function setConn(on){$("conn").className="dot "+(on?"on":"off");}
 function node(id){return st&&st.nodes.find(n=>n.id===id);}
+// An agent that waits for the user's answer to its question: `질문 대기` in amber (ask-user 4.1).
+function statusBadge(n){return n.waiting_for_user?el("span","badge interrupted","질문 대기"):el("span","badge "+n.status,STATUS[n.status]||n.status);}
 function renderHeader(){
   const run=st.nodes.filter(n=>n.status==="running").length;
   const turns=st.max_total_turns===__UNLIMITED__?`${st.total_turns}`:`${st.total_turns}/${st.max_total_turns}`;
@@ -499,7 +501,7 @@ function renderAgents(){
   for(const n of st.nodes){
     const a=el("div","agent"+(n.id===sel?" sel":"")+(n.archived?" archived":""));
     const t=el("div","nm");t.append(el("div",null,n.name));t.append(el("div","rt",n.runtime_label+(n.queued?` · 대기열 ${n.queued}`:"")+(n.turns?` · ${n.turns}턴`:"")));
-    a.append(t,el("span","badge "+n.status,STATUS[n.status]||n.status));
+    a.append(t,statusBadge(n));
     a.onclick=()=>{sel=n.id;setTab("log");renderAgents();poll();};
     box.append(a);
   }
@@ -507,7 +509,7 @@ function renderAgents(){
 function renderNodeBar(n){
   const bar=$("nodeBar");bar.replaceChildren();
   if(!n){bar.append(el("span","stat","왼쪽에서 에이전트를 선택하세요."));return;}
-  bar.append(el("span","title",n.name),el("span","badge "+n.status,STATUS[n.status]||n.status));
+  bar.append(el("span","title",n.name),statusBadge(n));
   if(n.usage&&n.usage.has_usage)bar.append(el("span","stat",`토큰 ${n.usage.input_tokens}/${n.usage.output_tokens}`+(n.usage.has_cost?` · $${n.usage.cost_usd.toFixed(3)}`:"")));
   bar.append(el("span","spacer"));
   const b1=el("button","danger","■ 중지");b1.onclick=()=>act("POST",`/api/node/${n.id}/stop`,{},"중지했어요");
@@ -561,7 +563,8 @@ function renderTimeline(){
   const LBL={Open:"진행 중",Answered:"응답함",Error:"오류",Interrupted:"중단"};
   for(const r of reqs){
     const c=el("div","req");const hd=el("div","hd");
-    hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),el("span","badge "+String(r.status).toLowerCase(),LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
+    const asking=r.status==="Open"&&r.ask&&r.ask.to_user;
+    hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),asking?el("span","badge interrupted","답 기다림"):el("span","badge "+String(r.status).toLowerCase(),LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
     c.append(hd,el("div","c",short(r.content,600)));
     if(r.reply)c.append(el("div","r",short(r.reply,800)));
     box.append(c);
@@ -756,6 +759,8 @@ mod tests {
             r#"ta.placeholder="직접 쓰거나 덧붙이기 (비밀번호나 키는 적지 마세요)";"#,
             r#"send.title="답은 에이전트에게 글로만 전해져요. 앱의 권한은 바뀌지 않아요";"#,
             "j.paused?",
+            r#"n.waiting_for_user?el("span","badge interrupted","질문 대기")"#,
+            r#"asking?el("span","badge interrupted","답 기다림")"#,
         ] {
             assert!(script.contains(part), "{part}");
         }

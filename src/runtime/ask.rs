@@ -323,7 +323,7 @@ impl State {
     }
 
     /// Whether `node` waits for the user's answer to a question of its own (`waiting_for_user`).
-    pub(super) fn waits_for_user(&self, node: u64) -> bool {
+    pub fn waits_for_user(&self, node: u64) -> bool {
         self.requests.values().any(|r| r.is_open_user_wait() && r.from == Party::Node(node))
     }
 
