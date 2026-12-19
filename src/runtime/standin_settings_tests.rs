@@ -149,3 +149,62 @@ fn the_users_editor_changes_them_and_undo_brings_them_back() {
     assert_eq!(settings(&rt, dev), SET);
     assert_eq!(rt.lock().graph.limits.standin_for_agy, Runtime::CodexCli);
 }
+
+/// 11장 2단계 자 7b: a CLI name a later version added, or a value of the wrong shape, in a
+/// stand-in setting reads as that field's default; the graph opens with everything else as saved.
+#[test]
+fn an_unknown_cli_or_shape_in_the_settings_reads_as_the_default() {
+    let g: Graph = serde_json::from_value(json!({
+        "limits": {
+            "max_nodes": 9,
+            "long_block": 7,
+            "standin_for_claude": "FutureCli",
+            "standin_for_codex": {"odd": true},
+            "standin_for_agy": "CodexCli",
+        },
+        "nodes": [
+            {"id": 1, "name": "a", "standin": {"use": "FutureCli"}},
+            {"id": 2, "name": "b", "standin": 5},
+            {"id": 3, "name": "c", "standin": {"use": "Agy"}},
+        ],
+    }))
+    .unwrap();
+    let l = g.limits;
+    assert_eq!(l.max_nodes, 9);
+    assert_eq!(l.long_block, LongBlock::Ask);
+    assert_eq!(
+        (l.standin_for_claude, l.standin_for_codex, l.standin_for_agy),
+        (Runtime::CodexCli, Runtime::ClaudeCli, Runtime::CodexCli)
+    );
+    let standin = |id| g.node(id).unwrap().standin;
+    assert_eq!(
+        (standin(1), standin(2), standin(3)),
+        (AgentStandin::Graph, AgentStandin::Graph, AgentStandin::Use(Runtime::Agy))
+    );
+    assert_eq!(g.node(1).unwrap().name, "a");
+
+    // A diff a later screen sent the same way (the mirror and `PUT /graph` read it so): the
+    // other changes in it still apply.
+    let (rt, _, dev) = backend();
+    let before = rt.lock().graph.clone();
+    let mut after = before.clone();
+    after.limits.max_total_turns = 55;
+    after.limits.standin_for_claude = Runtime::Agy;
+    after.node_mut(dev).unwrap().standin = AgentStandin::Use(Runtime::ClaudeCli);
+    after.node_mut(dev).unwrap().description = "new".into();
+    let mut wire = serde_json::to_value(GraphDiff::between(&before, &after).unwrap()).unwrap();
+    let text = wire
+        .to_string()
+        .replace("\"Agy\"", "\"FutureCli\"")
+        .replace("{\"use\":\"ClaudeCli\"}", "{\"use\":\"FutureCli\"}");
+    assert_ne!(text, wire.to_string());
+    wire = serde_json::from_str(&text).unwrap();
+    let diff: GraphDiff = serde_json::from_value(wire).unwrap();
+    let results = rt.apply_editor_diffs(&[("s-1".into(), diff)]).unwrap().results;
+    assert!(results.iter().all(|r| r.ok), "{results:?}");
+    let s = rt.lock();
+    assert_eq!(s.graph.limits.max_total_turns, 55);
+    assert_eq!(s.graph.limits.standin_for_claude, Runtime::CodexCli, "unknown: its default");
+    assert_eq!(s.graph.node(dev).unwrap().description, "new");
+    assert_eq!(s.graph.node(dev).unwrap().standin, AgentStandin::Graph, "unknown: its default");
+}

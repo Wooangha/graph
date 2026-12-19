@@ -285,6 +285,7 @@ pub struct AgentNode {
     pub session_id: Option<String>,
     /// Which CLI may run this agent while its own is held back by a usage limit
     /// (`docs/quota-routing-spec.md` 5.1). Only the user changes it: `edit_graph` can't.
+    #[serde(deserialize_with = "lenient")]
     pub standin: AgentStandin,
 }
 
@@ -498,10 +499,15 @@ pub struct Limits {
     pub max_wait_min: Option<u32>,
     /// When a usage limit holds agents back for long: ask, stand in, or wait (quota-routing spec
     /// 5.1). Here with the other limits so an older editor's save keeps it (graph-edit spec 5.3).
+    #[serde(deserialize_with = "lenient")]
     pub long_block: LongBlock,
-    /// The CLI that stands in for Claude, Codex and Antigravity while each is held back.
+    /// The CLI that stands in for Claude, Codex and Antigravity while each is held back. A CLI
+    /// name a later version added, or a value of the wrong shape, reads as the default (5.1).
+    #[serde(deserialize_with = "standin_for_claude")]
     pub standin_for_claude: Runtime,
+    #[serde(deserialize_with = "standin_for_other")]
     pub standin_for_codex: Runtime,
+    #[serde(deserialize_with = "standin_for_other")]
     pub standin_for_agy: Runtime,
 }
 
@@ -525,6 +531,26 @@ impl Default for Limits {
             standin_for_agy: Runtime::ClaudeCli,
         }
     }
+}
+
+/// A field a later version may write in a way this one can't read (a CLI it added, another
+/// shape): read as `T`'s default, so the graph still opens (quota-routing spec 5.1).
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// [`lenient`] for a CLI, with its own default.
+fn runtime_or<'de, D: serde::Deserializer<'de>>(d: D, default: Runtime) -> Result<Runtime, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(default))
+}
+
+fn standin_for_claude<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Runtime, D::Error> {
+    runtime_or(d, Limits::default().standin_for_claude)
+}
+
+/// Codex's and Antigravity's default stand-in, Claude.
+fn standin_for_other<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Runtime, D::Error> {
+    runtime_or(d, Runtime::ClaudeCli)
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]

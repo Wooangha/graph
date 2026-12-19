@@ -29,6 +29,11 @@ pub struct InboxResponse {
     pub questions: Vec<InboxQuestion>,
     /// Answers to the user's requests and questions closed with their default, newest first.
     pub replies: Vec<InboxReply>,
+    /// The usage-limit blocks as `/api/graphs` has them (quota-routing spec 2.4, 5.5), as of
+    /// this answer: they change without `inbox_rev`, so `/api/graphs` stays the live source.
+    /// Empty from an older backend.
+    #[serde(default)]
+    pub blocks: Vec<serde_json::Value>,
 }
 
 /// An open question an agent asked the user (spec 3 "질문 하나").

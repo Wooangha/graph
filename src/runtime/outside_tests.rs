@@ -348,7 +348,8 @@ mod api {
                     "waits_by_setting": false,
                     "held": [{ "graph": b.graph, "graph_name": "outside", "node": dev, "name": name,
                                "long_block": "ask", "standin": null,
-                               "standin_refusal": "Claude로 대신할 수 없어요: 실행 환경을 점검하고 있어요" }] })
+                               "standin_refusal": "Claude로 대신할 수 없어요: 실행 환경을 점검하고 있어요" }],
+                    "standing": [] })
         );
         let status = &graphs["status"][&b.graph];
         assert_eq!((status["limited"].as_u64(), status["retrying"].as_u64()), (Some(1), Some(1)));
@@ -569,6 +570,20 @@ mod api {
         // Only the one left waits; its graph still asks.
         let held = v["blocks"][0]["held"].as_array().unwrap().clone();
         assert_eq!(held.iter().map(|h| h["node"].as_u64().unwrap()).collect::<Vec<_>>(), [stays]);
+        // Who runs on another CLI because of it, from every loaded graph (5.5, 7a).
+        let standing = v["blocks"][0]["standing"].as_array().unwrap().clone();
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        let name = b.rt.lock().graph.node(dev).unwrap().name.clone();
+        let since = b.rt.lock().nodes[&dev].standin.as_ref().unwrap().since_ms;
+        assert_eq!(
+            standing[0],
+            json!({ "graph": b.graph, "graph_name": "outside", "node": dev, "name": name,
+                    "runtime": "ClaudeCli", "since_ms": since })
+        );
+        // `/api/inbox` has the same blocks.
+        let inbox = c.call("GET", "/api/inbox", None).unwrap();
+        assert_eq!(inbox["blocks"], b.graphs()["blocks"]);
+        assert_eq!(inbox["blocks"][0]["standing"][0]["node"], dev);
 
         // The agent's state says so, on the backend and in the app's copy.
         let mirror = c.call("POST", &format!("/api/g/{}/mirror", b.graph), Some(&json!({}))).unwrap();

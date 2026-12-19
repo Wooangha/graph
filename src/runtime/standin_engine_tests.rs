@@ -523,6 +523,55 @@ fn the_same_limit_going_on_keeps_a_stop_and_another_limit_clears_it() {
     assert!(declined(&t, core).is_none());
 }
 
+/// A stop for a limit whose reset has passed is over even if no turn of its own CLI ran since:
+/// the same weekly limit next week is a new one, stood in for on its own (qa 379).
+#[test]
+fn a_stop_ends_with_its_limits_reset_without_a_turn_and_next_weeks_limit_is_stood_in_for() {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "task");
+    let job = t.turn(t.now);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    let mark = declined(&t, core).expect("stopped");
+    assert!(mark.known && mark.reset_ms == (t.now + 3 * DAY) * 1000);
+    // Nothing to do meanwhile: no turn of Codex ever runs.
+    assert!(t.ticks(t.now + DAY).is_empty());
+    assert!(declined(&t, core).is_some(), "the limit still holds");
+    let later = t.now + 4 * DAY;
+    assert!(t.ticks(later).is_empty());
+    assert!(declined(&t, core).is_none(), "its reset has passed");
+    // Next week, the same weekly limit again: a new one.
+    let key = BlockKey { runtime: Runtime::CodexCli, scope: QuotaScope::Account };
+    t.blocks.record(key, (later + 3 * DAY) * 1000, QuotaWindow::Weekly, "dev-api", "g", later * 1000);
+    t.send(core, "next week");
+    assert_eq!(t.turn(later).node.runtime, Runtime::ClaudeCli);
+}
+
+/// A stop for a wait whose time is only a backoff's next try stays when that time passes: the
+/// limit may well go on (qa 376).
+#[test]
+fn a_stop_for_a_wait_of_unknown_end_stays_past_its_backoff() {
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "task");
+    let job = t.turn(t.now);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    // As if the run had been for a wait of its own whose end was unknown.
+    {
+        let mut s = t.rt.lock();
+        let mark = s.nodes.get_mut(&core).unwrap().standin_declined.as_mut().unwrap();
+        (mark.shared, mark.known, mark.window, mark.reset_ms) =
+            (false, false, QuotaWindow::Unknown, t.now * 1000 + 60_000);
+    }
+    t.lift(Runtime::CodexCli);
+    assert!(t.ticks(t.now + 3600).is_empty());
+    assert!(declined(&t, core).is_some());
+}
+
 #[test]
 fn an_older_save_without_the_stop_or_the_runs_peers_opens() {
     let t = stopped();

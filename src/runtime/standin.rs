@@ -270,6 +270,10 @@ pub struct StandinBlock {
     /// before `reset_ms`. Else it is the agent's own wait, over at `reset_ms`.
     #[serde(default)]
     pub shared: bool,
+    /// `reset_ms` is when the limit resets (a shared block's, or a known reset of its own), not
+    /// a backoff's next try. `false` in an older save.
+    #[serde(default)]
+    pub known: bool,
 }
 
 impl StandinBlock {

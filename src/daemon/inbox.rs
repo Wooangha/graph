@@ -258,12 +258,14 @@ impl Hub {
     /// `GET /api/inbox`: questions oldest first, replies newest first.
     pub fn inbox(&self) -> InboxResponse {
         self.refresh_inbox();
+        // Before the cache's lock: it locks every loaded graph.
+        let blocks = self.blocks_status().as_array().cloned().unwrap_or_default();
         let cache = self.inbox_cache();
         let mut questions: Vec<InboxQuestion> = cache.graphs.values().flat_map(|g| g.questions.clone()).collect();
         questions.sort_by(|a, b| (a.created_ms, &a.graph, a.id).cmp(&(b.created_ms, &b.graph, b.id)));
         let mut replies: Vec<InboxReply> = cache.graphs.values().flat_map(|g| g.replies.clone()).collect();
         replies.sort_by(|a, b| (b.finished_ms, &b.graph, b.id).cmp(&(a.finished_ms, &a.graph, a.id)));
-        InboxResponse { inbox_rev: cache.rev, started_ms: self.started_ms, questions, replies }
+        InboxResponse { inbox_rev: cache.rev, started_ms: self.started_ms, questions, replies, blocks }
     }
 
     /// `GET /api/g/{graph}/request/{id}`: a request with its whole reply. `None` when the graph or

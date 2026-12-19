@@ -140,6 +140,7 @@ impl State {
                 reset_ms: b.reset_ms,
                 window: b.window,
                 shared: true,
+                known: true,
             });
         }
         let n = self.nodes.get(&id).filter(|n| n.status != Status::Running && n.standin.is_none())?;
@@ -150,6 +151,7 @@ impl State {
             reset_ms: at,
             window: QuotaWindow::Unknown,
             shared: false,
+            known: n.quota_known,
         })
     }
 
@@ -303,11 +305,24 @@ impl State {
                 // The user stopped standing in for this limit. Its own wait may go before the limit
                 // does (new work, `지금 재시도`, a backoff), so only another limit, a turn of its own
                 // CLI that works, or the button lets a run start again.
+                // A limit whose known reset has passed is over even without such a turn: the same
+                // weekly limit next week is a new one.
                 match self.own_block(id, now_ms) {
                     Some(block) if !declined.same_limit(&block) => {
                         self.nodes.get_mut(&id).unwrap().standin_declined = None;
                     }
-                    _ => return false,
+                    Some(block) => {
+                        // The same limit going on: the mark follows its later reset.
+                        if block.known && block.reset_ms > declined.reset_ms {
+                            let mark = self.nodes.get_mut(&id).unwrap().standin_declined.as_mut().unwrap();
+                            (mark.reset_ms, mark.known) = (block.reset_ms, true);
+                        }
+                        return false;
+                    }
+                    None if declined.known && declined.reset_ms > 0 && now_ms > declined.reset_ms => {
+                        self.nodes.get_mut(&id).unwrap().standin_declined = None;
+                    }
+                    None => return false,
                 }
             }
             if cfg.archived || mode != LongBlock::StandIn || !long_blocked(self, id, now_ms) {

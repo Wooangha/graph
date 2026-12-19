@@ -713,6 +713,8 @@ impl Hub {
         let blocks = self.blocks.current(now_ms);
         let index = self.index();
         let mut held: HashMap<crate::runtime::BlockKey, Vec<Value>> = HashMap::new();
+        // Who runs on another CLI because of it, in every loaded graph (quota-routing spec 5.5).
+        let mut standing: HashMap<crate::runtime::BlockKey, Vec<Value>> = HashMap::new();
         {
             let graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<&String> = graphs.keys().collect();
@@ -720,6 +722,21 @@ impl Hub {
             for id in ids {
                 let s = graphs[id].rt.lock();
                 let graph_name = index.graph(id).map_or(id.as_str(), |g| g.name.as_str());
+                let mut runs: Vec<(u64, &crate::runtime::Standin)> =
+                    s.nodes.iter().filter_map(|(id, n)| Some((*id, n.standin.as_ref()?))).collect();
+                runs.sort_by_key(|(node, _)| *node);
+                for (node, run) in runs {
+                    let key = crate::runtime::BlockKey { runtime: run.block.runtime, scope: run.block.scope };
+                    let name = s.graph.node(node).map_or("", |n| n.name.as_str());
+                    standing.entry(key).or_default().push(json!({
+                        "graph": id,
+                        "graph_name": graph_name,
+                        "node": node,
+                        "name": name,
+                        "runtime": run.runtime,
+                        "since_ms": run.since_ms,
+                    }));
+                }
                 for (key, node) in crate::runtime::held_agents(&s, now_ms) {
                     let name = s.graph.node(node).map_or("", |n| n.name.as_str());
                     // What the stand-in button would do for it, and whether its graph asks at
@@ -746,6 +763,7 @@ impl Hub {
                 let waits = !held.is_empty() && held.iter().all(|h| h["long_block"] == "wait");
                 v["waits_by_setting"] = json!(waits);
                 v["held"] = Value::Array(held);
+                v["standing"] = Value::Array(standing.remove(&b.key()).unwrap_or_default());
                 v
             })
             .collect();
