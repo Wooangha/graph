@@ -58,8 +58,13 @@ pub(crate) fn free_name(g: &Graph, name: &str) -> Option<String> {
     if g.validate_name(name, None).is_ok() {
         return None;
     }
-    let base = name.trim();
-    let base = if base.is_empty() { "agent" } else { base };
+    // A name from before names were checked (ask-user spec 5.2) is made one first: else no
+    // number would ever make it free.
+    let clean = crate::inbox::clean_name(name, crate::inbox::NAME_CHARS - 4);
+    if clean != name.trim() && g.validate_name(&clean, None).is_ok() {
+        return Some(clean);
+    }
+    let base = if clean.is_empty() { "agent" } else { clean.as_str() };
     (2..).map(|i| format!("{base}-{i}")).find(|c| g.validate_name(c, None).is_ok())
 }
 

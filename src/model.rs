@@ -648,14 +648,16 @@ pub struct NewGraph {
 }
 
 /// Names an agent or group can't have: "user" (any case) is how messages from the user are
-/// labelled, so an agent by that name could pass itself off as the user.
+/// labelled, and `사용자` is who questions go to (ask-user spec 5.2), so an agent by either name
+/// could pass itself off as the user.
 pub fn is_reserved(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("user")
+    let name = name.trim();
+    name.eq_ignore_ascii_case("user") || name == crate::runtime::USER_NAME
 }
 
 impl Graph {
     /// Gives a new name to any agent or group saved with a reserved one (from before names were
-    /// checked): `user-2`, `user-3`, … Returns what was renamed.
+    /// checked): `user-2`, `user-3`, … (`사용자-2`, … for `사용자`). Returns what was renamed.
     pub fn rename_reserved(&mut self) -> Vec<(u64, String)> {
         let mut renamed = Vec::new();
         let reserved: Vec<u64> = self
@@ -668,7 +670,9 @@ impl Graph {
         for id in reserved {
             let used: HashSet<String> =
                 self.nodes.iter().map(|n| n.name.clone()).chain(self.groups.iter().map(|g| g.name.clone())).collect();
-            let name = (2..).map(|i| format!("user-{i}")).find(|n| !used.contains(n)).unwrap();
+            let old = self.node(id).map(|n| n.name.trim()).or_else(|| self.group(id).map(|g| g.name.trim()));
+            let base = if old == Some(crate::runtime::USER_NAME) { crate::runtime::USER_NAME } else { "user" };
+            let name = (2..).map(|i| format!("{base}-{i}")).find(|n| !used.contains(n)).unwrap();
             if let Some(n) = self.node_mut(id) {
                 n.name = name.clone();
             } else if let Some(g) = self.group_mut(id) {
@@ -687,6 +691,9 @@ impl Graph {
         }
         if is_reserved(name) {
             return Err(format!("'{name}'은(는) 사용자를 가리키는 이름이라 쓸 수 없어요"));
+        }
+        if let Some(problem) = crate::inbox::name_problem(name) {
+            return Err(problem);
         }
         if self.nodes.iter().any(|n| Some(n.id) != except && n.name.trim() == name)
             || self.groups.iter().any(|g| Some(g.id) != except && g.name.trim() == name)
@@ -794,7 +801,9 @@ impl Graph {
     }
 
     fn unique_name(&self, base: &str) -> String {
-        let base = base.trim();
+        // An agent's choice: on one line, with nothing hidden, short enough (ask-user spec 5.2).
+        let base = crate::inbox::clean_name(base, crate::inbox::NAME_CHARS - 4);
+        let base = base.as_str();
         let names: HashSet<&str> =
             self.nodes.iter().map(|n| n.name.trim()).chain(self.groups.iter().map(|g| g.name.trim())).collect();
         if !base.is_empty() && !names.contains(base) && !is_reserved(base) {
@@ -1184,6 +1193,9 @@ impl Graph {
             }
             if is_reserved(&name) {
                 return Err(format!("{name:?} stands for the person using the app; choose another name"));
+            }
+            if let Some(problem) = crate::inbox::name_problem(&name) {
+                return Err(format!("{name:?}: {problem}"));
             }
             if !names.insert(name.clone()) {
                 return Err(format!("two agents or groups are named {name:?}"));

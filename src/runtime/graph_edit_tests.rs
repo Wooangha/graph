@@ -506,8 +506,8 @@ fn rules_4_and_5_own_role_and_one_line_names() {
         refused(json!({"op": "add_agent", "name": "n", "description": bad}), line);
     }
     refused(
-        json!({"op": "update_agent", "agent": "b", "name": "n".repeat(61)}),
-        "name is too long (61 characters, max 60)",
+        json!({"op": "update_agent", "agent": "b", "name": "n".repeat(41)}),
+        "name is too long (41 characters, max 40)",
     );
     refused(
         json!({"op": "update_agent", "agent": "b", "description": "d".repeat(501)}),
@@ -519,7 +519,7 @@ fn rules_4_and_5_own_role_and_one_line_names() {
     edit(
         &rt,
         me,
-        json!([{"op": "update_agent", "agent": "b", "name": "n".repeat(60), "description": "d".repeat(500)}]),
+        json!([{"op": "update_agent", "agent": "b", "name": "n".repeat(40), "description": "d".repeat(500)}]),
     )
     .unwrap();
 }

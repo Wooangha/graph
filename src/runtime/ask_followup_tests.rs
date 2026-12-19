@@ -28,9 +28,8 @@ fn asked_user(rt: &AgentRuntime, dev: u64) -> (ReqId, ReqId) {
     let now = crate::quota::now_secs();
     let task = rt.user_message(dev, "the task".into()).unwrap().request_id;
     let job = rt.collect_tick_at(now).into_iter().next().unwrap();
-    let q = rt.tool_ask(dev, &json!({ "question": "which one?", "to": "user" })).unwrap()["question_id"]
-        .as_u64()
-        .unwrap();
+    let q =
+        rt.tool_ask(dev, &json!({ "question": "which one?", "to": "user" })).unwrap()["question_id"].as_u64().unwrap();
     rt.finish_turn(dev, job.turn_seq, TurnOutcome { final_text: "I asked".into(), ..Default::default() });
     (task, q)
 }
@@ -157,4 +156,51 @@ fn an_agent_archived_by_a_save_or_an_undo_closes_its_separate_question() {
     let seen = rt.lock().graph_rev;
     rt.apply_editor_received(Received::Typed(&moved), seen).unwrap();
     assert_eq!(closed_as(&rt, q), None);
+}
+
+/// Spec 5.2: no agent or group is called `사용자` or gets a name with a line break, a hidden or
+/// direction character, or over 40 characters; an older graph's `사용자` is renamed like `user`;
+/// what an agent asks for is made a name it can have; a name from before isn't refused for that
+/// when it has to be made free.
+#[test]
+fn names_are_one_short_line_and_never_the_users() {
+    use crate::model::{NewAgent, is_reserved};
+    assert!(is_reserved("사용자") && is_reserved(" 사용자 ") && !is_reserved("사용자-2"));
+    let mut g = Graph::default();
+    let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+    for bad in ["사용자", "a\nb", "a\u{202E}b", "a\u{200B}b"] {
+        assert!(g.validate_name(bad, Some(a)).is_err(), "{bad:?}");
+    }
+    assert_eq!(g.validate_name(&"n".repeat(41), Some(a)).unwrap_err(), "이름은 40자까지예요");
+    assert!(g.validate_name(&"n".repeat(40), Some(a)).is_ok());
+
+    // An agent's new agent gets a name it can have.
+    g.node_mut(a).unwrap().allow_spawn = true;
+    let wanted = format!("evil\u{202E}name\n{}", "x".repeat(60));
+    let child = g.spawn_child(a, NewAgent { name: Some(wanted), ..Default::default() }).unwrap();
+    let name = g.node(child).unwrap().name.clone();
+    assert!(g.validate_name(&name, Some(child)).is_ok(), "{name:?}");
+    assert!(name.starts_with("evilname"), "{name:?}");
+    let user = g.spawn_child(a, NewAgent { name: Some("사용자".into()), ..Default::default() }).unwrap();
+    assert!(!is_reserved(&g.node(user).unwrap().name));
+
+    // A name saved before the rules: made free without looping, and kept until it is changed.
+    let long = "l".repeat(45);
+    assert_eq!(crate::graph_diff::free_name(&g, &long), Some("l".repeat(36)));
+    let taken = g.node(a).unwrap().name.clone();
+    assert_eq!(crate::graph_diff::free_name(&g, &taken), Some(format!("{taken}-2")));
+
+    // An older graph's `사용자` and `user`.
+    let mut legacy = Graph::default();
+    let (ko, en) = (legacy.add_agent(Runtime::ClaudeCli, 0., 0.), legacy.add_agent(Runtime::ClaudeCli, 0., 0.));
+    legacy.node_mut(ko).unwrap().name = "사용자".into();
+    legacy.node_mut(en).unwrap().name = "user".into();
+    let project = Project { graph: legacy, ..Default::default() };
+    let rt = AgentRuntime::inert();
+    rt.resume_project(&project, false);
+    let s = rt.lock();
+    assert_eq!(s.graph.node(ko).unwrap().name, "사용자-2");
+    assert_eq!(s.graph.node(en).unwrap().name, "user-2");
+    assert!(s.nodes[&ko].log.iter().any(|e| e.text == "이름 '사용자'는 사용자 전용이라 '사용자-2'(으)로 바꿨어요"));
+    assert!(s.nodes[&en].log.iter().any(|e| e.text == "이름 'user'는 사용자 전용이라 'user-2'(으)로 바꿨어요"));
 }
