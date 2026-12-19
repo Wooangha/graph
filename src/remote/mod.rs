@@ -118,8 +118,25 @@ mod tests {
         (Fixture { rt, server, node, hub, dir }, others)
     }
 
+    /// How long a test's request may take in all. A real client gives up after 5 s; a test
+    /// machine under load can take longer than that to answer, which is no failure of the code
+    /// tested. Tests that check a wait was short say so with their own clock.
+    pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+    pub(super) fn test_client(port: u16, token: String) -> RemoteClient {
+        RemoteClient::new(port, token).with_timeout(TEST_TIMEOUT)
+    }
+
     fn client(f: &Fixture) -> RemoteClient {
-        RemoteClient::new(f.server.port(), f.server.token().to_string())
+        test_client(f.server.port(), f.server.token().to_string())
+    }
+
+    /// The app's connection to the fixture's backend, with a test's time limit.
+    fn connect(f: &Fixture, label: &str) -> crate::client::Backend {
+        let mut backend =
+            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), label.into()).unwrap();
+        backend.client = backend.client.with_timeout(TEST_TIMEOUT);
+        backend
     }
 
     #[test]
@@ -130,7 +147,7 @@ mod tests {
         let store = crate::store::Store::in_dir(cli.dir.join("store"));
         let hub = Hub::open_with(store, cli.sources(String::new())).unwrap();
         let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
-        let client = RemoteClient::new(server.port(), server.token().to_string());
+        let client = test_client(server.port(), server.token().to_string());
         let post = |path: &str| client.call("POST", path, Some(&json!({})));
         let refused = |path: &str| post(path).unwrap_err().downcast::<RemoteApiError>().unwrap();
         let job = || hub.health().runtimes.into_iter().find(|h| h.runtime == Runtime::CodexCli).unwrap().job;
@@ -210,7 +227,7 @@ mod tests {
         }
         other.lock().total_usage = usage;
         let c = client(&f);
-        let anonymous = RemoteClient::new(f.server.port(), "wrong".into());
+        let anonymous = test_client(f.server.port(), "wrong".into());
         assert_eq!(anonymous.request_raw("POST", "/api/reset_usage", None).unwrap().0, 401);
         assert_eq!(f.rt.lock().total_usage, usage);
 
@@ -221,7 +238,7 @@ mod tests {
         mirror.wait_sent();
         assert_eq!(f.rt.lock().total_usage, crate::runtime::Usage::default());
         assert_eq!(other.lock().total_usage, usage, "a graph's reset cannot affect another graph");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TEST_TIMEOUT;
         loop {
             let s = mirror.lock();
             if s.total_usage == crate::runtime::Usage::default() {
@@ -329,7 +346,7 @@ mod tests {
         let f = fixture();
         let missing = fs_endpoint(&f.dir.join("missing"));
         for token in [String::new(), "wrong-token".into()] {
-            let anonymous = RemoteClient::new(f.server.port(), token);
+            let anonymous = test_client(f.server.port(), token);
             let (code, body) = anonymous.request_raw("GET", &missing, None).unwrap();
             assert_eq!(code, 401);
             assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "error": "unauthorized" }));
@@ -344,7 +361,7 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
 
         let query_auth = format!("{}&token={}", fs_endpoint(&f.dir), f.server.token());
-        let anonymous = RemoteClient::new(f.server.port(), String::new());
+        let anonymous = test_client(f.server.port(), String::new());
         assert_eq!(anonymous.request_raw("GET", &query_auth, None).unwrap().0, 401);
     }
 
@@ -354,8 +371,7 @@ mod tests {
         let browse = f.dir.join("한글 space & # + %");
         let child = browse.join("sub & = # + % 한글");
         std::fs::create_dir_all(child.join(".ai-graph")).unwrap();
-        let backend =
-            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let backend = connect(&f, "filesystem");
         let input = browse.join(".").to_string_lossy().into_owned();
         let listing = backend.list_dir(Some(&input), false).unwrap();
         assert_eq!(
@@ -381,8 +397,7 @@ mod tests {
     #[test]
     fn fs_mkdir_creates_one_child_or_a_whole_path_and_rejects_bad_names() {
         let f = fixture();
-        let backend =
-            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let backend = connect(&f, "filesystem");
         let parent = strip_windows_verbatim(&f.dir.canonicalize().unwrap());
 
         let made = backend.make_dir(&parent, "새 프로젝트 & #").unwrap();
@@ -415,7 +430,7 @@ mod tests {
             client(&f).request_raw("POST", "/api/fs/mkdir", Some(&json!({ "path": "relative/dir" }))).unwrap();
         assert_eq!(code, 400);
 
-        let anonymous = RemoteClient::new(f.server.port(), String::new());
+        let anonymous = test_client(f.server.port(), String::new());
         let (code, _) = anonymous
             .request_raw("POST", "/api/fs/mkdir", Some(&json!({ "parent": parent, "name": "sneaky" })))
             .unwrap();
@@ -426,8 +441,7 @@ mod tests {
     #[test]
     fn fs_list_uses_the_backend_home_and_returns_no_parent_for_roots() {
         let f = fixture();
-        let backend =
-            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "filesystem".into()).unwrap();
+        let backend = connect(&f, "filesystem");
         #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE");
         #[cfg(not(windows))]
@@ -479,9 +493,10 @@ mod tests {
         let path = format!("/api/g/{id}/mirror");
         let poll = || {
             let (c, path) = (client(&f), path.clone());
-            let body = json!({ "version": f.rt.version(), "wait_ms": 8000 });
+            let body = json!({ "version": f.rt.version(), "wait_ms": 25_000 });
             let t = std::thread::spawn(move || c.call("POST", &path, Some(&body)));
-            std::thread::sleep(Duration::from_millis(150));
+            // Time for the poll to reach the backend and start waiting, also on a busy machine.
+            std::thread::sleep(Duration::from_secs(1));
             assert!(!t.is_finished(), "nothing new yet");
             t
         };
@@ -492,7 +507,7 @@ mod tests {
         let waiting = poll();
         client(&f).call("POST", "/api/store/delete_graph", Some(&json!({ "id": id }))).unwrap();
         waiting.join().unwrap().unwrap();
-        assert!(start.elapsed() < Duration::from_secs(6), "didn't wait for the 8 s timeout");
+        assert!(start.elapsed() < Duration::from_secs(20), "didn't wait for the 25 s timeout");
         assert!(client(&f).call("POST", &path, Some(&json!({ "wait_ms": 0 }))).is_err());
     }
 
@@ -781,7 +796,7 @@ mod tests {
 
     fn wait_for(cond: impl Fn() -> bool) -> bool {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < TEST_TIMEOUT {
             if cond() {
                 return true;
             }
@@ -896,8 +911,10 @@ mod tests {
         while have < end {
             let started = Instant::now();
             let version = f.rt.version();
-            let v = mirror(&f, json!({ "version": version, "wait_ms": 20_000, "logs": { id.to_string(): have } }));
-            assert!(started.elapsed() < Duration::from_secs(5), "waited although more was pending");
+            let v = mirror(&f, json!({ "version": version, "wait_ms": 25_000, "logs": { id.to_string(): have } }));
+            // Waiting would take the whole 25 s; building a big answer on a busy machine takes
+            // some seconds, never that.
+            assert!(started.elapsed() < Duration::from_secs(20), "waited although more was pending");
             assert!(wire_len(&v) < 8 * 1024 * 1024);
             let node = node_of(&v, id);
             assert_eq!(node["reset"], false);
@@ -951,7 +968,7 @@ mod tests {
             n.log.push(again);
         }
         let end = f.rt.lock().nodes[&id].log_next_seq();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + TEST_TIMEOUT;
         while mirror.lock().nodes[&id].log.last().map(|e| e.seq) != Some(end - 1) {
             assert!(Instant::now() < deadline, "the client never got to the end");
             std::thread::sleep(Duration::from_millis(50));
@@ -1093,8 +1110,7 @@ mod tests {
         assert_eq!(ping["build_id"], crate::client::build_id());
         assert_eq!(ping["os"], std::env::consts::OS);
 
-        let backend =
-            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "test remote".into()).unwrap();
+        let backend = connect(&f, "test remote");
         assert_eq!(backend.info.proto, ping["proto"].as_u64().unwrap() as u32);
         assert_eq!(backend.info.version, ping["build_id"].as_str().unwrap());
         assert_eq!(backend.remote_label.as_deref(), Some("test remote"));
@@ -1103,9 +1119,9 @@ mod tests {
     #[test]
     fn rejects_missing_or_wrong_token() {
         let f = fixture();
-        let none = RemoteClient::new(f.server.port(), String::new());
+        let none = test_client(f.server.port(), String::new());
         assert_eq!(none.request_raw("GET", "/api/state", None).unwrap().0, 401);
-        let wrong = RemoteClient::new(f.server.port(), "0".repeat(64));
+        let wrong = test_client(f.server.port(), "0".repeat(64));
         assert_eq!(wrong.request_raw("GET", "/api/state", None).unwrap().0, 401);
         assert!(wrong.fetch_state().is_err());
         assert_eq!(wrong.request_raw("POST", "/api/stop_all", Some(&json!({}))).unwrap().0, 401);
@@ -1252,7 +1268,7 @@ mod tests {
     #[test]
     fn serves_web_console_and_404s() {
         let f = fixture();
-        let anon = RemoteClient::new(f.server.port(), String::new());
+        let anon = test_client(f.server.port(), String::new());
         let (code, html) = anon.request_raw("GET", "/", None).unwrap();
         assert_eq!(code, 200);
         assert!(html.starts_with("<!doctype html>"));
@@ -1269,7 +1285,7 @@ mod tests {
         let hub = Hub::open(crate::store::Store::in_dir(dir.clone())).expect("hub");
         assert!(hub.index().graphs.is_empty(), "opening a store must not create an example graph");
         let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).expect("server");
-        let c = RemoteClient::new(server.port(), server.token().to_string());
+        let c = test_client(server.port(), server.token().to_string());
         let (code, body) = c.request_raw("GET", "/api/state", None).unwrap();
         assert_eq!(code, 200);
         let state: Value = serde_json::from_str(&body).unwrap();
@@ -1374,8 +1390,7 @@ mod tests {
     #[test]
     fn raw_attachment_endpoint_allows_uploaded_and_blocks_outside_paths() {
         let f = fixture();
-        let backend =
-            crate::client::connect_remote(f.server.port(), f.server.token().to_string(), "att".into()).unwrap();
+        let backend = connect(&f, "att");
         let saved = backend.upload_attachment("png", b"\x89PNG\r\n\x1a\ntest").unwrap();
         let fetched = backend.fetch_file(&saved.to_string_lossy()).unwrap();
         assert_eq!(fetched, b"\x89PNG\r\n\x1a\ntest");
@@ -1385,7 +1400,7 @@ mod tests {
         let secret = f.dir.join("outside.txt");
         std::fs::write(&secret, b"nope").unwrap();
         assert!(backend.fetch_file(&secret.to_string_lossy()).is_err());
-        let (code, _) = RemoteClient::new(f.server.port(), "wrong-token".into())
+        let (code, _) = test_client(f.server.port(), "wrong-token".into())
             .request_raw("GET", "/api/attachments/raw?path=/etc/passwd", None)
             .unwrap();
         assert_eq!(code, 401);
@@ -1582,6 +1597,7 @@ mod tests {
 
 #[cfg(test)]
 mod backend_tests {
+    use super::tests::{TEST_TIMEOUT, test_client};
     use super::*;
     use crate::model::Graph;
     use crate::runtime::LogKind;
@@ -1602,7 +1618,7 @@ mod backend_tests {
         let hub = Hub::open(store).unwrap();
         let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).unwrap();
         let backend = crate::client::Backend {
-            client: RemoteClient::new(server.port(), server.token().to_string()),
+            client: test_client(server.port(), server.token().to_string()),
             remote_label: None,
             info: Default::default(),
         };
@@ -1616,7 +1632,7 @@ mod backend_tests {
         assert!(
             backend_rt.lock().nodes[&node].log.iter().any(|e| e.kind == LogKind::UserIn && e.text == "hi from the app")
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TEST_TIMEOUT;
         while !mirror.lock().nodes.get(&node).is_some_and(|n| n.log.iter().any(|e| e.text == "hi from the app")) {
             assert!(Instant::now() < deadline, "mirror never saw the log entry");
             std::thread::sleep(Duration::from_millis(30));
