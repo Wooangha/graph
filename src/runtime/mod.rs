@@ -46,7 +46,7 @@ mod slots;
 mod standin;
 pub use standin::{ReadySource, standin_offer};
 mod standin_engine;
-pub use standin::{RuntimeUsage, Standin};
+pub use standin::{RuntimeUsage, Standin, StandinBlock};
 mod state;
 #[cfg(any(feature = "gui", test))]
 mod timeline;
@@ -556,6 +556,7 @@ impl AgentRuntime {
             st.standin = project.standin.get(&n.id).cloned();
             st.usage_by_runtime = project.usage_by_runtime.get(&n.id).cloned().unwrap_or_default();
             st.standin_return = project.standin_return.get(&n.id).cloned();
+            st.standin_declined = project.standin_declined.get(&n.id).copied();
             if resume {
                 if let Some(q) = project.queues.get(&n.id) {
                     st.resumed = q.resumed || (q.quota_retry_at_ms.is_some() && !q.held_by_block);

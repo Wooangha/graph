@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::health::{GuardState, Guards, LoginState, RuntimeHealth};
-use super::types::{ClaudeCostBaseline, ReqId, Usage};
+use super::types::{ClaudeCostBaseline, PeerList, ReqId, Usage};
 use crate::model::{AgentNode, AgentStandin, Graph, Limits, Runtime};
 use crate::quota::QuotaScope;
 
@@ -272,6 +272,17 @@ pub struct StandinBlock {
     pub shared: bool,
 }
 
+impl StandinBlock {
+    /// Whether `other` is this limit still: the same CLI, account or model family, and kind of
+    /// limit (a reset time it learned later doesn't make it another).
+    pub(super) fn same_limit(&self, other: &StandinBlock) -> bool {
+        use crate::quota::QuotaWindow::Unknown;
+        self.runtime == other.runtime
+            && self.scope == other.scope
+            && (self.window == other.window || self.window == Unknown || other.window == Unknown)
+    }
+}
+
 /// An agent running on another CLI while its own is held back (5.3). Kept in the node's state
 /// and saved per node; its original `session_id` stays as it was.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -293,6 +304,10 @@ pub struct Standin {
     /// Claude's cost baseline for the stand-in session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cost: Option<ClaudeCostBaseline>,
+    /// The peers the stand-in session knows of; `None` before its first turn, whose system
+    /// prompt has the list. The agent's own session keeps what it was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers_seen: Option<PeerList>,
 }
 
 /// What one CLI did for an agent: its turns and usage (5.3 `usage_by_runtime`).

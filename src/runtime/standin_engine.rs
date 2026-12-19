@@ -142,7 +142,9 @@ impl State {
                 shared: true,
             });
         }
-        let n = self.nodes.get(&id).filter(|n| n.status != Status::Running && n.standin.is_none())?;
+        // A wait a block holds it with is that block's: over when the block is.
+        let n =
+            self.nodes.get(&id).filter(|n| n.status != Status::Running && n.standin.is_none() && !n.held_by_block)?;
         let at = n.quota_retry_at_ms.filter(|at| *at > now_ms)?;
         Some(StandinBlock {
             runtime: cfg.runtime,
@@ -187,7 +189,7 @@ impl State {
         n.end_wait();
         n.clear_block_wait();
         n.quota_retries = 0;
-        n.standin_declined = false;
+        n.standin_declined = None;
         if n.status == Status::Error {
             n.status = Status::Idle;
         }
@@ -202,6 +204,7 @@ impl State {
             requests: earlier.map(|st| st.requests).unwrap_or_default(),
             handed_over: false,
             claude_cost: None,
+            peers_seen: None,
         });
         n.push_log(
             LogKind::System,
@@ -245,6 +248,11 @@ impl State {
         let Some(own) = self.graph.node(id).map(|c| c.runtime) else { return };
         let Some(n) = self.nodes.get_mut(&id) else { return };
         let Some(st) = n.standin.take() else { return };
+        // A turn of the run that still runs ends as the run's: its session and cost are not the
+        // agent's own.
+        if n.status == Status::Running && n.turn_standin {
+            n.ended_standin = Some(st.clone());
+        }
         let since = st.since_ms;
         let turns: Vec<u64> = n.log.iter().filter(|e| e.ms as i64 >= since).filter_map(|e| e.turn_id).collect();
         let done = summary(n, |t| turns.contains(&t), RETURN_CHARS);
@@ -273,7 +281,7 @@ impl State {
         };
         n.push_log(LogKind::System, line);
         if why == End::Stopped {
-            n.standin_declined = true;
+            n.standin_declined = Some(st.block);
         }
         // Back to waiting for its own limit: a block holds it again on its own; its own wait
         // is set again here.
@@ -306,10 +314,19 @@ impl State {
         let Some(n) = self.nodes.get(&id).filter(|n| n.status != Status::Running) else { return false };
         let mode = self.graph.limits.long_block;
         let Some(st) = n.standin.clone() else {
-            if cfg.archived || n.standin_declined || mode != LongBlock::StandIn || !long_blocked(self, id, now_ms) {
-                return false;
+            let declined = n.standin_declined;
+            if let Some(declined) = declined {
+                // The user stopped standing in for this limit; once it is over, or another one
+                // holds the agent back, a stand-in run may start on its own again.
+                match self.own_block(id, now_ms) {
+                    Some(block) if declined.same_limit(&block) => return false,
+                    _ => self.nodes.get_mut(&id).unwrap().standin_declined = None,
+                }
             }
-            return self.try_standin(id, now_ms).is_ok();
+            if cfg.archived || mode != LongBlock::StandIn || !long_blocked(self, id, now_ms) {
+                return declined.is_some();
+            }
+            return self.try_standin(id, now_ms).is_ok() || declined.is_some();
         };
         let waiting = n.quota_retry_at_ms.is_some();
         if !self.own_limit_on(id, &st.block, now_ms) {
@@ -395,13 +412,29 @@ impl State {
 }
 
 impl NodeState {
+    /// The stand-in run the running turn runs on: the run, or the run the user stopped during
+    /// the turn. `None` for a turn on the agent's own CLI.
+    pub(super) fn turn_run(&self) -> Option<&Standin> {
+        let turn_runtime = self.turn_runtime;
+        [self.standin.as_ref(), self.ended_standin.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|st| self.turn_standin && Some(st.runtime) == turn_runtime)
+    }
+
+    fn turn_run_mut(&mut self) -> Option<&mut Standin> {
+        let (on, turn_runtime) = (self.turn_standin, self.turn_runtime);
+        [self.standin.as_mut(), self.ended_standin.as_mut()]
+            .into_iter()
+            .flatten()
+            .find(|st| on && Some(st.runtime) == turn_runtime)
+    }
+
     /// Puts the stand-in run's session and cost baseline in the node's own places while a turn's
     /// events are applied, if the running turn runs on it. Returns what to put back.
     pub(super) fn swap_in_standin(&mut self) -> Option<bool> {
-        let turn_runtime = self.turn_runtime;
-        let st = self.standin.as_mut().filter(|st| self.turn_standin && Some(st.runtime) == turn_runtime)?;
-        std::mem::swap(&mut self.session_id, &mut st.session_id);
-        std::mem::swap(&mut self.claude_cost, &mut st.claude_cost);
+        self.turn_run()?;
+        self.swap_run_session();
         let own_first_done = self.first_turn_done;
         self.first_turn_done = self.session_id.is_some();
         Some(own_first_done)
@@ -410,11 +443,25 @@ impl NodeState {
     /// Undoes [`Self::swap_in_standin`].
     pub(super) fn swap_out_standin(&mut self, own_first_done: Option<bool>) {
         let Some(own_first_done) = own_first_done else { return };
-        if let Some(st) = self.standin.as_mut() {
-            std::mem::swap(&mut self.session_id, &mut st.session_id);
-            std::mem::swap(&mut self.claude_cost, &mut st.claude_cost);
-        }
+        self.swap_run_session();
         self.first_turn_done = own_first_done;
+    }
+
+    fn swap_run_session(&mut self) {
+        let (mut session, mut cost) = (self.session_id.take(), self.claude_cost.take());
+        if let Some(st) = self.turn_run_mut() {
+            std::mem::swap(&mut st.session_id, &mut session);
+            std::mem::swap(&mut st.claude_cost, &mut cost);
+        }
+        (self.session_id, self.claude_cost) = (session, cost);
+    }
+
+    /// Where the peers the running turn was told were kept: its stand-in run's, or its own.
+    pub(super) fn turn_peers_seen(&mut self) -> &mut Option<super::PeerList> {
+        if self.turn_run().is_some() {
+            return &mut self.turn_run_mut().unwrap().peers_seen;
+        }
+        &mut self.peers_seen
     }
 
     /// A failed turn tells again what it was told once.
@@ -450,7 +497,7 @@ impl AgentRuntime {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut s = self.lock();
         if let Some(n) = s.nodes.get_mut(&id) {
-            n.standin_declined = false;
+            n.standin_declined = None;
         }
         let result = s.try_standin(id, now_ms);
         drop(s);
@@ -491,7 +538,7 @@ impl AgentRuntime {
         let (mut started, mut left) = (0, 0);
         for id in held {
             if let Some(n) = s.nodes.get_mut(&id) {
-                n.standin_declined = false;
+                n.standin_declined = None;
             }
             match s.try_standin(id, now_ms) {
                 Ok(_) => started += 1,
