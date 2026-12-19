@@ -232,7 +232,7 @@ pub(super) fn notice_prompt(
             id,
             LogKind::System,
             format!("⏳ {who} 한도 대기 (req {}): {}", r.child, r.content),
-            LogMeta { turn_id, ..LogMeta::message(r.child, &who) },
+            LogMeta { turn_id, turn_req: active, ..LogMeta::message(r.child, &who) },
         );
         let sent_for = match parent_of(s, r.child) {
             Some(p) => {

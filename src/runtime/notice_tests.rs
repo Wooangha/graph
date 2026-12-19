@@ -339,6 +339,9 @@ fn a_long_block_gives_the_sender_one_status_turn_and_leaves_its_requests_open() 
     stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now + 2);
     {
         let s = t.rt.lock();
+        let lines: Vec<_> = s.nodes[&t.lead].log.iter().filter(|e| e.turn_id == Some(job.turn_seq)).collect();
+        assert!(lines.iter().any(|e| e.text.contains("한도 대기")), "{lines:?}");
+        assert!(lines.iter().all(|e| e.turn_req == Some(task)), "the turn works on the parent: {lines:?}");
         assert!(s.requests[&task].open, "the end of the turn doesn't answer the parent");
         assert_eq!(s.requests[&task].pending, 1);
         assert!(s.requests[&part].open && s.requests[&part].started_ms.is_none());

@@ -781,3 +781,93 @@ fn tool_lines_show_for_request_and_stop_waiting() {
     assert_eq!(brief("mcp__graph__cancel_request", &stop), "✕ req 41 (기다리지 않기): too slow");
     assert_eq!(brief("mcp__graph__cancel_request", &json!({ "request_id": 41, "stop_waiting": false })), "✕ req 41");
 }
+
+/// The request named by the first line of `node`'s log of `kind` for request `req`.
+fn turn_req_of(t: &Team, node: u64, kind: LogKind, req: u64) -> Option<u64> {
+    t.log(node).into_iter().find(|e| e.kind == kind && e.req_id == Some(req)).expect("the line").turn_req
+}
+
+/// Ends `job` on a Claude turn that writes `text` last.
+fn end_with_text(t: &Team, job: &TurnJob, text: &str, secs: i64) {
+    let events = [
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}),
+        json!({"type":"result","is_error":false,"result":text}),
+    ];
+    stream(&t.rt, job, &events, t.now + secs);
+}
+
+/// Test 18a (stage 3): the lines that open and end a turn name the request it works on (5.2's
+/// table), and its logs fold as the app and the web console will show them.
+#[test]
+fn the_lines_of_a_turn_name_its_request() {
+    use super::{FoldKind, FoldMark, fold_marks};
+    for from_boss in [true, false] {
+        let t = team();
+        let (task, job) = t.task(from_boss, 0);
+        if from_boss {
+            assert_eq!(turn_req_of(&t, t.lead, LogKind::RequestIn, task), Some(task), "a request's turn");
+        }
+        let part = t.send(t.lead, "writer", "write it");
+        t.end(&job, 0);
+        assert_eq!(t.waiting_lines(t.lead)[0].turn_req, Some(task), "the line of a turn that waits");
+        // A user's message that waited for nothing keeps its line from before the turn: the
+        // turn's first line names the request then.
+        let log = t.log(t.lead);
+        let first = log.iter().find(|e| e.turn_id == Some(job.turn_seq)).unwrap();
+        assert_eq!(first.turn_req, Some(task), "{log:?}");
+
+        // The turn of the reply: answered with reply_message, then a last text.
+        let writer = only(t.tick(1), t.writer);
+        t.rt.tool_reply(t.writer, part, "written").unwrap();
+        t.end(&writer, 1);
+        let job = only(t.tick(2), t.lead);
+        assert_eq!(turn_req_of(&t, t.lead, LogKind::ReplyIn, part), Some(task), "a turn of replies");
+        t.reply(t.lead, task).unwrap();
+        end_with_text(&t, &job, "정리했어요", 2);
+        let log = t.log(t.lead);
+        let answer = log.iter().find(|e| e.kind == LogKind::ReplyOut && e.req_id == Some(task)).unwrap();
+        let last = log.iter().rfind(|e| e.kind == LogKind::Assistant).unwrap();
+        assert_eq!((last.text.as_str(), last.turn_id), ("정리했어요", Some(job.turn_seq)));
+        assert_eq!(fold_marks(&log, None), [FoldMark { seq: last.seq, into: answer.seq, kind: FoldKind::Closing }]);
+        assert!(fold_marks(&log, Some(job.turn_seq)).is_empty(), "not while the turn runs");
+    }
+
+    // The end of a turn: the answer sent from its last text, after the summary line.
+    let t = team();
+    let (task, job) = t.task(true, 0);
+    end_with_text(&t, &job, "the answer", 0);
+    let log = t.log(t.lead);
+    let answer = log.iter().find(|e| e.kind == LogKind::ReplyOut && e.req_id == Some(task)).unwrap();
+    assert_eq!(answer.turn_req, Some(task));
+    let text = log.iter().find(|e| e.kind == LogKind::Assistant).unwrap();
+    assert_eq!(fold_marks(&log, None), [FoldMark { seq: answer.seq, into: text.seq, kind: FoldKind::Delivered }]);
+
+    // A turn finishing a request that waits for nothing any more.
+    let t = team();
+    let (first, job) = t.task(true, 0);
+    let part = t.send(t.lead, "dev-core", "build it");
+    t.end(&job, 0);
+    let second = t.rt.user_message(t.lead, "second".into()).unwrap().request_id;
+    let jobs = t.tick(1);
+    t.rt.tool_cancel_request(t.lead, part, None, true).unwrap();
+    t.end(job_for(&jobs, t.lead), 1);
+    assert_eq!(turn_req_of(&t, t.lead, LogKind::ReplyOut, second), Some(second), "the end of another request's turn");
+    let job = only(t.tick(2), t.lead);
+    let finishing = t.log(t.lead).into_iter().rfind(|e| e.kind == LogKind::System && e.req_id == Some(first)).unwrap();
+    assert!(finishing.text.contains("마무리하는 턴"));
+    assert_eq!(finishing.turn_req, Some(first), "a finishing turn");
+    t.end(&job, 2);
+    assert_eq!(turn_req_of(&t, t.lead, LogKind::ReplyOut, first), Some(first));
+
+    // Replies to requests sent outside any request: their turn works on none.
+    let t = team();
+    let part = t.send(t.lead, "writer", "write it");
+    let writer = only(t.tick(0), t.writer);
+    t.rt.tool_reply(t.writer, part, "written").unwrap();
+    t.end(&writer, 0);
+    let job = only(t.tick(1), t.lead);
+    end_with_text(&t, &job, "noted", 1);
+    let log = t.log(t.lead);
+    assert!(log.iter().all(|e| e.turn_req.is_none()), "{log:?}");
+    assert!(fold_marks(&log, None).is_empty());
+}
