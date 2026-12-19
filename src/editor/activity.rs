@@ -410,7 +410,8 @@ pub fn closing_open(
 }
 
 /// `마무리 글 보기 / 접기` was pressed: opens what is drawn closed and folds what is drawn open. A
-/// text the search holds open stays folded (in `folded`) until the search closes.
+/// text the search holds open stays folded (in `folded`, never by leaving `opened`) until the
+/// search closes; one opened by hand leaves `opened`.
 fn toggle_closing(
     opened: &mut HashSet<u64>,
     folded: &mut HashSet<u64>,
@@ -427,6 +428,13 @@ fn toggle_closing(
         folded.remove(&reply);
         opened.insert(reply);
     }
+}
+
+/// Whether the closing texts folded during the search are still remembered: only while the same
+/// log shows and its search stays open. Changing the query or moving to another hit keeps them;
+/// closing the search (and so opening a new one) forgets them.
+fn keeps_closing_folds(same_log: bool, search_open: bool) -> bool {
+    same_log && search_open
 }
 
 /// What is open in the feed, which a card's height depends on.
@@ -707,6 +715,20 @@ impl ActivityUi {
             older_anchor: None,
             older_menu: None,
         }
+    }
+
+    /// Opens the log search; a new search forgets the closing texts folded during the last.
+    fn open_log_search(&mut self) {
+        if !self.search.open {
+            self.search.open = true;
+            self.closing_folded.clear();
+        }
+    }
+
+    /// Closes the log search: the closing texts it held open close, folded or not (5.2).
+    fn close_log_search(&mut self) {
+        self.search.open = false;
+        self.closing_folded.clear();
     }
 
     pub fn toggle_kind(&mut self, k: KindFilter) {
@@ -1102,6 +1124,8 @@ fn search_row(
         .child(ghost(SharedString::from(format!("{id}-search-close"))).flex_none().px_2().child("×").on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| {
                 which(this).open = false;
+                // The search closed: what was folded during it is forgotten (5.2).
+                this.act.closing_folded.clear();
                 cx.notify();
             }),
         ))
@@ -1933,8 +1957,9 @@ impl GraphEditor {
             self.act.step_scrolls.borrow_mut().clear();
             self.act.closing_focus.borrow_mut().clear();
         }
-        // What the user folded during a search counts until the search closes.
-        if !same_log || query.is_empty() {
+        // What the user folded during a search counts until the search closes (a new query or
+        // the next hit keeps it), or another log shows.
+        if !keeps_closing_folds(same_log, self.act.search.open) {
             self.act.closing_folded.clear();
         }
         let mut action =
@@ -2366,9 +2391,9 @@ impl GraphEditor {
     /// Opens the log search and focuses it; closes it when it is already open.
     pub(super) fn toggle_log_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.act.search.open {
-            self.act.search.open = false;
+            self.act.close_log_search();
         } else {
-            self.act.search.open = true;
+            self.act.open_log_search();
             window.focus(&self.act.search.input.focus_handle(cx), cx);
         }
         cx.notify();
@@ -2380,7 +2405,7 @@ impl GraphEditor {
         if timeline_showing {
             window.focus(&self.act.tl_search.input.focus_handle(cx), cx);
         } else if self.selected.is_some() && self.tab != Tab::Settings {
-            self.act.search.open = true;
+            self.act.open_log_search();
             window.focus(&self.act.search.input.focus_handle(cx), cx);
         }
         cx.notify();
@@ -4236,32 +4261,60 @@ mod tests {
     }
 
     #[test]
-    fn ge_folding_a_closing_text_the_search_opened_wins_until_the_search_closes() {
+    fn rr_t27a_folding_a_closing_text_the_search_opened_holds_until_the_search_closes() {
         let log = answered_then("숨은 단어가 여기 있어요");
         let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         let card = &items[2];
         let ActivityItem::ReplyWithClosing { entry, closing } = card else { panic!("{items:?}") };
         let reply = entry.seq;
+        // `render_feed` forgets the folds when this says so (the search closed, another log).
+        let frame = |folded: &mut HashSet<u64>, same_log, search_open| {
+            if !keeps_closing_folds(same_log, search_open) {
+                folded.clear();
+            }
+        };
         let (mut opened, mut folded) = (HashSet::new(), HashSet::new());
         assert!(closing_open(&opened, &folded, reply, closing, "숨은"), "the search opens it");
-        // `마무리 글 접기` while the search holds it open: folded, and it stays so while searching.
+        // `마무리 글 접기` while only the search holds it open: folded, not left as opened by hand.
         toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
         assert!(!closing_open(&opened, &folded, reply, closing, "숨은"), "the user's click wins");
+        assert!(opened.is_empty() && folded.contains(&reply));
         let sig = |opened: &HashSet<u64>, folded: &HashSet<u64>, query| {
             let none = HashSet::new();
             card_sig(card, &Opened { items: opened, folded, groups: &none, expand_all: false, live_turn: None, query })
         };
         assert_ne!(sig(&opened, &folded, "숨은"), sig(&opened, &HashSet::new(), "숨은"), "the row is measured again");
-        // Opening it again by hand during the search.
+        // Another query, an empty one on the way, then the next hit: the same search, still folded.
+        for query in ["숨은 단", "", "단어", "단어"] {
+            frame(&mut folded, true, true);
+            assert!(!closing_open(&opened, &folded, reply, closing, query), "{query:?}");
+        }
+        // The search closes: folded, as it was before it (not opened by hand).
+        frame(&mut folded, true, false);
+        assert!(folded.is_empty() && opened.is_empty());
+        assert!(!closing_open(&opened, &folded, reply, closing, ""), "closed after the search");
+        // A new search with a hit opens it again.
+        frame(&mut folded, true, true);
+        assert!(closing_open(&opened, &folded, reply, closing, "숨은"), "a new search opens it again");
+        // Opened by hand during the search: it stays open after the search closes.
         toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
-        assert!(closing_open(&opened, &folded, reply, closing, "숨은"));
-        assert!(folded.is_empty());
-        // Opened by hand, then folded during the search: folded, and closed after the search.
+        toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
+        assert!(opened.contains(&reply) && folded.is_empty(), "folded, then opened by hand");
+        frame(&mut folded, true, false);
+        assert!(closing_open(&opened, &folded, reply, closing, ""), "opened by hand: open after the search");
+        // Opened by hand, then folded during a search: it leaves `opened`, and is closed after.
+        frame(&mut folded, true, true);
         toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
         assert!(!closing_open(&opened, &folded, reply, closing, "숨은"));
-        folded.clear(); // the search closed (`render_feed`)
+        assert!(opened.is_empty());
+        frame(&mut folded, true, false);
         assert!(!closing_open(&opened, &folded, reply, closing, ""), "as it was: closed");
-        assert!(closing_open(&opened, &folded, reply, closing, "숨은"), "a new search opens it again");
+        // Another log forgets the folds even with the search open.
+        frame(&mut folded, true, true);
+        toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
+        assert!(folded.contains(&reply));
+        frame(&mut folded, false, true);
+        assert!(folded.is_empty());
     }
 
     #[test]

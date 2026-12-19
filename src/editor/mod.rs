@@ -1683,10 +1683,15 @@ impl GraphEditor {
         }
         if let Some(f) = self.fields.get_mut(idx) {
             f.error = error;
-            // What the user typed is the field's own: not a change from elsewhere.
-            f.seen.typed(graph_edit_ui::field_text(&self.graph, owner, field));
         }
         self.sync();
+        // What the user typed is the field's own: not a change from elsewhere. Taken after
+        // `sync`, which puts the old graph back while nothing can be edited: the field then
+        // knows the old value, so it neither says the graph changed nor loses the text on blur.
+        let now = graph_edit_ui::field_text(&self.graph, owner, field);
+        if let Some(f) = self.fields.get_mut(idx) {
+            f.seen.typed(now);
+        }
     }
 
     pub(super) fn add_agent(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
