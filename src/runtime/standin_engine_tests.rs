@@ -685,6 +685,42 @@ fn a_saved_state_naming_a_cli_this_version_doesnt_know_opens_without_that_item()
     assert!(declined(&reopened(&stop, later), stopped_one).is_none());
 }
 
+/// Quota-routing spec 5.1 for the saved state: a kind or scope of limit a later version added (a
+/// `monthly` window, a new model family) drops only the entry that has it; the rest opens.
+#[test]
+fn a_saved_state_naming_a_limit_this_version_doesnt_know_opens_without_that_item() {
+    let agents = [("dev-core", Runtime::CodexCli), ("dev-api", Runtime::CodexCli), ("dev-ui", Runtime::CodexCli)];
+    let t = graph(LongBlock::StandIn, &agents);
+    let (core, api, ui) = (t.ids[0], t.ids[1], t.ids[2]);
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "task");
+    let job = t.turn(t.now);
+    stream(&t.rt, &job, &success(Runtime::ClaudeCli), t.now);
+    let good = t.standin(core).expect("it stands in");
+    let mut later = saved(&t);
+    let run = later["standin"][core.to_string()].clone();
+    for (id, field, value) in [(api, "window", "monthly"), (ui, "scope", "fable")] {
+        let mut bad = run.clone();
+        bad["block"][field] = json!(value);
+        later["standin"][id.to_string()] = bad;
+    }
+    let project: crate::model::Project = serde_json::from_value(later.clone()).expect("it opens");
+    assert_eq!(project.standin.keys().copied().collect::<Vec<_>>(), [core]);
+    assert_eq!(project.graph.nodes.len(), 3);
+    let next = reopened(&t, later);
+    assert_eq!(next.standin(core), Some(good));
+    assert!(next.standin(api).is_none() && next.standin(ui).is_none());
+
+    // A stop for a limit of a kind or scope a later version added: no stop.
+    let stop = stopped();
+    let stopped_one = stop.ids[0];
+    for (field, value) in [("window", "monthly"), ("scope", "fable")] {
+        let mut later = saved(&stop);
+        later["standin_declined"][stopped_one.to_string()][field] = json!(value);
+        assert!(declined(&reopened(&stop, later), stopped_one).is_none(), "{field}");
+    }
+}
+
 // ---- A turn of the run ends as the run's ----
 
 #[test]

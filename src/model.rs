@@ -1508,7 +1508,7 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub claude_cost: HashMap<u64, crate::runtime::ClaudeCostBaseline>,
     /// Agents another CLI runs while their own is held back, by node (quota-routing spec 5.3). A
-    /// run on a CLI a later version added is left out (5.1).
+    /// run this version can't read (a CLI or a limit a later version added) is left out (5.1).
     #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "crate::runtime::known_standins")]
     pub standin: HashMap<u64, crate::runtime::Standin>,
     /// Turns and usage of each agent by the CLI that ran them; a CLI a later version added is left
@@ -1523,7 +1523,7 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub standin_return: HashMap<u64, String>,
     /// The limits whose stand-in run the user stopped (`대신하기 그만`), by node: not started
-    /// again on its own until that limit is over. One of a CLI a later version added is left out.
+    /// again on its own until that limit is over. One this version can't read is left out.
     #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "crate::runtime::known_standins")]
     pub standin_declined: HashMap<u64, crate::runtime::StandinBlock>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]

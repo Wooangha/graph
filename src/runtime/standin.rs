@@ -327,22 +327,19 @@ fn runtime_named(name: &str) -> Option<Runtime> {
     serde_json::from_value(serde_json::Value::from(name)).ok()
 }
 
-/// A saved stand-in state by node (`standin`, `standin_declined`), read so an entry naming a CLI a
-/// later version added (its `runtime` or its block's) is left out: that agent has no stand-in state,
-/// and the rest of the graph's state still opens (quota-routing spec 5.1). Anything else wrong in
-/// an entry fails as before.
+/// A saved stand-in state by node (`standin`, `standin_declined`), read so an entry this version
+/// can't read is left out alone: one naming a CLI a later version added (its `runtime` or its
+/// block's), or a kind or scope of limit one added (`window`, `scope`). That agent has no stand-in
+/// state, and the rest of the graph's state still opens (quota-routing spec 5.1).
 pub(crate) fn known_standins<'de, D, T>(d: D) -> Result<HashMap<u64, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    use serde::de::Error;
-    let unknown = |v: &serde_json::Value| v.as_str().is_some_and(|name| runtime_named(name).is_none());
-    HashMap::<u64, serde_json::Value>::deserialize(d)?
+    Ok(HashMap::<u64, serde_json::Value>::deserialize(d)?
         .into_iter()
-        .filter(|(_, v)| !unknown(&v["runtime"]) && !unknown(&v["block"]["runtime"]))
-        .map(|(id, v)| Ok((id, T::deserialize(v).map_err(D::Error::custom)?)))
-        .collect()
+        .filter_map(|(id, v)| Some((id, T::deserialize(v).ok()?)))
+        .collect())
 }
 
 /// `usage_by_runtime` read so a CLI name a later version added is left out, the rest kept (5.1).
