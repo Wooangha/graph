@@ -281,6 +281,44 @@ impl FieldSeen {
             n.typed = true;
         }
     }
+
+    /// The graph's value is `now` while the field shows `input`: the text the field should show
+    /// instead, if any. `by` names who changed it, asked only for a notice.
+    pub fn follow(
+        &mut self,
+        now: &str,
+        input: &str,
+        focused: bool,
+        by: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let known = self.known.as_deref()?;
+        if known != now {
+            let action = ge_field_sync(known, now, input, focused);
+            self.known = Some(now.to_string());
+            match action {
+                FieldSync::Same => None,
+                FieldSync::Adopt => {
+                    self.notice = None;
+                    None
+                }
+                FieldSync::Replace => {
+                    self.notice = None;
+                    Some(now.to_string())
+                }
+                FieldSync::Notice => {
+                    self.notice = Some(FieldNotice { by: by(), value: now.to_string(), typed: false });
+                    None
+                }
+            }
+        } else if !focused
+            && let Some(notice) = self.notice.take()
+            && ge_blur_replaces(notice.typed, input, now)
+        {
+            Some(now.to_string())
+        } else {
+            None
+        }
+    }
 }
 
 /// Which backend, graph and connection the list was taken from: a new one is a baseline, whose
@@ -631,27 +669,12 @@ impl GraphEditor {
             }
             let focused = input.read(cx).focus_handle(cx).is_focused(window);
             let text = input.read(cx).text().to_string();
-            if known != now {
-                let action = ge_field_sync(known, &now, &text, focused);
-                let by = (action == FieldSync::Notice).then(|| self.field_changed_by(owner, kind)).flatten();
-                let f = &mut self.fields[i];
-                f.seen.known = Some(now.clone());
-                match action {
-                    FieldSync::Same => {}
-                    FieldSync::Adopt => f.seen.notice = None,
-                    FieldSync::Replace => {
-                        f.seen.notice = None;
-                        f.error = None;
-                        input.update(cx, |t, cx| t.set_text(now, cx));
-                    }
-                    FieldSync::Notice => f.seen.notice = Some(FieldNotice { by, value: now, typed: false }),
-                }
-            } else if !focused
-                && let Some(notice) = self.fields[i].seen.notice.take()
-                && ge_blur_replaces(notice.typed, &text, &now)
-            {
+            let mut seen = std::mem::take(&mut self.fields[i].seen);
+            let shown = seen.follow(&now, &text, focused, || self.field_changed_by(owner, kind));
+            self.fields[i].seen = seen;
+            if let Some(shown) = shown {
                 self.fields[i].error = None;
-                input.update(cx, |t, cx| t.set_text(now, cx));
+                input.update(cx, |t, cx| t.set_text(shown, cx));
             }
         }
     }
@@ -841,5 +864,33 @@ mod tests {
         let mut limit = FieldSeen::new(None);
         limit.typed(Some("30".into()));
         assert_eq!(limit.known, None, "limits are not followed");
+        // The same steps through `follow`, as drawing runs them.
+        let mut seen = FieldSeen::new(Some("old".into()));
+        let by = || Some("head".to_string());
+        assert_eq!(seen.follow("new", "my text", true, by), None, "typing: the text stays");
+        assert!(seen.notice.as_ref().is_some_and(|n| n.by.as_deref() == Some("head") && !n.typed));
+        assert_eq!(seen.follow("new", "my text", false, by), Some("new".into()), "left untouched: the new value");
+        assert!(seen.notice.is_none());
+        assert_eq!(seen.follow("newer", "new", false, by), Some("newer".into()), "not typed in: replaced");
+    }
+
+    #[test]
+    fn ge_typing_while_disconnected_keeps_the_text() {
+        // `sync` put the old graph back (nothing can be edited): the user's "abc" is not in it,
+        // and `apply_field` records the graph's value after that.
+        let mut seen = FieldSeen::new(Some("old".into()));
+        let by = || panic!("no notice: nobody changed the field");
+        for typed in ["a", "ab", "abc"] {
+            seen.typed(Some("old".into()));
+            assert_eq!(ge_field_sync(seen.known.as_deref().unwrap(), "old", typed, true), FieldSync::Same);
+            assert_eq!(seen.follow("old", typed, true, by), None, "each keystroke");
+            assert!(seen.notice.is_none(), "no `다른 곳에서 이 칸을 바꿨어요`");
+        }
+        assert_eq!(seen.follow("old", "abc", false, by), None, "blur keeps the text");
+        // Back online, the graph unchanged: the text stays, and the next input saves it.
+        assert_eq!(seen.follow("old", "abc", false, by), None);
+        seen.typed(Some("abcd".into()));
+        assert_eq!(seen.follow("abcd", "abcd", false, by), None);
+        assert_eq!(seen.known.as_deref(), Some("abcd"));
     }
 }
