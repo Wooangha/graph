@@ -47,6 +47,9 @@ pub struct ViewError {
     pub node: u64,
     pub name: String,
     pub text: String,
+    /// Tells one failure of the agent from its next: a dismissed one stays away until it fails again.
+    pub seq: u64,
+    pub failure: Option<crate::runtime::health::FailureKind>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +110,13 @@ impl InboxView {
         parts.join(" · ")
     }
 
+    /// Leaves out the errors the user dismissed (`지우기`), by machine, graph, agent and failure:
+    /// the agent's next failure shows again. They count for nothing then (4.1).
+    pub fn without_dismissed(mut self, dismissed: &HashSet<(String, String, u64, u64)>) -> Self {
+        self.errors.retain(|e| !dismissed.contains(&(e.machine.clone(), e.graph.clone(), e.node, e.seq)));
+        self
+    }
+
     /// Whether graph `graph` of `machine` gets the unread dot in the list on the left (spec 4.5):
     /// an unread reply or an error. Not a question that was answered.
     pub fn graph_dot(&self, machine: &str, graph: &str) -> bool {
@@ -125,19 +135,23 @@ pub fn graphs_of(graphs: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The agents in error of a `/api/graphs` answer, as `(graph, graph name, node, name, text)`.
-fn errors_of(graphs: &Value) -> Vec<(String, String, u64, String, String)> {
+/// The agents in error of a `/api/graphs` answer, with their graph's name (no place yet).
+fn errors_of(graphs: &Value) -> Vec<(String, ViewError)> {
     let names: BTreeMap<String, String> = graphs_of(graphs).into_iter().collect();
     let mut out = Vec::new();
     for (id, status) in graphs["status"].as_object().into_iter().flatten() {
         for e in status["error_nodes"].as_array().into_iter().flatten() {
-            out.push((
-                id.clone(),
-                names.get(id).cloned().unwrap_or_default(),
-                e["id"].as_u64().unwrap_or(0),
-                display_name(e["name"].as_str().unwrap_or_default()),
-                plain_text(e["text"].as_str().unwrap_or_default()),
-            ));
+            let error = ViewError {
+                machine: String::new(),
+                place: String::new(),
+                graph: id.clone(),
+                node: e["id"].as_u64().unwrap_or(0),
+                name: display_name(e["name"].as_str().unwrap_or_default()),
+                text: plain_text(e["text"].as_str().unwrap_or_default()),
+                seq: e["seq"].as_u64().unwrap_or(0),
+                failure: serde_json::from_value(e["kind"].clone()).ok(),
+            };
+            out.push((names.get(id).cloned().unwrap_or_default(), error));
         }
     }
     out
@@ -201,9 +215,9 @@ pub fn build(machines: &[MachineInput<'_>], read: &ReadMarks) -> InboxView {
                 reply: r.clone(),
             });
         }
-        for (graph, graph_name, node, name, text) in m.graphs.map(errors_of).unwrap_or_default() {
+        for (graph_name, e) in m.graphs.map(errors_of).unwrap_or_default() {
             let place = place(m.label, &graph_name, several);
-            view.errors.push(ViewError { machine: m.machine.to_string(), place, graph, node, name, text });
+            view.errors.push(ViewError { machine: m.machine.to_string(), place, ..e });
         }
     }
     // Questions: the one waited for longest first. The rest: newest first.
@@ -398,6 +412,12 @@ mod tests {
         assert_eq!(view.badge(1), Badge::Count { n: 3, red: true });
         assert_eq!(view.tooltip(), "수신함 · 질문 1 · 오류 1");
         assert_eq!(view.errors[0].text, "로그인이 필요해요");
+        assert_eq!(view.errors[0].seq, 3);
+        // Dismissed: out of the list and the count, until the agent fails again.
+        let gone = HashSet::from([("local".to_string(), "g1".to_string(), 3, 3)]);
+        assert_eq!(view.clone().without_dismissed(&gone).badge(1), Badge::Count { n: 2, red: false });
+        let again = HashSet::from([("local".to_string(), "g1".to_string(), 3, 2)]);
+        assert_eq!(view.clone().without_dismissed(&again).badge(1), Badge::Count { n: 3, red: true });
         // Read: back to the count without the dot's reason.
         assert!(read.mark_all_read(&view));
         let fine = graphs_json(&["g1"], &[]);

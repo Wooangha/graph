@@ -24,7 +24,7 @@ use crate::text_input::{Changed, Submit, TextInput};
 
 use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use self::history::{OlderHistory, OlderRow, OlderState, history_counts, joined_entries, older_row};
-use super::components::{OneLine, chip, copy_button, dot, ghost, tip};
+use super::components::{OneLine, chip, copy_button, dot, ghost, status_word, tip};
 use super::markdown::{InlineOptions, render_markdown, render_markdown_muted, render_markdown_with_options};
 use super::message_menu::{MessageTarget, Rewrite};
 use super::palette::pretty_key;
@@ -508,16 +508,6 @@ fn item_time_key(item: &ActivityItem) -> (u64, String) {
 /// Makes a log seq unique across the members of a group (seqs restart at 0 for every node).
 fn team_seq(node: u64, seq: u64) -> u64 {
     (node << 40) | seq
-}
-
-fn status_text(s: Status) -> &'static str {
-    match s {
-        Status::Idle => "대기",
-        Status::Running => "실행 중",
-        Status::Waiting => "응답 대기",
-        Status::Error => "오류",
-        Status::Archived => "보관",
-    }
 }
 
 /// Moves `id` to the wanted expanded state. `invert` is true while "expand all" flips what
@@ -1915,14 +1905,13 @@ impl GraphEditor {
             .border_color(rgb(BORDER))
             .children(summary.into_iter().map(|(mid, name, status)| {
                 let on = !self.act.team_hidden.contains(&mid);
-                chip(("team-member", mid), format!("{name} · {}", status_text(status)), on).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                chip(("team-member", mid), format!("{name} · {}", status_word(status, self.asks_user(mid))), on)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.act.team_hidden.remove(&mid) {
                             this.act.team_hidden.insert(mid);
                         }
                         cx.notify();
-                    },
-                ))
+                    }))
             }))
             .into_any_element();
         let added = move |prev: usize| total.saturating_sub(prev);
@@ -2348,6 +2337,8 @@ impl GraphEditor {
                     .border_color(rgb(BORDER_STRONG))
                     .children(to_row)
                     .children(self.render_rewrite_row(cx))
+                    // Whether this answers the agent's questions or is a new request (4.6).
+                    .children(self.render_answer_strip(cx))
                     .when(!self.pending_images.is_empty(), |d| d.child(self.render_pending_images(cx)))
                     // A definite width all the way down lets the composer wrap (even URLs
                     // without spaces) instead of growing past the panel.
@@ -3169,6 +3160,18 @@ impl GraphEditor {
                 }))
         };
         let time = |t: String| div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(t);
+        // A question to the user: found by its number and drawn as its card (ask-user spec 4.6, 4.7).
+        let asked = (entry.kind == LogKind::SendOut)
+            .then(|| routed_message(entry).filter(|r| r.peer == crate::runtime::USER_NAME)?.req_id)
+            .flatten()
+            .and_then(|rid| {
+                let s = self.runtime.lock();
+                let q = s.requests.get(&rid).filter(|q| q.is_user_question())?;
+                Some((rid, q.ask.clone()?, q.open))
+            });
+        if let Some((rid, ask, open)) = asked {
+            return self.render_chat_question(rid, &ask, open, entry.time.clone(), cx);
+        }
 
         match entry.kind {
             LogKind::UserIn => div()

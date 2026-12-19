@@ -6,6 +6,7 @@
 use crate::runtime::Ask;
 use serde::{Deserialize, Serialize};
 
+pub mod cards;
 pub mod view;
 
 /// Replies kept per graph (spec 3: "그래프마다 최근 20개").

@@ -80,13 +80,20 @@ pub fn status_label(s: Status) -> &'static str {
     }
 }
 
-pub fn status_pill(s: Status) -> impl IntoElement {
-    status_pill_at(s, 1.0)
+/// The status as the screen says it: an agent waiting with an open question of its own to the
+/// user is `질문 대기` (ask-user spec 4.1); one that waits for another agent stays `응답 대기`.
+pub fn status_word(s: Status, asks: bool) -> &'static str {
+    if asks && s == Status::Waiting { "질문 대기" } else { status_label(s) }
+}
+
+pub fn status_pill(s: Status, asks: bool) -> impl IntoElement {
+    status_pill_at(s, asks, 1.0)
 }
 
 /// `status_pill` on a canvas card at `zoom`.
-pub fn status_pill_at(s: Status, zoom: f32) -> impl IntoElement {
-    let c = status_color(s);
+pub fn status_pill_at(s: Status, asks: bool, zoom: f32) -> impl IntoElement {
+    let asking = asks && s == Status::Waiting;
+    let c = if asking { AMBER } else { status_color(s) };
     div()
         .flex_none()
         .flex()
@@ -101,8 +108,8 @@ pub fn status_pill_at(s: Status, zoom: f32) -> impl IntoElement {
         .text_size(px(FS_META * zoom))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if s == Status::Idle { rgb(MUTED) } else { rgb(c) })
-        .child(status_icon(s))
-        .child(status_label(s))
+        .child(if asking { "?" } else { status_icon(s) })
+        .child(status_word(s, asks))
 }
 
 pub fn section_label(s: impl Into<SharedString>) -> impl IntoElement {

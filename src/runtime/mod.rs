@@ -24,7 +24,6 @@ mod graph_edit;
 mod graph_edits;
 #[allow(unused_imports)]
 pub use graph_edits::UndoError;
-#[cfg(feature = "gui")]
 pub(crate) use graph_edits::subject_particle;
 mod graph_merge;
 pub(crate) use graph_merge::{EditorChange, RESERVED_IDS, Received};

@@ -103,6 +103,8 @@ pub enum Target {
     Template(usize),
     /// Add a saved preset (index into the preset list).
     Preset(usize),
+    /// `수신함 열기` (docs/ask-user-spec.md 4.1).
+    Inbox,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +146,8 @@ pub enum FocusTarget {
     NameField,
     Palette,
     Canvas,
+    /// The inbox's panel, on its focused card (4.9).
+    Inbox,
 }
 
 pub struct Overlay {
@@ -247,6 +251,7 @@ impl GraphEditor {
             ("모든 에이전트 멈춤", Target::StopAll),
             ("저장", Target::Save),
             ("단축키 목록", Target::Shortcuts),
+            ("수신함 열기", Target::Inbox),
         ] {
             out.push(Entry { label: label.to_string(), hint: "명령".to_string(), color: None, target });
         }
@@ -362,6 +367,7 @@ impl GraphEditor {
                     self.overlay.mode = Mode::Shortcuts;
                     self.overlay.pending_focus = Some(FocusTarget::Palette);
                 }
+                Target::Inbox => self.open_inbox(None, cx),
             }
         }
         match self.overlay.pending_focus.take() {
@@ -376,7 +382,8 @@ impl GraphEditor {
                 _ => window.focus(&self.overlay.focus, cx),
             },
             Some(FocusTarget::Canvas) => window.focus(&self.focus, cx),
-            None => {}
+            Some(FocusTarget::Inbox) if self.inbox.open => window.focus(&self.inbox.focus, cx),
+            Some(FocusTarget::Inbox) | None => {}
         }
     }
 

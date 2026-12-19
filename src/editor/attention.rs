@@ -1,13 +1,14 @@
 //! Things that happened out of sight and want the user: an agent that stopped with an error, an
 //! answer to the user's own request, or a usage limit that holds agents back for long
-//! (quota-routing spec 2.4: one item per limit, not per agent). Found by comparing each backend's
-//! `/api/graphs` polls; shown as one toast per graph (per limit), as a list in the navigator, and
-//! (opt-in) as an OS notification while the window is in the background.
+//! (quota-routing spec 2.4: one item per limit, not per agent), or a question to the user. Found by
+//! comparing each backend's `/api/graphs` polls; shown as one toast per graph (per limit) and as an
+//! OS notification while the window is in the background (questions and limits unless turned off,
+//! errors and replies opt-in). The list of what is waiting is the inbox (`inbox_ui`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, SharedString, div, prelude::*, px, rgb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -21,9 +22,6 @@ use super::components::{card, dot, ghost, row_actions, section_label, tip, toggl
 use super::theme::{ACCENT, AMBER, BORDER, FAINT, FS_BODY_SM, FS_META, MUTED, RAISED, RED, TEXT, alpha};
 use super::toast::{NodeRef, Severity, ToastAction, ToastSpec};
 
-/// Rows in the navigator's list; the rest is counted.
-const MAX_ROWS: usize = 5;
-
 /// What to announce, `<store root>/notify.json` on this PC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,13 +32,16 @@ pub(super) struct NotifySettings {
     pub limit: bool,
     /// An agent asks the user (docs/ask-user-spec.md 4.8); on unless the file says otherwise.
     pub question: bool,
-    /// Also through the OS while the window is in the background.
+    /// Errors and replies also through the OS while the window is in the background.
     pub os: bool,
+    /// Questions and long usage limits through the OS while the window is in the background
+    /// (4.8): on unless the file says otherwise; never the question's words.
+    pub question_os: bool,
 }
 
 impl Default for NotifySettings {
     fn default() -> Self {
-        Self { error: true, answer: false, limit: true, question: true, os: false }
+        Self { error: true, answer: false, limit: true, question: true, os: false, question_os: true }
     }
 }
 
@@ -64,6 +65,14 @@ impl NotifySettings {
             Kind::Answer => self.answer,
             Kind::Limit => self.limit,
             Kind::Question => self.question,
+        }
+    }
+
+    /// Whether `kind` also goes through the OS while the window is in the background.
+    fn wants_os(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Error | Kind::Answer => self.os,
+            Kind::Limit | Kind::Question => self.question_os,
         }
     }
 }
@@ -459,9 +468,15 @@ impl Attention {
         self.entries.push(entry);
     }
 
-    /// What the badge counts: a limit the user waits out stays, dimmed, but is not counted.
+    /// What is counted: a limit the user waits out stays, dimmed, but is not counted.
+    #[cfg(test)]
     fn counted(&self) -> usize {
         self.entries.iter().filter(|e| !e.waited()).count()
+    }
+
+    /// The long limits counted on the inbox's badge (4.1).
+    fn counted_limits(&self) -> usize {
+        self.entries.iter().filter(|e| e.kind == Kind::Limit && !e.waited()).count()
     }
 
     /// The limit `key` of `machine` is waited out now.
@@ -488,7 +503,10 @@ impl Attention {
 fn headline(graph: &str, entries: &[&Entry]) -> String {
     match entries {
         [e] if e.kind == Kind::Answer => format!("'{graph}' · {}: 답장이 왔어요.", e.name),
-        [e] if e.kind == Kind::Question => format!("{}가 물어봐요 · {graph}", e.name),
+        [e] if e.kind == Kind::Question => {
+            let name = crate::inbox::display_name(&e.name);
+            format!("{name}{} 물어봐요 · {graph}", crate::runtime::subject_particle(&name))
+        }
         _ if entries.iter().all(|e| e.kind == Kind::Question) => format!("{}명이 물어봐요 · {graph}", entries.len()),
         [e] => {
             let hint = e.failure.unwrap_or(FailureKind::Other).hint();
@@ -542,7 +560,11 @@ fn toast_for(graph: &str, backend_key: &str, entries: &[&Entry]) -> Option<Toast
     };
     let mut spec = ToastSpec::new(severity, headline(graph, entries))
         .with_key(toast_key(&first.machine, &first.graph))
-        .with_action(if asks { "답하기" } else { "열기" }, ToastAction::Open(target.clone()));
+        .with_action(
+            if asks { "답하기" } else { "열기" },
+            // `[답하기]` opens its card in the inbox (4.8).
+            if asks { ToastAction::OpenQuestion(target.clone()) } else { ToastAction::Open(target.clone()) },
+        );
     if let ([e], true) = (entries, failed) {
         spec = spec.with_action("다시 시도", ToastAction::Retry(target)).with_details(e.details.clone());
     }
@@ -551,12 +573,26 @@ fn toast_for(graph: &str, backend_key: &str, entries: &[&Entry]) -> Option<Toast
 
 /// Shows an OS notification without holding up the UI. Best effort: the OS may have them off.
 fn notify_os(body: String) {
+    notify_os_titled("Wovi".to_string(), body);
+}
+
+fn notify_os_titled(summary: String, body: String) {
     std::thread::spawn(move || {
         // The sender's name and icon there; the same id as in packaging/macos/Info.plist. Only the first call counts.
         #[cfg(target_os = "macos")]
         notify_rust::set_application("io.github.wooangha.ai-graph").ok();
-        notify_rust::Notification::new().appname("Wovi").summary("Wovi").body(&body).show().ok();
+        notify_rust::Notification::new().appname("Wovi").summary(&summary).body(&body).show().ok();
     });
+}
+
+/// The OS notification of the questions new in a graph: who asks and the graph's name, never the
+/// question (4.8). `None` without any.
+fn question_os_text(graph: &str, asking: &[&str]) -> Option<(String, String)> {
+    match asking {
+        [] => None,
+        [name] => Some(crate::inbox::cards::question_os_text(name, graph)),
+        many => Some((format!("{}명이 물어봐요", many.len()), crate::inbox::display_name(graph))),
+    }
 }
 
 impl GraphEditor {
@@ -575,7 +611,8 @@ impl GraphEditor {
             self.attention.entries.iter().filter(|e| e.machine == *machine).filter_map(Entry::limit_key).collect();
         let backend_key = self.machine(machine).and_then(|m| m.backend.as_ref()).map(super::backend_key_of);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut changed: Vec<String> = Vec::new();
+        // The graphs with news, and what each got.
+        let mut changed: Vec<(String, Vec<(Kind, String)>)> = Vec::new();
         let new = self.attention.observe(machine, epoch, status, blocks, now_ms);
         // The items a first look adds without a word follow the settings too.
         if !self.notify_settings.wants(Kind::Limit) {
@@ -585,9 +622,14 @@ impl GraphEditor {
             if !self.notify_settings.wants(e.kind) || self.is_watching(&e) {
                 continue;
             }
+            // What the inbox in front of the user shows is no news.
+            let inbox_seen = self.inbox.open && self.window_active;
+            if e.kind == Kind::Question && !crate::inbox::cards::question_toast_wanted(inbox_seen, false) {
+                continue;
+            }
             if e.kind == Kind::Limit {
                 if let Some(spec) = backend_key.as_deref().and_then(|key| limit_toast(&e, key)) {
-                    if self.notify_settings.os && !self.window_active {
+                    if self.notify_settings.wants_os(Kind::Limit) && !self.window_active {
                         notify_os(spec.message.clone());
                     }
                     self.notice_spec(spec);
@@ -597,19 +639,30 @@ impl GraphEditor {
             }
             // The graph on screen already says how to log in (see `watch_auth_failures`).
             let said = active && e.graph == self.active_graph_id && e.failure == Some(FailureKind::Auth);
-            if !said && !changed.contains(&e.graph) {
-                changed.push(e.graph.clone());
+            if !said {
+                match changed.iter_mut().find(|(g, _)| *g == e.graph) {
+                    Some((_, kinds)) => kinds.push((e.kind, e.name.clone())),
+                    None => changed.push((e.graph.clone(), vec![(e.kind, e.name.clone())])),
+                }
             }
             self.attention.add(e);
         }
-        for graph in changed {
+        for (graph, new_kinds) in changed {
             let name = self.attention_graph_name(machine, &graph);
             let Some(key) = self.machine(machine).and_then(|m| m.backend.as_ref()).map(super::backend_key_of) else {
                 continue;
             };
             let Some(spec) = toast_for(&name, &key, &self.attention.of_graph(machine, &graph)) else { continue };
-            if self.notify_settings.os && !self.window_active {
-                notify_os(spec.message.clone());
+            if !self.window_active {
+                let s = self.notify_settings;
+                let asking: Vec<&str> =
+                    new_kinds.iter().filter(|(k, _)| *k == Kind::Question).map(|(_, n)| n.as_str()).collect();
+                let others = new_kinds.iter().any(|(k, _)| *k != Kind::Question);
+                if others && s.os {
+                    notify_os(spec.message.clone());
+                } else if let Some((summary, body)) = question_os_text(&name, &asking).filter(|_| s.question_os) {
+                    notify_os_titled(summary, body);
+                }
             }
             self.notice_spec(spec);
         }
@@ -726,7 +779,7 @@ impl GraphEditor {
 
     /// The settings tab's card: which events to announce.
     pub(super) fn render_notify_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let NotifySettings { error, answer, limit, os, .. } = self.notify_settings;
+        let NotifySettings { error, answer, limit, question, os, question_os } = self.notify_settings;
         div()
             .flex()
             .flex_col()
@@ -770,9 +823,31 @@ impl GraphEditor {
                     )
                     .child(
                         toggle_row(
+                            "notify-question",
+                            "질문",
+                            "에이전트가 물어보면 알려요. 수신함이나 그 에이전트를 보고 있으면 빼요.".to_string(),
+                            question,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_notify(|s| s.question = !question, cx);
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "notify-question-os",
+                            "창이 뒤에 있을 때 질문과 한도 알리기",
+                            "OS 알림으로, 누가 묻는지와 그래프 이름만 보여요. 질문 글은 넣지 않아요.".to_string(),
+                            question_os,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_notify(|s| s.question_os = !question_os, cx);
+                        })),
+                    )
+                    .child(
+                        toggle_row(
                             "notify-os",
                             "창이 뒤에 있으면 OS 알림도",
-                            "위에서 켠 일만, 다른 앱을 쓰고 있을 때 알려요.".to_string(),
+                            "위에서 켠 오류와 답장만, 다른 앱을 쓰고 있을 때 알려요.".to_string(),
                             os,
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -783,117 +858,22 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    /// "주의 필요" at the top of the navigator; nothing at all when there is nothing to look at.
-    pub(super) fn render_attention(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let total = self.attention.entries.len();
-        if total == 0 {
-            return None;
-        }
-        let counted = self.attention.counted();
+    /// The inbox's `한도` section (4.2): each long limit with `[기다리기]` and `[열기]`, newest first.
+    pub(super) fn limit_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for (i, e) in self.attention.entries.iter().rev().take(MAX_ROWS).enumerate() {
-            rows.push(match e.kind {
-                Kind::Limit => self.render_limit_row(i, e, now_ms, cx),
-                _ => self.render_attention_row(i, e, cx),
-            });
-        }
-        let header = div()
-            .flex()
-            .items_center()
-            .px_1p5()
-            .py_1()
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(FS_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(AMBER))
-                    .child(if counted > 0 { format!("주의 필요 {counted}") } else { "주의 필요".to_string() }),
-            )
-            .child(
-                div()
-                    .id("nav-attention-clear")
-                    .flex_none()
-                    .text_size(px(FS_META))
-                    .text_color(rgb(FAINT))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child("모두 지우기")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let all = this.attention.entries.clone();
-                        this.drop_entries(&all);
-                        cx.notify();
-                    })),
-            );
-        let more = (total > MAX_ROWS).then(|| {
-            div().pl_2().text_size(px(FS_META)).text_color(rgb(MUTED)).child(format!("외 {}건", total - MAX_ROWS))
-        });
-        Some(div().flex().flex_col().gap_0p5().child(header).children(rows).children(more).into_any_element())
+        let limits: Vec<&Entry> = self.attention.entries.iter().rev().filter(|e| e.kind == Kind::Limit).collect();
+        limits.into_iter().enumerate().map(|(i, e)| self.render_limit_row(i, e, now_ms, cx)).collect()
     }
 
-    fn render_attention_row(&self, i: usize, e: &Entry, cx: &mut Context<Self>) -> AnyElement {
-        let group = SharedString::from(format!("nav-attention-{i}"));
-        let (open, dismiss) = (e.clone(), e.clone());
-        let text = |s: String| div().overflow_hidden().whitespace_nowrap().child(s);
-        div()
-            .group(group.clone())
-            .flex()
-            .items_center()
-            .gap_1()
-            .pl_2()
-            .pr_1()
-            .py_1()
-            .rounded_md()
-            .hover(|s| s.bg(alpha(RAISED, 0x80)))
-            .child(
-                div()
-                    .id(("nav-attention-open", i))
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .child(dot(e.kind.color(), 6.5))
-                    .child(text(e.name.clone()).flex_1().min_w_0().text_size(px(FS_BODY_SM)).text_color(rgb(TEXT)))
-                    .child(
-                        text(self.attention_graph_name(&e.machine, &e.graph))
-                            .flex_none()
-                            .max_w(px(90.))
-                            .text_size(px(FS_META))
-                            .text_color(rgb(FAINT)),
-                    )
-                    .child(
-                        text(e.kind.word().to_string())
-                            .flex_none()
-                            .text_size(px(FS_META))
-                            .text_color(rgb(e.kind.color())),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_attention_node(&open.machine, open.graph.clone(), open.node, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                row_actions(group, false).child(
-                    div()
-                        .id(("nav-attention-x", i))
-                        .flex_none()
-                        .w(px(18.))
-                        .text_size(px(FS_META))
-                        .text_color(rgb(FAINT))
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(TEXT)))
-                        .child("×")
-                        .tooltip(tip("목록에서 지우기"))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.drop_entries(std::slice::from_ref(&dismiss));
-                            cx.notify();
-                        })),
-                ),
-            )
-            .into_any_element()
+    /// The long limits the badge counts: not those the user waits out.
+    pub(super) fn long_blocks(&self) -> usize {
+        self.attention.counted_limits()
+    }
+
+    /// The inbox opened: the questions' toasts have nothing more to say.
+    pub(super) fn drop_question_news(&mut self) {
+        let asked: Vec<Entry> = self.attention.entries.iter().filter(|e| e.kind == Kind::Question).cloned().collect();
+        self.drop_entries(&asked);
     }
 
     /// A limit's item: what and where, until when and who waits, `[기다리기]` and `[열기]`.
@@ -1137,7 +1117,7 @@ mod tests {
         assert_eq!(one.message, "a2가 물어봐요 · 쇼핑몰");
         assert_eq!(one.severity, Severity::Warn);
         let target = NodeRef { backend_key: "local:1".into(), graph_id: "g".into(), node_id: 2 };
-        assert_eq!(one.actions, [("답하기".to_string(), ToastAction::Open(target))]);
+        assert_eq!(one.actions, [("답하기".to_string(), ToastAction::OpenQuestion(target))], "opens its card");
         let two = toast_for("쇼핑몰", "local:1", &[&q2, &q3]).unwrap();
         assert_eq!(two.key, one.key, "one toast for the graph");
         assert_eq!(two.message, "2명이 물어봐요 · 쇼핑몰");
@@ -1147,6 +1127,28 @@ mod tests {
         assert!(NotifySettings::default().question, "on unless the file says otherwise");
         let old: NotifySettings = serde_json::from_str(r#"{"error":false,"os":true}"#).unwrap();
         assert!(old.question && old.os && !old.error);
+        // The name is said with its particle, cleaned and cut.
+        let mut kim = e(4, Kind::Question);
+        kim.name = "리뷰어선생님".into();
+        assert_eq!(toast_for("쇼핑몰", "local:1", &[&kim]).unwrap().message, "리뷰어선생님이 물어봐요 · 쇼핑몰");
+    }
+
+    /// Stage 2, item 5 (docs/ask-user-spec.md 8): the question switches are on when the file
+    /// doesn't have them; a stored `os: false` stays; the OS words never carry the question.
+    #[test]
+    fn question_notifications_are_on_unless_turned_off_and_the_os_one_names_only_who_and_where() {
+        let d = NotifySettings::default();
+        assert!(d.question && d.question_os && !d.os);
+        assert!(d.wants_os(Kind::Question) && d.wants_os(Kind::Limit));
+        assert!(!d.wants_os(Kind::Error) && !d.wants_os(Kind::Answer), "errors and replies stay as they were");
+        let stored: NotifySettings =
+            serde_json::from_str(r#"{"error":true,"answer":false,"limit":true,"os":false}"#).unwrap();
+        assert!(stored.question && stored.question_os && !stored.os, "new switches on, the stored os kept");
+        let off: NotifySettings = serde_json::from_str(r#"{"question":false,"question_os":false}"#).unwrap();
+        assert!(!off.question && !off.question_os && !off.wants_os(Kind::Limit));
+        assert_eq!(question_os_text("쇼핑몰", &["dev-ui"]), Some(("dev-ui가 물어봐요".into(), "쇼핑몰".into())));
+        assert_eq!(question_os_text("쇼핑몰", &["a", "b", "c"]), Some(("3명이 물어봐요".into(), "쇼핑몰".into())));
+        assert_eq!(question_os_text("쇼핑몰", &[]), None);
     }
 
     #[test]
@@ -1155,7 +1157,8 @@ mod tests {
         let d = NotifySettings::load(&dir);
         assert!(d.wants(Kind::Error) && !d.wants(Kind::Answer) && !d.os);
         assert!(d.wants(Kind::Limit), "a long usage limit is announced unless turned off");
-        let set = NotifySettings { error: false, answer: true, limit: false, question: false, os: true };
+        let set =
+            NotifySettings { error: false, answer: true, limit: false, question: false, os: true, question_os: false };
         set.save(&dir).unwrap();
         assert_eq!(NotifySettings::load(&dir), set);
         // Saved before the limit switch existed: on.
@@ -1281,8 +1284,10 @@ mod tests {
             a.add(e);
         }
         assert_eq!((a.entries.len(), a.counted()), (2, 2), "an error and a limit");
+        assert_eq!(a.counted_limits(), 1, "the inbox's badge counts the limit (errors come from the inbox)");
         a.set_waiting(&pc, (Runtime::CodexCli, QuotaScope::Account));
         assert_eq!((a.entries.len(), a.counted()), (2, 1), "still there, dimmed, not counted");
+        assert_eq!(a.counted_limits(), 0);
         // A poll sent before the answer still says it isn't waited: it stays waited.
         a.observe(&pc, 1, &status(&[(9, 1)], 0, 0), std::slice::from_ref(&codex), now);
         assert_eq!(a.counted(), 1);
