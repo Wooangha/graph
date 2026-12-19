@@ -99,7 +99,16 @@ impl Machine {
         self.hub.shutdown();
         self.hub = Hub::open(Store::in_dir(self.dir.clone())).unwrap();
         let addr = if same_port { format!("127.0.0.1:{}", self.port) } else { "127.0.0.1:0".into() };
-        self.server = RemoteServer::start(&addr, Some(self.token.clone()), self.hub.clone()).unwrap();
+        // Other tests run meanwhile: one may hold the freed port for a moment (a server on port 0,
+        // a connection's own end), which the real backend's machine doesn't have.
+        let deadline = Instant::now() + WAIT;
+        self.server = loop {
+            match RemoteServer::start(&addr, Some(self.token.clone()), self.hub.clone()) {
+                Ok(server) => break server,
+                Err(_) if same_port && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => panic!("{e:#}"),
+            }
+        };
         self.port = self.server.port();
     }
 }
