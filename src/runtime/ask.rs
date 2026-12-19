@@ -314,7 +314,7 @@ fn outcome_of(ask: &Ask, answer: &UserAnswer, chat: bool) -> Result<AskOutcome, 
 impl State {
     /// The name of whoever `r` went to: `사용자` for a question to the user, never `#0` (2.1).
     pub fn request_to_name(&self, r: &Request) -> String {
-        if r.is_user_question() { USER_NAME.to_string() } else { self.name(r.to) }
+        if r.went_to_user(&self.graph) { USER_NAME.to_string() } else { self.name(r.to) }
     }
 
     /// Open questions to the user that their agents wait for (`/api/graphs` `questions`).

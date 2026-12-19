@@ -89,7 +89,12 @@ impl State {
     }
 
     pub(super) fn name(&self, id: u64) -> String {
-        self.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}"))
+        match self.graph.node(id) {
+            Some(n) => n.name.clone(),
+            // 0 is no agent: what went there went to the user (ask-user spec 2.1).
+            None if id == 0 => super::USER_NAME.to_string(),
+            None => format!("#{id}"),
+        }
     }
 
     pub(super) fn party_name(&self, p: Party) -> String {

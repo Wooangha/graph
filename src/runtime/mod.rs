@@ -49,6 +49,8 @@ mod trimmed;
 mod types;
 
 #[cfg(test)]
+mod ask_followup_tests;
+#[cfg(test)]
 mod ask_tests;
 #[cfg(test)]
 mod block_tests;
@@ -694,7 +696,7 @@ impl AgentRuntime {
         let (to, content) = {
             let s = self.lock();
             let req = s.requests.get(&request_id).ok_or_else(|| anyhow::anyhow!("요청이 없어요 (#{request_id})"))?;
-            anyhow::ensure!(req.ask.is_none(), "질문은 다시 보낼 수 없어요. 물었던 요청을 다시 보내 주세요");
+            anyhow::ensure!(req.ask.is_none() && !req.went_to_user(&s.graph), "질문은 다시 보낼 수 없어요. 물었던 요청을 다시 보내 주세요");
             anyhow::ensure!(
                 !req.open && matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted),
                 "실패하거나 중단된 요청만 다시 보낼 수 있어요"
@@ -1013,8 +1015,19 @@ fn interrupt_request(req: &mut Request, now_ms: i64) {
 }
 
 fn sync_graph_locked(s: &mut State, graph: &Graph) {
+    // Archived by this graph (an older app's whole graph, an undo, another client's diff): its
+    // separate questions close, as with the archive button (ask-user spec 2.2).
+    let archived: Vec<u64> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.archived && s.graph.node(n.id).is_some_and(|old| !old.archived))
+        .map(|n| n.id)
+        .collect();
     s.graph = graph.clone();
     s.max_total_turns = graph.limits.max_total_turns.max(1);
+    for id in archived {
+        s.close_separate_questions(id, "물은 에이전트를 보관했어요");
+    }
     for n in &graph.nodes {
         let st = s.nodes.entry(n.id).or_insert_with(|| NodeState::new(new_token()));
         if st.status != Status::Running {
