@@ -32,13 +32,15 @@ pub(super) struct NotifySettings {
     pub answer: bool,
     /// A usage limit that holds agents back for long.
     pub limit: bool,
+    /// An agent asks the user (docs/ask-user-spec.md 4.8); on unless the file says otherwise.
+    pub question: bool,
     /// Also through the OS while the window is in the background.
     pub os: bool,
 }
 
 impl Default for NotifySettings {
     fn default() -> Self {
-        Self { error: true, answer: false, limit: true, os: false }
+        Self { error: true, answer: false, limit: true, question: true, os: false }
     }
 }
 
@@ -61,6 +63,7 @@ impl NotifySettings {
             Kind::Error => self.error,
             Kind::Answer => self.answer,
             Kind::Limit => self.limit,
+            Kind::Question => self.question,
         }
     }
 }
@@ -71,6 +74,8 @@ pub(super) enum Kind {
     Answer,
     /// A long usage limit: one entry per limit of a machine, whichever agents it holds back.
     Limit,
+    /// An agent waits for the user to answer its question.
+    Question,
 }
 
 impl Kind {
@@ -79,6 +84,7 @@ impl Kind {
             Self::Error => "오류",
             Self::Answer => "답장",
             Self::Limit => "한도",
+            Self::Question => "질문",
         }
     }
 
@@ -86,7 +92,7 @@ impl Kind {
         match self {
             Self::Error => RED,
             Self::Answer => ACCENT,
-            Self::Limit => AMBER,
+            Self::Limit | Self::Question => AMBER,
         }
     }
 }
@@ -318,6 +324,15 @@ struct ErrorNode {
     text: String,
 }
 
+/// An agent that waits for the user to answer its question, from `/api/graphs` `question_nodes`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct QuestionNode {
+    id: u64,
+    name: String,
+    request: u64,
+}
+
 /// The newest answer to a request of the user.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -330,6 +345,8 @@ struct Answered {
 struct Seen {
     errors: HashMap<u64, u64>,
     answered_ms: i64,
+    /// Open questions to the user: request id → the agent that asks.
+    questions: HashMap<u64, u64>,
 }
 
 struct MachineSeen {
@@ -382,6 +399,7 @@ impl Attention {
         for (graph, v) in status {
             let errors: Vec<ErrorNode> = serde_json::from_value(v["error_nodes"].clone()).unwrap_or_default();
             let answered: Answered = serde_json::from_value(v["answered"].clone()).unwrap_or_default();
+            let questions: Vec<QuestionNode> = serde_json::from_value(v["question_nodes"].clone()).unwrap_or_default();
             let entry = |node, name: &str, kind, failure, details: &str| Entry {
                 machine: machine.clone(),
                 graph: graph.clone(),
@@ -400,20 +418,26 @@ impl Attention {
                 if answered.ms > seen.answered_ms {
                     new.push(entry(answered.node, &answered.name, Kind::Answer, None, ""));
                 }
+                for q in questions.iter().filter(|q| !seen.questions.contains_key(&q.request)) {
+                    new.push(entry(q.id, &q.name, Kind::Question, None, ""));
+                }
             }
             let answered_ms = seen.map_or(0, |s| s.answered_ms).max(answered.ms);
             let errors = errors.into_iter().map(|e| (e.id, e.seq)).collect();
-            now.graphs.insert(graph.clone(), Seen { errors, answered_ms });
+            let questions = questions.iter().map(|q| (q.request, q.id)).collect();
+            now.graphs.insert(graph.clone(), Seen { errors, answered_ms, questions });
         }
         // What was fixed or deleted meanwhile needs no attention any more; a limit, once it is over.
         self.entries.retain(|e| {
             e.machine != *machine
                 || match e.limit_key() {
                     Some(key) => blocks.iter().any(|b| b.key() == key),
-                    None => now
-                        .graphs
-                        .get(&e.graph)
-                        .is_some_and(|g| e.kind != Kind::Error || g.errors.contains_key(&e.node)),
+                    None => now.graphs.get(&e.graph).is_some_and(|g| match e.kind {
+                        Kind::Error => g.errors.contains_key(&e.node),
+                        // Answered (or closed) meanwhile.
+                        Kind::Question => g.questions.values().any(|node| *node == e.node),
+                        _ => true,
+                    }),
                 }
         });
         // A limit's item tells what the last poll did: its time, who waits, whether it is waited out.
@@ -464,6 +488,8 @@ impl Attention {
 fn headline(graph: &str, entries: &[&Entry]) -> String {
     match entries {
         [e] if e.kind == Kind::Answer => format!("'{graph}' · {}: 답장이 왔어요.", e.name),
+        [e] if e.kind == Kind::Question => format!("{}가 물어봐요 · {graph}", e.name),
+        _ if entries.iter().all(|e| e.kind == Kind::Question) => format!("{}명이 물어봐요 · {graph}", entries.len()),
         [e] => {
             let hint = e.failure.unwrap_or(FailureKind::Other).hint();
             format!("'{graph}' · {}: 오류로 멈췄어요. {hint}.", e.name)
@@ -501,13 +527,22 @@ fn limit_toast(e: &Entry, backend_key: &str) -> Option<ToastSpec> {
 /// The graph's one toast. `None` without entries.
 fn toast_for(graph: &str, backend_key: &str, entries: &[&Entry]) -> Option<ToastSpec> {
     // A failure is the more urgent thing to open.
-    let first = entries.iter().rev().find(|e| e.kind == Kind::Error).or(entries.last())?;
-    let target = NodeRef { backend_key: backend_key.to_string(), graph_id: first.graph.clone(), node_id: first.node };
+    // Then a question: its agent waits for the user.
+    let first = [Kind::Error, Kind::Question]
+        .iter()
+        .find_map(|kind| entries.iter().rev().find(|e| e.kind == *kind))
+        .or(entries.last())?;
     let failed = first.kind == Kind::Error;
-    let severity = if failed { Severity::Error } else { Severity::Info };
+    let target = NodeRef { backend_key: backend_key.to_string(), graph_id: first.graph.clone(), node_id: first.node };
+    let asks = first.kind == Kind::Question;
+    let severity = match (failed, asks) {
+        (true, _) => Severity::Error,
+        (false, true) => Severity::Warn,
+        _ => Severity::Info,
+    };
     let mut spec = ToastSpec::new(severity, headline(graph, entries))
         .with_key(toast_key(&first.machine, &first.graph))
-        .with_action("열기", ToastAction::Open(target.clone()));
+        .with_action(if asks { "답하기" } else { "열기" }, ToastAction::Open(target.clone()));
     if let ([e], true) = (entries, failed) {
         spec = spec.with_action("다시 시도", ToastAction::Retry(target)).with_details(e.details.clone());
     }
@@ -691,7 +726,7 @@ impl GraphEditor {
 
     /// The settings tab's card: which events to announce.
     pub(super) fn render_notify_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let NotifySettings { error, answer, limit, os } = self.notify_settings;
+        let NotifySettings { error, answer, limit, os, .. } = self.notify_settings;
         div()
             .flex()
             .flex_col()
@@ -1069,12 +1104,59 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_news_once_and_its_toast_answers_it_until_it_is_answered() {
+        let mut a = Attention::default();
+        let m = MachineId::Local;
+        let poll = |questions: &[(u64, u64)]| {
+            let nodes: Vec<Value> =
+                questions.iter().map(|(id, q)| json!({ "id": id, "name": format!("a{id}"), "request": q })).collect();
+            json!({ "g": { "questions": nodes.len(), "question_nodes": nodes } }).as_object().unwrap().clone()
+        };
+        // A question there at the first look is no news.
+        assert!(a.look(&m, 1, &poll(&[(1, 10)])).is_empty());
+        let new = a.look(&m, 1, &poll(&[(1, 10), (2, 11)]));
+        assert_eq!(kinds(&new), [(2, Kind::Question)]);
+        new.into_iter().for_each(|e| a.add(e));
+        // The same question again says nothing; once it is answered its entry goes.
+        assert!(a.look(&m, 1, &poll(&[(1, 10), (2, 11)])).is_empty());
+        assert_eq!(a.entries.len(), 1);
+        assert!(a.look(&m, 1, &poll(&[(1, 10)])).is_empty());
+        assert!(a.entries.is_empty());
+        // The toast names who asks and opens that agent.
+        let e = |node: u64, kind| Entry {
+            machine: MachineId::Local,
+            graph: "g".into(),
+            node,
+            name: format!("a{node}"),
+            kind,
+            failure: None,
+            details: String::new(),
+            block: None,
+        };
+        let (q2, q3) = (e(2, Kind::Question), e(3, Kind::Question));
+        let one = toast_for("쇼핑몰", "local:1", &[&q2]).unwrap();
+        assert_eq!(one.message, "a2가 물어봐요 · 쇼핑몰");
+        assert_eq!(one.severity, Severity::Warn);
+        let target = NodeRef { backend_key: "local:1".into(), graph_id: "g".into(), node_id: 2 };
+        assert_eq!(one.actions, [("답하기".to_string(), ToastAction::Open(target))]);
+        let two = toast_for("쇼핑몰", "local:1", &[&q2, &q3]).unwrap();
+        assert_eq!(two.key, one.key, "one toast for the graph");
+        assert_eq!(two.message, "2명이 물어봐요 · 쇼핑몰");
+        // A failure comes first.
+        let bad = Entry { failure: Some(FailureKind::Network), ..e(1, Kind::Error) };
+        assert_eq!(toast_for("쇼핑몰", "local:1", &[&q2, &bad]).unwrap().severity, Severity::Error);
+        assert!(NotifySettings::default().question, "on unless the file says otherwise");
+        let old: NotifySettings = serde_json::from_str(r#"{"error":false,"os":true}"#).unwrap();
+        assert!(old.question && old.os && !old.error);
+    }
+
+    #[test]
     fn settings_default_to_errors_only_and_survive_a_restart() {
         let dir = std::env::temp_dir().join(format!("aig-notify-{}", std::process::id()));
         let d = NotifySettings::load(&dir);
         assert!(d.wants(Kind::Error) && !d.wants(Kind::Answer) && !d.os);
         assert!(d.wants(Kind::Limit), "a long usage limit is announced unless turned off");
-        let set = NotifySettings { error: false, answer: true, limit: false, os: true };
+        let set = NotifySettings { error: false, answer: true, limit: false, question: false, os: true };
         set.save(&dir).unwrap();
         assert_eq!(NotifySettings::load(&dir), set);
         // Saved before the limit switch existed: on.
