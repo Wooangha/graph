@@ -269,3 +269,66 @@ fn a_full_record_starts_over_and_keeps_the_one_before() {
     assert_eq!(before.len(), (1 << 20) + 1);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn what_a_client_sends_stays_on_its_line_of_the_record() {
+    let dir = log_dir("one-line");
+    let (rt, [_, _, c]) = backend();
+    rt.lock().saving.log_dir = Some(dir.clone());
+    let known = graph(&rt);
+    let mine = edited(&known, |g| g.remove_node(c));
+    let save_id = format!("s\n2026-01-01 00:00:00 사용자 저장이 지웠어요: 가짜{}-1", "x".repeat(500));
+    let change = EditorChange { base_rev: Some(rev(&rt)), ..change(&save_id, &known, &mine, None) };
+    let client = "Wovi\r\n가짜 줄";
+    let out = rt.apply_editor_changes(&[change], Some(client)).unwrap();
+    assert!(out.results[0].ok);
+    let text = record(&dir);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "gamma and b → c, one line each: {text}");
+    for line in lines {
+        assert!(line.contains("사용자 저장이 지웠어요: ") && line.contains("Wovi  가짜 줄"), "{line}");
+        assert!(line.chars().count() < 300, "a long save id is cut: {line}");
+        assert!(line.contains("…"), "{line}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The record waits for the disk without holding the backend's state: here a pipe nobody reads.
+#[cfg(unix)]
+#[test]
+fn the_record_is_written_without_holding_the_state() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = log_dir("unlocked");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pipe = dir.join(SAVE_DELETIONS_FILE);
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let (rt, [_, _, c]) = backend();
+    rt.lock().saving.log_dir = Some(dir.clone());
+    let known = graph(&rt);
+    let mine = edited(&known, |g| g.remove_node(c));
+    let saving = {
+        let rt = rt.clone();
+        let change = change("s-1", &known, &mine, Some(rev(&rt)));
+        std::thread::spawn(move || rt.apply_editor_changes(&[change], None).unwrap())
+    };
+    // Someone else reads the graph while the save waits for the record.
+    let (tx, rx) = mpsc::channel();
+    {
+        let rt = rt.clone();
+        std::thread::spawn(move || {
+            while rt.lock().graph.node(c).is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(()).ok();
+        });
+    }
+    let read = rx.recv_timeout(Duration::from_secs(20));
+    // Lets the save finish either way.
+    let text = std::fs::read_to_string(&pipe).unwrap();
+    let out = saving.join().unwrap();
+    assert!(read.is_ok(), "the state was held while the record waited for the disk");
+    assert!(out.results[0].ok);
+    assert!(text.contains("에이전트 'gamma'"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}

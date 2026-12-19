@@ -43,16 +43,18 @@ fn deletion_lines(diff: &GraphDiff, after: &Graph) -> Vec<String> {
     let deleted_name = |id: u64| {
         diff.node_changes().iter().find(|(i, ..)| *i == id).and_then(|(_, b, _)| b.as_ref()).map(|n| n.name.clone())
     };
-    let name = |id: u64| deleted_name(id).or_else(|| after.node(id).map(|n| n.name.clone())).unwrap_or_default();
+    let name = |id: u64| {
+        one_line(&deleted_name(id).or_else(|| after.node(id).map(|n| n.name.clone())).unwrap_or_default(), NAME_CHARS)
+    };
     let mut lines = Vec::new();
     for (id, b, a) in diff.node_changes() {
         if let (Some(b), None) = (b, a) {
-            lines.push(format!("에이전트 '{}' ({id})", b.name));
+            lines.push(format!("에이전트 '{}' ({id})", one_line(&b.name, NAME_CHARS)));
         }
     }
     for (id, b, a) in diff.group_changes() {
         if let (Some(b), None) = (b, a) {
-            lines.push(format!("그룹 '{}' ({id})", b.name));
+            lines.push(format!("그룹 '{}' ({id})", one_line(&b.name, NAME_CHARS)));
         }
     }
     for (e, b, a) in diff.edge_changes() {
@@ -61,6 +63,44 @@ fn deletion_lines(diff: &GraphDiff, after: &Graph) -> Vec<String> {
         }
     }
     lines
+}
+
+/// How much of a name, save id and client a line of the record keeps.
+const NAME_CHARS: usize = 64;
+const SAVE_ID_CHARS: usize = 64;
+const CLIENT_CHARS: usize = 80;
+
+/// `text` on one line of at most `max` characters: what a client sends can't add lines of its
+/// own to the logs.
+fn one_line(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// Writes `lines` (from [`State::deletion_record`]) to the backend's log and to the record in the
+/// graph's log folder `dir`. Not under the state's lock: it waits for the disk.
+fn write_deletion_record(dir: Option<&std::path::Path>, lines: &[String]) {
+    for line in lines {
+        crate::daemon_log::line(line);
+    }
+    let Some(dir) = dir.filter(|_| !lines.is_empty()) else { return };
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let text: String = lines.iter().map(|l| format!("{now} {l}\n")).collect();
+    let file = dir.join(SAVE_DELETIONS_FILE);
+    // One older file is kept, so the record never grows past twice this.
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() > SAVE_DELETIONS_MAX_BYTES) {
+        std::fs::rename(&file, dir.join(format!("{SAVE_DELETIONS_FILE}.1"))).ok();
+    }
+    let written = std::fs::create_dir_all(dir).and_then(|_| {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| f.write_all(text.as_bytes()))
+    });
+    if let Err(e) = written {
+        crate::daemon_log::line(&format!("저장 기록을 남기지 못했어요 ({}): {e}", dir.display()));
+    }
 }
 
 /// Ids and watermarks past this are refused: nobody makes that many, and `next_id` adds one.
@@ -232,47 +272,25 @@ impl State {
         before.saturating_sub(diff.removals())
     }
 
-    /// Writes down, in the backend's log and the graph's own record, each agent, group and edge
-    /// the user's save that made the newest change deleted.
-    fn record_deletions(&self, rev_before: u64, from: SaveFrom<'_>) {
+    /// The lines of the record for each agent, group and edge the user's save that made the
+    /// newest change deleted; [`write_deletion_record`] writes them.
+    fn deletion_record(&self, rev_before: u64, from: SaveFrom<'_>) -> Vec<String> {
         if self.graph_rev == rev_before {
-            return;
+            return Vec::new();
         }
-        let Some(change) = self.graph_history.entries().back().filter(|c| c.source.editor_save) else { return };
-        let lines = deletion_lines(&change.diff, &self.graph);
-        if lines.is_empty() {
-            return;
-        }
+        let Some(change) = self.graph_history.entries().back().filter(|c| c.source.editor_save) else {
+            return Vec::new();
+        };
         let who = format!(
             "rev {} · save_id {} · {}",
             self.graph_rev,
-            from.save_id.unwrap_or("없음(통째 저장)"),
-            from.client.unwrap_or("0.3.2 이전 앱"),
+            from.save_id.map_or("없음(통째 저장)".into(), |id| one_line(id, SAVE_ID_CHARS)),
+            from.client.map_or("0.3.2 이전 앱".into(), |c| one_line(c, CLIENT_CHARS)),
         );
-        let lines: Vec<String> = lines.iter().map(|item| format!("사용자 저장이 지웠어요: {item} · {who}")).collect();
-        for line in &lines {
-            crate::daemon_log::line(line);
-        }
-        if let Some(dir) = &self.saving.log_dir {
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-            let text: String = lines.iter().map(|l| format!("{now} {l}\n")).collect();
-            let file = dir.join(SAVE_DELETIONS_FILE);
-            // One older file is kept, so the record never grows past twice this.
-            if std::fs::metadata(&file).is_ok_and(|m| m.len() > SAVE_DELETIONS_MAX_BYTES) {
-                std::fs::rename(&file, dir.join(format!("{SAVE_DELETIONS_FILE}.1"))).ok();
-            }
-            let written = std::fs::create_dir_all(dir).and_then(|_| {
-                use std::io::Write as _;
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&file)
-                    .and_then(|mut f| f.write_all(text.as_bytes()))
-            });
-            if let Err(e) = written {
-                crate::daemon_log::line(&format!("저장 기록을 남기지 못했어요 ({}): {e}", dir.display()));
-            }
-        }
+        deletion_lines(&change.diff, &self.graph)
+            .iter()
+            .map(|item| format!("사용자 저장이 지웠어요: {item} · {who}"))
+            .collect()
     }
 
     fn result_of(&self, save_id: &str, applied: Result<ApplyReport, String>) -> SaveResult {
@@ -293,7 +311,13 @@ impl State {
     /// Applies one diff an editor saved. A save that was already applied is answered again, not
     /// applied again. With the revision it was made on, it deletes nothing that someone else
     /// made after that.
-    pub(super) fn save_diff(&mut self, change: &EditorChange, client: Option<&str>) -> SaveResult {
+    /// What it deleted goes to `record`.
+    pub(super) fn save_diff(
+        &mut self,
+        change: &EditorChange,
+        client: Option<&str>,
+        record: &mut Vec<String>,
+    ) -> SaveResult {
         let save_id = change.save_id.as_str();
         if !save_id.is_empty()
             && let Some(done) = self.graph_history.save(save_id)
@@ -313,7 +337,8 @@ impl State {
             self.change_graph(source, |g| diff.apply_checked(g))
         };
         if applied.is_ok() {
-            self.record_deletions(rev_before, SaveFrom { save_id: Some(save_id).filter(|id| !id.is_empty()), client });
+            let from = SaveFrom { save_id: Some(save_id).filter(|id| !id.is_empty()), client };
+            record.extend(self.deletion_record(rev_before, from));
         }
         let mut result = self.result_of(save_id, applied);
         if result.ok {
@@ -327,7 +352,13 @@ impl State {
 
     /// Applies a whole graph an old editor sent, that was based on revision `seen`: only what the
     /// editor changed since, not what agents did meanwhile.
-    pub(super) fn save_graph_from(&mut self, received: Received<'_>, seen: u64) -> Result<SaveResult, String> {
+    /// What it deleted goes to `record`.
+    pub(super) fn save_graph_from(
+        &mut self,
+        received: Received<'_>,
+        seen: u64,
+        record: &mut Vec<String>,
+    ) -> Result<SaveResult, String> {
         let base = self.base_at(seen);
         let mut graph = match received {
             Received::Typed(g) => g.clone(),
@@ -391,7 +422,7 @@ impl State {
         };
         let rev_before = self.graph_rev;
         let applied = self.change_graph(ChangeSource::user_save(), |g| diff.apply_checked(g))?;
-        self.record_deletions(rev_before, SaveFrom::default());
+        record.extend(self.deletion_record(rev_before, SaveFrom::default()));
         for r in renumbered {
             self.graph_history.remember_renumbering(r);
         }
@@ -409,9 +440,12 @@ impl AgentRuntime {
         anyhow::ensure!(self.remote.is_none(), "editor graph updates must be handled by the backend");
         let mut s = self.lock();
         let before = s.graph_rev;
-        let results: Vec<SaveResult> = changes.iter().map(|c| s.save_diff(c, client)).collect();
+        let mut record = Vec::new();
+        let results: Vec<SaveResult> = changes.iter().map(|c| s.save_diff(c, client, &mut record)).collect();
         let out = EditorSave { graph: s.graph.clone(), rev: s.graph_rev, results };
+        let dir = s.saving.log_dir.clone();
         drop(s);
+        write_deletion_record(dir.as_deref(), &record);
         if out.rev != before {
             self.bump();
         }
@@ -434,9 +468,12 @@ impl AgentRuntime {
         anyhow::ensure!(self.remote.is_none(), "editor graph updates must be handled by the backend");
         let mut s = self.lock();
         let before = s.graph_rev;
-        s.save_graph_from(received, seen).map_err(anyhow::Error::msg)?;
+        let mut record = Vec::new();
+        s.save_graph_from(received, seen, &mut record).map_err(anyhow::Error::msg)?;
         let out = (s.graph.clone(), s.graph_rev);
+        let dir = s.saving.log_dir.clone();
         drop(s);
+        write_deletion_record(dir.as_deref(), &record);
         if out.1 != before {
             self.bump();
         }
