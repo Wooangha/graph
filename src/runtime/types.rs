@@ -292,6 +292,78 @@ pub struct Request {
     /// the request anew. Cleared when it sends another request for it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub finish_due: bool,
+    /// A question asked with `ask` (docs/ask-user-spec.md 2.1): to the user (`to` 0) or to whoever
+    /// sent the request its agent was handling. The request stays an ordinary request otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
+}
+
+impl Request {
+    /// A question to the user: only the backend's API closes it, never an agent.
+    pub fn is_user_question(&self) -> bool {
+        self.ask.as_ref().is_some_and(|a| a.to_user)
+    }
+
+    /// A question its agent waits for (no default to go on with).
+    pub fn is_blocking_question(&self) -> bool {
+        self.ask.as_ref().is_some_and(|a| a.default.is_none())
+    }
+}
+
+/// What `ask` asked (docs/ask-user-spec.md 1.1, 2.1).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ask {
+    /// Asked with `to: "user"` (or of the user as the sender of the request): `to` is 0.
+    pub to_user: bool,
+    pub question: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<AskOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommend: Option<String>,
+    /// What the agent goes on with until an answer comes: a default question, which doesn't block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// How it was closed; `None` while it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AskOutcome>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// How a question was closed (docs/ask-user-spec.md 2.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AskOutcome {
+    /// The chosen label and the words written, either or both.
+    Answered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Written in the agent's chat rather than answered on the question.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
+    },
+    /// "알아서 해 주세요".
+    Delegated,
+    /// The request ended while the agent went on with its default.
+    Default,
+    /// The agent took it back (`withdraw_questions`).
+    Withdrawn,
+    /// Closed with its request: stopped, failed, cancelled, expired, archived, deleted.
+    Closed {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

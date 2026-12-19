@@ -144,6 +144,7 @@ impl State {
                 usage: Default::default(),
                 limit_notice_ms: None,
                 finish_due: false,
+                ask: None,
             },
         );
         if let Some(p) = parent.and_then(|p| self.requests.get_mut(&p)) {

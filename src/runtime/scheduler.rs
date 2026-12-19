@@ -2010,6 +2010,7 @@ mod tests {
                     usage: Default::default(),
                     limit_notice_ms: None,
                     finish_due: false,
+                    ask: None,
                 },
             );
             s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));
