@@ -552,8 +552,10 @@ impl GraphEditor {
             Check::Available { version, .. } => UpdateState::Available { version },
         };
         let shown = match &self.update.state {
-            // Ready stays unless something newer than it came out.
-            UpdateState::Ready { staged } => next.version().is_some_and(|v| release::is_newer(v, &staged.version)),
+            // Ready (and a refused macOS swap, still ready) stays unless something newer came out.
+            UpdateState::Ready { staged } | UpdateState::MacBlocked { staged, .. } => {
+                next.version().is_some_and(|v| release::is_newer(v, &staged.version))
+            }
             UpdateState::Downloading { .. } | UpdateState::Swapping { .. } => false,
             // A failure stays until the user does something about it.
             UpdateState::Failed { .. } => manual,
