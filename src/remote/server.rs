@@ -345,6 +345,9 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 .e.SendOut,.e.RequestIn,.e.ReplyIn{border-left-color:var(--blue)}
 .e.System{color:var(--muted);background:transparent}
 .e.Error{border-left-color:var(--err);color:#f0a596}
+.e .fold{display:block;margin-top:6px;font-size:12px;color:var(--muted)}
+.e details.fold summary{cursor:pointer}
+.e details.fold .fold-text{margin-top:4px}
 .composer{display:flex;gap:8px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel)}
 .composer textarea{flex:1;resize:none;height:58px}
 .req{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 12px;margin:6px 0}
@@ -428,6 +431,9 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 const $=s=>document.getElementById(s);
 let token=null,sel=null,tab="log",st=null,busy=false;
 let logNode=null,logNext=0,termNext=0;
+// The node's state when its log was last asked for, and the first line of the turn it was
+// running then (`running_from`): those lines are asked for again when that turn is over.
+let logRun=false,foldFrom=null;
 const KIND={UserIn:"사용자",RequestIn:"요청 수신",ReplyIn:"답장 수신",Assistant:"응답",Thinking:"생각",Tool:"도구",ToolResult:"도구 결과",SendOut:"요청 전송",ReplyOut:"답장",System:"시스템",Error:"오류"};
 const STATUS={idle:"대기",running:"실행 중",waiting:"답장 대기",error:"오류",archived:"보관됨"};
 (function(){const u=new URL(location.href);const t=u.searchParams.get("token");if(t){token=t;u.searchParams.delete("token");history.replaceState(null,"",u.pathname+u.search+u.hash);}})();
@@ -480,14 +486,32 @@ async function pollLog(){
   const n=sel!=null?node(sel):null;renderNodeBar(n);
   const box=$("log");
   if(!n){if(logNode!==null){box.replaceChildren();logNode=null;}if(!box.childNodes.length)box.append(el("div","empty","선택된 에이전트가 없어요"));return;}
-  if(logNode!==sel){box.replaceChildren();logNode=sel;logNext=0;}
-  if(n.log_next_seq===logNext&&box.childNodes.length)return;
-  const j=await api("GET",`/api/node/${sel}/log?since=${logNext}`);
+  const running=n.status==="running";
+  if(logNode!==sel){box.replaceChildren();logNode=sel;logNext=0;foldFrom=null;}
+  // A turn seen running is over: its lines are judged now.
+  const refold=foldFrom!==null&&!running;
+  if(!refold&&running===logRun&&n.log_next_seq===logNext&&box.childNodes.length)return;
+  logRun=running;
+  let since=refold?Math.min(foldFrom,logNext):logNext;
+  let j=await api("GET",`/api/node/${sel}/log?since=${since}`);
   if(logNode!==sel)return;
+  // It ended between two looks (another may have begun): ask again from its first line.
+  if(foldFrom!==null&&foldFrom<since&&j.running_from!==foldFrom){since=foldFrom;j=await api("GET",`/api/node/${sel}/log?since=${since}`);if(logNode!==sel)return;}
   if(j.reset||j.next_seq<logNext){box.replaceChildren();}
+  else if(since<logNext){for(const o of [...box.querySelectorAll("[data-seq],[data-from]")])if(+(o.dataset.seq??o.dataset.from)>=since)o.remove();}
+  foldFrom=j.running_from??null;
   const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
   const empty=box.querySelector(".empty");if(empty&&j.entries.length)empty.remove();
-  for(const e of j.entries){if(e.kind==="ToolResult"&&!e.text)continue;const d=el("div","e "+e.kind);
+  for(const e of j.entries){if(e.kind==="ToolResult"&&!e.text)continue;
+    // Folded by the backend (reply-rules spec 5.2): under the line it goes with, if that is still
+    // here; else shown as a line of its own, so nothing goes missing.
+    const into=e.folded_into!=null?box.querySelector(`.e[data-seq="${e.folded_into}"]`):null;
+    if(into&&e.fold_kind==="same")continue;
+    if(into&&e.fold_kind==="closing"){let f=into.querySelector(":scope > details.fold");
+      if(!f){f=el("details","fold");f.dataset.from=e.seq;f.append(el("summary",null,"마무리 글 보기"));into.append(f);}
+      const t=el("div","fold-text",e.text);t.dataset.from=e.seq;f.append(t);continue;}
+    if(into&&e.fold_kind==="delivered"){const f=el("span","fold",e.req_id!=null?`답장 보냄 · req ${e.req_id}`:"답장 보냄");f.dataset.from=e.seq;into.append(f);continue;}
+    const d=el("div","e "+e.kind);d.dataset.seq=e.seq;
     // An edited waiting message comes again under its request: the old text was never delivered.
     if(e.kind==="UserIn"&&e.req_id){for(const o of box.querySelectorAll(`.UserIn[data-rid="${e.req_id}"]`))o.remove();d.dataset.rid=e.req_id;}
     d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}`),document.createTextNode(e.text));box.append(d);}
@@ -581,5 +605,42 @@ mod tests {
             "const turns=st.max_total_turns==={unlimited}?`${{st.total_turns}}`:`${{st.total_turns}}/${{st.max_total_turns}}`;"
         )));
         assert!(header.contains(" · 턴 ${turns} · "));
+    }
+
+    /// Reply-rules spec test 30, the console's side: it draws what the backend folded under the
+    /// line named, puts every line's seq on it, and asks again for a turn that is over.
+    #[test]
+    fn console_draws_folded_lines_under_their_line() {
+        let poll = CONSOLE_HTML.split_once("async function pollLog(){").unwrap().1.split_once("\n}").unwrap().0;
+        for part in [
+            "d.dataset.seq=e.seq",
+            r#"box.querySelector(`.e[data-seq="${e.folded_into}"]`)"#,
+            r#"if(into&&e.fold_kind==="same")continue;"#,
+            r#"el("summary",null,"마무리 글 보기")"#,
+            "`답장 보냄 · req ${e.req_id}`",
+            r#"const refold=foldFrom!==null&&!running;"#,
+            "if(!refold&&running===logRun&&n.log_next_seq===logNext&&box.childNodes.length)return;",
+            "foldFrom=j.running_from??null;",
+            r#"d.dataset.rid=e.req_id;"#,
+        ] {
+            assert!(poll.contains(part), "{part}");
+        }
+        // Text only ever goes in as text.
+        assert!(!poll.contains("innerHTML"));
+    }
+
+    /// The console's script parses, where `node` is installed.
+    #[test]
+    fn console_script_parses() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let script = CONSOLE_HTML.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
+        let script = script.replace("__UNLIMITED__", "0");
+        let path = std::env::temp_dir().join(format!("ai-graph-console-{}.js", std::process::id()));
+        std::fs::write(&path, script).unwrap();
+        let out = std::process::Command::new("node").arg("--check").arg(&path).output().unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
