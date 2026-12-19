@@ -420,6 +420,63 @@ mod api {
         assert!(!b.hub.quit_requested());
     }
 
+    // ---- ask-user spec 8 stage 1, checks 11 and 16 ----
+
+    /// `dev` handles a request of the user and waits for the user to answer its question.
+    fn dev_asks_the_user(b: &Backend) -> (u64, u64) {
+        let dev = b.nodes[0];
+        let mut s = b.rt.lock();
+        let request = s.new_request(Party::User, dev, "task".into(), None);
+        s.nodes.get_mut(&dev).unwrap().inbox.clear();
+        s.requests.get_mut(&request).unwrap().started_ms = Some(now_ms());
+        let ask = super::super::Ask { to_user: true, question: "어느 쪽?".into(), ..Default::default() };
+        let q = s.new_request_with(Party::Node(dev), 0, "어느 쪽?".into(), Some(request), Some(ask));
+        s.nodes.get_mut(&dev).unwrap().status = Status::Waiting;
+        (request, q)
+    }
+
+    #[test]
+    fn a_graph_that_only_waits_for_the_user_lets_the_backend_be_replaced() {
+        let b = backend(&[false, false]);
+        let (request, q) = dev_asks_the_user(&b);
+        assert_eq!(b.status()["questions"], 1);
+        assert_eq!(b.status()["replaceable"], true, "days of waiting for the user don't keep an old backend");
+        // Not while another agent has work to take, a turn runs, it is paused or unsaved.
+        let other = b.nodes[1];
+        let work = b.rt.lock().new_request(Party::User, other, "more".into(), None);
+        assert_eq!(b.status()["replaceable"], false);
+        refused_busy(b.stop_if_replaceable());
+        {
+            let mut s = b.rt.lock();
+            s.nodes.get_mut(&other).unwrap().inbox.clear();
+            let r = s.requests.get_mut(&work).unwrap();
+            r.open = false;
+            r.status = super::super::RequestStatus::Answered;
+        }
+        assert_eq!(b.status()["replaceable"], true);
+        b.rt.lock().nodes.get_mut(&other).unwrap().status = Status::Running;
+        assert_eq!(b.status()["replaceable"], false);
+        refused_busy(b.stop_if_replaceable());
+        b.rt.lock().nodes.get_mut(&other).unwrap().status = Status::Idle;
+        let retry = RetryState { kind: FailureKind::Network, attempt: 1, at_ms: now_ms() + 60_000 };
+        b.rt.lock().nodes.get_mut(&other).unwrap().retry = Some(retry);
+        assert_eq!(b.status()["replaceable"], false, "a retry is due");
+        b.rt.lock().nodes.get_mut(&other).unwrap().retry = None;
+        b.rt.lock().paused = true;
+        assert_eq!(b.status()["replaceable"], false);
+        b.rt.lock().paused = false;
+        b.hub.set_save_error(&b.graph, "disk full");
+        assert_eq!(b.status()["replaceable"], false);
+        refused_busy(b.stop_if_replaceable());
+        assert!(!b.hub.quit_requested(), "the backend goes on after each 409");
+        b.rt.bump();
+        b.hub.save_changed();
+        assert_eq!(b.status()["replaceable"], true);
+        assert!(b.rt.lock().requests[&request].open && b.rt.lock().requests[&q].open);
+        b.stop_if_replaceable().unwrap();
+        assert!(b.hub.quit_requested());
+    }
+
     #[test]
     fn a_limit_with_an_unknown_reset_keeps_the_backend() {
         let b = backend(&[false]);
