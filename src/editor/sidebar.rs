@@ -10,9 +10,6 @@ use std::rc::Rc;
 
 use crate::quota::{self, QuotaInfo};
 use crate::quota_ahead;
-
-/// How old the account check may get while the overview shows before it is checked again.
-const QUOTA_STALE_SECS: i64 = 30 * 60;
 use crate::runtime::{Status, Usage};
 
 use super::components::{
@@ -534,7 +531,7 @@ impl GraphEditor {
                 Some(id) => self.render_node_panel(id, cx),
                 None => {
                     // Again after a while: the toolbar's week chip goes by it.
-                    let old = |q: &super::QuotaView| quota::now_secs() - q.checked_at > QUOTA_STALE_SECS;
+                    let old = |q: &super::QuotaView| quota::now_secs() - q.received_at > QUOTA_STALE_SECS;
                     if self.shown_quota().is_none_or(old) && !self.quota_loading_here() {
                         self.refresh_quota(cx);
                     }
@@ -1113,15 +1110,20 @@ impl GraphEditor {
     /// is used: from the last account check of the machine shown.
     fn weekly_runs_out(&self, now: i64) -> Vec<(Runtime, f64)> {
         let Some(shown) = self.shown_quota() else { return Vec::new() };
-        let claude = shown.claude.clone().unwrap_or_else(quota::claude_quota);
-        [(Runtime::CodexCli, shown.codex.clone()), (Runtime::Agy, shown.agy.clone()), (Runtime::ClaudeCli, claude)]
-            .into_iter()
-            .filter_map(|(rt, info)| {
-                let QuotaInfo::Available(q) = info else { return None };
-                let w = quota_ahead::weekly_window(&q, now).filter(|w| quota_ahead::runs_out_before_reset(w, now))?;
-                Some((rt, w.used_percent))
-            })
-            .collect()
+        // Drawn every frame: Claude's from memory only, not its file.
+        let claude = shown.claude.clone().or_else(|| quota::claude_quota_in_memory().map(QuotaInfo::Available));
+        [
+            (Runtime::CodexCli, Some(shown.codex.clone())),
+            (Runtime::Agy, Some(shown.agy.clone())),
+            (Runtime::ClaudeCli, claude),
+        ]
+        .into_iter()
+        .filter_map(|(rt, info)| {
+            let Some(QuotaInfo::Available(q)) = info else { return None };
+            let w = quota_ahead::weekly_window(&q, now).filter(|w| quota_ahead::runs_out_before_reset(w, now))?;
+            Some((rt, w.used_percent))
+        })
+        .collect()
     }
 
     /// Account rate-limit windows reported by the CLIs themselves (see `crate::quota`).
@@ -2289,6 +2291,9 @@ impl GraphEditor {
 }
 
 /// The box a toolbar dropdown draws its items in. Clicking outside closes it.
+/// How old the account check may get while the overview shows before it is checked again.
+const QUOTA_STALE_SECS: i64 = 30 * 60;
+
 pub(super) fn toolbar_menu_panel(id: &'static str, cx: &mut Context<GraphEditor>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)

@@ -86,6 +86,14 @@ pub fn warning(w: &LimitWindow, now: i64) -> Option<String> {
     ))
 }
 
+/// Whether the Antigravity window `label` ("Gemini Models · 주간") is of the group that runs
+/// `model`: the group's name names the model's family. Not known without a model.
+pub fn agy_group_runs(label: &str, model: &str) -> bool {
+    let group = label.split(" · ").next().unwrap_or_default().to_ascii_lowercase();
+    let model = model.to_ascii_lowercase();
+    ["gemini", "claude", "gpt"].iter().any(|family| model.contains(family) && group.contains(family))
+}
+
 /// "3h ago", "2d ago".
 fn ago(at: i64, now: i64) -> String {
     let secs = (now - at).max(0);
@@ -114,6 +122,10 @@ pub fn runtime_usage(runtime: Runtime, now: i64) -> Option<serde_json::Map<Strin
 static READINGS: std::sync::Mutex<Vec<(Runtime, AccountQuota, i64)>> = std::sync::Mutex::new(Vec::new());
 #[cfg(not(test))]
 static LAST_ASKED: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
+/// Claude's reading from its file when this process has none in memory, and when it was read:
+/// the file is read once a minute at most (callers hold the runtime's lock).
+#[cfg(not(test))]
+static CLAUDE_FILE: std::sync::Mutex<Option<(i64, Option<AccountQuota>)>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
@@ -148,8 +160,18 @@ pub fn reading(runtime: Runtime) -> Option<(AccountQuota, i64)> {
     #[cfg(not(test))]
     {
         if runtime == Runtime::ClaudeCli {
-            let q = crate::quota::claude_quota_latest()?;
-            let at = q.observed_at.unwrap_or_else(crate::quota::now_secs);
+            let now = crate::quota::now_secs();
+            let q = match crate::quota::claude_quota_in_memory() {
+                Some(q) => q,
+                None => {
+                    let mut file = CLAUDE_FILE.lock().ok()?;
+                    if file.as_ref().is_none_or(|(at, _)| now - at >= 60) {
+                        *file = Some((now, crate::quota::claude_quota_latest()));
+                    }
+                    file.as_ref()?.1.clone()?
+                }
+            };
+            let at = q.observed_at.unwrap_or(now);
             return Some((q, at));
         }
         READINGS.lock().ok().and_then(|all| kept(&all))

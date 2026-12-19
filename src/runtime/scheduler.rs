@@ -798,8 +798,13 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
                     let plan = if logged_retries.is_some() {
                         crate::quota::quota_backoff(now_secs, prior_retries)
                     } else {
-                        crate::quota::quota_retry_plan(
+                        // The model it ran: Antigravity's limits are per model group.
+                        let model = s.graph.node(id).map_or_else(String::new, |node| {
+                            super::defaults::agent_model(&s.graph, node, s.cli_defaults(node).as_ref()).0
+                        });
+                        crate::quota::quota_retry_plan_for(
                             runtime,
+                            &model,
                             &err,
                             now_secs,
                             prior_retries,
