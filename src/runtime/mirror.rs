@@ -1813,4 +1813,31 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("넣지 못했어요")), "{notes:?}");
         assert_eq!(live.stored().node(spawned).unwrap().name, "agent-made");
     }
+
+    #[test]
+    fn a_connection_without_the_editors_view_still_deletes_nothing_the_editor_never_took() {
+        let live = Live::new("no-view");
+        let [a, _] = live.ids;
+        // The editor's copy, from before an agent adds D.
+        let (mut mine, mut seen) = live.editor.lock().unwrap().clone();
+        let d = live.backend.tool_spawn_node(a, &json!({"name":"dee","description":"work"})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        live.wait("the client sees D", |l| l.shown().node(d).is_some());
+        // A new connection knows only the backend's graph, which has D; the editor didn't take
+        // it and switches a limit off.
+        live.binding().edits.lock().unwrap().view = None;
+        mine.limits.max_nodes = 7;
+        live.hold(true);
+        live.client.sync_editor(&mut mine, &mut seen);
+        let bases: Vec<u64> = live.binding().edits.lock().unwrap().pending.iter().map(|p| p.base_rev).collect();
+        assert_eq!(bases, [seen], "the diff says the editor's revision, not the connection's");
+        live.sent();
+        let g = live.stored();
+        assert!(g.node(d).is_some(), "an agent the editor never took is not deleted");
+        assert!(g.edges.iter().any(|e| e.from == a && e.to == d));
+        assert_eq!(g.limits.max_nodes, 7);
+        let notes = live.binding().take_notes();
+        assert!(notes.iter().any(|n| n.contains("지우지 않았어요")), "{notes:?}");
+    }
 }
