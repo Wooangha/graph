@@ -49,6 +49,8 @@ mod trimmed;
 mod types;
 
 #[cfg(test)]
+mod ask_tests;
+#[cfg(test)]
 mod block_tests;
 #[cfg(test)]
 mod cancel_tests;
@@ -1142,8 +1144,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
 }
 
 /// What closes a question saved by an older backend, which dropped its `ask` (ask-user spec 6).
-const LEGACY_QUESTION: &str =
-    "[system_error] 예전 버전에서 저장돼 질문을 이어 갈 수 없어요. 필요하면 다시 물어보세요";
+const LEGACY_QUESTION: &str = "[system_error] 예전 버전에서 저장돼 질문을 이어 갈 수 없어요. 필요하면 다시 물어보세요";
 
 /// A node's MCP token: who is calling. Random, as hard to guess as the API token.
 fn new_token() -> String {

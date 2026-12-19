@@ -179,6 +179,8 @@ impl State {
             return;
         }
         req.open = false;
+        // Closed, it waits for nothing (its questions close below).
+        req.pending = 0;
         req.status = if error { RequestStatus::Error } else { RequestStatus::Answered };
         req.reply = Some(content.clone());
         req.finished_ms = Some(chrono::Local::now().timestamp_millis());
