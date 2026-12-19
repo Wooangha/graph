@@ -66,9 +66,7 @@ impl GraphEditor {
         // Agent chips: everyone who sent or received a request.
         let mut involved: Vec<(u64, String)> = all_reqs
             .iter()
-            .flat_map(|r| {
-                [(!to_user(r)).then_some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }]
-            })
+            .flat_map(|r| [(!to_user(r)).then_some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }])
             .flatten()
             .collect::<std::collections::BTreeSet<u64>>()
             .into_iter()

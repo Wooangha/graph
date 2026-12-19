@@ -600,6 +600,8 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
             match s.nodes.get(&n.id) {
                 Some(st) => {
                     v["status"] = json!(st.status.label());
+                    // Shown as `질문 대기` (ask-user spec 4.1).
+                    v["waiting_for_user"] = json!(s.waits_for_user(n.id));
                     v["queued"] = json!(st.queued());
                     let (current, current_more) = flat_current(st);
                     v["inbox"] = json!(st.flat_inbox());
@@ -793,7 +795,8 @@ fn answer_question(rt: &AgentRuntime, question: u64, body: &Value) -> ApiResult 
     let answer: UserAnswer =
         serde_json::from_value(body.clone()).map_err(|e| api_err(400, format!("invalid answer: {e}")))?;
     match rt.answer_question(question, answer) {
-        Ok(()) => Ok(json!({ "ok": true, "question_id": question })),
+        // A paused graph hands the answer on when it goes on (ask-user spec 4.3).
+        Ok(()) => Ok(json!({ "ok": true, "question_id": question, "paused": rt.lock().paused })),
         Err(AnswerError::NotFound) => Err(api_err(404, format!("질문이 없어요 (#{question})"))),
         Err(AnswerError::Invalid(why)) => Err(api_err(400, why)),
         Err(AnswerError::Closed { reason, outcome }) => {

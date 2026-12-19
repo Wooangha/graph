@@ -63,8 +63,12 @@ fn an_older_backends_question_is_the_users_everywhere_and_cant_be_sent_again() {
     again.resume_project(&project, true);
 
     let job = again.collect_tick_at(crate::quota::now_secs()).into_iter().next().expect("a turn for dev");
-    assert!(job.prompt.contains(&format!("[error for your request {q}, from 사용자 · #")), "{}", job.prompt);
-    assert!(!job.prompt.contains("#0"), "{}", job.prompt);
+    let header = format!("[error for your request {q}, from 사용자 · #");
+    let at = job.prompt.find(&header).unwrap_or_else(|| panic!("{}", job.prompt)) + header.len();
+    // The turn's nonce may start with 0 (one turn in 16): it is no agent 0.
+    let nonce: String = job.prompt[at..].chars().take(6).collect();
+    let without_nonce = job.prompt.replace(&format!("#{nonce}"), "#nonce");
+    assert!(!without_nonce.contains("#0"), "{}", job.prompt);
     let s = again.lock();
     let log = &s.nodes[&dev].log;
     assert!(log.iter().any(|e| e.text.starts_with(&format!("← 사용자 답장 (req {q}): "))), "{log:?}");

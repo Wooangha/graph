@@ -1402,7 +1402,9 @@ impl GraphEditor {
         let query = self.act.search.active_query();
         // 0 is no agent: what came from there came from the user (ask-user spec 2.1).
         let name_of = |n: u64| {
-            self.graph.node(n).map_or_else(|| if n == 0 { "사용자".into() } else { format!("#{n}") }, |x| x.name.clone())
+            self.graph
+                .node(n)
+                .map_or_else(|| if n == 0 { "사용자".into() } else { format!("#{n}") }, |x| x.name.clone())
         };
         let filter = self.activity_filter;
         let history_key = (self.active_machine.clone(), self.active_graph_id.clone(), id);

@@ -1451,6 +1451,62 @@ mod tests {
         assert!(!state.to_string().contains("#0"), "{state}");
     }
 
+    /// Ask-user stage 3 test 1, the backend's side: the web console's questions are `/api/inbox`'s,
+    /// with every field its script reads; an agent's markup comes as text; the answer goes through
+    /// the route the app uses and says whether the graph is paused.
+    #[test]
+    fn the_web_consoles_questions_are_the_inboxs_and_its_answer_is_the_apps() {
+        let f = fixture();
+        let c = client(&f);
+        let gid = f.hub.active().unwrap().id.clone();
+        boss_asks(&f, 900, 901, &["<b>장바구니</b>", "최근 주문"]);
+        {
+            let mut s = f.rt.lock();
+            let ask = s.requests.get_mut(&901).unwrap().ask.as_mut().unwrap();
+            ask.question = "<img src=x onerror=alert(1)> 무엇을?\u{202E}".into();
+            ask.context = "**배경** https://example.com".into();
+            ask.recommend = Some("<b>장바구니</b>".into());
+        }
+        f.rt.bump();
+        // The agent shows as waiting for the user's answer; its question as waiting for it.
+        let state = c.call("GET", &format!("/api/g/{gid}/state"), None).unwrap();
+        assert_eq!(state["nodes"][0]["waiting_for_user"], true);
+        let asked = state["requests"].as_array().unwrap().iter().find(|r| r["id"] == 901).unwrap();
+        assert_eq!((asked["status"].as_str(), asked["ask"]["to_user"].as_bool()), (Some("Open"), Some(true)));
+        let graphs = c.call("GET", "/api/graphs", None).unwrap();
+        assert!(graphs["inbox_rev"].is_u64() && graphs["started_ms"].is_i64(), "{graphs}");
+        let inbox = c.call("GET", "/api/inbox", None).unwrap();
+        let q = inbox["questions"].as_array().unwrap().iter().find(|q| q["id"] == 901).unwrap().clone();
+        for key in ["graph", "id", "name", "graph_name", "created_ms", "upstream_closed", "blocking", "path"] {
+            assert!(!q[key].is_null(), "{key}: {q}");
+        }
+        assert_eq!(q["graph"], gid.as_str());
+        assert_eq!(q["name"], "boss");
+        assert!(q["path"]["agents"].is_array());
+        assert_eq!(q["blocking"], true);
+        assert_eq!(q["ask"]["question"], "<img src=x onerror=alert(1)> 무엇을?");
+        assert_eq!(q["ask"]["context"], "**배경** https://example.com");
+        assert_eq!(q["ask"]["options"][0]["label"], "<b>장바구니</b>");
+        assert_eq!(q["ask"]["recommend"], "<b>장바구니</b>");
+        // As the console sends it.
+        let url = format!("/api/g/{}/question/{}/answer", gid, q["id"]);
+        let out = c.call("POST", &url, Some(&json!({ "choice": "<b>장바구니</b>", "text": "첫 줄에" }))).unwrap();
+        assert_eq!((out["ok"].clone(), out["paused"].clone()), (json!(true), json!(false)));
+        assert!(!question(&f, 901).open);
+        let state = c.call("GET", &format!("/api/g/{gid}/state"), None).unwrap();
+        assert_eq!(state["nodes"][0]["waiting_for_user"], false);
+        let after = c.call("GET", "/api/graphs", None).unwrap();
+        assert_ne!(after["inbox_rev"], graphs["inbox_rev"]);
+        let inbox = c.call("GET", "/api/inbox", None).unwrap();
+        assert!(inbox["questions"].as_array().unwrap().iter().all(|q| q["id"] != 901));
+        // A paused graph takes the answer and says so.
+        boss_asks(&f, 900, 902, &[]);
+        f.rt.lock().paused = true;
+        let out = c.call("POST", &format!("/api/g/{gid}/question/902/answer"), Some(&json!({ "text": "네" }))).unwrap();
+        assert_eq!(out["paused"], true);
+        assert!(!question(&f, 902).open);
+    }
+
     #[test]
     fn stop_releases_port_and_thread() {
         let f = fixture();
