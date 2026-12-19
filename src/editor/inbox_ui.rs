@@ -1585,7 +1585,7 @@ impl GraphEditor {
                         .line_height(relative(1.45))
                         .text_color(rgb(MUTED))
                         .at_most_lines(2)
-                        .child(view::reply_glance(&reply.preview, truncated))
+                        .child(r.glance.clone())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toggle_reply(&toggle_key, node, truncated, cx);
                         })),

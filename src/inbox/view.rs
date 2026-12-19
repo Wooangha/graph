@@ -58,6 +58,8 @@ pub struct ViewReply {
     pub place: String,
     pub read: bool,
     pub reply: InboxReply,
+    /// Its folded text (`reply_glance`), made once here rather than on every render.
+    pub glance: String,
 }
 
 /// The inbox's sections in their order (spec 4.2): questions oldest first, the rest newest first.
@@ -212,6 +214,7 @@ pub fn build(machines: &[MachineInput<'_>], read: &ReadMarks) -> InboxView {
                 machine: m.machine.to_string(),
                 place: place(m.label, &r.graph_name, several),
                 read: read.is_read(m.machine, &r.graph, r.id),
+                glance: reply_glance(&r.preview, r.truncated),
                 reply: r.clone(),
             });
         }
@@ -260,19 +263,26 @@ pub fn keep_order<K: Clone + Eq + std::hash::Hash>(shown: &[K], now: &[K]) -> Ve
 
 /// A folded reply's text (spec 4.5 "접힌 답장"): the preview as one paragraph to read, without
 /// the marks of its markdown. `truncated`: the backend cut the reply at `PREVIEW_CHARS`, so its
-/// last word is likely cut too; it goes, and `…` says there is more. The row clamps it to two
-/// lines by its real width.
+/// last word is likely cut too; it goes, and `…` says there is more. The marks the cut left
+/// unclosed on its last line go too. The row clamps it to two lines by its real width.
 pub fn reply_glance(preview: &str, truncated: bool) -> String {
     let text = plain_text(preview);
     let mut pieces: Vec<Piece> = Vec::new();
-    let mut lines = text.lines();
+    // The line the cut is in: the last one with something on it. Marks pair within a line here,
+    // so the cut can leave one unclosed only there.
+    let cut_line = if truncated {
+        text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).last().map(|(k, _)| k)
+    } else {
+        None
+    };
+    let mut lines = text.lines().enumerate();
     // The preview ends inside a code block: the cut is in the code, not in a word that shows.
     let mut ends_in_code = false;
-    while let Some(line) = lines.next() {
+    while let Some((k, line)) = lines.next() {
         if let Some((mark, len)) = fence(line) {
             let mut count = 0;
             let mut closed = false;
-            for inner in lines.by_ref() {
+            for (_, inner) in lines.by_ref() {
                 if fence(inner).is_some_and(|(m, l)| m == mark && l >= len && inner.trim().chars().all(|c| c == mark)) {
                     closed = true;
                     break;
@@ -284,7 +294,7 @@ pub fn reply_glance(preview: &str, truncated: bool) -> String {
             continue;
         }
         ends_in_code = false;
-        if let Some(piece) = line_piece(line) {
+        if let Some(piece) = line_piece(line, cut_line == Some(k)) {
             pieces.push(piece);
         }
     }
@@ -336,8 +346,9 @@ fn fence(line: &str) -> Option<(char, usize)> {
     (len >= 3).then_some((mark, len))
 }
 
-/// A line as the glance has it (spec 4.5 step 2); `None` for a line that is left out.
-fn line_piece(line: &str) -> Option<Piece> {
+/// A line as the glance has it (spec 4.5 step 2); `None` for a line that is left out. `cut`: the
+/// preview was cut at its end, so a mark it leaves open goes (spec 4.5 step 5).
+fn line_piece(line: &str, cut: bool) -> Option<Piece> {
     let t = line.trim();
     if t.is_empty() || is_rule(t) {
         return None;
@@ -346,12 +357,18 @@ fn line_piece(line: &str) -> Option<Piece> {
         if t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && t.contains('-') {
             return None;
         }
-        let cells: Vec<String> =
-            table_cells(t).iter().map(|c| inline(c.trim())).filter(|c| !c.trim().is_empty()).collect();
+        let cells = table_cells(t);
+        let last = cells.len() - 1;
+        let cells: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(k, c)| inline(c.trim(), cut && k == last))
+            .filter(|c| !c.trim().is_empty())
+            .collect();
         return Some(Piece { text: cells.join(" · "), list: false });
     }
     if let Some(rest) = t.strip_prefix('>') {
-        return line_piece(rest);
+        return line_piece(rest, cut);
     }
     let hashes = t.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && (t.len() == hashes || t[hashes..].starts_with(' ')) {
@@ -360,14 +377,14 @@ fn line_piece(line: &str) -> Option<Piece> {
         if open.is_empty() || open.ends_with(' ') {
             rest = open.trim_end();
         }
-        return Some(Piece { text: inline(rest), list: false });
+        return Some(Piece { text: inline(rest, cut), list: false });
     }
     if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")) {
         let rest = rest.trim_start();
         let rest = ["[ ] ", "[x] ", "[X] "].iter().find_map(|task| rest.strip_prefix(task)).unwrap_or(rest);
-        return Some(Piece { text: inline(rest), list: true });
+        return Some(Piece { text: inline(rest, cut), list: true });
     }
-    Some(Piece { text: inline(t), list: false })
+    Some(Piece { text: inline(t, cut), list: false })
 }
 
 /// `---`, `***`, `___` (three or more of one, spaces between allowed).
@@ -409,10 +426,11 @@ struct Tok {
     literal: bool,
 }
 
-/// A line without its inline marks (spec 4.5 step 3).
-fn inline(text: &str) -> String {
+/// A line without its inline marks (spec 4.5 step 3). `cut`: it ends where the preview was cut;
+/// the `**`, `~~`, backtick and `[` the cut leaves open go too (step 5).
+fn inline(text: &str, cut: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
-    emphasis(&scan(&chars))
+    emphasis(&scan(&chars, cut), cut)
 }
 
 fn starts_with_at(chars: &[char], at: usize, word: &str) -> bool {
@@ -420,8 +438,9 @@ fn starts_with_at(chars: &[char], at: usize, word: &str) -> bool {
 }
 
 /// Escapes, code, links, pictures and addresses: what is left of them, marked literal where it
-/// must keep its `*` and `_`.
-fn scan(chars: &[char]) -> Vec<Tok> {
+/// must keep its `*` and `_`. `cut`: `chars` end at the preview's cut, so a backtick that doesn't
+/// close goes, a `[` that doesn't close goes, and a link cut in its address keeps only its text.
+fn scan(chars: &[char], cut: bool) -> Vec<Tok> {
     let literal = |s: &str| s.chars().map(|c| Tok { c, literal: true }).collect::<Vec<_>>();
     let mut out = Vec::new();
     let mut i = 0;
@@ -459,7 +478,9 @@ fn scan(chars: &[char]) -> Vec<Tok> {
                     i = j + run;
                 }
                 None => {
-                    out.extend(literal(&"`".repeat(run)));
+                    if !cut {
+                        out.extend(literal(&"`".repeat(run)));
+                    }
                     i += run;
                 }
             }
@@ -476,9 +497,29 @@ fn scan(chars: &[char]) -> Vec<Tok> {
         if c == '['
             && let Some((text_end, end)) = link_at(chars, i)
         {
-            out.extend(scan(&chars[i + 1..text_end]));
+            out.extend(scan(&chars[i + 1..text_end], false));
             i = end + 1;
             continue;
+        }
+        if cut && (c == '[' || (c == '!' && chars.get(i + 1) == Some(&'['))) {
+            let open = if c == '!' { i + 1 } else { i };
+            match bracket_end(chars, open) {
+                // Its `]` is past the cut.
+                None if c == '[' => {
+                    i += 1;
+                    continue;
+                }
+                // Its address is cut: the rest of the line is that address.
+                Some(text_end) if chars.get(text_end + 1) == Some(&'(') => {
+                    if c == '!' {
+                        out.extend(literal("(그림)"));
+                    } else {
+                        out.extend(scan(&chars[open + 1..text_end], false));
+                    }
+                    break;
+                }
+                _ => {}
+            }
         }
         if c == '<'
             && ["https://", "http://", "mailto:"].iter().any(|s| starts_with_at(chars, i + 1, s))
@@ -507,22 +548,7 @@ fn scan(chars: &[char]) -> Vec<Tok> {
 /// `[text](address)` at `open` (its `[`): where the text ends (its `]`) and where the link does
 /// (its `)`).
 fn link_at(chars: &[char], open: usize) -> Option<(usize, usize)> {
-    let mut depth = 0;
-    let mut i = open;
-    let text_end = loop {
-        match chars.get(i)? {
-            '\\' => i += 1,
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    };
+    let text_end = bracket_end(chars, open)?;
     if chars.get(text_end + 1) != Some(&'(') {
         return None;
     }
@@ -543,10 +569,32 @@ fn link_at(chars: &[char], open: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// The `]` that closes the `[` at `open`.
+fn bracket_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = open;
+    loop {
+        match chars.get(i)? {
+            '\\' => i += 1,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// `**`, `__`, `*`, `_` and `~~` that pair up go; their text stays. `_`, `__` and a single `*`
 /// pair only on a word's edges, so `file_name_here` and `2*3*4` keep theirs; `**` and `~~` may
-/// touch a word (`**결론**은`). A mark that pairs with none stays.
-fn emphasis(toks: &[Tok]) -> String {
+/// touch a word (`**결론**은`). A mark that pairs with none stays, but with `cut` (the line ends at
+/// the preview's cut) a `**` or `~~` that opens and finds no closer goes, with the rest of its run
+/// (`***`): its closer was cut off.
+fn emphasis(toks: &[Tok], cut: bool) -> String {
     let n = toks.len();
     let mut gone = vec![false; n];
     let mark = |k: usize| (!toks[k].literal && matches!(toks[k].c, '*' | '_' | '~')).then_some(toks[k].c);
@@ -579,6 +627,14 @@ fn emphasis(toks: &[Tok]) -> String {
             for j in (i..i + len).chain(k..k + len) {
                 gone[j] = true;
             }
+        } else if cut && double && c != '_' && !after(&gone, i + len).is_some_and(char::is_whitespace) {
+            let mut j = i;
+            while j < n && !gone[j] && mark(j) == Some(c) {
+                gone[j] = true;
+                j += 1;
+            }
+            i = j;
+            continue;
         }
         i += len;
     }
@@ -1078,6 +1134,42 @@ mod tests {
             ("예:\n```\nlet a = 1;\nlet b", true, "예: (코드 2줄)…"),
         ] {
             assert_eq!(reply_glance(preview, truncated), glance, "{preview:?} {truncated}");
+        }
+    }
+
+    /// Spec 4.5 step 5: the `**`, `~~`, backtick and `[` the cut leaves open on its last line go;
+    /// whole, the same reply keeps them as written (step 3).
+    #[test]
+    fn a_cut_glance_drops_the_marks_its_cut_left_open() {
+        for (preview, cut, whole) in [
+            ("결과: **모두 통과였어요. 그래서 계획한 방식 그", "결과: 모두 통과였어요. 그래서 계획한 방식…", None),
+            ("~~지운 줄이 길게 이어지다 그", "지운 줄이 길게 이어지다…", None),
+            ("명령은 `cargo test --workspace 그", "명령은 cargo test --workspace…", None),
+            ("명령은 ``cargo test --workspace 그", "명령은 cargo test --workspace…", None),
+            ("[글", "글…", None),
+            ("참고: [설계 문서와 결정 그", "참고: 설계 문서와 결정…", None),
+            ("**바깥 [링크 글 그", "바깥 링크 글…", None),
+            ("***둘 다 굵게 그", "둘 다 굵게…", None),
+            // The cut is the very end of a mark.
+            ("결과 **", "결과…", None),
+            // Cut in a link's address: its text stays, as a whole link's would.
+            ("[설계 문서 보기](https://docs.example.com/a_b", "설계 문서…", None),
+            ("![화면](shot.p", "(그림)…", None),
+            // The last line of a table, a list, a quote.
+            ("| a | **굵 그", "a · 굵…", Some("a · **굵 그")),
+            ("- `목록의 코드 그", "목록의 코드…", Some("`목록의 코드 그")),
+            ("> ~~인용 안 그", "인용 안…", Some("~~인용 안 그")),
+            // Blank lines after the cut line: still that line.
+            ("**모두\n\n", "모두…", Some("**모두")),
+            // What pairs still pairs.
+            ("**굵게** 그리고 ~~지움 그", "굵게 그리고 지움…", Some("굵게 그리고 ~~지움 그")),
+            // Single marks never pair across a cut, so they stay.
+            ("2*3*4 file_name_here *홀로 그", "2*3*4 file_name_here *홀로…", None),
+            // Marks pair within a line: an earlier line's are not the cut's.
+            ("**앞 줄\n뒤 줄 그", "**앞 줄 · 뒤 줄…", Some("**앞 줄 · 뒤 줄 그")),
+        ] {
+            assert_eq!(reply_glance(preview, true), cut, "{preview:?}");
+            assert_eq!(reply_glance(preview, false), whole.unwrap_or(preview), "{preview:?}");
         }
     }
 
