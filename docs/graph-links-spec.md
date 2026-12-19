@@ -243,6 +243,7 @@ This request comes from another graph. Its sender works in <folder>; you work in
 - 답은 지금처럼 `reply_message(17)`이나 턴의 마지막 메시지다.
 - 사용자 화면에서 이 요청은 다른 에이전트의 요청과 같은 모양이고 이름만 `기획팀/기획`이다. 이름의 툴팁은 `기획팀에서는 요청 #41이에요`. 2단계부터 툴팁 옆의 `↗`로 그 그래프의 그 에이전트를 연다. A 쪽도 같다.
 - 대기 메시지 규약(pending-messages-spec.md)의 "다른 에이전트 · 요청 N"에 외부 요청도 들어간다.
+- 이 요청을 처리하는 에이전트는 `ask`로 보낸 쪽(다른 그래프)에 묻지 못하고 사용자에게만 묻는다([질문 규약](ask-user-spec.md) 1.2절). 질문 규약 1단계의 `tool_ask`에는 그래프 연결이 없어서 이 검사가 없다. 이 규약을 구현할 때 `tool_ask`에 함께 넣는다: `to` 없이 부르면 `request 17 comes from another graph; use to:"user" to ask the user` [추정: 글].
 
 ## 6. 멈춤
 
