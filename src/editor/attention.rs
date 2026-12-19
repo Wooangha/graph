@@ -75,6 +75,21 @@ impl NotifySettings {
             Kind::Limit | Kind::Question => self.question_os,
         }
     }
+
+    /// How a new item of `kind` is told (4.8). The two question switches are independent: with
+    /// `질문` off a question has no toast, yet `창이 뒤에 있을 때 질문과 한도 알리기` still tells
+    /// the OS. Errors, replies and limits reach the OS only along with their toast.
+    fn announce(self, kind: Kind) -> Announce {
+        Announce { toast: self.wants(kind), os_alone: kind == Kind::Question && self.question_os }
+    }
+}
+
+/// See [`NotifySettings::announce`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Announce {
+    toast: bool,
+    /// Without a toast, still the OS notice while the window is in the background.
+    os_alone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,7 +428,9 @@ impl Attention {
                 machine: machine.clone(),
                 graph: graph.clone(),
                 node,
-                name: name.to_string(),
+                // Agents give their own names: on one line, nothing hidden, cut (5.2). The toast
+                // and the OS (a lock screen) say them.
+                name: crate::inbox::display_name(name),
                 kind,
                 failure,
                 details: details.to_string(),
@@ -491,6 +508,15 @@ impl Attention {
     /// An agent's entries in a graph (a limit has a toast of its own).
     fn of_graph(&self, machine: &MachineId, graph: &str) -> Vec<&Entry> {
         self.entries.iter().filter(|e| e.machine == *machine && e.graph == graph && e.kind != Kind::Limit).collect()
+    }
+
+    /// The error news of agent `node` (what `지우기` in the inbox takes away).
+    fn errors_of_agent(&self, machine: &MachineId, graph: &str, node: u64) -> Vec<Entry> {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == Kind::Error && e.machine == *machine && e.graph == graph && e.node == node)
+            .cloned()
+            .collect()
     }
 
     pub fn forget_machine(&mut self, machine: &MachineId) {
@@ -585,6 +611,24 @@ fn notify_os_titled(summary: String, body: String) {
     });
 }
 
+/// What the OS says about a graph's news while the window is in the background (4.8): with errors
+/// or replies and `os` on, the toast's words (their names and the graph's cleaned, 5.2); else for
+/// questions and `question_os` on, only who asks and where. `None`: nothing.
+fn os_notice(s: NotifySettings, headline: &str, graph: &str, news: &[(Kind, String)]) -> Option<(String, String)> {
+    let asking: Vec<&str> = news.iter().filter(|(k, _)| *k == Kind::Question).map(|(_, n)| n.as_str()).collect();
+    if news.iter().any(|(k, _)| *k != Kind::Question) && s.os {
+        let line = crate::inbox::plain_text(headline).split_whitespace().collect::<Vec<_>>().join(" ");
+        return Some(("Wovi".to_string(), line));
+    }
+    question_os_text(graph, &asking).filter(|_| s.question_os)
+}
+
+/// Whether the user looks at agent `node`'s activity now: the window in front, that machine and
+/// graph on screen, the agent (or the group it leads) selected and its `활동` tab shown.
+fn watching(window_active: bool, here: bool, selected: bool, activity_tab: bool) -> bool {
+    window_active && here && selected && activity_tab
+}
+
 /// The OS notification of the questions new in a graph: who asks and the graph's name, never the
 /// question (4.8). `None` without any.
 fn question_os_text(graph: &str, asking: &[&str]) -> Option<(String, String)> {
@@ -618,8 +662,20 @@ impl GraphEditor {
         if !self.notify_settings.wants(Kind::Limit) {
             self.attention.entries.retain(|e| e.machine != *machine || e.kind != Kind::Limit);
         }
+        // Questions told by the OS alone: their toast is off (4.8).
+        let mut os_alone: Vec<(String, Vec<(Kind, String)>)> = Vec::new();
         for e in new {
-            if !self.notify_settings.wants(e.kind) || self.is_watching(&e) {
+            if self.is_watching(&e) {
+                continue;
+            }
+            let how = self.notify_settings.announce(e.kind);
+            if !how.toast {
+                if how.os_alone && !self.window_active {
+                    match os_alone.iter_mut().find(|(g, _)| *g == e.graph) {
+                        Some((_, news)) => news.push((e.kind, e.name.clone())),
+                        None => os_alone.push((e.graph.clone(), vec![(e.kind, e.name.clone())])),
+                    }
+                }
                 continue;
             }
             // What the inbox in front of the user shows is no news.
@@ -653,18 +709,18 @@ impl GraphEditor {
                 continue;
             };
             let Some(spec) = toast_for(&name, &key, &self.attention.of_graph(machine, &graph)) else { continue };
-            if !self.window_active {
-                let s = self.notify_settings;
-                let asking: Vec<&str> =
-                    new_kinds.iter().filter(|(k, _)| *k == Kind::Question).map(|(_, n)| n.as_str()).collect();
-                let others = new_kinds.iter().any(|(k, _)| *k != Kind::Question);
-                if others && s.os {
-                    notify_os(spec.message.clone());
-                } else if let Some((summary, body)) = question_os_text(&name, &asking).filter(|_| s.question_os) {
-                    notify_os_titled(summary, body);
-                }
+            if !self.window_active
+                && let Some((summary, body)) = os_notice(self.notify_settings, &spec.message, &name, &new_kinds)
+            {
+                notify_os_titled(summary, body);
             }
             self.notice_spec(spec);
+        }
+        for (graph, news) in os_alone {
+            let name = self.attention_graph_name(machine, &graph);
+            if let Some((summary, body)) = os_notice(self.notify_settings, "", &name, &news) {
+                notify_os_titled(summary, body);
+            }
         }
         self.clear_handled_toasts(machine, before);
         // A limit that is over takes its toast along.
@@ -681,18 +737,30 @@ impl GraphEditor {
         } else {
             self.machine(machine).map(|m| &m.index)
         };
-        index.and_then(|i| i.graph(graph)).map_or_else(|| graph.to_string(), |g| g.name.clone())
+        // An agent can name a graph too (`create_graph`): cleaned like an agent's name (5.2).
+        crate::inbox::display_name(
+            &index.and_then(|i| i.graph(graph)).map_or_else(|| graph.to_string(), |g| g.name.clone()),
+        )
     }
 
-    /// Whether the user has this agent's chat open in front of them. A limit is about more than
+    /// Whether the user has this agent's activity in front of them. A limit is about more than
     /// one agent, so it never is.
     fn is_watching(&self, e: &Entry) -> bool {
         let leads = |sel: u64| self.graph.group(sel).and_then(|g| g.leader()) == Some(e.node);
         e.kind != Kind::Limit
-            && self.window_active
-            && e.machine == self.active_machine
-            && e.graph == self.active_graph_id
-            && self.selected.is_some_and(|sel| sel == e.node || leads(sel))
+            && watching(
+                self.window_active,
+                e.machine == self.active_machine && e.graph == self.active_graph_id,
+                self.selected.is_some_and(|sel| sel == e.node || leads(sel)),
+                self.tab == super::Tab::Activity,
+            )
+    }
+
+    /// An error the user dismissed in the inbox (`지우기`): its news and toast go too, as the
+    /// old list's `×` did, so the graph's next toast doesn't say it again.
+    pub(super) fn dismiss_error_news(&mut self, machine: &MachineId, graph: &str, node: u64) {
+        let gone = self.attention.errors_of_agent(machine, graph, node);
+        self.drop_entries(&gone);
     }
 
     /// Drops the entries of the agent that is open now. Returns whether there were any.
@@ -1149,6 +1217,96 @@ mod tests {
         assert_eq!(question_os_text("쇼핑몰", &["dev-ui"]), Some(("dev-ui가 물어봐요".into(), "쇼핑몰".into())));
         assert_eq!(question_os_text("쇼핑몰", &["a", "b", "c"]), Some(("3명이 물어봐요".into(), "쇼핑몰".into())));
         assert_eq!(question_os_text("쇼핑몰", &[]), None);
+    }
+
+    /// Review: the `질문` toast switch and the OS one are independent (4.8).
+    #[test]
+    fn the_question_toast_switch_leaves_the_os_one_alone() {
+        let d = NotifySettings::default();
+        assert_eq!(d.announce(Kind::Question), Announce { toast: true, os_alone: true });
+        let no_toast = NotifySettings { question: false, ..d };
+        assert_eq!(no_toast.announce(Kind::Question), Announce { toast: false, os_alone: true }, "the OS still tells");
+        let no_os = NotifySettings { question_os: false, ..d };
+        assert_eq!(no_os.announce(Kind::Question), Announce { toast: true, os_alone: false });
+        // The others reach the OS only along with their toast.
+        let all = NotifySettings { error: false, os: true, ..d };
+        assert_eq!(all.announce(Kind::Error), Announce { toast: false, os_alone: false });
+        assert!(!all.announce(Kind::Limit).os_alone && !all.announce(Kind::Answer).os_alone);
+        // Told alone: who asks and where, never more.
+        let asked = [(Kind::Question, "dev-ui".to_string())];
+        assert_eq!(os_notice(no_toast, "", "쇼핑몰", &asked), Some(("dev-ui가 물어봐요".into(), "쇼핑몰".into())));
+        assert_eq!(os_notice(NotifySettings { question_os: false, ..no_toast }, "", "쇼핑몰", &asked), None);
+    }
+
+    /// Review item 8: graph and agent names are cleaned before a toast or the OS says them; an
+    /// error and a question in one poll with `os` on say the cleaned headline.
+    #[test]
+    fn names_are_cleaned_before_the_os_says_them() {
+        let (mut a, pc) = (Attention::default(), MachineId::Local);
+        let poll = |err: bool| {
+            let errors: Vec<Value> = if err {
+                vec![json!({ "id": 1, "name": "qa\u{202E}\n줄바꿈", "seq": 1, "text": "x" })]
+            } else {
+                Vec::new()
+            };
+            let asked = if err { vec![json!({ "id": 2, "name": "dev\u{200B}-ui", "request": 7 })] } else { Vec::new() };
+            json!({ "g": { "error_nodes": errors, "question_nodes": asked } }).as_object().unwrap().clone()
+        };
+        a.look(&pc, 1, &poll(false));
+        let new = a.look(&pc, 1, &poll(true));
+        let names: Vec<&str> = new.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["qa 줄바꿈", "dev-ui"]);
+        new.into_iter().for_each(|e| a.add(e));
+        let graph = crate::inbox::display_name("쇼핑\u{202E}몰\n2호");
+        assert_eq!(graph, "쇼핑몰 2호");
+        let spec = toast_for(&graph, "local:1", &a.of_graph(&pc, "g")).unwrap();
+        let news = vec![(Kind::Error, "qa 줄바꿈".to_string()), (Kind::Question, "dev-ui".to_string())];
+        let on = NotifySettings { os: true, ..NotifySettings::default() };
+        let (title, body) = os_notice(on, &spec.message, &graph, &news).unwrap();
+        assert_eq!(title, "Wovi");
+        assert!(body.contains("쇼핑몰 2호") && body.contains("qa 줄바꿈") && body.contains("dev-ui"), "{body}");
+        assert!(!body.chars().any(|c| c == '\n' || c == '\u{202E}' || c == '\u{200B}'), "{body:?}");
+        // `os` off: only the question, by who and where.
+        let (title, body) = os_notice(NotifySettings::default(), &spec.message, &graph, &news).unwrap();
+        assert_eq!((title.as_str(), body.as_str()), ("dev-ui가 물어봐요", "쇼핑몰 2호"));
+    }
+
+    /// Review item 5: an error dismissed in the inbox takes its news along; the graph's next
+    /// toast is the question's alone.
+    #[test]
+    fn a_dismissed_error_is_not_said_again_with_a_question() {
+        let mut a = Attention::default();
+        let pc = MachineId::Local;
+        let e = |node: u64, kind| Entry {
+            machine: MachineId::Local,
+            graph: "g".into(),
+            node,
+            name: format!("a{node}"),
+            kind,
+            failure: Some(FailureKind::Network),
+            details: String::new(),
+            block: None,
+        };
+        a.add(e(1, Kind::Error));
+        a.add(e(1, Kind::Answer));
+        let gone = a.errors_of_agent(&pc, "g", 1);
+        assert_eq!(kinds(&gone), [(1, Kind::Error)]);
+        assert!(a.errors_of_agent(&pc, "g", 2).is_empty() && a.errors_of_agent(&pc, "h", 1).is_empty());
+        a.entries.retain(|x| !gone.iter().any(|g| g.same(x)));
+        a.add(e(2, Kind::Question));
+        let spec = toast_for("쇼핑몰", "local:1", &a.of_graph(&pc, "g")).unwrap();
+        assert!(!spec.message.contains("오류"), "{}", spec.message);
+    }
+
+    /// Review: watching an agent is having its activity in front: not its settings, not with the
+    /// window behind.
+    #[test]
+    fn only_the_activity_tab_in_front_is_watching() {
+        assert!(watching(true, true, true, true));
+        assert!(!watching(true, true, true, false), "its settings tab");
+        assert!(!watching(false, true, true, true), "the window is behind");
+        assert!(!watching(true, false, true, true), "another graph or machine");
+        assert!(!watching(true, true, false, true), "another agent");
     }
 
     #[test]

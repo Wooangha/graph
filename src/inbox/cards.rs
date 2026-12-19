@@ -124,6 +124,18 @@ pub fn answer_label(answer: &UserAnswer) -> String {
     shorten(&plain_text(&parts.join(" · ")), 60)
 }
 
+/// What `[바꾸기]` asks for (4.5), whole: the option chosen and the words written, as the user
+/// gave them. Not [`answer_label`], which is the short line a screen shows.
+pub fn change_value(answer: &UserAnswer) -> String {
+    [answer.choice.as_deref(), answer.text.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// The answer an outcome holds, as `내 답:` shows it (4.6); `None` for one closed without an answer.
 pub fn outcome_answer(outcome: Option<&AskOutcome>) -> Option<String> {
     match outcome? {
@@ -194,6 +206,12 @@ pub fn phase_of_outcome(outcome: Option<&AskOutcome>) -> Phase {
     }
 }
 
+/// Whether a refusal's words say the question was closed already (spec 3). A 409 with other
+/// words is an ordinary failure: the text stays and it can be sent again.
+pub fn is_closed_message(message: &str) -> bool {
+    crate::runtime::QuestionClosed::from_message(message, 0).is_some()
+}
+
 /// What a 409 says: `질문이 이미 닫혔어요 (#31): 이미 답했어요 · 앞의 답: 장바구니` (spec 3).
 pub fn phase_of_conflict(message: &str) -> Phase {
     let after = message.split_once("): ").map_or(message, |(_, rest)| rest);
@@ -228,6 +246,17 @@ pub fn on_vanish(phase: &Phase, draft: &Draft) -> Vanished {
         Phase::Sending => Vanished::Keep,
         Phase::Open | Phase::Failed(_) if draft.written() => Vanished::AskWhy,
         Phase::Open | Phase::Failed(_) => Vanished::Drop,
+    }
+}
+
+/// Closing the panel (4.3): a sent card had kept its place until now and goes; one the user
+/// wrote on whose question closed stays (its line comes once `ask_why_closed` answers); one with
+/// nothing written goes.
+pub fn kept_on_close(phase: &Phase, draft: &Draft) -> bool {
+    match phase {
+        Phase::Sent { .. } => false,
+        Phase::Open => draft.written(),
+        Phase::Sending | Phase::Failed(_) | Phase::Elsewhere(_) | Phase::Closed(_) => true,
     }
 }
 
@@ -291,6 +320,28 @@ pub fn chat_intent(shown: &[u64], mode: StripMode) -> MessageIntent {
         StripMode::Answer if !shown.is_empty() => MessageIntent::AnswerTo(shown.to_vec()),
         _ => MessageIntent::NewRequest,
     }
+}
+
+/// What the chat box sends while a sent message is rewritten (`고쳐서 다시 보내기`, `새 메시지로
+/// 보내기`): always a new request, never an answer (4.6). Else what the strip says.
+pub fn chat_send_intent(rewriting: bool, shown: &[u64], mode: StripMode) -> MessageIntent {
+    if rewriting { MessageIntent::NewRequest } else { chat_intent(shown, mode) }
+}
+
+/// Whether the strip's `Closed` still stands (4.6). It is about the questions the 409 was for
+/// (`closed_for`) and the text that wasn't sent: other questions shown now (a new one came) or
+/// an empty box end it. No question shown at all keeps it: those closed, the text is still there.
+pub fn closed_stays(closed_for: &[u64], shown: &[u64], input_empty: bool) -> bool {
+    if input_empty {
+        return false;
+    }
+    let mut a = closed_for.to_vec();
+    let mut b = shown.to_vec();
+    a.sort_unstable();
+    a.dedup();
+    b.sort_unstable();
+    b.dedup();
+    b.is_empty() || a == b
 }
 
 /// The strip's mode after its button is pressed.
@@ -559,6 +610,74 @@ mod tests {
         let closed = strip_text(&[], StripMode::Closed).unwrap();
         assert_eq!(closed, ("질문이 이미 닫혔어요. 새 요청으로 보낼까요?".to_string(), "새 요청으로 보내기"));
         assert_eq!(chat_intent(&[31], StripMode::Closed), MessageIntent::NewRequest);
+    }
+
+    /// Review item 2: `Closed` ends once another question is shown or the box is empty; while
+    /// the closed ones are shown (or none), it stays and the chat sends a new request.
+    #[test]
+    fn a_closed_strip_gives_way_to_a_new_question_or_an_empty_box() {
+        assert!(closed_stays(&[31], &[31], false), "the backend hasn't said it closed yet");
+        assert!(closed_stays(&[31, 32], &[32, 31], false), "the same set");
+        assert!(closed_stays(&[31], &[], false), "closed, and the text is still there");
+        assert!(!closed_stays(&[31], &[40], false), "a new question: the strip answers it");
+        assert!(!closed_stays(&[31], &[31, 40], false));
+        assert!(!closed_stays(&[31], &[31], true), "the box was emptied");
+        assert!(!closed_stays(&[31], &[], true));
+        // Once it gave way, a new question is answered again.
+        assert_eq!(chat_intent(&[40], StripMode::Answer), MessageIntent::AnswerTo(vec![40]));
+        let (text, _) = strip_text(&[(40, "새 질문".into())], StripMode::Answer).unwrap();
+        assert_eq!(text, "질문에 답해요: 새 질문");
+    }
+
+    /// Review item 6: a rewritten message is a new request whatever the strip shows.
+    #[test]
+    fn a_rewritten_message_is_always_a_new_request() {
+        assert_eq!(chat_send_intent(true, &[31], StripMode::Answer), MessageIntent::NewRequest);
+        assert_eq!(chat_send_intent(false, &[31], StripMode::Answer), MessageIntent::AnswerTo(vec![31]));
+        assert_eq!(chat_send_intent(false, &[31], StripMode::NewRequest), MessageIntent::NewRequest);
+    }
+
+    /// Review item 9: closing the panel drops the sent cards and those with nothing written, and
+    /// keeps a closed card the user wrote on, even before it knows how it closed.
+    #[test]
+    fn closing_the_panel_keeps_what_the_user_wrote() {
+        let written = Draft { choice: Choice::None, text: "manual.md로".into() };
+        let empty = Draft { choice: Choice::Option("a".into()), text: " ".into() };
+        assert!(!kept_on_close(&Phase::Sent { answer: "a".into(), paused: false }, &written));
+        assert!(kept_on_close(&Phase::Open, &written), "waiting for ask_why_closed");
+        assert!(!kept_on_close(&Phase::Open, &empty));
+        assert!(kept_on_close(&Phase::Closed(WITHDRAWN.into()), &written));
+        assert!(kept_on_close(&Phase::Elsewhere("a".into()), &empty));
+        assert!(kept_on_close(&Phase::Sending, &empty), "its result tells");
+        assert!(kept_on_close(&Phase::Failed("x".into()), &written));
+    }
+
+    /// Review item 10: only the closed-question words make a 409 close the card.
+    #[test]
+    fn only_the_closed_words_close_a_card() {
+        assert!(is_closed_message("질문이 이미 닫혔어요 (#3): 에이전트가 질문을 거뒀어요"));
+        assert!(!is_closed_message("이 에이전트의 질문이 아니에요 (#3)"));
+        assert!(!is_closed_message("conflict"));
+    }
+
+    /// Review item 3: `[바꾸기]` sends what the user chose and wrote, whole; the short label is
+    /// only for the screen.
+    #[test]
+    fn a_change_carries_the_whole_value() {
+        let long = "가".repeat(100);
+        let text = format!("{long}\n둘째 줄  그대로");
+        let answer =
+            UserAnswer { choice: Some("manual-for-everyone.md".into()), text: Some(text.clone()), delegate: false };
+        let value = change_value(&answer);
+        assert_eq!(value, format!("manual-for-everyone.md · {text}"));
+        let message = change_default_message("파일 이름", "guide.md", &value);
+        assert!(message.contains(&long) && message.contains("둘째 줄  그대로"), "{message}");
+        assert!(answer_label(&answer).chars().count() <= 60, "the label stays short");
+        let only = UserAnswer { choice: Some("초록".into()), text: None, delegate: false };
+        assert_eq!(
+            change_default_message("색깔", "파랑", &change_value(&only)),
+            "앞서 \"색깔\"을 파랑으로 정했는데, 초록으로 바꿔 주세요."
+        );
     }
 
     #[test]

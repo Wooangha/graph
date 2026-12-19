@@ -426,6 +426,9 @@ pub struct TextInput {
     masked: bool,
     bare: bool,
     read_only: bool,
+    /// Editable in kind, but not now (a field whose text is being sent): selecting and copying
+    /// still work, typing, pasting, undo and the IME don't. Looks as it did.
+    locked: bool,
     /// Read-only texts that are selected together with their neighbours.
     group: Option<select::TextGroup>,
     style_spans: Vec<TextStyleSpan>,
@@ -462,6 +465,7 @@ impl TextInput {
             masked: false,
             bare: false,
             read_only: false,
+            locked: false,
             group: None,
             style_spans: Vec::new(),
             links: LinkState::default(),
@@ -597,6 +601,24 @@ impl TextInput {
         &self.content
     }
 
+    /// Locks the text while it is being sent, and opens it again (see `locked`). A syllable the
+    /// IME was composing is kept as it stands.
+    pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if self.locked != locked {
+            self.locked = locked;
+            if locked {
+                self.marked_range = None;
+                self.history.pre_mark = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether typing changes the text now.
+    fn editable(&self) -> bool {
+        !self.read_only && !self.locked
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.content = text.into();
         let end = self.content.len();
@@ -709,7 +731,7 @@ impl TextInput {
         before_reversed: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
+        if !self.editable() {
             return;
         }
         let new_text = if self.multiline { new_text.to_string() } else { new_text.replace('\n', " ") };
@@ -733,7 +755,7 @@ impl TextInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if !self.editable() {
             return;
         }
         if undo_history(
@@ -750,7 +772,7 @@ impl TextInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if !self.editable() {
             return;
         }
         if redo_history(
@@ -861,7 +883,7 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if !self.editable() {
             return;
         }
         let Some(item) = cx.read_from_clipboard() else { return };
@@ -1338,7 +1360,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
+        if !self.editable() {
             return;
         }
         let range = range_utf16
@@ -1365,7 +1387,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
+        if !self.editable() {
             return;
         }
         if self.marked_range.is_none() {
