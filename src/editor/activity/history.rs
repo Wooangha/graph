@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::machines::MachineId;
-use crate::runtime::{LogEntry, LogKind, OlderPage};
+use crate::runtime::{LogEntry, LogKind, OlderPage, State, Trimmed};
 
 pub(super) type HistoryKey = (MachineId, String, u64);
 pub(super) const PAGE_SIZE: usize = 500;
-const ENTRY_CAP: usize = 5000;
-const TEXT_CAP: usize = 20 * 1024 * 1024;
+const ENTRY_CAP: usize = crate::runtime::KEEP_ENTRIES;
+const TEXT_CAP: usize = crate::runtime::KEEP_TEXT_BYTES;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum OlderState {
@@ -32,8 +32,33 @@ pub(super) struct OlderLog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OlderRequest {
     pub key: HistoryKey,
-    pub joined_at: Option<u64>,
+    /// The front end when it was sent: the first loaded entry, else the first in memory (5.3).
+    pub before: u64,
     pub epoch: u64,
+}
+
+impl OlderLog {
+    /// Where loading goes on from: the first loaded entry, else the first in memory.
+    pub fn front(&self) -> u64 {
+        self.entries.first().map(|e| e.seq).or(self.joined_at).unwrap_or(0)
+    }
+
+    /// Over the caps (6): drops the oldest loaded entries, counting them as older again.
+    /// Returns whether any were dropped.
+    fn trim_to_caps(&mut self) -> bool {
+        let mut text: usize = self.entries.iter().map(|e| e.text.len()).sum();
+        let mut drop_n = 0;
+        while self.entries.len() - drop_n > ENTRY_CAP || text > TEXT_CAP {
+            text -= self.entries[drop_n].text.len();
+            drop_n += 1;
+        }
+        if drop_n > 0 {
+            self.entries.drain(..drop_n);
+            self.older_left = Some(self.older_left.unwrap_or(0).saturating_add(drop_n as u64));
+            self.state = OlderState::Capped;
+        }
+        drop_n > 0
+    }
 }
 
 #[derive(Default)]
@@ -77,7 +102,33 @@ impl OlderHistory {
         }
         self.epoch = self.epoch.wrapping_add(1);
         log.state = OlderState::Loading;
-        Some(OlderRequest { key: log.key.clone(), joined_at: log.joined_at, epoch: self.epoch })
+        Some(OlderRequest { key: log.key.clone(), before: log.front(), epoch: self.epoch })
+    }
+
+    /// The node whose cut entries the mirror should keep: one with loaded entries, or loading.
+    pub fn keeping(&self) -> Option<u64> {
+        self.log.as_ref().filter(|log| !log.entries.is_empty() || log.state == OlderState::Loading).map(|log| log.key.2)
+    }
+
+    /// Joins what the mirror cut from `key`'s log (5.1) to the end of the loaded entries, when it
+    /// goes on right where they meet the log; otherwise, or when the front broke, drops them.
+    /// `first` is the log's first entry now. Returns whether loaded entries were dropped.
+    pub fn take_trimmed(&mut self, key: &HistoryKey, trimmed: Trimmed, first: Option<u64>) -> bool {
+        let Some(log) = self.log.as_mut().filter(|log| log.key == *key) else { return false };
+        if !trimmed.broken && trimmed.entries.is_empty() {
+            return false;
+        }
+        if trimmed.broken || trimmed.entries.first().map(|e| e.seq) != log.joined_at {
+            let discarded = !log.entries.is_empty();
+            self.clear();
+            return discarded;
+        }
+        let mut entries = std::mem::take(&mut log.entries);
+        entries.extend(trimmed.entries);
+        log.entries = join_older(&entries, &[]).into_iter().filter(|e| first.is_none_or(|f| e.seq < f)).collect();
+        log.joined_at = first;
+        log.trim_to_caps();
+        false
     }
 
     pub fn apply(
@@ -92,7 +143,7 @@ impl OlderHistory {
             || request.key != *key
             || log.key != *key
             || log.joined_at != first
-            || request.joined_at != first
+            || request.before != log.front()
             || log.state != OlderState::Loading
         {
             return false;
@@ -120,6 +171,29 @@ impl OlderHistory {
             Err(error) => log.state = OlderState::Failed(error),
         }
         true
+    }
+}
+
+/// Takes what the mirror cut, joins it, then checks the log's front, in this order and under
+/// the mirror's lock (5.1): checking first would see the cut as a changed front. Then tells the
+/// mirror which node's cut entries to keep. Returns the log's first entry and whether loaded
+/// entries were dropped.
+pub(super) fn sync_with_mirror(older: &mut OlderHistory, s: &mut State, key: &HistoryKey) -> (Option<u64>, bool) {
+    let node = key.2;
+    let trimmed = s.take_trimmed(node);
+    let first = s.nodes.get(&node).and_then(|st| st.log.first()).map(|e| e.seq);
+    let mut discarded = older.take_trimmed(key, trimmed, first);
+    discarded |= older.ensure(key.clone(), first);
+    s.keep_trimmed_for(older.keeping());
+    (first, discarded)
+}
+
+/// Drops the loaded history; the mirror that kept what it cut for it (perhaps another graph's or
+/// machine's) stops keeping it.
+pub(super) fn let_go(older: &mut OlderHistory, mirror: &mut Option<crate::runtime::AgentRuntime>) {
+    older.clear();
+    if let Some(mirror) = mirror.take() {
+        mirror.keep_trimmed_for(None);
     }
 }
 
@@ -221,6 +295,167 @@ mod tests {
     }
     fn seqs(log: &[LogEntry]) -> Vec<u64> {
         log.iter().map(|e| e.seq).collect()
+    }
+
+    /// Node 1 of a mirror holding entries 1000..5000 (its 4000), with 500..1000 loaded before
+    /// them: the mirror keeps what it cuts from now on.
+    fn loaded() -> (crate::runtime::AgentRuntime, OlderHistory) {
+        let rt = crate::runtime::AgentRuntime::inert();
+        rt.mirror_log(1, 1000..5000, None, true);
+        let mut history = OlderHistory::default();
+        sync(&rt, &mut history);
+        let request = history.begin().unwrap();
+        assert_eq!(request.before, 1000);
+        assert!(history.apply(&request, &key(1), Some(1000), page(&(500..1000).collect::<Vec<_>>(), Some(500))));
+        sync(&rt, &mut history);
+        (rt, history)
+    }
+
+    fn sync(rt: &crate::runtime::AgentRuntime, history: &mut OlderHistory) -> (Option<u64>, bool) {
+        sync_with_mirror(history, &mut rt.lock(), &key(1))
+    }
+
+    fn shown(rt: &crate::runtime::AgentRuntime, history: &OlderHistory) -> Vec<u64> {
+        let s = rt.lock();
+        seqs(&join_older(&history.log.as_ref().unwrap().entries, &s.nodes[&1].log))
+    }
+
+    /// 10, 7a: cut one, then 300 more: they join the loaded entries, and nothing is missing.
+    #[test]
+    fn what_a_full_mirror_cuts_joins_the_loaded_history() {
+        let (rt, mut history) = loaded();
+        assert_eq!(rt.lock().trimmed_for(), Some(1));
+        rt.mirror_log(1, 5000..5001, None, false);
+        assert_eq!(sync(&rt, &mut history), (Some(1001), false));
+        rt.mirror_log(1, 5001..5301, None, false);
+        assert_eq!(sync(&rt, &mut history), (Some(1301), false));
+        let log = history.log.as_ref().unwrap();
+        assert_eq!(seqs(&log.entries), (500..1301).collect::<Vec<_>>());
+        assert_eq!(log.joined_at, Some(1301));
+        assert_eq!(shown(&rt, &history), (500..5301).collect::<Vec<_>>());
+        // The backend letting go of its oldest is the same.
+        rt.mirror_log(1, 5301..5302, Some(2000), false);
+        sync(&rt, &mut history);
+        assert_eq!(shown(&rt, &history), (500..5302).collect::<Vec<_>>());
+    }
+
+    /// 7b: nothing is kept without loaded entries, nor for another node.
+    #[test]
+    fn nothing_is_kept_without_a_loaded_history() {
+        let rt = crate::runtime::AgentRuntime::inert();
+        rt.mirror_log(1, 1000..5000, None, true);
+        let mut history = OlderHistory::default();
+        sync(&rt, &mut history);
+        assert_eq!(rt.lock().trimmed_for(), None);
+        rt.mirror_log(1, 5000..5010, None, false);
+        assert!(rt.lock().take_trimmed(1).entries.is_empty());
+        let (rt, mut history) = loaded();
+        sync_with_mirror(&mut history, &mut rt.lock(), &key(2));
+        assert_eq!(rt.lock().trimmed_for(), None, "another node's history: the loaded one is gone");
+    }
+
+    /// 7c: a cut that doesn't go on where they meet, or a reset, clear or resent first entry
+    /// after a cut (both before the editor takes it), drops the loaded history.
+    #[test]
+    fn a_broken_front_drops_the_loaded_history_and_joins_nothing() {
+        let (rt, mut history) = loaded();
+        rt.mirror_log(1, 5000..5001, None, false);
+        rt.mirror_log(1, 9000..9100, None, true);
+        assert_eq!(sync(&rt, &mut history), (Some(9000), true));
+        assert!(history.log.as_ref().unwrap().entries.is_empty());
+        assert_eq!(rt.lock().trimmed_for(), None);
+
+        let (rt, mut history) = loaded();
+        rt.mirror_log(1, 5000..5001, None, false);
+        rt.clear_log(1);
+        assert!(sync(&rt, &mut history).1);
+
+        let (_, mut history) = loaded();
+        let gap = Trimmed { entries: vec![entry(1500)], broken: false };
+        assert!(history.take_trimmed(&key(1), gap, Some(1501)));
+        assert!(history.log.is_none());
+    }
+
+    /// 7f: letting go of the history (another node, graph or machine) stops the mirror keeping.
+    #[test]
+    fn letting_go_stops_the_mirror_keeping() {
+        let (rt, mut history) = loaded();
+        rt.mirror_log(1, 5000..5005, None, false);
+        let mut mirror = Some(rt.clone());
+        let_go(&mut history, &mut mirror);
+        assert!(history.log.is_none() && mirror.is_none());
+        assert_eq!(rt.lock().trimmed_for(), None);
+        assert!(rt.lock().take_trimmed(1).entries.is_empty(), "what was kept is gone");
+    }
+
+    /// 7g: taking the cut entries first keeps the history; checking the front first loses it.
+    #[test]
+    fn the_cut_is_taken_before_the_front_is_checked() {
+        let (rt, mut history) = loaded();
+        rt.mirror_log(1, 5000..5001, None, false);
+        let first = rt.lock().nodes[&1].log.first().map(|e| e.seq);
+        assert!(history.ensure(key(1), first), "checked first, the cut reads as a changed front");
+        let (rt, mut history) = loaded();
+        rt.mirror_log(1, 5000..5001, None, false);
+        assert!(!sync(&rt, &mut history).1);
+        assert_eq!(seqs(&history.log.as_ref().unwrap().entries), (500..1001).collect::<Vec<_>>());
+    }
+
+    /// 7d: an answer still applies after cuts while it was on its way, also when nothing was
+    /// loaded yet; a reset meanwhile drops it.
+    #[test]
+    fn an_answer_on_its_way_survives_cuts_but_not_a_reset() {
+        let (rt, mut history) = loaded();
+        let request = history.begin().unwrap();
+        assert_eq!(request.before, 500);
+        rt.mirror_log(1, 5000..5050, None, false);
+        let (first, _) = sync(&rt, &mut history);
+        assert!(history.apply(&request, &key(1), first, page(&(0..500).collect::<Vec<_>>(), Some(0))));
+        assert_eq!(shown(&rt, &history), (0..5050).collect::<Vec<_>>());
+
+        // Nothing loaded yet: the request is sent from the log's front, which the cut becomes.
+        let rt = crate::runtime::AgentRuntime::inert();
+        rt.mirror_log(1, 1000..5000, None, true);
+        let mut history = OlderHistory::default();
+        sync(&rt, &mut history);
+        let request = history.begin().unwrap();
+        rt.lock().keep_trimmed_for(history.keeping());
+        rt.mirror_log(1, 5000..5010, None, false);
+        let (first, _) = sync(&rt, &mut history);
+        assert!(history.apply(&request, &key(1), first, page(&(500..1000).collect::<Vec<_>>(), Some(500))));
+        assert_eq!(shown(&rt, &history), (500..5010).collect::<Vec<_>>());
+
+        let (rt, mut history) = loaded();
+        let request = history.begin().unwrap();
+        rt.mirror_log(1, 9000..9010, None, true);
+        let (first, _) = sync(&rt, &mut history);
+        assert!(!history.apply(&request, &key(1), first, page(&[1, 2], Some(0))));
+    }
+
+    /// 7e: joined past the cap, the oldest loaded entries go, counted as older again; the answer
+    /// on its way is dropped.
+    #[test]
+    fn joining_past_the_cap_drops_the_oldest_and_the_answer_on_its_way() {
+        let rt = crate::runtime::AgentRuntime::inert();
+        rt.mirror_log(1, 10_000..14_000, None, true);
+        let mut history = OlderHistory::default();
+        sync(&rt, &mut history);
+        let request = history.begin().unwrap();
+        let loaded: Vec<u64> = (10_000 - ENTRY_CAP as u64 + 100..10_000).collect();
+        assert!(history.apply(&request, &key(1), Some(10_000), page(&loaded, Some(7))));
+        sync(&rt, &mut history);
+        let request = history.begin().unwrap();
+        rt.mirror_log(1, 14_000..14_300, None, false);
+        let (first, _) = sync(&rt, &mut history);
+        let log = history.log.as_ref().unwrap();
+        assert_eq!(log.entries.len(), ENTRY_CAP);
+        assert_eq!(log.entries.last().unwrap().seq, 10_299, "the newest cut stays");
+        assert_eq!(log.state, OlderState::Capped);
+        assert_eq!(log.older_left, Some(7 + 200));
+        assert!(!history.apply(&request, &key(1), first, page(&[1, 2], Some(0))));
+        let row = older_row(0, history.log.as_ref().unwrap().older_left, 0, &OlderState::Capped, false).unwrap();
+        assert_eq!(row.action, OlderAction::Export);
+        assert!(row.text.contains("207"));
     }
 
     #[test]
