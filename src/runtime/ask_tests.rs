@@ -951,3 +951,17 @@ fn ask_is_listed_and_peers_say_who_waits_for_the_user() {
     );
     assert_eq!(super::cli::tool_brief("mcp__graph__ask", &json!({ "question": "scope?" })), "질문: scope?");
 }
+
+/// Review item 10: a 409 on `answer_to` is `QuestionClosed` only when the backend's words say the
+/// question closed (spec 3); any other refusal keeps the backend's own message.
+#[test]
+fn only_the_closed_question_words_make_a_conflict_a_closed_question() {
+    let closed =
+        QuestionClosed::from_message("질문이 이미 닫혔어요 (#31): 이미 답했어요 · 앞의 답: 장바구니", 7).unwrap();
+    assert_eq!((closed.question, closed.reason.as_str()), (31, "이미 답했어요 · 앞의 답: 장바구니"));
+    assert_eq!(closed.to_string(), "질문이 이미 닫혔어요 (#31): 이미 답했어요 · 앞의 답: 장바구니", "said once");
+    let bare = QuestionClosed::from_message("질문이 이미 닫혔어요", 7).unwrap();
+    assert_eq!((bare.question, bare.reason.as_str()), (7, ""));
+    assert_eq!(QuestionClosed::from_message("이 에이전트의 질문이 아니에요 (#31)", 7), None);
+    assert_eq!(QuestionClosed::from_message("메시지를 입력해 주세요", 7), None);
+}

@@ -384,9 +384,13 @@ mod tests {
                          "browser_download_url": format!("{base}/files/{NAME}") }],
         })
         .to_string();
+        // Never waits forever: a run cancelled before it asked for the file never connects
+        // again, and the test still joins this thread.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let handle = std::thread::spawn(move || {
             for _ in 0..2 {
-                let Ok((mut conn, _)) = listener.accept() else { return };
+                let Some(mut conn) = accept_until(&listener, deadline) else { return };
                 let mut buf = [0u8; 4096];
                 let n = conn.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -413,6 +417,23 @@ mod tests {
             }
         });
         (format!("{base}/latest.json"), handle)
+    }
+
+    /// The next connection to `listener` (non-blocking), or `None` once `deadline` passed.
+    fn accept_until(listener: &TcpListener, deadline: std::time::Instant) -> Option<std::net::TcpStream> {
+        loop {
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    // Some systems hand on the listener's non-blocking mode; this one talks plainly.
+                    conn.set_nonblocking(false).ok()?;
+                    return Some(conn);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
     }
 
     /// 8.16: the server stops in the middle.

@@ -63,7 +63,13 @@ struct Fetched {
     /// The `inbox_rev` and `started_ms` it was read for: read again only when they move.
     asked: Option<(Option<u64>, Option<i64>)>,
     in_flight: bool,
+    /// `/api/inbox` failed (not a 404) and never answered yet: the machine's errors still show,
+    /// from the graph list, until it does.
+    failed: bool,
 }
+
+/// The inbox of a machine whose `/api/inbox` fails: nothing but the errors its graph list has.
+static NO_INBOX: std::sync::LazyLock<InboxResponse> = std::sync::LazyLock::new(InboxResponse::default);
 
 /// A reply's whole text, as `GET …/request/{id}` gave it.
 #[derive(Clone)]
@@ -113,6 +119,11 @@ pub(crate) struct InboxUi {
     md: MarkdownTextCache,
     /// The chat strips set to something else than answering (4.6).
     strips: HashMap<StripKey, StripMode>,
+    /// For a strip that is `Closed`: the questions the 409 was for.
+    closed_for: HashMap<StripKey, Vec<u64>>,
+    /// Questions whose words go as a new request now (`[바꾸기]`, `[새 메시지로 보내기]`): one at
+    /// a time.
+    sending_new: HashSet<QuestionKey>,
     /// The questions the strip showed at the last frame: what a message sent now answers.
     strip_shown: RefCell<Option<(StripKey, Vec<u64>)>>,
     /// `이어서 요청하기` on an agent of another graph: its chat gets the focus once it is open.
@@ -142,6 +153,8 @@ impl InboxUi {
             changing: HashSet::new(),
             md: MarkdownTextCache::default(),
             strips: HashMap::new(),
+            closed_for: HashMap::new(),
+            sending_new: HashSet::new(),
             strip_shown: RefCell::new(None),
             chat_after_open: None,
         }
@@ -185,6 +198,11 @@ impl InboxUi {
         let order = if self.order.is_empty() { keys } else { view::keep_order(&self.order, &keys) };
         order.into_iter().filter_map(|k| cards.iter().find(|c| c.key == k).cloned()).collect()
     }
+}
+
+/// What `/api/inbox` is read again for: the graph list's `inbox_rev` and the backend's start.
+fn inbox_key(graphs: &Value) -> (Option<u64>, Option<i64>) {
+    (graphs["inbox_rev"].as_u64(), graphs["started_ms"].as_i64())
 }
 
 fn qkey(q: &ViewQuestion) -> QuestionKey {
@@ -292,7 +310,7 @@ impl GraphEditor {
     /// Takes in a machine's `/api/graphs` answer: keeps it, and reads `/api/inbox` again when its
     /// `inbox_rev` or start time moved (off the UI thread).
     pub(super) fn inbox_take_graphs(&mut self, id: &MachineId, v: &Value, cx: &mut Context<Self>) {
-        let key = (v["inbox_rev"].as_u64(), v["started_ms"].as_i64());
+        let key = inbox_key(v);
         let f = self.inbox.fetched.entry(id.clone()).or_default();
         f.graphs = Some(v.clone());
         let due = f.asked != Some(key) && !f.in_flight;
@@ -318,9 +336,11 @@ impl GraphEditor {
                     Ok(inbox) => {
                         f.inbox = inbox;
                         f.asked = Some(key);
+                        f.failed = false;
                     }
-                    // Asked again at the next poll.
-                    Err(_) => return,
+                    // Asked again at the next poll. Never read yet: its errors show meanwhile.
+                    Err(_) if f.asked.is_some() || f.failed => return,
+                    Err(_) => f.failed = true,
                 }
                 this.inbox_rebuild(cx);
                 cx.notify();
@@ -345,7 +365,12 @@ impl GraphEditor {
             // look by the older rule would take the replies it doesn't list as new.
             let Some(f) = self.inbox.fetched.get(&m.id).filter(|f| f.asked.is_some()) else { continue };
             let Some(graphs) = f.graphs.as_ref() else { continue };
-            let ids: Vec<String> = view::graphs_of(graphs).into_iter().map(|(id, _)| id).collect();
+            let machine = machine_key(&m.id);
+            let all: Vec<String> = view::graphs_of(graphs).into_iter().map(|(id, _)| id).collect();
+            // A graph list newer than the inbox in hand: a graph new in it waits for the inbox
+            // that has its replies. An older backend's replies come with the list itself.
+            let current = f.inbox.is_none() || f.asked == Some(inbox_key(graphs));
+            let ids = view::graphs_to_observe(&self.inbox.read, &machine, &all, current);
             let older;
             let replies = match f.inbox.as_ref() {
                 Some(inbox) => &inbox.replies,
@@ -354,7 +379,7 @@ impl GraphEditor {
                     &older.replies
                 }
             };
-            read_changed |= self.inbox.read.observe(&machine_key(&m.id), &ids, replies);
+            read_changed |= self.inbox.read.observe(&machine, &ids, replies, f.inbox.is_none());
         }
         self.inbox.view = self.inbox_build();
         // What the agent on screen answered is read: its chat is open (4.5).
@@ -374,14 +399,16 @@ impl GraphEditor {
             .machines
             .iter()
             .filter_map(|m| Some((machine_key(&m.id), m, self.inbox.fetched.get(&m.id)?)))
-            .filter(|(_, _, f)| f.graphs.is_some() && f.asked.is_some())
+            .filter(|(_, _, f)| f.graphs.is_some() && (f.asked.is_some() || f.failed))
             .collect();
         let inputs: Vec<MachineInput<'_>> = parts
             .iter()
             .map(|(key, m, f)| MachineInput {
                 machine: key,
                 label: m.label(),
-                inbox: f.inbox.as_ref(),
+                // `/api/inbox` fails and never answered: no questions or replies are known, but
+                // the errors of the graph list are.
+                inbox: if f.asked.is_none() { Some(&*NO_INBOX) } else { f.inbox.as_ref() },
                 graphs: f.graphs.as_ref(),
                 connected: m.connected(),
             })
@@ -459,12 +486,6 @@ impl GraphEditor {
 
     fn inbox_backend(&self, machine: &str) -> Option<crate::client::Backend> {
         self.machine(&machine_of(machine)).filter(|m| m.connected()).and_then(|m| m.backend.clone())
-    }
-
-    /// Agent `node` of the graph on screen waits for the user's answer to a question of its own:
-    /// `질문 대기` (4.1).
-    pub(super) fn asks_user(&self, node: u64) -> bool {
-        self.runtime.lock().waits_for_user(node)
     }
 
     // ---- read marks (4.5) ----
@@ -564,13 +585,13 @@ impl GraphEditor {
         self.inbox.open = false;
         self.inbox.order.clear();
         self.inbox.focused = None;
-        // A sent card kept its place until now.
+        // A sent card kept its place until now; one the user wrote on stays.
         let gone: Vec<QuestionKey> = self
             .inbox
             .ghosts
             .iter()
             .map(qkey)
-            .filter(|k| matches!(self.inbox.phases.get(k), Some(Phase::Sent { .. }) | None))
+            .filter(|k| !cards::kept_on_close(&self.inbox.phase(k), &self.inbox.draft(k, cx)))
             .collect();
         for k in gone {
             self.inbox.forget(&k);
@@ -632,6 +653,26 @@ impl GraphEditor {
         for key in keys {
             self.question_input(&key, cx);
         }
+        self.settle_closed_strip(cx);
+    }
+
+    /// The strip of the agent on screen says `질문이 이미 닫혔어요…` only while it is about the
+    /// questions that got the 409 and the text that wasn't sent (4.6): a new question shown, or
+    /// an empty box, ends it.
+    fn settle_closed_strip(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected else { return };
+        let node = self.graph.recipient(sel).unwrap_or(sel);
+        let key: StripKey = (self.active_machine.clone(), self.active_graph_id.clone(), node);
+        if self.inbox.strips.get(&key) != Some(&StripMode::Closed) {
+            return;
+        }
+        let shown = self.runtime.lock().chat_targets(node);
+        let closed_for = self.inbox.closed_for.get(&key).cloned().unwrap_or_default();
+        let empty = self.chat.read(cx).text().trim().is_empty();
+        if !cards::closed_stays(&closed_for, &shown, empty) {
+            self.inbox.strips.remove(&key);
+            self.inbox.closed_for.remove(&key);
+        }
     }
 
     fn question_input(&mut self, key: &QuestionKey, cx: &mut Context<Self>) -> Entity<TextInput> {
@@ -655,6 +696,13 @@ impl GraphEditor {
         });
         self.inbox.inputs.insert(key.clone(), QuestionInput { input: input.clone(), _subs: [submit, changed] });
         input
+    }
+
+    /// Locks a question's input while its words go (4.3: `칸은 잠근다`), and opens it again.
+    fn lock_question_input(&self, key: &QuestionKey, locked: bool, cx: &mut Context<Self>) {
+        if let Some(i) = self.inbox.inputs.get(key) {
+            i.input.update(cx, |t, cx| t.set_locked(locked, cx));
+        }
     }
 
     /// Enter in a question's input: its card's `보내기`, or the `[바꾸기]` it belongs to.
@@ -695,17 +743,25 @@ impl GraphEditor {
             if !self.inbox.phase(&key).answerable() {
                 continue;
             }
-            let Some(answer) = self.inbox.draft(&key, cx).answer() else { continue };
+            let draft = self.inbox.draft(&key, cx);
+            let Some(answer) = draft.answer() else { continue };
             let Some(backend) = self.inbox_backend(&key.machine) else { continue };
             self.inbox.phases.insert(key.clone(), Phase::Sending);
+            // `보내는 중…`: the fields are locked (4.3).
+            self.lock_question_input(&key, true, cx);
             let (graph, id, sent) = (key.graph.clone(), key.id, answer.clone());
+            let written = draft.text;
             cx.spawn(async move |this, cx| {
                 let got =
                     cx.background_executor().spawn(async move { backend.answer_question(&graph, id, &sent) }).await;
                 this.update(cx, |this, cx| {
+                    this.lock_question_input(&key, false, cx);
                     let phase = match got {
                         Ok(paused) => {
-                            if let Some(i) = this.inbox.inputs.get(&key) {
+                            // What went is cleared; anything written since stays.
+                            if let Some(i) = this.inbox.inputs.get(&key)
+                                && i.input.read(cx).text() == written
+                            {
                                 i.input.update(cx, |t, cx| t.set_text("", cx));
                             }
                             this.inbox.choices.remove(&key);
@@ -725,11 +781,15 @@ impl GraphEditor {
 
     /// `[바꾸기]` of `기본값으로 정함`: a new request in words (4.5).
     fn send_change(&mut self, key: QuestionKey, cx: &mut Context<Self>) {
+        if self.inbox.sending_new.contains(&key) {
+            return;
+        }
         let Some(r) = self.inbox.view.replies.iter().find(|r| reply_key(r) == key).cloned() else { return };
         let Some(ask) = r.reply.ask.clone() else { return };
         let draft = self.inbox.draft(&key, cx);
         let Some(answer) = draft.answer().filter(|a| !a.delegate) else { return };
-        let new = cards::answer_label(&answer);
+        // The whole of what was chosen and written; `answer_label` is only the screen's line.
+        let new = cards::change_value(&answer);
         let message = cards::change_default_message(&ask.question, ask.default.as_deref().unwrap_or_default(), &new);
         self.send_new_request(key, r.reply.node, message, cx);
     }
@@ -737,7 +797,7 @@ impl GraphEditor {
     /// `[새 메시지로 보내기]` of a closed card: its words as a new request.
     fn send_as_new_message(&mut self, key: QuestionKey, node: u64, cx: &mut Context<Self>) {
         let text = self.inbox.draft(&key, cx).text.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() || self.inbox.sending_new.contains(&key) {
             return;
         }
         self.send_new_request(key, node, text, cx);
@@ -748,10 +808,17 @@ impl GraphEditor {
             self.notice_warn(DISCONNECTED);
             return;
         };
+        // One at a time, the words locked while they go.
+        if !self.inbox.sending_new.insert(key.clone()) {
+            return;
+        }
+        self.lock_question_input(&key, true, cx);
         let graph = key.graph.clone();
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { backend.new_request(&graph, node, &message) }).await;
             this.update(cx, |this, cx| {
+                this.inbox.sending_new.remove(&key);
+                this.lock_question_input(&key, false, cx);
                 match got {
                     Ok(_) => {
                         this.inbox.changing.remove(&key);
@@ -1381,6 +1448,9 @@ impl GraphEditor {
                                 drop.node,
                                 drop.seq,
                             ));
+                            // Its toast and its news go too, as the old list's `×` did: a later
+                            // question of that graph isn't said together with it.
+                            this.dismiss_error_news(&machine_of(&drop.machine), &drop.graph, drop.node);
                             this.inbox_rebuild(cx);
                             cx.notify();
                         },
@@ -1439,8 +1509,10 @@ impl GraphEditor {
             );
             if changing {
                 let id = format!("r{i}");
+                let sending = self.inbox.sending_new.contains(&key);
                 let can = self.inbox.draft(&key, cx).answer().is_some_and(|a| !a.delegate)
-                    && self.inbox_backend(&key.machine).is_some();
+                    && self.inbox_backend(&key.machine).is_some()
+                    && !sending;
                 let send_key = key.clone();
                 el = el.child(div().pl_3().child(self.render_answer_fields(&id, &key, &ask, width, false, cx))).child(
                     div()
@@ -1452,7 +1524,7 @@ impl GraphEditor {
                         .child(div().text_size(px(FS_META)).text_color(rgb(FAINT)).child("새 요청으로 보내요"))
                         .child(send_button(
                             ("inbox-reply-change-send", i),
-                            "보내기".to_string(),
+                            if sending { "보내는 중…".to_string() } else { "보내기".to_string() },
                             can,
                             cx.listener(move |this, _: &ClickEvent, _, cx| this.send_change(send_key.clone(), cx)),
                         )),
@@ -1649,6 +1721,11 @@ impl GraphEditor {
         let sel = self.selected?;
         let node = self.graph.recipient(sel).unwrap_or(sel);
         let key: StripKey = (self.active_machine.clone(), self.active_graph_id.clone(), node);
+        // A sent message being rewritten goes as a new request, as its own line says.
+        if self.rewrite.is_some() {
+            *self.inbox.strip_shown.borrow_mut() = Some((key, Vec::new()));
+            return None;
+        }
         let shown: Vec<(u64, String)> = {
             let s = self.runtime.lock();
             s.chat_targets(node)
@@ -1696,6 +1773,7 @@ impl GraphEditor {
                         } else {
                             this.inbox.strips.insert(key.clone(), next);
                         }
+                        this.inbox.closed_for.remove(&key);
                         // `새 요청으로 보낼까요?`: the text that wasn't sent goes, as a new request.
                         if now == StripMode::Closed {
                             this.inbox.strips.insert(key.clone(), StripMode::NewRequest);
@@ -1716,7 +1794,7 @@ impl GraphEditor {
             Some((k, ids)) if *k == key => ids.clone(),
             _ => Vec::new(),
         };
-        cards::chat_intent(&shown, mode)
+        cards::chat_send_intent(self.rewrite.is_some(), &shown, mode)
     }
 
     /// After a chat message to `node` went (or not): a sent one ends the strip's choice; a 409 on
@@ -1730,9 +1808,13 @@ impl GraphEditor {
         match got {
             Ok(()) => {
                 self.inbox.strips.remove(&node);
+                self.inbox.closed_for.remove(&node);
                 false
             }
             Err(conflict) if cards::closed_on_conflict(intent, conflict) => {
+                if let MessageIntent::AnswerTo(ids) = intent {
+                    self.inbox.closed_for.insert(node.clone(), ids.clone());
+                }
                 self.inbox.strips.insert(node, StripMode::Closed);
                 true
             }
@@ -1764,7 +1846,10 @@ fn folded_line(phases: &[Phase]) -> String {
 /// sent again.
 fn phase_of_error(e: &anyhow::Error) -> Phase {
     match e.downcast_ref::<crate::remote::RemoteApiError>() {
-        Some(api) if api.status == 409 => cards::phase_of_conflict(&api.message),
+        // Only the closed-question words close it; another 409 is an ordinary failure.
+        Some(api) if api.status == 409 && cards::is_closed_message(&api.message) => {
+            cards::phase_of_conflict(&api.message)
+        }
         Some(api) if api.status == 404 => cards::phase_of_outcome(None),
         _ => Phase::Failed(super::api_message(e)),
     }
@@ -1816,6 +1901,9 @@ mod tests {
         assert_eq!(phase_of_error(&conflict), Phase::Elsewhere("a".into()));
         let gone = anyhow::Error::new(RemoteApiError::refused(404, "없어요"));
         assert!(phase_of_error(&gone).is_over());
+        let other = anyhow::Error::new(RemoteApiError::refused(409, "이 에이전트의 질문이 아니에요 (#3)"));
+        assert_eq!(phase_of_error(&other), Phase::Failed("이 에이전트의 질문이 아니에요 (#3)".into()));
+        assert!(phase_of_error(&other).answerable(), "another 409: the words stay");
         let down = anyhow::anyhow!("연결이 끊겼어요");
         assert_eq!(phase_of_error(&down), Phase::Failed("연결이 끊겼어요".into()));
         assert!(phase_of_error(&down).answerable(), "the words stay and it can be sent again");

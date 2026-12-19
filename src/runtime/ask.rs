@@ -97,9 +97,26 @@ pub struct QuestionClosed {
     pub outcome: Option<AskOutcome>,
 }
 
+/// How a 409 for a closed question begins (spec 3): `질문이 이미 닫혔어요 (#31): 이미 답했어요`.
+pub const CLOSED_PREFIX: &str = "질문이 이미 닫혔어요";
+
 impl std::fmt::Display for QuestionClosed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "질문이 이미 닫혔어요 (#{}): {}", self.question, self.reason)
+        write!(f, "{CLOSED_PREFIX} (#{}): {}", self.question, self.reason)
+    }
+}
+
+impl QuestionClosed {
+    /// A backend's error words, when they say a question was closed already (spec 3); `None` for
+    /// any other refusal, even with the same status. `fallback`: the question when the words
+    /// don't name it.
+    pub fn from_message(message: &str, fallback: ReqId) -> Option<Self> {
+        let rest = message.trim().strip_prefix(CLOSED_PREFIX)?;
+        let (question, reason) = match rest.trim_start().strip_prefix("(#").and_then(|r| r.split_once("): ")) {
+            Some((n, reason)) => (n.trim().parse().unwrap_or(fallback), reason.trim().to_string()),
+            None => (fallback, rest.trim_start_matches([':', ' ', '.']).trim().to_string()),
+        };
+        Some(Self { question, reason, outcome: None })
     }
 }
 
@@ -795,13 +812,15 @@ impl AgentRuntime {
             }
             return match b.post_result(&format!("/node/{node}/message"), body) {
                 Ok(v) => Ok(serde_json::from_value(v)?),
+                // Only the closed-question words make it `QuestionClosed`: another 409 is said
+                // as the backend put it, and the text stays.
                 Err(e) => match (e.downcast_ref::<crate::remote::RemoteApiError>(), &intent) {
-                    (Some(api), MessageIntent::AnswerTo(ids)) if api.status == 409 => Err(QuestionClosed {
-                        question: ids.first().copied().unwrap_or(0),
-                        reason: api.message.clone(),
-                        outcome: None,
+                    (Some(api), MessageIntent::AnswerTo(ids)) if api.status == 409 => {
+                        match QuestionClosed::from_message(&api.message, ids.first().copied().unwrap_or(0)) {
+                            Some(closed) => Err(closed.into()),
+                            None => Err(e),
+                        }
                     }
-                    .into()),
                     _ => Err(e),
                 },
             };

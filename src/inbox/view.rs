@@ -264,6 +264,15 @@ pub fn reply_lines(preview: &str, lines: usize) -> String {
     shorten(&text.join("\n"), PREVIEW_CHARS)
 }
 
+/// The graph ids `ReadMarks::observe` may take in now. `inbox_current`: the inbox in hand was
+/// read for the `inbox_rev` the graph list has. A graph list newer than its inbox can name a graph
+/// whose replies that inbox doesn't have yet: such a graph would be taken as first seen with no
+/// replies, and the replies it had would then come as unread. It waits for the inbox; the graphs
+/// seen already go on (one that is gone still leaves).
+pub fn graphs_to_observe(read: &ReadMarks, machine: &str, graphs: &[String], inbox_current: bool) -> Vec<String> {
+    graphs.iter().filter(|g| inbox_current || read.has_graph(machine, g)).cloned().collect()
+}
+
 /// What the user read, on this PC only: `inbox.json` next to `notify.json` (spec 4.5). Per machine
 /// and graph, the reply ids read. A graph that is here was seen: a reply that comes to it later,
 /// even while the app is off, is unread. A graph seen for the first time has its replies read.
@@ -271,6 +280,10 @@ pub fn reply_lines(preview: &str, lines: usize) -> String {
 #[serde(default)]
 pub struct ReadMarks {
     pub machines: BTreeMap<String, BTreeMap<String, BTreeSet<u64>>>,
+    /// The machines whose marks are an older backend's (its reply ids are when they came, not
+    /// request numbers): when that changes, the machine's marks start over as first seen.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub older: BTreeSet<String>,
 }
 
 impl ReadMarks {
@@ -293,10 +306,21 @@ impl ReadMarks {
     }
 
     /// Takes in what `machine` has now: `graphs`, every graph id it has (its index), and its
-    /// replies. A graph seen for the first time has all its replies read; ids no longer listed
-    /// leave; a graph that is gone leaves. Returns whether anything changed (to save).
-    pub fn observe(&mut self, machine: &str, graphs: &[String], replies: &[InboxReply]) -> bool {
-        let before = self.machines.get(machine).cloned();
+    /// replies; `older`: they come from an older backend (no `/api/inbox`). A graph seen for the
+    /// first time has all its replies read; ids no longer listed leave; a graph that is gone
+    /// leaves. A machine whose backend went from older to newer (or back) starts over: the ids
+    /// it had are of another kind, so everything it lists now counts as first seen. Returns
+    /// whether anything changed (to save).
+    pub fn observe(&mut self, machine: &str, graphs: &[String], replies: &[InboxReply], older: bool) -> bool {
+        let before = (self.machines.get(machine).cloned(), self.older.contains(machine));
+        if before.1 != older {
+            self.machines.remove(machine);
+        }
+        if older {
+            self.older.insert(machine.to_string());
+        } else {
+            self.older.remove(machine);
+        }
         let marks = self.machines.entry(machine.to_string()).or_default();
         let mut listed: BTreeMap<&str, BTreeSet<u64>> = graphs.iter().map(|g| (g.as_str(), BTreeSet::new())).collect();
         for r in replies {
@@ -311,7 +335,12 @@ impl ReadMarks {
                 }
             }
         }
-        before.as_ref() != self.machines.get(machine)
+        before != (self.machines.get(machine).cloned(), self.older.contains(machine))
+    }
+
+    /// Whether graph `graph` of `machine` was seen already.
+    pub fn has_graph(&self, machine: &str, graph: &str) -> bool {
+        self.machines.get(machine).is_some_and(|g| g.contains_key(graph))
     }
 
     /// Opened, or its agent's activity opened (spec 4.5).
@@ -392,13 +421,13 @@ mod tests {
         let mut inbox = InboxResponse { replies: vec![reply("g1", 10, 100)], ..Default::default() };
         let mut read = ReadMarks::default();
         // First seen: its reply is read. Nothing to show.
-        assert!(read.observe("local", &ids(&graphs), &inbox.replies));
+        assert!(read.observe("local", &ids(&graphs), &inbox.replies, false));
         let view = build(&[machine("local", Some(&inbox), Some(&graphs))], &read);
         assert_eq!(view.badge(0), Badge::None);
         assert_eq!(view.tooltip(), "수신함");
         // A new reply: a dot.
         inbox.replies.insert(0, reply("g1", 11, 200));
-        read.observe("local", &ids(&graphs), &inbox.replies);
+        read.observe("local", &ids(&graphs), &inbox.replies, false);
         let view = build(&[machine("local", Some(&inbox), Some(&graphs))], &read);
         assert_eq!(view.badge(0), Badge::Dot);
         // A default question isn't counted; a blocking one and a long block are, in amber.
@@ -482,16 +511,16 @@ mod tests {
         let mut read = ReadMarks::load(&dir);
         assert_eq!(read, ReadMarks::default());
         // First look: everything there is read; g2 has nothing yet but is seen.
-        assert!(read.observe("m", &ids(&graphs), &replies));
+        assert!(read.observe("m", &ids(&graphs), &replies, false));
         assert!(read.is_read("m", "g1", 1) && read.is_read("m", "g1", 2));
         assert!(read.machines["m"].contains_key("g2"));
-        assert!(!read.observe("m", &ids(&graphs), &replies), "nothing new: nothing to save");
+        assert!(!read.observe("m", &ids(&graphs), &replies, false), "nothing new: nothing to save");
         read.save(&dir).unwrap();
 
         // The app is off; replies come to both graphs; the oldest leaves the list.
         replies = vec![reply("g1", 2, 20), reply("g1", 3, 30), reply("g2", 4, 40)];
         let mut read = ReadMarks::load(&dir);
-        assert!(read.observe("m", &ids(&graphs), &replies));
+        assert!(read.observe("m", &ids(&graphs), &replies, false));
         assert!(!read.is_read("m", "g1", 3) && !read.is_read("m", "g2", 4), "came while the app was off");
         assert!(read.is_read("m", "g1", 2));
         assert!(!read.machines["m"]["g1"].contains(&1), "gone from the list, gone from the file");
@@ -507,7 +536,12 @@ mod tests {
         // A graph created meanwhile, already with a reply: read. A deleted graph leaves.
         let graphs = graphs_json(&["g1", "g3"], &[]);
         replies.push(reply("g3", 1, 50));
-        read.observe("m", &ids(&graphs), &replies.iter().filter(|r| r.graph != "g2").cloned().collect::<Vec<_>>());
+        read.observe(
+            "m",
+            &ids(&graphs),
+            &replies.iter().filter(|r| r.graph != "g2").cloned().collect::<Vec<_>>(),
+            false,
+        );
         assert!(read.is_read("m", "g3", 1));
         assert!(!read.machines["m"].contains_key("g2"));
         // A graph with an error has the dot; one whose question was answered doesn't.
@@ -534,7 +568,7 @@ mod tests {
         let older = older_backend_inbox(&graphs);
         assert_eq!(older.replies.len(), 1);
         assert_eq!((older.replies[0].id, older.replies[0].name.as_str()), (1_000, "head"));
-        read.observe("old", &ids(&graphs), &older.replies);
+        read.observe("old", &ids(&graphs), &older.replies, true);
         let view = build(&[machine("old", None, Some(&graphs))], &read);
         assert!(view.questions.is_empty() && view.defaults.is_empty());
         assert_eq!(view.errors.len(), 1);
@@ -543,10 +577,61 @@ mod tests {
         // A newer answer is unread.
         graphs["status"]["g1"]["answered"]["ms"] = json!(2_000);
         let older = older_backend_inbox(&graphs);
-        read.observe("old", &ids(&graphs), &older.replies);
+        read.observe("old", &ids(&graphs), &older.replies, true);
         let view = build(&[machine("old", None, Some(&graphs))], &read);
         assert!(!view.replies[0].read);
         assert_eq!(view.badge(0), Badge::Count { n: 1, red: true });
+    }
+
+    /// Review item 7: a machine whose backend was updated (reply ids were when they came, now
+    /// request numbers) starts over: its past replies are read, not all new at once.
+    #[test]
+    fn a_backend_that_gets_the_inbox_starts_its_marks_over() {
+        let mut graphs = graphs_json(&["g1"], &[]);
+        graphs["status"]["g1"]["answered"] = json!({ "node": 2, "name": "head", "ms": 1_700_000_000_000_i64 });
+        let mut read = ReadMarks::default();
+        let older = older_backend_inbox(&graphs);
+        assert!(read.observe("m", &ids(&graphs), &older.replies, true));
+        assert!(read.older.contains("m"));
+        let back: ReadMarks = serde_json::from_slice(&serde_json::to_vec(&read).unwrap()).unwrap();
+        assert_eq!(back, read, "the flag survives a restart");
+        // Updated: the inbox lists request numbers, among them replies the old one never told.
+        let replies = vec![reply("g1", 7, 10), reply("g1", 8, 20), reply("g1", 9, 30)];
+        assert!(read.observe("m", &ids(&graphs), &replies, false));
+        assert!(!read.older.contains("m"));
+        assert!(replies.iter().all(|r| read.is_read("m", "g1", r.id)), "first seen again: read");
+        assert!(!read.is_read("m", "g1", 1_700_000_000_000), "the old ids went");
+        // From then on, as usual: a new reply is unread.
+        let more = [replies.clone(), vec![reply("g1", 10, 40)]].concat();
+        assert!(!read.observe("m", &ids(&graphs), &more, false), "the marks stay as they were");
+        assert!(!read.is_read("m", "g1", 10));
+        // Another machine isn't touched.
+        read.mark_read("other", "g1", 3);
+        assert!(read.observe("m", &ids(&graphs), &older.replies, true), "back to an older one: over again");
+        assert!(read.is_read("m", "g1", older.replies[0].id) && read.is_read("other", "g1", 3));
+    }
+
+    /// Review: a graph list that came before its inbox doesn't make a new graph first seen
+    /// without its replies.
+    #[test]
+    fn a_new_graph_waits_for_the_inbox_that_has_it() {
+        let mut read = ReadMarks::default();
+        let one = vec!["g1".to_string()];
+        read.observe("m", &one, &[reply("g1", 1, 10)], false);
+        // The list names g2 already; the inbox in hand is older and has none of g2's replies.
+        let two = vec!["g1".to_string(), "g2".to_string()];
+        let now = graphs_to_observe(&read, "m", &two, false);
+        assert_eq!(now, one, "g2 waits");
+        read.observe("m", &now, &[reply("g1", 1, 10)], false);
+        assert!(!read.has_graph("m", "g2"));
+        // The inbox caught up: g2 is first seen with its replies, which are read.
+        let now = graphs_to_observe(&read, "m", &two, true);
+        read.observe("m", &now, &[reply("g1", 1, 10), reply("g2", 5, 20)], false);
+        assert!(read.is_read("m", "g2", 5));
+        // A graph that is gone still leaves while the inbox lags.
+        let now = graphs_to_observe(&read, "m", &["g2".to_string()], false);
+        read.observe("m", &now, &[], false);
+        assert!(!read.has_graph("m", "g1"));
     }
 
     #[test]

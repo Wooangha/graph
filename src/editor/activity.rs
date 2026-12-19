@@ -112,6 +112,12 @@ pub fn routed_message(e: &LogEntry) -> Option<RoutedMessage<'_>> {
     })
 }
 
+/// Whether a routed log line's body is drawn as plain text: an error, and a question to the user
+/// (its card is drawn instead while its request is there; without it, the words stay plain, 5.2).
+fn body_is_plain(kind: LogKind, peer: Option<&str>) -> bool {
+    kind == LogKind::Error || (kind == LogKind::SendOut && peer == Some(crate::runtime::USER_NAME))
+}
+
 /// Follows the receiver's name in the line of a sent notice.
 const NOTICE_MARK: &str = " (알림)";
 
@@ -1849,7 +1855,7 @@ impl GraphEditor {
         let Some(group) = self.graph.group(gid).cloned() else { return div().into_any_element() };
         let filter = self.activity_filter;
         let mut rows: Vec<((u64, String), usize, FeedItem)> = Vec::new();
-        let mut summary: Vec<(u64, String, Status)> = Vec::new();
+        let mut summary: Vec<(u64, String, Status, bool)> = Vec::new();
         let mut stats = ActivityStats::default();
         let mut total = 0usize;
         {
@@ -1858,7 +1864,8 @@ impl GraphEditor {
                 let Some(node) = self.graph.node(*mid) else { continue };
                 let color = node.runtime.color();
                 let st = s.nodes.get(mid);
-                summary.push((*mid, node.name.clone(), st.map_or(Status::Idle, |x| x.status)));
+                // `질문 대기` from the guard held here, not from a helper that locks again.
+                summary.push((*mid, node.name.clone(), st.map_or(Status::Idle, |x| x.status), s.waits_for_user(*mid)));
                 let Some(st) = st else { continue };
                 total += st.log.last().map_or(0, |e| e.seq as usize + 1);
                 if self.act.team_hidden.contains(mid) {
@@ -1903,15 +1910,16 @@ impl GraphEditor {
             .gap_1p5()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .children(summary.into_iter().map(|(mid, name, status)| {
+            .children(summary.into_iter().map(|(mid, name, status, asks)| {
                 let on = !self.act.team_hidden.contains(&mid);
-                chip(("team-member", mid), format!("{name} · {}", status_word(status, self.asks_user(mid))), on)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                chip(("team-member", mid), format!("{name} · {}", status_word(status, asks)), on).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
                         if !this.act.team_hidden.remove(&mid) {
                             this.act.team_hidden.insert(mid);
                         }
                         cx.notify();
-                    }))
+                    },
+                ))
             }))
             .into_any_element();
         let added = move |prev: usize| total.saturating_sub(prev);
@@ -3260,7 +3268,18 @@ impl GraphEditor {
                 let peer_name = routed.as_ref().map(|r| r.peer.to_string());
                 let req_id = routed.as_ref().and_then(|r| r.req_id);
                 let body_str = routed.as_ref().map(|r| r.body).unwrap_or(&entry.text);
-                let body_el = if is_error {
+                let body_el = if body_is_plain(entry.kind, routed.as_ref().map(|r| r.peer)) && !is_error {
+                    // A question to the user whose request is gone: still the agent's words,
+                    // plain (ask-user spec 5.2), never markdown with links.
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(FS_BODY))
+                        .line_height(relative(1.55))
+                        .text_color(rgb(TEXT))
+                        .child(self.log_views.plain(&copy_key, &crate::inbox::plain_text(body_str), cx))
+                        .into_any_element()
+                } else if is_error {
                     div()
                         .w_full()
                         .min_w_0()
@@ -3494,6 +3513,24 @@ mod tests {
         }
         let none = LogEntry { peer: Some("lead".into()), ..mk(1, LogKind::System, "알림 · lead: x") };
         assert_eq!(routed_message(&none), None);
+    }
+
+    /// Review item 11: a question to the user whose request is gone is drawn plain, not as
+    /// markdown; what agents send each other stays markdown.
+    #[test]
+    fn a_question_line_without_its_request_is_plain() {
+        let user = crate::runtime::USER_NAME;
+        let line = LogEntry {
+            req_id: Some(31),
+            peer: Some(user.into()),
+            ..mk(1, LogKind::SendOut, &format!("→ {user} (req 31): [눌러](http://x) **굵게**"))
+        };
+        let routed = routed_message(&line).unwrap();
+        assert_eq!(routed.peer, user);
+        assert!(body_is_plain(line.kind, Some(routed.peer)));
+        assert!(!body_is_plain(LogKind::SendOut, Some("bob")));
+        assert!(!body_is_plain(LogKind::ReplyOut, Some(user)), "an answer to the user's request");
+        assert!(body_is_plain(LogKind::Error, None));
     }
 
     #[test]

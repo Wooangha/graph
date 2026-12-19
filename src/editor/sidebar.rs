@@ -1335,14 +1335,14 @@ impl GraphEditor {
 
     fn render_node_panel(&mut self, id: u64, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(node) = self.graph.node(id).cloned() else { return Vec::new() };
-        let (status, usage, turns, session) = {
+        let (status, usage, turns, session, asks) = {
             let s = self.runtime.lock();
-            s.nodes.get(&id).map(|st| (st.status, st.usage, st.turns, st.session_id.clone())).unwrap_or((
-                Status::Idle,
-                Default::default(),
-                0,
-                None,
-            ))
+            let (status, usage, turns, session) = s
+                .nodes
+                .get(&id)
+                .map(|st| (st.status, st.usage, st.turns, st.session_id.clone()))
+                .unwrap_or((Status::Idle, Default::default(), 0, None));
+            (status, usage, turns, session, s.waits_for_user(id))
         };
         let live_children = self.graph.nodes.iter().filter(|n| n.spawned_by == Some(id) && !n.archived).count();
         let max_children = self.graph.limits.max_children;
@@ -1437,7 +1437,7 @@ impl GraphEditor {
                             .text_color(rgb(TEXT))
                             .child(node.name.clone()),
                     )
-                    .child(status_pill(status, self.asks_user(node.id)))
+                    .child(status_pill(status, asks))
                     .child(div().flex_1())
                     .when(status == Status::Running, |d| {
                         d.child(icon_button("stop-node", "■", "중지").tooltip(tip("이 에이전트 중지")).on_click(
@@ -2072,6 +2072,9 @@ impl GraphEditor {
                 .filter_map(|(i, m)| self.graph.node(*m).map(|n| (i, n.clone())))
                 .map(|(i, n)| {
                     let st = s.nodes.get(&n.id).map(|x| x.status).unwrap_or(Status::Idle);
+                    // The guard held here: never a helper that locks the runtime again (a std
+                    // Mutex locked twice on one thread never returns).
+                    let asks = s.waits_for_user(n.id);
                     let id = n.id;
                     div()
                         .id(("member-row", id))
@@ -2098,7 +2101,7 @@ impl GraphEditor {
                                 },
                             )))
                         })
-                        .child(status_pill(st, self.asks_user(id)))
+                        .child(status_pill(st, asks))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.select(Some(id), cx);
                             this.tab = Tab::Settings;
@@ -2403,6 +2406,8 @@ impl GraphEditor {
             status: Status,
             line: String,
             line_color: u32,
+            /// `질문 대기` (ask-user spec 4.1), read under the same lock.
+            asks: bool,
         }
         let (rows, usage, cost_gaps, turns, max_turns) = {
             let s = self.runtime.lock();
@@ -2440,7 +2445,15 @@ impl GraphEditor {
                         _ if !n.description.trim().is_empty() => (n.description.clone(), FAINT),
                         _ => (n.runtime.label().to_string(), FAINT),
                     };
-                    Row { id: n.id, name: n.name.clone(), runtime: n.runtime, status, line, line_color }
+                    Row {
+                        id: n.id,
+                        name: n.name.clone(),
+                        runtime: n.runtime,
+                        status,
+                        line,
+                        line_color,
+                        asks: s.waits_for_user(n.id),
+                    }
                 })
                 .collect();
             (rows, usage, cost_gaps, s.total_turns, s.max_total_turns)
@@ -2507,7 +2520,7 @@ impl GraphEditor {
         };
         sorted.sort_by_key(|r| rank(r.status));
         let list = sorted.into_iter().map(|r| {
-            let id = r.id;
+            let (id, asks) = (r.id, r.asks);
             let sc = status_color(r.status);
             div()
                 .id(("glance-row", id))
@@ -2545,7 +2558,7 @@ impl GraphEditor {
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(r.name))
                         .child(div().text_xs().one_line().text_color(rgb(r.line_color)).child(r.line)),
                 )
-                .when(r.status != Status::Idle, |d| d.child(status_pill(r.status, self.asks_user(id))))
+                .when(r.status != Status::Idle, |d| d.child(status_pill(r.status, asks)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(id), cx)))
         });
         div()
