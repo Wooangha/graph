@@ -142,7 +142,8 @@ impl Entry {
             machine: machine.clone(),
             graph: block.graph.clone(),
             node: block.first_agent().map_or(0, |h| h.node),
-            name: block.first_node.clone(),
+            // Cleaned like every name the screen says (ask-user spec 5.2).
+            name: crate::inbox::display_name(&block.first_node),
             kind: Kind::Limit,
             failure: None,
             details: String::new(),
@@ -201,6 +202,28 @@ impl HeldAgent {
     }
 }
 
+/// One agent another CLI runs now because of a limit, from `blocks[].standing` (quota-routing
+/// spec 5.5), in any graph of the machine.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(super) struct StandingAgent {
+    pub graph: String,
+    pub graph_name: String,
+    pub node: u64,
+    pub name: String,
+    /// The CLI that stands in. Kept raw: a CLI this version doesn't know skips only its line.
+    pub runtime: Option<Value>,
+    /// When it started standing in.
+    pub since_ms: Option<i64>,
+}
+
+impl StandingAgent {
+    /// The CLI that stands in, as far as this version knows that CLI.
+    pub fn runtime(&self) -> Option<Runtime> {
+        self.runtime.clone().and_then(|v| serde_json::from_value(v).ok())
+    }
+}
+
 /// A usage limit that holds back a CLI (or one model family of it) in every graph of a machine,
 /// from `/api/graphs` `blocks`. An older backend has none.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -226,6 +249,19 @@ pub(super) struct LimitBlock {
     /// stand-in button, not on the badge. `None` from a backend without stand-in runs.
     #[serde(default)]
     pub waits_by_setting: Option<bool>,
+    /// The agents another CLI runs now because of it, in every graph (5.5). `None` from a backend
+    /// that doesn't send them: the item then tells those of the graph on screen.
+    #[serde(default, deserialize_with = "standing_list")]
+    pub standing: Option<Vec<StandingAgent>>,
+}
+
+/// `standing` as sent: an entry this version can't read is left out, not the whole limit; `null`
+/// or anything but a list is taken as not sent.
+fn standing_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<StandingAgent>>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(list) => Some(list.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()),
+        _ => None,
+    })
 }
 
 impl LimitBlock {
@@ -325,6 +361,12 @@ pub(super) fn month_day_time(ms: i64) -> String {
     local_time(ms, "%-m월 %-d일 %H:%M")
 }
 
+/// `dev-core · 개발팀`: an agent and its graph as the limit item names them. Agents and the user
+/// give both names, so they are cleaned (ask-user spec 5.2).
+pub(super) fn agent_place(name: &str, graph_name: &str) -> String {
+    format!("{} · {}", crate::inbox::display_name(name), crate::inbox::display_name(graph_name))
+}
+
 /// The item's lines under its title: until when, and who waits.
 fn limit_lines(b: &LimitBlock, now_ms: i64) -> (String, String) {
     let span = crate::quota::remaining_span(b.reset_ms / 1000, now_ms / 1000);
@@ -338,7 +380,7 @@ fn limit_lines(b: &LimitBlock, now_ms: i64) -> (String, String) {
         .held
         .iter()
         .filter(|h| !(refused && h.standin_refusal.is_some()))
-        .map(|h| format!("{} · {}", h.name, h.graph_name))
+        .map(|h| agent_place(&h.name, &h.graph_name))
         .collect::<Vec<_>>()
         .join(", ");
     (when, who)
@@ -1065,7 +1107,8 @@ impl GraphEditor {
     fn render_limit_row(&self, i: usize, e: &Entry, now_ms: i64, cx: &mut Context<Self>) -> AnyElement {
         let Some(b) = e.block.as_ref() else { return div().into_any_element() };
         let group = SharedString::from(format!("nav-attention-{i}"));
-        let machine = self.machine(&e.machine).map_or_else(|| "?".to_string(), |m| m.label().to_string());
+        let machine =
+            self.machine(&e.machine).map_or_else(|| "?".to_string(), |m| crate::inbox::display_name(m.label()));
         let (when, who) = limit_lines(b, now_ms);
         let text = |s: String| div().overflow_hidden().whitespace_nowrap().child(s);
         let button = |id: &'static str, label: &'static str| {
@@ -1107,7 +1150,7 @@ impl GraphEditor {
             ItemOffer::Hidden => None,
         };
         let mut notes: Vec<(String, u32)> = refused_lines(b).into_iter().map(|l| (l, FAINT)).collect();
-        notes.extend(self.standing_lines(&e.machine, b.key()).into_iter().map(|l| (l, FAINT)));
+        notes.extend(self.standing_lines(&e.machine, b).into_iter().map(|l| (l, FAINT)));
         notes.extend(sent.note.map(|n| (n, MUTED)));
         notes.extend(sent.error.map(|n| (n, RED)));
         let actions = div()
@@ -1513,6 +1556,7 @@ mod tests {
             waiting: false,
             held,
             waits_by_setting: None,
+            standing: None,
         }
     }
 
@@ -1662,6 +1706,38 @@ mod tests {
         );
         let old = LimitBlock { waits_by_setting: None, ..b };
         assert_eq!(limit_lines(&old, now).1, "dev-core · g팀, dev-ui · g팀", "an older backend: as before");
+    }
+
+    /// Ask-user spec 5.2: every agent and graph name the limit item shows is cleaned: who waits,
+    /// who can't be stood in for, who stands in; the item's own name too. Its toast names no one.
+    #[test]
+    fn the_limit_item_cleans_every_name_it_shows() {
+        let now = local_ms(12, 17, 17, 0);
+        let long = "가".repeat(50);
+        let held = [("g", 1, "dev\u{202E}-core\n2"), ("g", 2, long.as_str())];
+        let mut b = LimitBlock {
+            waits_by_setting: Some(false),
+            ..block(Runtime::CodexCli, QuotaScope::Account, now + DAY, &held)
+        };
+        b.held[0].graph_name = "개발\u{200B}팀\n\t둘".into();
+        b.held[1].graph_name = "쇼핑\u{2066}몰".into();
+        b.held[1].standin_refusal = Some("Claude로 대신할 수 없어요: 로그인이 필요해요".into());
+        let cut = format!("{}…", "가".repeat(39));
+        assert_eq!(limit_lines(&b, now).1, "dev-core 2 · 개발팀 둘");
+        assert_eq!(
+            super::super::standin_ui::refused_lines(&b),
+            [format!("{cut} · 쇼핑몰 — Claude로 대신할 수 없어요: 로그인이 필요해요")]
+        );
+        let old = LimitBlock { waits_by_setting: None, ..b.clone() };
+        assert_eq!(limit_lines(&old, now).1, format!("dev-core 2 · 개발팀 둘, {cut} · 쇼핑몰"));
+        assert_eq!(
+            super::super::standin_ui::standing_line("qa\u{202E}\n", "회\u{200B}의", Runtime::ClaudeCli),
+            "qa · 회의 ↪ Claude로 대신"
+        );
+        let e = Entry::limit(&MachineId::Local, &b);
+        assert_eq!((e.name.as_str(), e.node), ("dev-core 2", 1), "the first agent is still found by its raw name");
+        let spec = limit_toast(&e, "local:1").unwrap();
+        assert_eq!(spec.message, "Codex 한도로 2개가 12월 18일까지 멈춰요");
     }
 
     #[test]

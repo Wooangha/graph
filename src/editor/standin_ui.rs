@@ -15,7 +15,7 @@ use crate::model::{AgentNode, AgentStandin, Limits, LongBlock, Runtime};
 use crate::runtime::{RuntimeUsage, Standin};
 
 use super::GraphEditor;
-use super::attention::{BlockKey, HeldAgent, LimitBlock, limit_name, month_day_time};
+use super::attention::{BlockKey, HeldAgent, LimitBlock, agent_place, limit_name, month_day_time};
 use super::components::{chip, dot, tip};
 use super::sidebar::{DropOption, Pick};
 use super::theme::{AMBER, BORDER, FAINT, FS_BODY_SM, FS_META, MUTED, RED, TEXT, alpha, fmt_tokens};
@@ -159,7 +159,9 @@ pub(super) fn refused_lines(b: &LimitBlock) -> Vec<String> {
     }
     b.held
         .iter()
-        .filter_map(|h| h.standin_refusal.as_ref().map(|why| format!("{} · {} — {why}", h.name, h.graph_name)))
+        .filter_map(|h| {
+            h.standin_refusal.as_ref().map(|why| format!("{} — {why}", agent_place(&h.name, &h.graph_name)))
+        })
         .collect()
 }
 
@@ -182,8 +184,41 @@ pub(super) fn item_result_text(v: &Value) -> String {
 }
 
 /// An agent of the item's limit that another CLI runs now: `dev-core · 개발팀 ↪ Claude로 대신`.
+/// Both names are cleaned (ask-user spec 5.2).
 pub(super) fn standing_line(name: &str, graph_name: &str, runtime: Runtime) -> String {
-    format!("{name} · {graph_name} ↪ {} 대신", by(runtime))
+    format!("{} ↪ {} 대신", agent_place(name, graph_name), by(runtime))
+}
+
+/// The item's lines for the agents another CLI runs now (5.4). A backend that sends `standing`
+/// (5.5) tells them all, in every graph, and only those, even none; one it names a CLI this
+/// version doesn't know has no line. An older backend sends none: `open_graph` tells those of
+/// the graph on screen, from its own state.
+pub(super) fn standing_lines_of(b: &LimitBlock, open_graph: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    match &b.standing {
+        Some(standing) => {
+            standing.iter().filter_map(|s| s.runtime().map(|rt| standing_line(&s.name, &s.graph_name, rt))).collect()
+        }
+        None => open_graph(),
+    }
+}
+
+/// The band's line once the backend started a stand-in run on a CLI this version doesn't know.
+pub(super) const STANDIN_STARTED: &str = "대신 실행을 시작했어요";
+
+/// What `POST …/node/{id}/standin {"on": true}` answered (5.5: `{ ok, runtime }`). `Ok(None)`: it
+/// started on a CLI this version knows, and the band tells which once the state comes. `Ok(Some)`:
+/// it started on a CLI this version doesn't know (or the answer names none), so the band can't
+/// tell; the line says it started. `Err` only when the answer says it didn't (`ok: false`); a
+/// refusal comes as a 409 before this.
+pub(super) fn standin_on_note(v: &Value) -> Result<Option<&'static str>, String> {
+    if v["ok"].as_bool() == Some(false) {
+        let why = v["error"].as_str().map(str::trim).filter(|w| !w.is_empty());
+        return Err(why.unwrap_or("대신 실행을 시작하지 못했어요").to_string());
+    }
+    match serde_json::from_value::<Runtime>(v["runtime"].clone()) {
+        Ok(_) => Ok(None),
+        Err(_) => Ok(Some(STANDIN_STARTED)),
+    }
 }
 
 // ---- an agent (2.4, 5.3, 5.4) ----
@@ -500,6 +535,8 @@ impl GraphEditor {
                 lines.push(line(why, MUTED));
                 None
             }
+            // Started on a CLI this version doesn't know: the line below says so (no second press).
+            AgentOffer::Button(_) if sent.note.is_some() => None,
             AgentOffer::Button(rt) => {
                 let busy = sent.sending;
                 Some(
@@ -513,6 +550,7 @@ impl GraphEditor {
                 )
             }
         };
+        lines.extend(sent.note.map(|n| line(n, MUTED)));
         lines.extend(sent.error.map(|e| line(e, RED)));
         (button, lines)
     }
@@ -582,13 +620,18 @@ impl GraphEditor {
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { if on { rt.standin_on(id).map(drop) } else { rt.standin_off(id) } })
+                .spawn(async move { if on { start_standin(&rt, id) } else { rt.standin_off(id).map(|()| None) } })
                 .await;
             this.update(cx, |this, cx| {
                 match got {
                     // The band changes with the backend's next state.
-                    Ok(()) => {
+                    Ok(None) => {
                         this.standin_ui.agents.remove(&key);
+                    }
+                    // Started, on a CLI the band can't name.
+                    Ok(Some(note)) => {
+                        let sent = Sent { note: Some(note.to_string()), episode, ..Default::default() };
+                        this.standin_ui.agents.insert(key, sent);
                     }
                     Err(e) => {
                         let error = if on {
@@ -609,16 +652,21 @@ impl GraphEditor {
 
     // ---- the limit item ----
 
-    /// The agents of limit `key` that another CLI runs now, as the graph on screen knows them (the
-    /// backend's item lists only those still held).
-    pub(super) fn standing_lines(&self, machine: &MachineId, key: BlockKey) -> Vec<String> {
+    /// The agents of limit `b` of `machine` that another CLI runs now ([`standing_lines_of`]).
+    pub(super) fn standing_lines(&self, machine: &MachineId, b: &LimitBlock) -> Vec<String> {
+        standing_lines_of(b, || self.open_graph_standing(machine, b.key()))
+    }
+
+    /// The agents of limit `key` that another CLI runs now, as the graph on screen knows them: for
+    /// an older backend, whose item lists neither them nor those of other graphs.
+    fn open_graph_standing(&self, machine: &MachineId, key: BlockKey) -> Vec<String> {
         if *machine != self.active_machine {
             return Vec::new();
         }
         let graph_name = self
             .store_index
             .graph(&self.active_graph_id)
-            .map_or_else(|| self.active_graph_id.clone(), |g| crate::inbox::display_name(&g.name));
+            .map_or_else(|| self.active_graph_id.clone(), |g| g.name.clone());
         let s = self.runtime.lock();
         let mut standing: Vec<(u64, Runtime)> = s
             .nodes
@@ -634,6 +682,20 @@ impl GraphEditor {
             .filter_map(|(id, rt)| self.graph.node(id).map(|n| standing_line(&n.name, &graph_name, rt)))
             .collect()
     }
+}
+
+/// `[Claude로 대신하기]` of an agent's band: on a backend, its answer as [`standin_on_note`] reads
+/// it (a CLI this version doesn't know started all the same); here, the CLI it started on.
+fn start_standin(rt: &crate::runtime::AgentRuntime, id: u64) -> Result<Option<&'static str>, String> {
+    let Some(b) = rt.binding() else { return rt.standin_on(id).map(|_| None) };
+    let v = b.post_result(&format!("/node/{id}/standin"), serde_json::json!({ "on": true })).map_err(|e| {
+        // The backend's line (a 409's reason, 5.4), else what went wrong on the way.
+        match e.downcast_ref::<crate::remote::RemoteApiError>() {
+            Some(api) => api.message.clone(),
+            None => format!("{e:#}"),
+        }
+    })?;
+    standin_on_note(&v)
 }
 
 /// `docs/quota-routing-spec.md` 11장 2단계, the screen's share: 자 1 (the item per setting), 6
@@ -670,6 +732,7 @@ mod tests {
             waiting: false,
             held,
             waits_by_setting: waits,
+            standing: None,
         }
     }
 
@@ -782,6 +845,82 @@ mod tests {
         assert_eq!(b.held.iter().map(HeldAgent::offer).collect::<Vec<_>>(), [Some(Runtime::ClaudeCli), None, None]);
         assert_eq!(b.held[1].standin_refusal.as_deref(), Some(LOGIN));
         assert_eq!(item_offer(b), ItemOffer::Button(Runtime::ClaudeCli));
+    }
+
+    /// 5.5 `standing[]`: a backend that sends it tells every agent that stands in, in every graph,
+    /// and only those; empty means none (not the graph on screen's); a CLI this version doesn't
+    /// know skips its line, not the limit. Without it (an older backend): the graph on screen.
+    #[test]
+    fn the_limit_item_tells_who_stands_in_from_the_backend_else_from_the_graph_on_screen() {
+        use super::super::attention::parse_blocks;
+        let item = |standing: Value| {
+            json!({ "blocks": [{
+                "runtime": "CodexCli", "scope": "account", "reset_ms": 5, "window": "weekly", "first_node": "a",
+                "graph": "g", "waiting": false, "waits_by_setting": false,
+                "held": [{ "graph": "g", "graph_name": "개발팀", "node": 1, "name": "a", "standin": "ClaudeCli" }],
+                "standing": standing,
+            }]})
+        };
+        let open_graph = || vec!["열어 둔 그래프의 줄".to_string()];
+        let present = item(json!([
+            { "graph": "g", "graph_name": "개발팀", "node": 2, "name": "dev-core", "runtime": "ClaudeCli",
+              "since_ms": 10 },
+            { "graph": "h", "graph_name": "회\u{200B}의", "node": 7, "name": "moderator\n", "runtime": "Agy",
+              "since_ms": 11 },
+            { "graph": "h", "graph_name": "회의", "node": 8, "name": "qa", "runtime": "FutureCli", "since_ms": 12 },
+            { "graph": "h", "graph_name": "회의", "node": 9, "name": "nobody" },
+            { "graph": "h", "node": "열", "name": "broken", "runtime": "ClaudeCli" },
+            "not an agent",
+        ]));
+        let blocks = parse_blocks(&present);
+        assert_eq!(blocks.len(), 1, "an unknown CLI (or an entry this version can't read) doesn't drop the limit");
+        let b = &blocks[0];
+        assert_eq!(b.held.len(), 1);
+        let standing = b.standing.as_deref().unwrap();
+        assert_eq!(standing.len(), 4);
+        assert_eq!((standing[1].graph.as_str(), standing[1].node, standing[1].since_ms), ("h", 7, Some(11)));
+        assert_eq!(standing[2].runtime(), None);
+        assert_eq!(
+            standing_lines_of(b, open_graph),
+            ["dev-core · 개발팀 ↪ Claude로 대신", "moderator · 회의 ↪ Antigravity로 대신"],
+            "another graph's too, and not the graph on screen's"
+        );
+
+        // Sent, but empty: no one stands in; the graph on screen isn't asked.
+        let empty = parse_blocks(&item(json!([])));
+        assert_eq!(empty[0].standing.as_deref(), Some(&[][..]));
+        assert!(standing_lines_of(&empty[0], || panic!("no fallback when the backend says")).is_empty());
+
+        // An older backend: no `standing` (or `null`), the graph on screen tells.
+        let mut older = item(Value::Null);
+        assert_eq!(standing_lines_of(&parse_blocks(&older)[0], open_graph), ["열어 둔 그래프의 줄"]);
+        older["blocks"][0].as_object_mut().unwrap().remove("standing");
+        let old = parse_blocks(&older);
+        assert_eq!(old[0].standing, None);
+        assert_eq!(standing_lines_of(&old[0], open_graph), ["열어 둔 그래프의 줄"]);
+        let odd = parse_blocks(&item(json!("dev-core")));
+        assert_eq!((odd.len(), odd[0].standing.as_ref()), (1, None), "not a list: as if not sent");
+
+        // `/api/inbox` has the same `blocks` (2.4, 5.5).
+        let inbox = json!({ "questions": [], "replies": [], "blocks": present["blocks"].clone() });
+        assert_eq!(parse_blocks(&inbox), blocks);
+    }
+
+    /// 5.5: `{ ok, runtime }` of an agent's `[Claude로 대신하기]`. A CLI this version doesn't know
+    /// (or none named) started all the same; only `ok: false` didn't.
+    #[test]
+    fn an_agents_stand_in_started_on_a_cli_this_version_doesnt_know_is_started() {
+        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": "ClaudeCli" })), Ok(None));
+        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": "Agy" })), Ok(None));
+        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": "FutureCli" })), Ok(Some(STANDIN_STARTED)));
+        assert_eq!(standin_on_note(&json!({ "ok": true })), Ok(Some(STANDIN_STARTED)));
+        assert_eq!(standin_on_note(&json!({ "ok": true, "runtime": null })), Ok(Some(STANDIN_STARTED)));
+        assert_eq!(STANDIN_STARTED, "대신 실행을 시작했어요");
+        assert_eq!(
+            standin_on_note(&json!({ "ok": false, "runtime": "ClaudeCli" })),
+            Err("대신 실행을 시작하지 못했어요".into())
+        );
+        assert_eq!(standin_on_note(&json!({ "ok": false, "error": LOGIN })), Err(LOGIN.into()));
     }
 
     /// The band: blocked → `[Claude로 대신하기]` (or why not); standing in → what, until when.
