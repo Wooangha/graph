@@ -8,6 +8,7 @@ mod daemon_log;
 mod editor;
 mod graph_diff;
 mod graph_logs;
+mod inbox;
 mod machines;
 mod mcp;
 mod model;
