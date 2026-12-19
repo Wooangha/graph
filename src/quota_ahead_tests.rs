@@ -101,12 +101,15 @@ fn window_lengths_come_from_each_cli() {
 #[test]
 fn the_weekly_window_that_matters_is_the_one_that_runs_out() {
     let q = AccountQuota {
-        windows: vec![five_hour(99., HOUR), weekly(55., DAY), window("주간 · Opus", None, 85., 2 * DAY)],
+        windows: vec![five_hour(99., HOUR), weekly(95., HOUR), window("주간 · Opus", None, 60., 5 * DAY)],
         ..Default::default()
     };
     let w = weekly_window(&q, NOW).unwrap();
     assert!(!runs_out_before_reset(&q.windows[1], NOW));
-    assert_eq!(w.label, "주간 · Opus", "55% after 6 days lasts the last day; 85% after 5 days doesn't last 2");
+    assert_eq!(
+        w.label, "주간 · Opus",
+        "95% lasts its last hour; 60% after 2 days doesn't last 5 more, though less full"
+    );
     let calm = AccountQuota {
         windows: vec![weekly(10., DAY), window("주간 · Opus", None, 30., DAY)],
         ..Default::default()
