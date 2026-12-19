@@ -226,4 +226,7 @@ fn settings_have_their_defaults_and_an_unknown_mode_reads_as_ask() {
     let n: AgentNode = serde_json::from_str(r#"{"standin":"never"}"#).unwrap();
     assert_eq!(n.standin, AgentStandin::Never);
     assert_eq!(serde_json::to_value(AgentNode::default()).unwrap()["standin"], "graph");
+    // A later version's choice doesn't keep the graph from being read.
+    let n: AgentNode = serde_json::from_str(r#"{"name":"a","standin":"later-choice"}"#).unwrap();
+    assert_eq!((n.name.as_str(), n.standin), ("a", AgentStandin::Graph));
 }
