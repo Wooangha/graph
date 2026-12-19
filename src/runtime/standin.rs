@@ -13,6 +13,9 @@ use super::types::{ClaudeCostBaseline, ReqId, Usage};
 use crate::model::{AgentNode, AgentStandin, Graph, Limits, Runtime};
 use crate::quota::QuotaScope;
 
+/// The CLI that would stand in and what it would run without; else why each candidate can't.
+pub type Choice = Result<(Runtime, Vec<Lost>), Vec<(Runtime, Refusal)>>;
+
 /// How ready a CLI is to run an agent, from the backend's CLI check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ready {
@@ -32,6 +35,7 @@ pub struct Readiness {
 }
 
 impl Readiness {
+    #[cfg(test)]
     pub const READY: Readiness = Readiness { ready: Ready::Yes, guards: None };
 
     pub fn of(h: &RuntimeHealth) -> Self {
@@ -46,6 +50,11 @@ impl Readiness {
 
     /// From the backend's last CLI check.
     pub(super) fn current(runtime: Runtime) -> Self {
+        // Tests never read this machine's CLIs; one that needs a CLI ready says so
+        // ([`ReadySource::fixed`]).
+        if cfg!(test) {
+            return Readiness { ready: Ready::Checking, guards: None };
+        }
         let report = super::health::cached();
         let report = report.lock().unwrap_or_else(|e| e.into_inner());
         report
@@ -221,7 +230,7 @@ pub fn choose(
     node: &AgentNode,
     ready: impl Fn(Runtime) -> Readiness,
     blocked: impl Fn(&AgentNode) -> bool,
-) -> Result<(Runtime, Vec<Lost>), Vec<(Runtime, Refusal)>> {
+) -> Choice {
     let mut refused = Vec::new();
     for target in candidates(&g.limits, node) {
         let on = standin_node(g, node, target);
@@ -290,7 +299,7 @@ pub struct RuntimeUsage {
 impl super::State {
     /// Which CLI would stand in for agent `id` now (5.2): [`choose`] with this backend's CLI
     /// checks and blocks.
-    pub(super) fn standin_choice(&self, id: u64) -> Result<(Runtime, Vec<Lost>), Vec<(Runtime, Refusal)>> {
+    pub(super) fn standin_choice(&self, id: u64) -> Choice {
         let Some(node) = self.graph.node(id) else { return Err(Vec::new()) };
         choose(
             &self.graph,
@@ -299,6 +308,13 @@ impl super::State {
             |on| self.blocks.blocks.covering(on.runtime, self.family_of(on)).is_some(),
         )
     }
+}
+
+/// What the inbox item's `[Claude로 대신하기]` would do for agent `id` of `s` (5.3): the CLI that
+/// would stand in, or the line why none may.
+pub fn standin_offer(s: &super::State, id: u64) -> Result<Runtime, String> {
+    let from = s.graph.node(id).map_or(Runtime::ClaudeCli, |n| n.runtime);
+    s.standin_choice(id).map(|(to, _)| to).map_err(|refused| refusal_line(from, &refused))
 }
 
 /// The screen's line for why nothing may stand in: the first candidate's refusal.

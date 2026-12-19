@@ -8,7 +8,7 @@ use gpui::{ClipboardItem, Context, Window, point};
 use serde::{Deserialize, Serialize};
 
 use crate::machines::MachineId;
-use crate::model::{AgentNode, Edge, Graph, Group, GroupKind, Runtime};
+use crate::model::{AgentNode, AgentStandin, Edge, Graph, Group, GroupKind, Runtime};
 
 use super::toast::Severity;
 use super::undo::{GraphKey, free_name};
@@ -59,6 +59,9 @@ struct ClipNode {
     wait_all_replies: bool,
     x: f32,
     y: f32,
+    /// Which CLI may stand in for it (quota-routing spec 5.1); missing in an older clip.
+    #[serde(default)]
+    standin: AgentStandin,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +107,7 @@ impl ClipNode {
             // Not copied: a pasted agent can't edit the graph until the user allows it, as an
             // agent `edit_graph` adds can't (docs/graph-edit-mcp-spec.md 2).
             allow_edit_graph: _,
+            standin,
         } = n.clone();
         Self {
             id,
@@ -123,6 +127,7 @@ impl ClipNode {
             wait_all_replies,
             x,
             y,
+            standin,
         }
     }
 
@@ -151,6 +156,7 @@ impl ClipNode {
             x: (self.x + dx).round(),
             y: (self.y + dy).round(),
             session_id: None,
+            standin: self.standin,
             ..Default::default()
         }
     }

@@ -345,7 +345,10 @@ mod api {
             blocks[0],
             json!({ "runtime": "CodexCli", "scope": "account", "reset_ms": reset, "window": "weekly",
                     "first_node": "dev-core", "graph": "elsewhere", "observed_ms": reset - DAY_MS, "waiting": false,
-                    "held": [{ "graph": b.graph, "graph_name": "outside", "node": dev, "name": name }] })
+                    "waits_by_setting": false,
+                    "held": [{ "graph": b.graph, "graph_name": "outside", "node": dev, "name": name,
+                               "long_block": "ask", "standin": null,
+                               "standin_refusal": "Claude로 대신할 수 없어요: 실행 환경을 점검하고 있어요" }] })
         );
         let status = &graphs["status"][&b.graph];
         assert_eq!((status["limited"].as_u64(), status["retrying"].as_u64()), (Some(1), Some(1)));
@@ -512,5 +515,92 @@ mod api {
         }
         assert!(v["agy"]["Missing"].is_string());
         assert!(quotas.checked_at > 0);
+    }
+
+    // ---- quota-routing spec 11장 2단계 자 1: the stand-in APIs and the data of 기다리기 ----
+
+    #[test]
+    fn the_block_button_stands_in_for_whom_it_may_and_an_agent_can_start_and_stop() {
+        use crate::model::{AgentStandin, LongBlock};
+        let b = backend(&[false, false]);
+        let (dev, stays) = (b.nodes[0], b.nodes[1]);
+        b.rt.lock().ready = super::super::ReadySource::fixed([(
+            Runtime::ClaudeCli,
+            super::super::standin::Readiness { ready: super::super::standin::Ready::Yes, guards: None },
+        )]);
+        let user = |change: &dyn Fn(&mut Graph)| {
+            b.rt.lock()
+                .change_graph(super::super::ChangeSource::user_save(), |g| {
+                    change(g);
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap();
+        };
+        user(&|g| g.node_mut(stays).unwrap().standin = AgentStandin::Never);
+        let reset = now_ms() + DAY_MS;
+        let codex = BlockKey { runtime: Runtime::CodexCli, scope: QuotaScope::Account };
+        b.hub.blocks().record(codex, reset, QuotaWindow::Weekly, "dev-core", "elsewhere", reset - DAY_MS);
+        b.send(dev, "task");
+        b.send(stays, "task");
+        b.wait("both are held", |s| s.nodes[&dev].held_by_block && s.nodes[&stays].held_by_block);
+        // No turn starts after the button: what runs on Claude is not this test's business.
+        b.rt.lock().paused = true;
+
+        // Before: who the button would run, and why the other waits. The graph asks.
+        let block = b.graphs()["blocks"][0].clone();
+        assert_eq!(block["waits_by_setting"], false);
+        let held = block["held"].as_array().unwrap().clone();
+        let of = |id: u64| held.iter().find(|h| h["node"] == id).unwrap().clone();
+        assert_eq!((of(dev)["long_block"].clone(), of(dev)["standin"].clone()), (json!("ask"), json!("ClaudeCli")));
+        assert_eq!(of(dev)["standin_refusal"], Value::Null);
+        assert_eq!(of(stays)["standin"], Value::Null);
+        assert_eq!(
+            of(stays)["standin_refusal"],
+            "Claude로 대신할 수 없어요: 이 에이전트는 대신하지 않도록 설정돼 있어요"
+        );
+
+        // The inbox item's button: one starts, one is left, and said so.
+        let c = b.client();
+        let unknown = c.call("POST", "/api/blocks/claude/account/standin", Some(&json!({}))).unwrap_err();
+        assert_eq!(unknown.downcast_ref::<crate::remote::RemoteApiError>().unwrap().status, 404);
+        let v = c.call("POST", "/api/blocks/codex/account/standin", Some(&json!({}))).unwrap();
+        assert_eq!((v["started"].as_u64(), v["rest"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(v["note"], "1개는 대신할 수 없어서 기다려요");
+        // Only the one left waits; its graph still asks.
+        let held = v["blocks"][0]["held"].as_array().unwrap().clone();
+        assert_eq!(held.iter().map(|h| h["node"].as_u64().unwrap()).collect::<Vec<_>>(), [stays]);
+
+        // The agent's state says so, on the backend and in the app's copy.
+        let mirror = c.call("POST", &format!("/api/g/{}/mirror", b.graph), Some(&json!({}))).unwrap();
+        let node = mirror["nodes"].as_array().unwrap().iter().find(|n| n["id"] == dev).unwrap().clone();
+        assert_eq!(node["standin"]["runtime"], "ClaudeCli");
+        let state = c.call("GET", &format!("/api/g/{}/state", b.graph), None).unwrap();
+        let node = state["nodes"].as_array().unwrap().iter().find(|n| n["id"] == dev).unwrap().clone();
+        assert_eq!(node["standin"]["runtime"], "ClaudeCli");
+        assert!(node["usage_by_runtime"].is_object());
+        let app = AgentRuntime::inert();
+        app.apply_test_mirror(&mirror);
+        assert_eq!(app.lock().nodes[&dev].standin.as_ref().map(|s| s.runtime), Some(Runtime::ClaudeCli));
+
+        // One agent: stop, start again, and a refusal word for word.
+        let node_path = |id: u64| format!("/api/g/{}/node/{id}/standin", b.graph);
+        assert_eq!(c.call("POST", &node_path(dev), Some(&json!({ "on": false }))).unwrap()["ok"], true);
+        assert!(b.rt.lock().nodes[&dev].standin.is_none());
+        let again = c.call("POST", &node_path(dev), Some(&json!({ "on": true }))).unwrap();
+        assert_eq!(again["runtime"], "ClaudeCli");
+        let refused = c.call("POST", &node_path(stays), Some(&json!({ "on": true }))).unwrap_err();
+        let api = refused.downcast_ref::<crate::remote::RemoteApiError>().unwrap();
+        assert_eq!(
+            (api.status, api.message.as_str()),
+            (409, "Claude로 대신할 수 없어요: 이 에이전트는 대신하지 않도록 설정돼 있어요")
+        );
+        let bad = c.call("POST", &node_path(dev), Some(&json!({}))).unwrap_err();
+        assert_eq!(bad.downcast_ref::<crate::remote::RemoteApiError>().unwrap().status, 400);
+
+        // 기다리기: every agent the block holds is in a graph that waits: no button, no badge.
+        user(&|g| g.limits.long_block = LongBlock::Wait);
+        let block = b.graphs()["blocks"][0].clone();
+        assert_eq!(block["waits_by_setting"], true);
+        assert_eq!(block["held"][0]["long_block"], "wait");
     }
 }

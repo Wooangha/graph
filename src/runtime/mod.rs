@@ -45,7 +45,7 @@ mod saving;
 mod scheduler;
 mod slots;
 mod standin;
-pub use standin::ReadySource;
+pub use standin::{ReadySource, standin_offer};
 mod standin_engine;
 pub use standin::{RuntimeUsage, Standin};
 mod state;
@@ -93,6 +93,8 @@ mod save_tests;
 mod setup_notice_tests;
 #[cfg(test)]
 mod standin_engine_tests;
+#[cfg(test)]
+mod standin_settings_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

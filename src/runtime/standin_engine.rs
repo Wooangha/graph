@@ -7,7 +7,7 @@
 //! which is told once what was done meanwhile.
 
 use super::limit_notice::{long_blocked, waits_long};
-use super::standin::{Lost, Refusal, Standin, StandinBlock, choose, refusal_line, standin_node};
+use super::standin::{Lost, Standin, StandinBlock, choose, refusal_line, standin_node};
 use super::{AgentRuntime, LogKind, NodeState, ReqId, State, Status};
 use crate::model::{AgentNode, LongBlock, Runtime};
 use crate::quota::QuotaWindow;
@@ -18,7 +18,7 @@ const HANDOVER_CHARS: usize = 4000;
 const RETURN_CHARS: usize = 2000;
 
 /// The CLI that may stand in, with what it runs without; or why each candidate may not.
-type Choice = Result<(Runtime, Vec<Lost>), Vec<(Runtime, Refusal)>>;
+use super::standin::Choice;
 
 /// What a turn was told once, so a failed turn tells it again.
 #[derive(Clone, Debug, PartialEq)]
@@ -432,7 +432,6 @@ pub(super) fn child_line(child: &str, on: Runtime, own: Runtime) -> String {
 }
 
 // The API's routes call these (quota-routing spec 5.3).
-#[cfg_attr(not(test), allow(dead_code))]
 impl AgentRuntime {
     /// The user's `[Claude로 대신하기]` (an agent's activity band). `Err`: the line screens show
     /// (why nothing may stand in, or "한도로 기다리는 중이 아니에요").
@@ -500,7 +499,6 @@ impl AgentRuntime {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn remote_line(e: anyhow::Error) -> String {
     match e.downcast_ref::<crate::remote::RemoteApiError>() {
         Some(api) => api.message.clone(),
