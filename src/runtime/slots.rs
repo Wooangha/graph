@@ -16,13 +16,25 @@ pub struct RuntimeLimits {
 }
 
 impl RuntimeLimits {
-    fn of(self, runtime: Runtime) -> Option<u32> {
+    /// `runtime`'s limit, if it has one.
+    pub fn of(self, runtime: Runtime) -> Option<u32> {
         match runtime {
             Runtime::ClaudeCli => self.claude,
             Runtime::CodexCli => self.codex,
             Runtime::Agy => self.agy,
         }
         .filter(|n| *n > 0)
+    }
+
+    /// Sets `runtime`'s limit; `None` takes it away (the settings tab's backend card).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn set(&mut self, runtime: Runtime, limit: Option<u32>) {
+        let slot = match runtime {
+            Runtime::ClaudeCli => &mut self.claude,
+            Runtime::CodexCli => &mut self.codex,
+            Runtime::Agy => &mut self.agy,
+        };
+        *slot = limit.filter(|n| *n > 0);
     }
 }
 
@@ -118,6 +130,19 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_is_set_per_cli_and_zero_is_none() {
+        let mut l = RuntimeLimits::default();
+        l.set(Runtime::CodexCli, Some(2));
+        assert_eq!((l.of(Runtime::CodexCli), l.of(Runtime::ClaudeCli)), (Some(2), None));
+        l.set(Runtime::Agy, Some(0));
+        assert_eq!(l.agy, None);
+        l.set(Runtime::CodexCli, None);
+        assert_eq!(l, RuntimeLimits::default());
+        // 0 saved by hand still means no limit.
+        assert_eq!(RuntimeLimits { claude: Some(0), ..Default::default() }.of(Runtime::ClaudeCli), None);
+    }
 
     #[test]
     fn a_limit_counts_one_cli_only_and_a_finished_turn_frees_its_place() {

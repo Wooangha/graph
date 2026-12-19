@@ -7,6 +7,21 @@ use super::components::{chip, tip};
 use super::theme::{FAINT, TEXT};
 use super::{Field, GraphEditor};
 
+/// A CLI's 동시 실행 when it is first limited (from `제한 없음`).
+pub(super) const RUNNING_START: u32 = 2;
+/// The most a CLI's 동시 실행 goes up to by `+`.
+const RUNNING_MAX: u32 = 32;
+
+/// A CLI's 동시 실행 after `−` or `+`: stays limited (1 at least); `제한 없음` is its own chip.
+pub(super) fn bumped_running(current: Option<u32>, delta: i64) -> Option<u32> {
+    current.map(|n| (i64::from(n) + delta).clamp(1, i64::from(RUNNING_MAX)) as u32)
+}
+
+/// A CLI's 동시 실행 after its `제한 없음` chip is pressed.
+pub(super) fn toggled_running(current: Option<u32>) -> Option<u32> {
+    if current.is_some() { None } else { Some(RUNNING_START) }
+}
+
 pub(super) fn finite_cap(cap: u32) -> Option<u64> {
     (!is_unlimited(cap)).then_some(u64::from(cap))
 }
@@ -189,6 +204,17 @@ impl GraphEditor {
 mod tests {
     use super::*;
     use crate::model::{AgentNode, Group, UNLIMITED};
+
+    /// The backend card's 동시 실행: `+`/`−` stay between 1 and the most, `제한 없음` toggles.
+    #[test]
+    fn running_steps_stay_limited_and_the_chip_toggles() {
+        assert_eq!(bumped_running(Some(2), 1), Some(3));
+        assert_eq!(bumped_running(Some(1), -1), Some(1), "not to 0, which would mean no limit");
+        assert_eq!(bumped_running(Some(RUNNING_MAX), 1), Some(RUNNING_MAX));
+        assert_eq!(bumped_running(None, 1), None);
+        assert_eq!(toggled_running(None), Some(RUNNING_START));
+        assert_eq!(toggled_running(Some(5)), None);
+    }
 
     #[test]
     fn unlimited_display_has_no_denominator_meter_or_warning() {

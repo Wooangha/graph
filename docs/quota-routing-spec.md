@@ -1,7 +1,7 @@
 # 사용 한도로 일이 막히지 않게 하기 규약
 
 > 상태: 확정(2026-12-17). design-check 대조, qa-lead 검토 두 번(조건부 통과) 반영.
-> 구현 상태(2026-12-19): 1·3단계 완료. 2단계 백엔드 완료(main 2848d9d), 2단계 화면 남음. 2단계에서 정한 것은 5장과 13절 끝의 "2단계 구현 결정"에 적었다
+> 구현 상태(2026-12-20): 1·2·3단계 완료. 3단계(6절, 8절의 Antigravity 시각 메우기)는 main 2bd8a8c·49fa2e5에 들어갔고, 요청 393에서 6절의 `동시 실행 수` 링크가 여는 설정(백엔드 카드의 `CLI별 동시 실행`)과 다 쓴 창의 경고 문구를 더했다. 2단계에서 정한 것은 5장과 13절 끝의 "2단계 구현 결정"에 적었다
 > 대상: 실행 환경(Claude·Codex·Antigravity)의 사용 한도 때문에 멈춘 일을 맡긴 쪽과 사용자가 알고, 기다리거나 넘기거나 다른 실행 환경으로 대신하게 하는 것
 > 표시: `[추정]`은 시험하지 않은 수치나 판단
 
@@ -411,6 +411,8 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 - **`list_peers`:** `runtimes`에 `"weekly_used": 82, "runs_out_before_reset": true`를 넣는다. 값이 1시간보다 오래됐으면 `"as_of": "3h ago"`를 붙인다.
 - **안내문:** 한 줄을 더한다: `If a runtime is close to its weekly limit (runs_out_before_reset), prefer peers on another runtime for work any of them can do.`
 - **동시 실행 수:** `max_running`은 바꾸지 않는다. 경고 카드에 `동시 실행 수를 줄이면 천천히 써요` 링크를 두어 설정을 연다.
+  - 여는 곳: 설정 탭의 백엔드 카드 `CLI별 동시 실행`(보고 있는 머신의 백엔드 `settings.json`의 `max_running`, `PUT /api/settings`). 실행 환경마다 `−` 숫자 `+`와 `제한 없음`. 처음 제한하면 2, 1에서 32까지. 링크는 설정 탭을 열고 이 카드로 스크롤한다.
+  - 다 쓴 창(100%)은 바닥날 때를 말하지 않고 `다 썼어요 (초기화 목요일 02:24)`라고 한다.
 
 ## 7. 다른 규칙과의 관계
 

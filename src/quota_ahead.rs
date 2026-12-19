@@ -70,7 +70,8 @@ fn day_and_hour(at: i64) -> Option<String> {
 }
 
 /// The usage tab's warning under a window that runs out before it resets:
-/// `이 속도면 화요일 14시쯤 바닥나요 (초기화 목요일 02:24)`.
+/// `이 속도면 화요일 14시쯤 바닥나요 (초기화 목요일 02:24)`; one already used up says so,
+/// `다 썼어요 (초기화 목요일 02:24)`, not when "it runs out" (now).
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn warning(w: &LimitWindow, now: i64) -> Option<String> {
     if !runs_out_before_reset(w, now) {
@@ -79,11 +80,11 @@ pub fn warning(w: &LimitWindow, now: i64) -> Option<String> {
     let reset = chrono::DateTime::from_timestamp(w.resets_at?, 0)?.with_timezone(&chrono::Local);
     let reset_day = day_and_hour(w.resets_at?)?;
     let reset_day = reset_day.split(' ').next()?;
-    Some(format!(
-        "이 속도면 {}쯤 바닥나요 (초기화 {reset_day} {})",
-        day_and_hour(runs_out_at(w, now)?)?,
-        reset.format("%H:%M")
-    ))
+    let reset = format!("(초기화 {reset_day} {})", reset.format("%H:%M"));
+    if w.used_percent >= 100. {
+        return Some(format!("다 썼어요 {reset}"));
+    }
+    Some(format!("이 속도면 {}쯤 바닥나요 {reset}", day_and_hour(runs_out_at(w, now)?)?))
 }
 
 /// Whether the Antigravity window `label` ("Gemini Models · 주간") is of the group that runs

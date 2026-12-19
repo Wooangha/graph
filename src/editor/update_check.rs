@@ -45,6 +45,9 @@ pub(super) enum SettingsCard {
 pub(super) const SETTINGS_CARDS: [SettingsCard; 4] =
     [SettingsCard::DefaultModel, SettingsCard::Limits, SettingsCard::Notify, SettingsCard::Update];
 
+/// The backend card's place in the settings tab: right after [`SETTINGS_CARDS`] (`sidebar.rs`).
+pub(super) const BACKEND_CARD_INDEX: usize = SETTINGS_CARDS.len();
+
 /// `card`'s place among the settings tab's cards, for scrolling to it.
 pub(super) fn card_index(card: SettingsCard) -> usize {
     SETTINGS_CARDS.iter().position(|c| *c == card).expect("every settings card is drawn")
@@ -770,6 +773,13 @@ impl GraphEditor {
     pub(super) fn open_update_card(&mut self, cx: &mut Context<Self>) {
         self.open_overview_tab(OverviewTab::Settings, cx);
         self.update.scroll.scroll_to_item(card_index(SettingsCard::Update));
+    }
+
+    /// Opens the settings tab at the backend card, drawn right after [`SETTINGS_CARDS`]: its
+    /// `CLI별 동시 실행` (the usage tab's `동시 실행 수를 줄이면 천천히 써요`, quota-routing spec 6).
+    pub(super) fn open_max_running(&mut self, cx: &mut Context<Self>) {
+        self.open_overview_tab(OverviewTab::Settings, cx);
+        self.update.scroll.scroll_to_item(BACKEND_CARD_INDEX);
     }
 
     /// Asked before the window closes or the app quits (`main.rs`, the menu's quit, stopping this

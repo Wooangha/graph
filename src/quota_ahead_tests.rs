@@ -128,6 +128,10 @@ fn the_usage_tab_says_when_it_runs_out_and_when_it_resets() {
     assert!(text.starts_with("이 속도면 ") && text.contains("시쯤 바닥나요 (초기화 "), "{text}");
     assert!(text.ends_with(&format!("요일 {})", reset.format("%H:%M"))), "{text}");
     assert_eq!(warning(&weekly(30., 2 * DAY), NOW), None, "nothing while it lasts");
+    // Used up: not "runs out about now".
+    let full = warning(&weekly(100., 2 * DAY), NOW).unwrap();
+    let reset_part = &text[text.find("(초기화 ").unwrap()..];
+    assert_eq!(full, format!("다 썼어요 {reset_part}"));
 }
 
 #[test]

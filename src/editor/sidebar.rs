@@ -17,7 +17,9 @@ use super::components::{
     section_label, setting, status_pill, summed_usage, tab_button, tip, toggle_line, toggle_row, usage_breakdown,
 };
 use super::defaults_ui::{Field, Scope, Shown, agy_effort, runtime_defaults, shown_default, source_text};
-use super::limits_ui::{cap_text, finite_cap, near_cap, spawn_hint, unlimited_advice, unlimited_tip};
+use super::limits_ui::{
+    bumped_running, cap_text, finite_cap, near_cap, spawn_hint, toggled_running, unlimited_advice, unlimited_tip,
+};
 use super::palette::pretty_key;
 use super::shortcuts;
 use super::theme::{
@@ -871,6 +873,65 @@ impl GraphEditor {
         }
     }
 
+    /// The backend card's 동시 실행 (`max_running`): per CLI, how many turns run at once over every
+    /// graph of the backend. Where the usage tab's `동시 실행 수를 줄이면 천천히 써요` leads
+    /// (quota-routing spec 6).
+    fn render_max_running(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let limits = self.backend_settings.max_running;
+        let on_click = |rt: Runtime, next: Option<u32>| {
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| this.set_max_running(rt, next, cx))
+        };
+        let rows: Vec<_> = Runtime::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rt)| {
+                let current = limits.of(rt);
+                let set = |next: Option<u32>| on_click(rt, next);
+                let stepper = current.map(|n| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(chip(("run-dec", idx), "−", false).on_click(set(bumped_running(current, -1))))
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .flex()
+                                .justify_center()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(n.to_string()),
+                        )
+                        .child(chip(("run-inc", idx), "+", false).on_click(set(bumped_running(current, 1))))
+                });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(rt.color(), 7.))
+                    .child(div().w(px(96.)).text_sm().text_color(rgb(TEXT)).child(rt.label()))
+                    .child(div().flex_1())
+                    .children(stepper)
+                    .child(
+                        chip(("run-unlimited", idx), "제한 없음", current.is_none())
+                            .whitespace_nowrap()
+                            .on_click(set(toggled_running(current))),
+                    )
+            })
+            .collect();
+        div()
+            .id("max-running")
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(div().text_sm().text_color(rgb(TEXT)).child("CLI별 동시 실행"))
+            .child(div().text_xs().line_height(relative(1.45)).text_color(rgb(MUTED)).child(
+                "이 백엔드의 모든 그래프를 합쳐 한 번에 도는 턴 수예요. 줄이면 한도를 천천히 써요. 넘는 일은 차례를 기다려요.",
+            ))
+            .children(rows)
+    }
+
     /// The backend this window shows: where it runs, and what happens after a restart.
     fn render_backend_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let m = self.machine(&self.active_machine);
@@ -923,6 +984,7 @@ impl GraphEditor {
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_auto_resume(!auto, cx))),
                     )
+                    .child(self.render_max_running(cx))
                     .child(
                         div()
                             .flex()
@@ -1302,7 +1364,7 @@ impl GraphEditor {
                 .text_xs()
                 .text_color(rgb(BLUE))
                 .child("동시 실행 수를 줄이면 천천히 써요")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_overview_tab(OverviewTab::Settings, cx)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_max_running(cx)))
         });
         div()
             .flex()

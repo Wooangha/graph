@@ -906,9 +906,21 @@ impl GraphEditor {
     }
 
     pub(super) fn set_auto_resume(&mut self, on: bool, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend().cloned() else { return };
         let mut s = self.backend_settings.clone();
         s.auto_resume = on;
+        self.save_backend_settings(s, cx);
+    }
+
+    /// The backend card's 동시 실행 for `runtime` (`max_running`, every graph of the backend).
+    pub(super) fn set_max_running(&mut self, runtime: Runtime, limit: Option<u32>, cx: &mut Context<Self>) {
+        let mut s = self.backend_settings.clone();
+        s.max_running.set(runtime, limit);
+        self.save_backend_settings(s, cx);
+    }
+
+    /// Sends the shown backend's settings; the card shows them once it took them.
+    fn save_backend_settings(&mut self, s: crate::daemon::Settings, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend().cloned() else { return };
         let machine = self.active_machine.clone();
         cx.spawn(async move |this, cx| {
             let sent = s.clone();
