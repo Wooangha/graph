@@ -16,8 +16,8 @@ use super::components::{PARTIAL_COST_TIP, UsageLabel, chip, copy_button, cost_la
 use super::markdown::render_markdown;
 use super::message_menu::MessageTarget;
 use super::theme::{
-    ACCENT, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MONO, MUTED, PURPLE, RED, SURFACE, TEXT, alpha, fmt_tokens,
-    preview,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MONO, MUTED, PURPLE, RED, SURFACE, TEXT, alpha,
+    fmt_tokens, preview,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,11 +58,15 @@ impl GraphEditor {
             Party::User => "사용자".to_string(),
             Party::Node(id) => name_of(id),
         };
+        // A question to the user goes to `사용자`, not to an agent 0 (ask-user spec 2.1).
+        let to_name = |r: &Request| if r.is_user_question() { "사용자".to_string() } else { name_of(r.to) };
 
         // Agent chips: everyone who sent or received a request.
         let mut involved: Vec<(u64, String)> = all_reqs
             .iter()
-            .flat_map(|r| [Some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }])
+            .flat_map(|r| {
+                [(!r.is_user_question()).then_some(r.to), if let Party::Node(n) = r.from { Some(n) } else { None }]
+            })
             .flatten()
             .collect::<std::collections::BTreeSet<u64>>()
             .into_iter()
@@ -81,7 +85,7 @@ impl GraphEditor {
                 TimelineFilter::Errors => r.status == RequestStatus::Error,
             })
             .filter(|r| request_has_agent(r, agents))
-            .filter(|r| request_matches(r, &query, &party_name(r.from), &name_of(r.to)))
+            .filter(|r| request_matches(r, &query, &party_name(r.from), &to_name(r)))
             .collect();
         let by_id: HashMap<u64, Request> = filtered.iter().cloned().map(|r| (r.id, r)).collect();
         let ordered = build_request_tree(&filtered);
@@ -97,8 +101,9 @@ impl GraphEditor {
                     Party::User => "사용자".to_string(),
                     Party::Node(id) => name_of(id),
                 };
-                let to_label = name_of(req.to);
+                let to_label = to_name(req);
                 let (st_label, st_color) = match req.status {
+                    RequestStatus::Open if req.is_user_question() => ("답 기다림".to_string(), AMBER),
                     RequestStatus::Open if req.pending > 0 => (format!("대기 · 자식 {}", req.pending), BLUE),
                     RequestStatus::Open => ("진행 중".to_string(), ACCENT),
                     RequestStatus::Answered => ("완료".to_string(), GREEN),
@@ -116,7 +121,9 @@ impl GraphEditor {
                     Party::Node(id) if self.graph.node(id).is_some() => Some(id),
                     _ => None,
                 };
-                let to_node = self.graph.node(req.to).map(|n| n.id);
+                let to_node = self.graph.node(req.to).map(|n| n.id).filter(|_| !req.is_user_question());
+                // A question can't be sent again: its request can (ask-user spec 2.1).
+                let can_retry = req.ask.is_none();
                 let reply_preview = req.reply.as_deref().map(|r| preview(r, 110));
                 let full_reply = req.reply.clone();
                 let full_content = req.content.clone();
@@ -360,7 +367,11 @@ impl GraphEditor {
                                             .justify_end()
                                             .gap_2()
                                             .when(
-                                                matches!(req.status, RequestStatus::Error | RequestStatus::Interrupted),
+                                                can_retry
+                                                    && matches!(
+                                                        req.status,
+                                                        RequestStatus::Error | RequestStatus::Interrupted
+                                                    ),
                                                 |d| {
                                                     d.child(
                                                         ghost(("tl-retry", rid))

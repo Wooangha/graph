@@ -807,7 +807,12 @@ pub fn queue_rows(
 ) -> Vec<QueueRow> {
     let reply = |child: u64, from: u64, content: &str, error: bool, running: bool| QueueRow {
         running,
-        who: format!("{} {} · 요청 #{child}", name_of(from), if error { "오류" } else { "답장" }),
+        // The user's answer to a question, not a reply of an agent 0 (ask-user spec 2.1).
+        who: if requests.get(&child).is_some_and(Request::is_user_question) {
+            "사용자의 답".to_string()
+        } else {
+            format!("{} {} · 요청 #{child}", name_of(from), if error { "오류" } else { "답장" })
+        },
         preview: preview(content, 80),
         time: String::new(),
         sent: None,

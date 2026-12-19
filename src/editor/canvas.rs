@@ -703,9 +703,17 @@ impl GraphEditor {
         let mut live = CanvasLive { paused: s.paused, group_turns: s.group_turns.clone(), ..Default::default() };
         // Per target: summed pending child replies and the newest open request's creation time.
         let mut pending: HashMap<u64, usize> = HashMap::new();
+        // Questions each agent waits for the user to answer: part of its requests' `pending`.
+        let mut asked: HashMap<u64, usize> = HashMap::new();
         let mut newest_open: HashMap<u64, i64> = HashMap::new();
         for r in s.requests.values().filter(|r| r.open) {
             live.open_requests += 1;
+            if r.is_user_question() {
+                if let (true, Party::Node(f)) = (r.is_blocking_question(), r.from) {
+                    *asked.entry(f).or_default() += 1;
+                }
+                continue;
+            }
             *pending.entry(r.to).or_default() += r.pending;
             let t = newest_open.entry(r.to).or_insert(r.created_ms);
             *t = (*t).max(r.created_ms);
@@ -727,8 +735,9 @@ impl GraphEditor {
                     (Some((left, right, color)), warn)
                 }
                 Status::Waiting => {
-                    let n = pending.get(&id).copied().unwrap_or(0);
-                    (Some((waiting_telemetry_text(n), None, BLUE)), false)
+                    let questions = asked.get(&id).copied().unwrap_or(0);
+                    let children = pending.get(&id).copied().unwrap_or(0).saturating_sub(questions);
+                    (Some((waiting_telemetry_text(children, questions), None, BLUE)), false)
                 }
                 Status::Error => match st.quota_retry_at_ms {
                     Some(at_ms) => {
@@ -1794,8 +1803,13 @@ pub(super) fn error_telemetry_text(log: &[LogEntry]) -> String {
     "⚠ 오류가 발생했어요".to_string()
 }
 
-pub(super) fn waiting_telemetry_text(pending_children: usize) -> String {
-    format!("⏳ 자식 응답 {pending_children}건 대기")
+/// What a waiting agent waits for: its children's replies, the user's answers (ask-user spec 2.1).
+pub(super) fn waiting_telemetry_text(pending_children: usize, questions: usize) -> String {
+    match (questions, pending_children) {
+        (0, children) => format!("⏳ 자식 응답 {children}건 대기"),
+        (q, 0) => format!("⏳ 사용자의 답 {q}건 대기"),
+        (q, children) => format!("⏳ 사용자의 답 {q}건 · 자식 응답 {children}건 대기"),
+    }
 }
 
 /// The delete toast's text: what left the graph between `before` and `after`.
@@ -1951,7 +1965,9 @@ mod tests {
 
     #[test]
     fn waiting_telemetry_formats_pending_count() {
-        assert_eq!(waiting_telemetry_text(3), "⏳ 자식 응답 3건 대기");
+        assert_eq!(waiting_telemetry_text(3, 0), "⏳ 자식 응답 3건 대기");
+        assert_eq!(waiting_telemetry_text(0, 1), "⏳ 사용자의 답 1건 대기");
+        assert_eq!(waiting_telemetry_text(2, 1), "⏳ 사용자의 답 1건 · 자식 응답 2건 대기");
     }
 
     #[test]

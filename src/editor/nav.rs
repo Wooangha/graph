@@ -649,7 +649,7 @@ fn summarize_runtime(rt: &AgentRuntime, node_count: usize, now_ms: i64) -> Graph
             Status::Idle | Status::Archived => {}
         }
     }
-    let questions = s.requests.values().filter(|r| r.open && r.is_user_question() && r.is_blocking_question()).count();
+    let questions = s.open_user_questions();
     GraphStatusSummary { running, waiting, error, retrying, limited, questions, node_count }
 }
 
@@ -699,7 +699,15 @@ fn short_path_with_home(path: &str, home: Option<&str>) -> String {
 }
 
 /// Confirmation text for deleting a graph from the navigator, listing running agents if any.
-fn graph_delete_confirm_text(name: &str, running_names: &[String], running_count: usize) -> String {
+fn graph_delete_confirm_text(name: &str, running_names: &[String], running_count: usize, questions: usize) -> String {
+    let text = graph_delete_confirm_base(name, running_names, running_count);
+    match questions {
+        0 => text,
+        n => format!("{text} 답을 기다리는 질문 {n}개도 사라져요."),
+    }
+}
+
+fn graph_delete_confirm_base(name: &str, running_names: &[String], running_count: usize) -> String {
     if !running_names.is_empty() {
         format!(
             "'{name}' 그래프를 정말 삭제할까요? 실행 중({})인 에이전트가 중지되고 세션·로그가 모두 삭제돼요.",
@@ -1013,7 +1021,12 @@ impl GraphEditor {
                             } else {
                                 Vec::new()
                             };
-                            let msg = graph_delete_confirm_text(&meta.name, &running_names, summary.running);
+                            let msg = graph_delete_confirm_text(
+                                &meta.name,
+                                &running_names,
+                                summary.running,
+                                summary.questions,
+                            );
                             let gid_confirm = gid.clone();
                             let m_confirm = machine.clone();
                             let confirm_row = div()
@@ -1939,14 +1952,16 @@ mod tests {
 
     #[test]
     fn graph_delete_confirm_lists_running_agents_or_count() {
-        let msg = graph_delete_confirm_text("리뷰", &[], 0);
+        let msg = graph_delete_confirm_text("리뷰", &[], 0, 0);
         assert!(msg.contains("'리뷰' 그래프를 정말 삭제할까요?"));
         assert!(msg.contains("세션·로그"));
 
-        let msg_active = graph_delete_confirm_text("리뷰", &["codex".into(), "claude".into()], 2);
+        let msg_active = graph_delete_confirm_text("리뷰", &["codex".into(), "claude".into()], 2, 0);
         assert!(msg_active.contains("실행 중(codex, claude)"));
 
-        let msg_bg = graph_delete_confirm_text("백그라운드", &[], 2);
+        let msg_bg = graph_delete_confirm_text("백그라운드", &[], 2, 0);
+        let asked = graph_delete_confirm_text("질문", &[], 0, 2);
+        assert!(asked.ends_with("에이전트·세션·로그가 모두 삭제돼요. 답을 기다리는 질문 2개도 사라져요."), "{asked}");
         assert!(msg_bg.contains("실행 중인 에이전트 2명"));
     }
 

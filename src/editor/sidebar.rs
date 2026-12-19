@@ -2415,7 +2415,14 @@ impl GraphEditor {
                                 .filter(|r| r.to == n.id && r.open && r.pending > 0)
                                 .map(|r| r.pending)
                                 .sum();
-                            (super::canvas::waiting_telemetry_text(pending), BLUE)
+                            let questions = s
+                                .requests
+                                .values()
+                                .filter(|r| r.open && r.is_user_question() && r.is_blocking_question())
+                                .filter(|r| r.from == crate::runtime::Party::Node(n.id))
+                                .count();
+                            let children = pending.saturating_sub(questions);
+                            (super::canvas::waiting_telemetry_text(children, questions), BLUE)
                         }
                         (Status::Error, Some(st)) => (super::canvas::error_telemetry_text(&st.log), RED),
                         (_, Some(st)) if st.queued() > 0 => (format!("대기열 {}건", st.queued()), MUTED),
