@@ -10,6 +10,7 @@ mod cli_ui;
 mod clip;
 mod components;
 mod defaults_ui;
+mod graph_edit_ui;
 mod health_ui;
 mod image_view;
 mod limits_ui;
@@ -207,6 +208,9 @@ pub(super) struct FieldEditor {
     pub(super) input: Entity<TextInput>,
     /// Why the last edit was not applied (shown under the field).
     pub(super) error: Option<String>,
+    /// The graph's value of a text field as this field last took it in, and what came since
+    /// while it was being typed in (graph-edit spec 5.4, `graph_edit_ui`).
+    seen: graph_edit_ui::FieldSeen,
     /// Part of the agent's system text (name, role, instructions): Codex and Agy read it on a new session.
     pub(super) in_prompt: bool,
 }
@@ -400,6 +404,8 @@ pub struct GraphEditor {
     pub(super) histories: undo::Histories,
     /// The mirror's refused-push count last looked at (see `watch_graph_rejections`).
     graph_rejections_seen: u64,
+    /// Agents' graph edits as this window knows them: toasts, undo buttons (`graph_edit_ui`).
+    ge: graph_edit_ui::GeState,
     /// The graph when the current node/group drag started: the drag becomes one undo entry.
     drag_before: Option<Graph>,
     /// The open picker that adds an agent on the canvas (double-click, dropped connection).
@@ -659,6 +665,7 @@ impl GraphEditor {
             overlay: palette::Overlay::new(cx),
             histories: undo::Histories::default(),
             graph_rejections_seen: 0,
+            ge: graph_edit_ui::GeState::default(),
             drag_before: None,
             node_picker: None,
             nudge_run: None,
@@ -705,6 +712,7 @@ impl GraphEditor {
             self.active_seen_version = active_v;
             self.pull_runtime_graph(cx);
             self.watch_graph_rejections();
+            self.watch_graph_edits();
             self.watch_budget();
             self.watch_auth_failures();
             {
@@ -1345,6 +1353,8 @@ impl GraphEditor {
             toast::ToastAction::ResetUsage(graph) => {
                 self.run_budget_action(graph.clone(), budget_ui::BudgetAction::Reset, cx)
             }
+            toast::ToastAction::UndoGraphEdit(graph, edit) => self.undo_graph_edit_from_toast(graph, *edit, cx),
+            toast::ToastAction::ShowGraphEdit(node, edit) => self.show_graph_edit(node, *edit, cx),
         }
         cx.notify();
     }
@@ -1437,7 +1447,8 @@ impl GraphEditor {
             // The backend's graph is the truth (it already merged our last edit).
             self.graph = g;
             self.runtime.fill_id_pool(&mut self.graph);
-            if self.graph.nodes.len() > before {
+            // Agents added by `edit_graph` get that edit's own toast (`watch_graph_edits`).
+            if self.graph.nodes.len() > before + self.unseen_graph_edit_adds() {
                 self.notice("에이전트가 새 에이전트를 만들었어요");
             }
             if self.selected.is_some_and(|id| self.graph.node(id).is_none() && self.graph.group(id).is_none()) {
@@ -1570,7 +1581,8 @@ impl GraphEditor {
             });
             let in_prompt = matches!(field, Field::Name | Field::Description | Field::System);
             let unlimited = self.cap_field_state(owner, field).is_some_and(|(on, _)| on);
-            self.fields.push(FieldEditor { kind: field, unlimited, label, hint, input, error: None, in_prompt });
+            let seen = graph_edit_ui::FieldSeen::new(graph_edit_ui::field_text(&self.graph, owner, field));
+            self.fields.push(FieldEditor { kind: field, unlimited, label, hint, input, error: None, in_prompt, seen });
             self._field_subs.push(s);
         }
     }
@@ -1671,6 +1683,8 @@ impl GraphEditor {
         }
         if let Some(f) = self.fields.get_mut(idx) {
             f.error = error;
+            // What the user typed is the field's own: not a change from elsewhere.
+            f.seen.typed(graph_edit_ui::field_text(&self.graph, owner, field));
         }
         self.sync();
     }
@@ -2287,6 +2301,7 @@ impl Render for GraphEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         perf::begin_frame();
         self.sync_cap_fields(cx);
+        self.sync_edited_fields(window, cx);
         // Focus changes always redraw.
         let active = window.is_window_active();
         let came_back = active && !self.window_active;

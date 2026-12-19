@@ -1671,6 +1671,8 @@ impl GraphEditor {
             }),
         );
 
+        let edit_graph = self.edit_graph_switch(node, cx);
+
         let archived = node.archived;
         let archive = toggle_line(
             "archive",
@@ -1818,6 +1820,7 @@ impl GraphEditor {
                                     .child("이름·역할·지시사항은 다음 턴부터 적용돼요"),
                             )
                         })
+                        .children(self.field_notice(fi, cx))
                         .children(f.error.clone().map(|e| {
                             div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))
                         }))
@@ -1885,7 +1888,17 @@ impl GraphEditor {
             .child(setting("실행 환경", div().flex().flex_col().gap_1p5().child(seg).children(runtime_hint)))
             .child(setting("모델 · 생각 강도", effort_box))
             .children(basics_workspace)
-            .child(div().flex().flex_col().gap_1().child(section("권한")).child(permission).child(web).child(spawn))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(section("권한"))
+                    .child(permission)
+                    .child(web)
+                    .child(spawn)
+                    .child(edit_graph),
+            )
             .child(
                 div()
                     .flex()
@@ -2099,7 +2112,7 @@ impl GraphEditor {
         for f in &self.fields {
             f.input.update(cx, |input, _| input.reveal_caret_in(&scroll));
         }
-        let fields = self.fields.iter().map(|f| {
+        let fields = self.fields.iter().enumerate().map(|(fi, f)| {
             div()
                 .min_w_0()
                 .flex()
@@ -2135,6 +2148,7 @@ impl GraphEditor {
                         div().text_sm().text_color(rgb(FAINT)).child(super::limits_ui::unlimited_field_text(f.kind)),
                     )
                 })
+                .children(self.field_notice(fi, cx))
                 .children(
                     f.error.clone().map(|e| {
                         div().text_xs().line_height(relative(1.4)).text_color(rgb(RED)).child(format!("⚠ {e}"))

@@ -314,6 +314,21 @@ pub fn toggle_line(
     warn: impl IntoIterator<Item = &'static str>,
     on: bool,
 ) -> Stateful<gpui::Div> {
+    toggle_line_dimmed(id, title, explain, warn, on, None)
+}
+
+/// [`toggle_line`] that may be out of use: with `dimmed` (why, for example
+/// `백엔드를 업데이트하면 쓸 수 있어요`) it is drawn faint with that line under the title and doesn't
+/// look clickable. The caller then leaves out its click handler.
+pub fn toggle_line_dimmed(
+    id: &'static str,
+    title: &'static str,
+    explain: impl Into<SharedString>,
+    warn: impl IntoIterator<Item = &'static str>,
+    on: bool,
+    dimmed: Option<&'static str>,
+) -> Stateful<gpui::Div> {
+    let off = dimmed.is_some();
     div()
         .id(id)
         .flex()
@@ -322,18 +337,19 @@ pub fn toggle_line(
         .px_3()
         .py_1p5()
         .rounded_lg()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)))
+        .when(!off, |d| d.cursor_pointer().hover(|s| s.bg(rgb(RAISED))))
         .tooltip(tip(explain))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_3()
+                .when(off, |d| d.opacity(0.45))
                 .child(div().flex_1().min_w_0().text_size(px(FS_BODY_SM)).text_color(rgb(TEXT)).child(title))
                 .child(switch(on)),
         )
-        .children(warn.into_iter().map(|w| meta_text(w).text_color(rgb(AMBER))))
+        .children(dimmed.map(|why| meta_text(why).text_color(rgb(MUTED))))
+        .children(warn.into_iter().filter(|_| !off).map(|w| meta_text(w).text_color(rgb(AMBER))))
 }
 
 /// Bar color for a used fraction: green, amber from 80%, red when exhausted.

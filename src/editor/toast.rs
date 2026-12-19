@@ -79,6 +79,10 @@ pub enum ToastAction {
     OpenUrl(String),
     /// Opens an address after the remote-machine warning was accepted.
     OpenUrlConfirmed(String),
+    /// Undoes an agent's graph edit (by its number) through the backend that has it.
+    UndoGraphEdit(GraphRef, u64),
+    /// Opens the activity of the agent that made a graph edit at its record line.
+    ShowGraphEdit(NodeRef, u64),
 }
 
 /// Input specification for pushing a toast onto [`ToastStack`].
