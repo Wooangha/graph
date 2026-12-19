@@ -9,7 +9,7 @@ use crate::text_input::key_binding;
 use super::{
     CancelRename, ClearSelection, ClosePalette, CopySelected, DeleteSelected, DuplicateSelected, FindInLog, FitView,
     NewProject, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenPalette, OpenProject, PaletteDown, PaletteUp, PasteClip,
-    Redo, RenameSelected, SaveProject, SaveProjectAs, SelectAllNodes, ShowShortcuts, StopAll, ToggleNav,
+    Redo, RenameSelected, SaveProject, SaveProjectAs, SelectAllNodes, ShowShortcuts, StopAll, ToggleInbox, ToggleNav,
     ToggleTerminal, Undo, ZoomIn, ZoomOut,
 };
 
@@ -80,6 +80,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         desc: "그래프 목록 열기/닫기", bindings: &[bind!("secondary-b", ToggleNav, None)], in_terminal: false
+    },
+    Shortcut {
+        desc: "수신함 열기/닫기", bindings: &[bind!("secondary-i", ToggleInbox, None)], in_terminal: false
     },
     Shortcut { desc: "화면에 맞추기", bindings: &[bind!("secondary-0", FitView, None)], in_terminal: false },
     Shortcut {

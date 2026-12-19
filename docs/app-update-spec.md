@@ -261,7 +261,7 @@
 - 프로토콜이 다르고 원격이 더 새것이면 앱 업데이트 안내예요. 되돌리지 않아요.
 - 판정에 쓰는 원격 버전은 **지금 돌고 있는 백엔드**의 것이에요. `ConnectInfo.app_version`(`connect-info`가 낸 설치 파일 버전)보다 `/api/ping`의 `backend.info.app_version`을 먼저 써요. 지금 `bootstrap_with_options`(machines.rs:1066)는 `manual`일 때만 덮어써요. 설치 파일만 바뀌고 옛 백엔드가 아직 돌 때 어긋나지 않게 늘 덮어쓰게 해요.
 - `ai-graph machine install`(main.rs)은 `--from`이 없을 때 설치 직전에 원격에 설치된 버전을 읽고, 앱보다 높으면 설치하지 않고 이 문구로 거절해요: `원격에 더 새 버전(v{원격})이 있어서 설치하지 않았어요. 앱을 업데이트해 주세요.` 판정은 순수 함수 `install_precheck`(`src/app_update/remote.rs`)예요. 설치된 버전은 이 차례로 읽어요(head 결정, 2026-12-19):
-  1. SSH로 원격의 `ai-graph --version`(설치된 실행 파일, 지금 `remote_command`와 같은 경로)을 돌려요. 첫 줄이 `x.y.z`이면 그것을 써요. 이 명령은 백엔드를 띄우지 않고 저장소도 건드리지 않아요(4.5 `--version`).
+  1. SSH로 원격의 `~/.ai-graph/bin/ai-graph --version`(설치된 실행 파일, 지금 `remote_command`와 같은 경로)을 20초 안에 돌려요. 첫 줄이 `x.y.z`이면 그것을 써요. 이 명령은 백엔드를 띄우지 않고 저장소도 건드리지 않아요(4.5 `--version`).
   2. 1이 실패하거나 첫 줄이 `x.y.z`가 아니면(`--version`이 없는 옛 원격 등) `connect-info --json`으로 내려가 그 `app_version`을 써요. `connect-info`는 원격 백엔드가 꺼져 있으면 켜는 부작용이 있어서 뒤로 미뤘어요.
   3. 둘 다 읽지 못하면 지금처럼 설치해요.
   - `--from`으로 파일을 직접 준 경우는 사용자가 고른 것이라 읽지도 막지도 않아요.

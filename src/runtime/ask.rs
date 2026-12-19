@@ -603,7 +603,7 @@ impl State {
 
     /// The blocking questions to the user a chat message to `node` answers (4.6): those of the
     /// request `node` asked for most recently. A separate question is a group of its own.
-    pub(super) fn chat_targets(&self, node: u64) -> Vec<ReqId> {
+    pub fn chat_targets(&self, node: u64) -> Vec<ReqId> {
         let mut open: Vec<&Request> =
             self.requests.values().filter(|r| r.is_open_user_wait() && r.from == Party::Node(node)).collect();
         open.sort_unstable_by_key(|r| r.id);

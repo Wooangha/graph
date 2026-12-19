@@ -780,6 +780,8 @@ impl GraphEditor {
                 let blocks = super::attention::parse_blocks(&v);
                 m.blocks = blocks.clone();
                 m.sends_blocks = Some(v.get("blocks").is_some());
+                // The inbox reads `/api/inbox` when this says it changed (ask-user spec 4).
+                let for_inbox = v.clone();
                 if active {
                     this.apply_active_status(v, fresh_index);
                 } else {
@@ -794,6 +796,7 @@ impl GraphEditor {
                 if let Some(status) = status {
                     this.watch_attention(&id, epoch, &status, &blocks);
                 }
+                this.inbox_take_graphs(&id, &for_inbox, cx);
                 cx.notify();
             })
             .ok();
@@ -853,6 +856,7 @@ impl GraphEditor {
         self.disconnect_machine(id.clone(), cx);
         self.machines.retain(|m| m.id != id || m.is_local());
         self.attention.forget_machine(&id);
+        self.inbox_forget_machine(&id, cx);
         self.model_lists.forget(&id);
         // A machine added later under the same name starts clean.
         self.viewports.retain(|(m, _), _| *m != id);

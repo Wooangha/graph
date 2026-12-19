@@ -63,6 +63,8 @@ pub struct NodeRef {
 pub enum ToastAction {
     /// Switches to the node's backend/graph if needed and selects the node.
     Open(NodeRef),
+    /// Opens the inbox on the card of this agent's question (docs/ask-user-spec.md 4.8).
+    OpenQuestion(NodeRef),
     /// Switches to the node's backend/graph if needed and retries its last failed request.
     Retry(NodeRef),
     /// Switches to the graph's backend if needed and opens its budget settings.

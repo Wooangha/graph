@@ -1090,8 +1090,12 @@ impl GraphEditor {
                         }
 
                         let badges = badges_for(summary, is_active);
-                        let has_unread =
-                            unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid);
+                        // A new backend's inbox says it (unread replies, errors; ask-user spec 4.5);
+                        // an older one keeps the rule it had. The graph on screen has no dot.
+                        let has_unread = match self.inbox_graph_dot(machine, &gid) {
+                            Some(dot) => dot && !is_active,
+                            None => unread.is_graph_unread(if active_m { &self.active_graph_id } else { "" }, &gid),
+                        };
                         let save_error = active_m && self.graph_save_error(&gid).is_some();
                         let no_menu = self.nav_menu.is_none();
 
@@ -1480,7 +1484,8 @@ impl GraphEditor {
     }
 
     pub(super) fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut sections: Vec<AnyElement> = self.render_attention(cx).into_iter().collect();
+        // What waits for the user is in the inbox (top bar), not here (ask-user spec 4.1).
+        let mut sections: Vec<AnyElement> = Vec::new();
         // With only this PC there is nothing to tell apart: skip the machine level entirely.
         let only_local = self.machines.iter().all(|m| m.is_local());
         for (mi, m) in self.machines.iter().enumerate() {

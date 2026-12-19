@@ -13,7 +13,7 @@ use crate::model::{AgentNode, Edge, GROUP_GAP, Graph, Group, GroupKind, MEMBER_H
 use crate::runtime::{LogEntry, LogKind, Party, Request, Status, format_duration_ms};
 
 use super::clip::move_endpoints;
-use super::components::{OneLine, dot, ghost, port_dot, status_icon, status_label, status_pill_at, tip};
+use super::components::{OneLine, dot, ghost, port_dot, status_icon, status_pill_at, status_word, tip};
 use super::palette::pretty_key;
 use super::picker_cards::NewNodeSpot;
 use super::pinch::{TargetKind, pinch_target};
@@ -71,6 +71,8 @@ struct CardLive {
     /// Running/waiting/error telemetry: (text, right-aligned text, color).
     live_line: Option<(String, Option<String>, u32)>,
     idle_warn: bool,
+    /// Waits for the user's answer to a question of its own: `질문 대기` (ask-user spec 4.1).
+    asks: bool,
 }
 
 /// The runtime state one canvas frame needs, read under a single lock (`canvas_live`).
@@ -752,7 +754,8 @@ impl GraphEditor {
                 },
                 _ => (None, false),
             };
-            live.cards.insert(id, CardLive { status: st.status, queued: st.queued(), live_line, idle_warn });
+            let asks = asked.contains_key(&id);
+            live.cards.insert(id, CardLive { status: st.status, queued: st.queued(), live_line, idle_warn, asks });
         }
         live
     }
@@ -1345,6 +1348,7 @@ impl GraphEditor {
         let status = card.map_or(Status::Idle, |c| c.status);
         let queued = card.map_or(0, |c| c.queued);
         let idle_warn = card.is_some_and(|c| c.idle_warn);
+        let asks = card.is_some_and(|c| c.asks);
         let live_line = card.and_then(|c| c.live_line.clone());
         let member = n.group.is_some();
         let gid = n.group;
@@ -1397,7 +1401,7 @@ impl GraphEditor {
         let overview = view.is_overview();
         if overview && status != Status::Idle {
             // The card has only the status's icon then.
-            tooltip = format!("{} · {tooltip}", status_label(status));
+            tooltip = format!("{} · {tooltip}", status_word(status, asks));
         }
         let hover_group: SharedString = format!("node-{id}").into();
         let connecting = matches!(self.drag, Drag::Connect { .. });
@@ -1478,7 +1482,7 @@ impl GraphEditor {
                 .child(format!("대기 {queued}"))
         });
         // Idle is the normal state: only other states get a pill.
-        let pill = (status != Status::Idle).then(|| status_pill_at(status, view.zoom()));
+        let pill = (status != Status::Idle).then(|| status_pill_at(status, asks, view.zoom()));
 
         let (has_in, has_out) = self.connected_sides(id);
         let port = |pid: &'static str, px_x: f32, connected: bool| {
@@ -1510,6 +1514,8 @@ impl GraphEditor {
             // Too small for two rows: the name, and the status unless it is idle.
             let icon = if idle_warn {
                 Some(("⚠", AMBER))
+            } else if asks && status == Status::Waiting {
+                Some(("?", AMBER))
             } else {
                 (status != Status::Idle).then(|| (status_icon(status), status_color(status)))
             };

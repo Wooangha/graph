@@ -69,6 +69,22 @@ impl Backend {
         decode_unless_missing(self.client.call("GET", &path, None))
     }
 
+    /// Answers question `id` of `graph` (ask-user spec 3). Says whether the graph is paused: the
+    /// answer then waits until it goes on (4.3).
+    pub fn answer_question(&self, graph: &str, id: u64, answer: &crate::runtime::UserAnswer) -> Result<bool> {
+        let path = format!("/api/g/{}/question/{id}/answer", encode_query_component(graph));
+        let v = self.client.call("POST", &path, Some(&serde_json::to_value(answer)?))?;
+        Ok(v["paused"].as_bool().unwrap_or(false))
+    }
+
+    /// A new request to agent `node` of `graph`, never an answer to its questions (4.6: `바꾸기`,
+    /// `새 메시지로 보내기`). Answers the request's id.
+    pub fn new_request(&self, graph: &str, node: u64, content: &str) -> Result<u64> {
+        let path = format!("/api/g/{}/node/{node}/message", encode_query_component(graph));
+        let v = self.client.call("POST", &path, Some(&json!({ "content": content, "new_request": true })))?;
+        Ok(v["request_id"].as_u64().unwrap_or(0))
+    }
+
     /// Lists directories on this backend; an omitted or empty path uses its home directory.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn list_dir(&self, path: Option<&str>, include_hidden: bool) -> Result<DirListing> {

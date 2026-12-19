@@ -1085,10 +1085,70 @@ fn prefer_running_version(info: &mut ConnectInfo, running: &crate::daemon::Daemo
     }
 }
 
-/// The version installed at `~/.ai-graph/bin/ai-graph` on `cfg`'s machine, from its
-/// `connect-info --json`; `None` when there is none or it can't be read (`machine install` then
-/// installs as before, docs/app-update-spec.md 7).
+/// What `ai-graph --version` over SSH told.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VersionProbe {
+    Version(String),
+    /// No version line: an old remote, or something else answered. Ask `connect-info` instead.
+    Fallback,
+}
+
+/// Reads `--version`'s result: it counts only when it exited 0 and printed one `x.y.z` line (our
+/// build prints just `APP_VERSION`). Usage text, an empty output or a line like `ai-graph 0.4.0`
+/// is `Fallback`.
+pub fn parse_version_probe(success: bool, stdout: &str) -> VersionProbe {
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    match (success, lines.next(), lines.next()) {
+        (true, Some(line), None) if release::parse_version(line).is_some() => {
+            VersionProbe::Version(line.trim_start_matches('v').to_string())
+        }
+        _ => VersionProbe::Fallback,
+    }
+}
+
+/// How long the `--version` try may take before it is given up (the fallback then runs).
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn version_probe_command() -> String {
+    let script = r#"if [ -x "$HOME/.ai-graph/bin/ai-graph" ]; then
+exec "$HOME/.ai-graph/bin/ai-graph" --version
+else exit 127; fi"#;
+    format!("sh -c {}", posix_shell_quote(script))
+}
+
+/// Runs `--version` on the remote; killed after `VERSION_PROBE_TIMEOUT` so an old build that opens
+/// something can't hang the install.
+fn probe_remote_version(cfg: &MachineCfg) -> VersionProbe {
+    let Ok(command) = ssh_command_with_options(cfg, &version_probe_command(), None) else {
+        return VersionProbe::Fallback;
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let timer = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            if waiting.recv_timeout(VERSION_PROBE_TIMEOUT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    let output = run_cancellable_command(command, Some(&cancel));
+    drop(done);
+    let _ = timer.join();
+    match output {
+        Ok(o) => parse_version_probe(o.status.success(), &String::from_utf8_lossy(&o.stdout)),
+        Err(_) => VersionProbe::Fallback,
+    }
+}
+
+/// The version installed at `~/.ai-graph/bin/ai-graph` on `cfg`'s machine: `--version` first, which
+/// starts nothing, and `connect-info --json` only when that gave no version (an old remote). `None`
+/// when there is none or it can't be read (`machine install` then installs as before,
+/// docs/app-update-spec.md 7).
 pub fn installed_app_version(cfg: &MachineCfg) -> Option<String> {
+    if let VersionProbe::Version(v) = probe_remote_version(cfg) {
+        return Some(v);
+    }
     let command = ssh_command_with_options(cfg, &discover_daemon_command(), None).ok()?;
     let output = run_cancellable_command(command, None).ok()?;
     let info = parse_connect_info_stdout(&String::from_utf8_lossy(&output.stdout)).ok()?;
@@ -1134,6 +1194,28 @@ fn discovered_daemon_path(stdout: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 8.12: `machine install` reads `--version` first; only a clean version line counts.
+    #[test]
+    fn the_version_probe_takes_only_one_version_line() {
+        use super::VersionProbe::{Fallback, Version};
+        let v = |s: &str| Version(s.to_string());
+        assert_eq!(super::parse_version_probe(true, "0.3.1\n"), v("0.3.1"));
+        assert_eq!(super::parse_version_probe(true, "0.3.1\r\n"), v("0.3.1"));
+        assert_eq!(super::parse_version_probe(true, "0.3.1"), v("0.3.1"));
+        assert_eq!(super::parse_version_probe(true, "\n v0.3.1 \n\n"), v("0.3.1"));
+        assert_eq!(super::parse_version_probe(true, ""), Fallback);
+        assert_eq!(super::parse_version_probe(true, " \n"), Fallback);
+        assert_eq!(super::parse_version_probe(false, "0.3.1\n"), Fallback, "non-zero exit");
+        assert_eq!(super::parse_version_probe(true, "ai-graph 0.4.0\n"), Fallback);
+        assert_eq!(super::parse_version_probe(true, "0.3\n"), Fallback);
+        assert_eq!(super::parse_version_probe(true, "0.4.0-rc1\n"), Fallback);
+        assert_eq!(super::parse_version_probe(true, "0.3.1\n0.3.2\n"), Fallback, "two lines");
+        let usage =
+            "이 바이너리는 서버용 헤드리스 빌드예요. daemon, connect-info, status, stop, machine 명령을 사용하세요.\n";
+        assert_eq!(super::parse_version_probe(true, usage), Fallback);
+        assert_eq!(super::parse_version_probe(false, usage), Fallback);
+    }
+
     /// 8.12: the running backend's version comes first.
     #[test]
     fn the_running_backends_version_is_compared() {

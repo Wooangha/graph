@@ -142,16 +142,23 @@ Every shortcut comes from one table (`src/editor/shortcuts.rs`): it registers th
 | Ctrl+0 | Fit graph in view (zooms out as needed) |
 | Ctrl+= / Ctrl+- , Ctrl+wheel, touchpad pinch | Zoom the canvas (25–200 %). The level shows next to the fit button; click it for 100 % |
 | Ctrl+B | Toggle workspace sidebar |
+| Ctrl+I | Open / close the inbox (수신함). In it: ↑ / ↓ move between cards, 1–6 choose an option, Tab goes to the card's input, Enter sends (in the input too; Shift+Enter is a new line), Esc leaves the input, then closes |
 | Ctrl+` | Open / close the built-in terminal (내장 터미널 열기/닫기): a real PowerShell session. Drag, double-click (word) or triple-click (line) selects; Ctrl+C or right-click copies a selection; Ctrl+V or right-click pastes; Ctrl+Shift+C copies everything; Shift+PgUp/PgDn scrolls. Inside the terminal, every other shortcut goes to the shell |
 | Ctrl+. | Stop all |
 
 ### Notifications
 
-When an agent stops with an error in any loaded graph of any connected machine, a toast offers **열기** (open) and **다시 시도** (retry), and the left navigator lists it under **주의 필요** until you open that agent, it works again, or you dismiss it. There is one toast per graph. An agent that is about to retry on its own is shown as **N 재시도**, not as an error, and nothing is announced for what was already there when you connect.
+The **수신함** (inbox) button at the right of the top bar (Ctrl+I, or **수신함 열기** in the palette) opens a panel beside the activity panel with everything that waits for you on every connected machine: questions agents asked you (**질문**), long usage limits (**한도**), questions an agent goes on with its default meanwhile (**기본값으로 진행 중**), errors (**오류**) and replies (**답장**). Its badge counts open questions, errors and long limits (red when there is an error, orange otherwise); a dot alone means unread replies. The panel closes only with ×, Esc or Ctrl+I.
 
-A usage limit that holds agents back for long (**오래 막힘**) gets one **한도** item under **주의 필요** per limit, with when it ends and who waits, **기다리기** (wait it out: the item dims and leaves the count) and **열기** (open the agent that hit it first), and one toast. The graph's row shows **N 한도**. An agent whose request is stuck behind it gets one turn saying so, to wait or to take the work back with `cancel_request`.
+A question card shows the agent's words in a box, its options (none is picked for you) and an input; **보내기** sends what you picked or wrote, or **알아서 해 주세요** lets the agent decide. Questions asked for one request share a card. What you type stays while the list refreshes, new questions come in or the connection drops; if the question closes meanwhile (answered elsewhere, withdrawn, its request stopped) the card says so and keeps your words with **복사** and **새 메시지로 보내기**. The same card shows in the agent's chat. Above the chat box a strip says whether your message answers the agent's questions (**질문에 답해요: …**) or goes as a new request; its button switches. An agent waiting for your answer is **질문 대기** (orange) instead of **응답 대기**.
 
-Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), long usage limits (**사용 한도로 오래 멈췄을 때**, on), and OS notifications while the window is in the background (off).
+Replies show their first three lines; opening one shows it all, and **이어서 요청하기** opens that agent's chat. Read marks are kept on this PC (`inbox.json` next to `notify.json`); **모두 읽음** marks them all. A question settled with its default shows as **기본값으로 정함** with **바꾸기**, which sends the change as a new request.
+
+When an agent stops with an error in any loaded graph of any connected machine, a toast offers **열기** (open) and **다시 시도** (retry), and the inbox lists it under **오류** with the same buttons until it works again or you dismiss it. There is one toast per graph. An agent that is about to retry on its own is shown as **N 재시도**, not as an error, and nothing is announced for what was already there when you connect. A new question gets a toast **dev-ui가 물어봐요 · 쇼핑몰** with **답하기** (it opens the card), one per graph (**3명이 물어봐요**), unless the inbox or that agent is already open.
+
+A usage limit that holds agents back for long (**오래 막힘**) gets one **한도** item in the inbox per limit, with when it ends and who waits, **기다리기** (wait it out: the item dims and leaves the count) and **열기** (open the agent that hit it first), and one toast. The graph's row shows **N 한도**. An agent whose request is stuck behind it gets one turn saying so, to wait or to take the work back with `cancel_request`.
+
+Under **알림** in the overview's settings tab you can choose the events: errors (on by default), answers to your own requests (off), long usage limits (**사용 한도로 오래 멈췄을 때**, on), questions (**질문**, on), OS notifications for questions and long limits while the window is in the background (**창이 뒤에 있을 때 질문과 한도 알리기**, on: only who asks and the graph's name, never the question), and OS notifications for errors and replies (off).
 
 ### Updating the app
 
@@ -283,6 +290,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 권한: 파일 수정 · 명령 실행 / 웹 검색 · 가져오기 / 에이전트 만들기 / 그래프 편집 | Permissions: edit files and run commands / search and fetch the web / create agents / edit the graph |
 | 턴 | Turn: one run of the CLI |
 | 대기 · 실행 중 · 응답 대기 · 오류 · 보관 | Idle · running · waiting for replies · error · archived |
+| 질문 · 질문 대기 | A question an agent asks you · an agent waiting for your answer |
 | N 재시도 | N agents will retry on their own |
 | 오래 막힘 · N 한도 | Long usage-limit wait (the reset is over an hour away, or unknown for 30 minutes) · N agents in one |
 | 새 세션 | New session: forget the conversation so far |
@@ -291,7 +299,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 이어서 진행 · 버리기 | Continue · discard (work paused by a restart) |
 | 한도와 예산 · 예산 늘리기 · 사용량 초기화 | Limits and budget · raise the budget · reset usage |
 | 계정 한도 | Account limits of the CLIs |
-| 주의 필요 | Needs attention |
+| 수신함 | Inbox: questions, limits, errors and replies waiting for you |
 | 프리셋 · 템플릿 | Preset (a saved agent) · template (a starter graph) |
 | 자동 정렬 · 화면 맞추기 | Auto layout · fit to view |
 | 되돌리기 | Undo |

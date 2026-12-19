@@ -372,6 +372,7 @@ impl GraphEditor {
             .gap_1()
             .children(week_chips)
             .children(turns_warn)
+            .child(self.render_inbox_button(window, cx))
             .child(
                 ghost("palette-btn")
                     .flex_none()
@@ -1436,7 +1437,7 @@ impl GraphEditor {
                             .text_color(rgb(TEXT))
                             .child(node.name.clone()),
                     )
-                    .child(status_pill(status))
+                    .child(status_pill(status, self.asks_user(node.id)))
                     .child(div().flex_1())
                     .when(status == Status::Running, |d| {
                         d.child(icon_button("stop-node", "■", "중지").tooltip(tip("이 에이전트 중지")).on_click(
@@ -2097,7 +2098,7 @@ impl GraphEditor {
                                 },
                             )))
                         })
-                        .child(status_pill(st))
+                        .child(status_pill(st, self.asks_user(id)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.select(Some(id), cx);
                             this.tab = Tab::Settings;
@@ -2544,7 +2545,7 @@ impl GraphEditor {
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(r.name))
                         .child(div().text_xs().one_line().text_color(rgb(r.line_color)).child(r.line)),
                 )
-                .when(r.status != Status::Idle, |d| d.child(status_pill(r.status)))
+                .when(r.status != Status::Idle, |d| d.child(status_pill(r.status, self.asks_user(id))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(id), cx)))
         });
         div()

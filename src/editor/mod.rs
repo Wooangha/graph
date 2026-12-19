@@ -13,6 +13,7 @@ mod defaults_ui;
 mod graph_edit_ui;
 mod health_ui;
 mod image_view;
+mod inbox_ui;
 mod limits_ui;
 mod links;
 mod links_ui;
@@ -107,6 +108,7 @@ actions!(
         PaletteUp,
         PaletteDown,
         RenameSelected,
+        ToggleInbox,
     ]
 );
 
@@ -431,6 +433,15 @@ pub struct GraphEditor {
     pub(super) show_local_token: bool,
     /// Backend settings (auto-resume), fetched at startup.
     pub(super) backend_settings: crate::daemon::Settings,
+    /// The inbox: questions, limits, errors and replies of every machine (docs/ask-user-spec.md 4).
+    pub(super) inbox: inbox_ui::InboxUi,
+}
+
+/// The inbox's width and whether it covers the activity panel too. Before the canvas was first
+/// painted its width is guessed from the window.
+fn inbox_ui_width(canvas_w: f32, sidebar_w: f32, window_w: f32) -> (f32, bool) {
+    let canvas_w = if canvas_w > 0. { canvas_w } else { (window_w - sidebar_w).max(0.) };
+    crate::inbox::cards::panel_width(canvas_w, sidebar_w)
 }
 
 /// A machine the window opens on, already connected (`ai-graph --remote`).
@@ -555,6 +566,7 @@ impl GraphEditor {
 
         let notify_settings = attention::NotifySettings::load(&store_root);
         let update_check = update_check::UpdateCheck::load(&store_root);
+        let inbox = inbox_ui::InboxUi::new(&store_root, cx);
         let mut editor = Self {
             graph,
             graph_rev,
@@ -694,6 +706,7 @@ impl GraphEditor {
             terminal_exited_seen: false,
             show_local_token: false,
             backend_settings,
+            inbox,
         };
         if save_machines {
             editor.save_machine_cfgs();
@@ -1350,6 +1363,7 @@ impl GraphEditor {
                 "다른 컴퓨터의 CLI예요. 그 컴퓨터를 연 다음 실행 환경 점검에서 로그인해 주세요.",
             ),
             toast::ToastAction::Open(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), false, cx),
+            toast::ToastAction::OpenQuestion(node_ref) => self.open_question(node_ref, cx),
             toast::ToastAction::Retry(node_ref) => self.open_or_retry_node_ref(node_ref.clone(), true, cx),
             toast::ToastAction::OpenBudget(graph) => {
                 self.run_budget_action(graph.clone(), budget_ui::BudgetAction::Open, cx)
@@ -1399,6 +1413,11 @@ impl GraphEditor {
         let backend_matches = target.backend_key.is_empty() || target.backend_key == self.backend_key();
         if graph_matches && backend_matches {
             self.apply_node_ref_action(target.node_id, retry, cx);
+            // `이어서 요청하기` from the inbox: the chat box of the agent it opened.
+            if self.inbox.chat_after_open.take().is_some() {
+                self.tab = Tab::Activity;
+                self.overlay.pending_focus = Some(palette::FocusTarget::Chat);
+            }
         }
     }
 
@@ -1474,6 +1493,8 @@ impl GraphEditor {
             self.multi.clear();
             self.edge_ui.selected = None;
             self.unread.clear_opened(&self.active_graph_id, sel, &self.graph);
+            // Its replies in the inbox are read: the chat that shows them is open (4.5).
+            self.inbox_agent_opened(sel, cx);
         }
         if self.selected == id {
             return;
@@ -1827,6 +1848,11 @@ impl GraphEditor {
         let sent_images = self.pending_images.clone();
         let edits = self.rewrite.as_ref().filter(|r| r.in_place).and_then(|r| r.request);
         let upload_to = self.backend().filter(|_| self.active_machine != MachineId::Local).cloned();
+        // The app always says whether this answers the agent's questions (the strip above the
+        // box shows which) or is a new request (ask-user spec 4.6).
+        let intent = self.chat_intent_for(id);
+        let sent_intent = intent.clone();
+        let strip_key = (self.active_machine.clone(), self.active_graph_id.clone(), id);
         cx.spawn(async move |this, cx| {
             let images = sent_images.clone();
             let got = cx
@@ -1839,9 +1865,7 @@ impl GraphEditor {
                     let message = crate::attachments::compose_message_with_images(&text, &images);
                     match edits {
                         Some(rid) => runtime.edit_queued(rid, message).map(|()| None),
-                        // The chat box may answer the agent's open questions (ask-user spec 4.6);
-                        // without the band of stage 2 the backend's rule decides.
-                        None => runtime.chat_message(id, message, crate::runtime::MessageIntent::Auto).map(|r| {
+                        None => runtime.chat_message(id, message, intent).map(|r| {
                             Some(crate::runtime::MessageReceipt { request_id: r.request_id, queued: r.queued })
                         }),
                     }
@@ -1851,7 +1875,17 @@ impl GraphEditor {
                 this.sending_chat = false;
                 // The user moved to another graph meanwhile: the message went (or not) there.
                 let here = this.active_graph_id == key.0;
+                let conflict =
+                    got.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::runtime::QuestionClosed>().is_some());
+                let answered = if edits.is_some() {
+                    false
+                } else {
+                    this.chat_sent(strip_key, &sent_intent, got.as_ref().map(|_| ()).map_err(|_| conflict))
+                };
                 match got {
+                    // The questions closed first: nothing went, the text stays, the strip asks
+                    // whether to send it as a new request.
+                    Err(_) if answered => {}
                     Ok(receipt) => {
                         if here && this.selected == Some(key.1) && this.chat.read(cx).text() == raw {
                             this.chat.update(cx, |c, cx| c.set_text("", cx));
@@ -2356,6 +2390,8 @@ impl Render for GraphEditor {
         if viewport_h > 0.0 {
             self.terminal_height = clamp_terminal_height(self.terminal_height, viewport_h);
         }
+        // The inputs the inbox's cards and the chat's questions draw (kept per question).
+        self.inbox_prepare(cx);
         let toolbar = perf::time("toolbar", || self.render_toolbar(window, cx));
         let overlay = self.render_overlay(cx);
         let message_menu = self.render_message_menu(cx);
@@ -2370,6 +2406,16 @@ impl Render for GraphEditor {
         let dialog = self.render_machine_dialog(cx);
         let folder_picker = self.render_remote_folder_picker(cx);
         let askpass = self.render_askpass_dialog(cx);
+        // The inbox: beside the activity panel, over the canvas; over both when the canvas is
+        // too narrow (4.9).
+        let (inbox_over_canvas, inbox_over_all) = if self.inbox.open {
+            let (w, over_sidebar) =
+                inbox_ui_width(f32::from(self.canvas_size.get().width), self.sidebar_width, viewport_w);
+            let panel = self.render_inbox_panel(w, cx);
+            if over_sidebar { (None, Some(panel)) } else { (Some(panel), None) }
+        } else {
+            (None, None)
+        };
         let remote_color = self.machine(&self.active_machine).filter(|m| !m.is_local()).map(|_| theme::BLUE);
         let center = div()
             .flex_1()
@@ -2379,7 +2425,16 @@ impl Render for GraphEditor {
             // A thin colored line over a remote machine's canvas.
             .children(remote_color.map(|c| div().flex_none().w_full().h(px(2.)).bg(rgb(c))))
             .children(banner)
-            .child(div().flex_1().min_h_0().flex().relative().child(canvas).children(view_overlay))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .relative()
+                    .child(canvas)
+                    .children(view_overlay)
+                    .children(inbox_over_canvas),
+            )
             .children(terminal);
         div()
             .size_full()
@@ -2411,10 +2466,21 @@ impl Render for GraphEditor {
             .on_action(cx.listener(Self::palette_up))
             .on_action(cx.listener(Self::palette_down))
             .on_action(cx.listener(Self::rename_selected))
+            .on_action(cx.listener(Self::toggle_inbox))
             // First, so it sees every pinch before anything can stop it.
             .child(pinch::pinch_root(cx.entity().downgrade(), self.pinch_targets.clone()))
             .child(toolbar)
-            .child(div().flex().flex_1().min_h_0().children(nav).child(center).child(sidebar))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .children(nav)
+                    .child(center)
+                    .child(sidebar)
+                    .children(inbox_over_all),
+            )
             .children(message_menu)
             .children(older_menu)
             .children(image_view)
