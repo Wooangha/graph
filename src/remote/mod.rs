@@ -1338,9 +1338,7 @@ mod tests {
             ask,
             ..Default::default()
         };
-        if !s.requests.contains_key(&parent) {
-            s.requests.insert(parent, open(parent, Party::User, f.node, 0, None, None));
-        }
+        s.requests.entry(parent).or_insert_with(|| open(parent, Party::User, f.node, 0, None, None));
         let ask = Ask {
             to_user: true,
             question: format!("질문 {q}?"),
