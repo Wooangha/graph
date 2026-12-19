@@ -397,21 +397,43 @@ fn closing_has(closing: &[LogEntry], query_lower: &str) -> bool {
 }
 
 /// Whether the closing text under sent answer `reply` is drawn open (5.2): opened by hand, or the
-/// search is in it. The search doesn't open it for good: once closed, it is as it was.
-pub fn closing_open(opened: &HashSet<u64>, reply: u64, closing: &[LogEntry], query_lower: &str) -> bool {
-    opened.contains(&reply) || closing_has(closing, query_lower)
+/// search is in it. The search doesn't open it for good: once closed, it is as it was. `folded`:
+/// the answers whose closing text the user folded during this search; their click wins over it.
+pub fn closing_open(
+    opened: &HashSet<u64>,
+    folded: &HashSet<u64>,
+    reply: u64,
+    closing: &[LogEntry],
+    query_lower: &str,
+) -> bool {
+    opened.contains(&reply) || (closing_has(closing, query_lower) && !folded.contains(&reply))
 }
 
-/// Opens what is closed and closes what is open.
-fn toggle(set: &mut HashSet<u64>, id: u64) {
-    if !set.remove(&id) {
-        set.insert(id);
+/// `마무리 글 보기 / 접기` was pressed: opens what is drawn closed and folds what is drawn open. A
+/// text the search holds open stays folded (in `folded`) until the search closes.
+fn toggle_closing(
+    opened: &mut HashSet<u64>,
+    folded: &mut HashSet<u64>,
+    reply: u64,
+    closing: &[LogEntry],
+    query_lower: &str,
+) {
+    if closing_open(opened, folded, reply, closing, query_lower) {
+        opened.remove(&reply);
+        if closing_has(closing, query_lower) {
+            folded.insert(reply);
+        }
+    } else {
+        folded.remove(&reply);
+        opened.insert(reply);
     }
 }
 
 /// What is open in the feed, which a card's height depends on.
 struct Opened<'a> {
     items: &'a HashSet<u64>,
+    /// Closing texts the user folded during the search.
+    folded: &'a HashSet<u64>,
     groups: &'a HashSet<u64>,
     expand_all: bool,
     live_turn: Option<u64>,
@@ -431,7 +453,7 @@ fn card_sig(item: &ActivityItem, opened: &Opened) -> (u64, u8) {
         }
         // The closing text is part of the card: which one, and whether it is open.
         ActivityItem::ReplyWithClosing { closing, .. } => {
-            let open = closing_open(opened.items, first, closing, opened.query);
+            let open = closing_open(opened.items, opened.folded, first, closing, opened.query);
             (closing.last().map_or(first, |e| e.seq), u8::from(opened.items.contains(&first)) | (u8::from(open) << 1))
         }
         _ => (item_last_seq(item), u8::from(opened.items.contains(&first))),
@@ -639,6 +661,11 @@ pub struct ActivityUi {
     step_scrolls: RefCell<HashMap<u64, ScrollHandle>>,
     /// The keyboard focus of each `마무리 글 보기` button, by the seq of its answer card.
     closing_focus: RefCell<HashMap<u64, FocusHandle>>,
+    /// Closing texts the search holds open that the user folded: they stay folded until the
+    /// search closes (by the seq of the answer card).
+    closing_folded: HashSet<u64>,
+    /// A graph edit to bring into view and highlight in `node`'s log: (node, edit id).
+    pub focus_edit: Option<(u64, u64)>,
     rows: FeedRows,
     older: OlderHistory,
     /// The mirror told to keep what it cuts from the log whose history is loaded (5.1).
@@ -672,6 +699,8 @@ impl ActivityUi {
             list: FeedList::new(),
             step_scrolls: RefCell::default(),
             closing_focus: RefCell::default(),
+            closing_folded: HashSet::new(),
+            focus_edit: None,
             rows: FeedRows::default(),
             older: OlderHistory::default(),
             older_mirror: None,
@@ -683,6 +712,7 @@ impl ActivityUi {
     pub fn toggle_kind(&mut self, k: KindFilter) {
         self.kind = if self.kind == k { KindFilter::Any } else { k };
         self.focus_req = None;
+        self.focus_edit = None;
     }
 
     pub fn limit(&self, key: &(String, u64)) -> usize {
@@ -726,6 +756,8 @@ struct FeedRows {
     current: Option<usize>,
     /// The request whose cards are highlighted.
     focus_rid: Option<u64>,
+    /// The graph edit whose record line is highlighted.
+    focus_edit: Option<u64>,
     /// The search, lowercase (empty: none): it opens the closing texts it is in.
     query: String,
 }
@@ -1901,6 +1933,10 @@ impl GraphEditor {
             self.act.step_scrolls.borrow_mut().clear();
             self.act.closing_focus.borrow_mut().clear();
         }
+        // What the user folded during a search counts until the search closes.
+        if !same_log || query.is_empty() {
+            self.act.closing_folded.clear();
+        }
         let mut action =
             self.log_follow
                 .update(p.key.clone(), p.total, near_bottom, anchor, self.last_log_len == 0, |prev| (p.added)(prev));
@@ -1916,6 +1952,13 @@ impl GraphEditor {
         {
             self.act.focus_jump = false;
             jump_to = feed.iter().position(|f| item_req_id(&f.item) == Some(rid)).or(jump_to);
+        }
+        let focus_edit = self.act.focus_edit.filter(|(node, _)| *node == p.key.1).map(|(_, edit)| edit);
+        if let Some(edit) = focus_edit
+            && self.act.focus_jump
+        {
+            self.act.focus_jump = false;
+            jump_to = feed.iter().position(|f| super::graph_edit_ui::records_edit(&f.item, edit)).or(jump_to);
         }
         if let Some(i) = jump_to {
             self.reveal_item(&feed[i].item, &query);
@@ -1978,6 +2021,7 @@ impl GraphEditor {
             running: p.running,
             current: current_item.map(|i| i + lead),
             focus_rid,
+            focus_edit,
             query,
         };
         let new_count = self.log_follow.new_count;
@@ -2105,12 +2149,16 @@ impl GraphEditor {
             FeedRow::Card(f) => {
                 let opened = Opened {
                     items: &self.expanded_log_items,
+                    folded: &self.act.closing_folded,
                     groups: &self.expanded_tool_groups,
                     expand_all: self.expand_all_tools,
                     live_turn,
                     query,
                 };
-                (RowId::Card(item_first(&f.item).seq), card_sig(&f.item, &opened))
+                let (last, mut flags) = card_sig(&f.item, &opened);
+                // A graph edit's record line: its undo button's state is part of its look.
+                flags |= self.graph_edit_sig(&f.item) << 2;
+                (RowId::Card(item_first(&f.item).seq), (last, flags))
             }
             FeedRow::Draft(entry, _) => (RowId::Draft, (entry.text.len() as u64, 0)),
             FeedRow::Retry(rid, _) => (RowId::Retry(*rid), (0, 0)),
@@ -2139,8 +2187,9 @@ impl GraphEditor {
                 .child(div().text_size(px(FS_BODY_SM)).text_color(rgb(FAINT)).child(*hint))
                 .into_any_element(),
             FeedRow::Card(f) => {
-                let highlighted =
-                    feed.current == Some(ix) || (feed.focus_rid.is_some() && item_req_id(&f.item) == feed.focus_rid);
+                let highlighted = feed.current == Some(ix)
+                    || (feed.focus_rid.is_some() && item_req_id(&f.item) == feed.focus_rid)
+                    || feed.focus_edit.is_some_and(|edit| super::graph_edit_ui::records_edit(&f.item, edit));
                 this.render_feed_card(f, highlighted, feed.live_turn, cx)
             }
             FeedRow::Draft(entry, meta) => this.render_draft_card(entry, meta.as_ref(), cx),
@@ -2390,6 +2439,7 @@ impl GraphEditor {
         self.select(Some(node), cx);
         self.tab = Tab::Activity;
         self.act.focus_req = Some((node, rid));
+        self.act.focus_edit = None;
         self.act.focus_jump = true;
         self.act.kind = KindFilter::Any;
         cx.notify();
@@ -3009,7 +3059,7 @@ impl GraphEditor {
 
     /// A box that is as tall as `body` up to `STEP_BOX_H`, then scrolls, with a thumb showing where.
     /// It keeps the wheel to itself until it reaches an end; what is left over moves the log.
-    fn step_scroll_box(&self, seq: u64, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn step_scroll_box(&self, seq: u64, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let handle = self.act.step_scrolls.borrow_mut().entry(seq).or_default().clone();
         // As of the last frame.
         let max = f32::from(handle.max_offset().y);
@@ -3249,6 +3299,8 @@ impl GraphEditor {
                     .into_any_element()
             }
 
+            // An agent's graph edit (graph-edit spec 6.2): it opens, and the caller's line undoes.
+            LogKind::System if super::graph_edit_ui::ge_line(entry).is_some() => self.render_graph_edit_line(entry, cx),
             LogKind::System => {
                 let full = format!("{} · {}", entry.text, entry.time);
                 let is_long = entry.text.contains('\n') || entry.text.chars().count() > 72;
@@ -3281,7 +3333,7 @@ impl GraphEditor {
     /// released on the focused button into one keyboard click (`ClickEvent::Keyboard`), so
     /// `on_click` is the only listener: a key-down listener of our own toggled it a second time.
     fn render_closing(&self, reply: u64, texts: &[LogEntry], cx: &mut Context<Self>) -> AnyElement {
-        let open = closing_open(&self.expanded_log_items, reply, texts, &self.act.rows.query);
+        let open = closing_open(&self.expanded_log_items, &self.act.closing_folded, reply, texts, &self.act.rows.query);
         let focus = self
             .act
             .closing_focus
@@ -3304,10 +3356,14 @@ impl GraphEditor {
             .cursor_pointer()
             .hover(|s| s.text_color(rgb(MUTED)))
             .child(if open { "마무리 글 접기 ▾" } else { "마무리 글 보기 ▸" })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                toggle(&mut this.expanded_log_items, reply);
-                cx.notify();
-            }));
+            .on_click({
+                let texts = texts.to_vec();
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let query = this.act.rows.query.clone();
+                    toggle_closing(&mut this.expanded_log_items, &mut this.act.closing_folded, reply, &texts, &query);
+                    cx.notify();
+                })
+            });
         div()
             .w_full()
             .min_w_0()
@@ -4123,10 +4179,11 @@ mod tests {
         let ActivityItem::ReplyWithClosing { entry, closing } = card else { panic!("{items:?}") };
         assert!(item_contains(card, "숨은"), "the card is a search result");
         let none = HashSet::new();
-        let opened = |query| Opened { items: &none, groups: &none, expand_all: false, live_turn: None, query };
-        assert!(closing_open(&none, entry.seq, closing, "숨은"), "drawn open while searching");
-        assert!(!closing_open(&none, entry.seq, closing, ""), "closed again after");
-        assert!(!closing_open(&none, entry.seq, closing, "the result"), "only a hit in the closing text");
+        let opened =
+            |query| Opened { items: &none, folded: &none, groups: &none, expand_all: false, live_turn: None, query };
+        assert!(closing_open(&none, &none, entry.seq, closing, "숨은"), "drawn open while searching");
+        assert!(!closing_open(&none, &none, entry.seq, closing, ""), "closed again after");
+        assert!(!closing_open(&none, &none, entry.seq, closing, "the result"), "only a hit in the closing text");
         let (searching, closed) = (card_sig(card, &opened("숨은")), card_sig(card, &opened("")));
         assert_ne!(searching, closed, "the row is measured again");
         assert_eq!(closed.0, 5, "the closing text is part of the row");
@@ -4163,18 +4220,48 @@ mod tests {
         let log = answered_then("정리했어요");
         let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
         let ActivityItem::ReplyWithClosing { entry, closing } = &items[2] else { panic!("{items:?}") };
-        let mut opened = HashSet::new();
-        toggle(&mut opened, entry.seq);
-        assert!(closing_open(&opened, entry.seq, closing, ""));
-        toggle(&mut opened, entry.seq);
-        assert!(!closing_open(&opened, entry.seq, closing, ""));
+        let (mut opened, mut folded) = (HashSet::new(), HashSet::new());
+        toggle_closing(&mut opened, &mut folded, entry.seq, closing, "");
+        assert!(closing_open(&opened, &folded, entry.seq, closing, ""));
+        toggle_closing(&mut opened, &mut folded, entry.seq, closing, "");
+        assert!(!closing_open(&opened, &folded, entry.seq, closing, ""));
+        assert!(folded.is_empty(), "no search: nothing to remember");
         // "모두 펼치기" opens the work, not closing texts (and clears what was opened by hand).
         let none = HashSet::new();
-        let all = Opened { items: &none, groups: &none, expand_all: true, live_turn: None, query: "" };
+        let all = Opened { items: &none, folded: &none, groups: &none, expand_all: true, live_turn: None, query: "" };
         assert_eq!(card_sig(&items[2], &all).1 & 2, 0);
         // "대화만 보기" keeps it folded.
         let (chat, _) = prepare_activity_items(&log, ActivityFilter::ChatOnly, None);
         assert!(matches!(chat.last(), Some(ActivityItem::ReplyWithClosing { .. })), "{chat:?}");
+    }
+
+    #[test]
+    fn ge_folding_a_closing_text_the_search_opened_wins_until_the_search_closes() {
+        let log = answered_then("숨은 단어가 여기 있어요");
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, None);
+        let card = &items[2];
+        let ActivityItem::ReplyWithClosing { entry, closing } = card else { panic!("{items:?}") };
+        let reply = entry.seq;
+        let (mut opened, mut folded) = (HashSet::new(), HashSet::new());
+        assert!(closing_open(&opened, &folded, reply, closing, "숨은"), "the search opens it");
+        // `마무리 글 접기` while the search holds it open: folded, and it stays so while searching.
+        toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
+        assert!(!closing_open(&opened, &folded, reply, closing, "숨은"), "the user's click wins");
+        let sig = |opened: &HashSet<u64>, folded: &HashSet<u64>, query| {
+            let none = HashSet::new();
+            card_sig(card, &Opened { items: opened, folded, groups: &none, expand_all: false, live_turn: None, query })
+        };
+        assert_ne!(sig(&opened, &folded, "숨은"), sig(&opened, &HashSet::new(), "숨은"), "the row is measured again");
+        // Opening it again by hand during the search.
+        toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
+        assert!(closing_open(&opened, &folded, reply, closing, "숨은"));
+        assert!(folded.is_empty());
+        // Opened by hand, then folded during the search: folded, and closed after the search.
+        toggle_closing(&mut opened, &mut folded, reply, closing, "숨은");
+        assert!(!closing_open(&opened, &folded, reply, closing, "숨은"));
+        folded.clear(); // the search closed (`render_feed`)
+        assert!(!closing_open(&opened, &folded, reply, closing, ""), "as it was: closed");
+        assert!(closing_open(&opened, &folded, reply, closing, "숨은"), "a new search opens it again");
     }
 
     #[test]
