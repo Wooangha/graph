@@ -304,6 +304,15 @@ impl Request {
         self.ask.as_ref().is_some_and(|a| a.to_user)
     }
 
+    /// A reply the inbox lists (ask-user spec 3, 4.5): an answer to a request of the user, or a
+    /// question closed with its default. Pruning keeps the newest of them by the same rule.
+    pub fn is_inbox_reply(&self) -> bool {
+        !self.open
+            && ((self.from == Party::User && self.status == RequestStatus::Answered)
+                || (matches!(self.from, Party::Node(_))
+                    && matches!(self.ask.as_ref().and_then(|a| a.outcome.as_ref()), Some(AskOutcome::Default))))
+    }
+
     /// Whether this went to the user: a question to the user, or a request to 0 that an older
     /// backend saved without its `ask`, in a graph with no agent 0 (ask-user spec 2.1, 6).
     pub fn went_to_user(&self, graph: &crate::model::Graph) -> bool {

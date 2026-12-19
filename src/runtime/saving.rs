@@ -97,15 +97,7 @@ impl State {
     /// The latest `count` replies the user's inbox shows (ask-user spec 3): answers to the user's
     /// requests, and questions closed with the agent's default.
     pub(super) fn inbox_replies(&self, count: usize) -> Vec<ReqId> {
-        let mut replies: Vec<&Request> = self
-            .requests
-            .values()
-            .filter(|r| !r.open)
-            .filter(|r| {
-                r.from == super::Party::User
-                    || matches!(r.ask.as_ref().and_then(|a| a.outcome.as_ref()), Some(super::AskOutcome::Default))
-            })
-            .collect();
+        let mut replies: Vec<&Request> = self.requests.values().filter(|r| r.is_inbox_reply()).collect();
         replies.sort_unstable_by_key(|r| std::cmp::Reverse((r.finished_ms.unwrap_or(r.created_ms), r.id)));
         replies.into_iter().take(count).map(|r| r.id).collect()
     }
