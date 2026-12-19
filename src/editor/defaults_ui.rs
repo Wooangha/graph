@@ -229,7 +229,9 @@ pub fn runtime_defaults(report: Option<&HealthReport>, runtime: Runtime) -> Opti
     report?.runtimes.iter().find(|h| h.runtime == runtime)?.defaults.as_ref()
 }
 
-/// The defaults of node `node_id` of graph `graph_id`, in its working folder.
+/// The defaults of node `node_id` of graph `graph_id`, in its working folder, whatever runtime
+/// they were read for (the app uses [`node_defaults_now`]).
+#[cfg(test)]
 pub fn node_defaults<'a>(report: Option<&'a HealthReport>, graph_id: &str, node_id: u64) -> Option<&'a CliDefaults> {
     report?.workdirs.iter().find(|w| w.graph_id == graph_id && w.node_id == node_id)?.defaults.as_ref()
 }
@@ -238,8 +240,13 @@ pub fn node_defaults<'a>(report: Option<&'a HealthReport>, graph_id: &str, node_
 pub type AskedRuntimes = (String, HashMap<u64, Runtime>);
 
 /// The defaults of a node in a health answer (3.5), only when the answer was for the runtime the
-/// node has now. A node the answer doesn't have yet, or whose runtime changed since it was asked,
-/// waits (`None`), so it never shows the defaults of another CLI.
+/// node has now. A node the answer doesn't have yet, or whose runtime changed since, waits
+/// (`None`), so it never shows the defaults of another CLI.
+///
+/// The answer says which runtime it read them for: the app's graph has an edit as soon as it is
+/// made, the backend's only once it is sent, so an answer can still be for the old runtime when
+/// the app asked with the new one. An older backend doesn't say: then `asked`, the runtimes the
+/// app had when it asked, decides.
 pub fn node_defaults_now<'a>(
     report: Option<&'a HealthReport>,
     asked: &AskedRuntimes,
@@ -247,10 +254,16 @@ pub fn node_defaults_now<'a>(
     node_id: u64,
     runtime: Runtime,
 ) -> Option<&'a CliDefaults> {
-    if asked.0 != graph_id || asked.1.get(&node_id) != Some(&runtime) {
+    let w = report?.workdirs.iter().find(|w| w.graph_id == graph_id && w.node_id == node_id)?;
+    let read_for = match w.runtime {
+        Some(r) => r,
+        None if asked.0 == graph_id => *asked.1.get(&node_id)?,
+        None => return None,
+    };
+    if read_for != runtime {
         return None;
     }
-    node_defaults(report, graph_id, node_id)
+    w.defaults.as_ref()
 }
 
 /// Whether an event may ask for health again (3.7): not while a check runs, not during the wait
@@ -628,6 +641,8 @@ mod tests {
                 path: "/w".into(),
                 exists: true,
                 defaults: key_defaults,
+                // An older backend's: the runtimes the app asked with decide (`rd_t22a`).
+                runtime: None,
             }],
             actions: vec![],
         }
@@ -727,6 +742,62 @@ mod tests {
         // The canvas card reads as before as well.
         let waiting = field(7, Runtime::CodexCli, Model);
         assert_eq!(canvas_model_text(Runtime::CodexCli, &waiting).0, "Codex");
+    }
+
+    /// 22a, the answer that reached the backend before the edit did: the app already has the node
+    /// on Codex (and asked with Codex), but the backend still read Claude's defaults. The answer
+    /// says so and waits; one read for Codex is used, whatever the app asked with; one that doesn't
+    /// say (an older backend) goes by what the app asked with, as before.
+    #[test]
+    fn rd_t22a_health_from_before_the_push_is_not_used() {
+        use Field::{Effort, Model};
+        let claude = cli(
+            Some(file("opus", "~/.claude/settings.json", "model")),
+            Some(file("xhigh", "~/.claude/settings.json", "effortLevel")),
+        );
+        let codex = cli(
+            Some(Found::new("gpt-6.1-sol", Origin::App)),
+            Some(file("medium", "~/.codex/config.toml", "model_reasoning_effort")),
+        );
+        let answer = |defaults: &CliDefaults, read_for: Option<Runtime>| {
+            let mut r = report(Some(defaults.clone()));
+            r.workdirs[0].runtime = read_for;
+            r
+        };
+        let asked_codex: AskedRuntimes = ("g".into(), HashMap::from([(7, Runtime::CodexCli)]));
+        let asked_claude: AskedRuntimes = ("g".into(), HashMap::from([(7, Runtime::ClaudeCli)]));
+        let shown = |r: &HealthReport, asked: &AskedRuntimes, field| {
+            let d = node_defaults_now(Some(r), asked, "g", 7, Runtime::CodexCli);
+            shown_default(Scope::Agent, Runtime::CodexCli, "", "", d, field, &codex_names())
+        };
+
+        // Read for Claude while the node is on Codex: waits, even though the app asked with Codex.
+        let early = answer(&claude, Some(Runtime::ClaudeCli));
+        for asked in [&asked_codex, &asked_claude] {
+            let (m, e) = (shown(&early, asked, Model), shown(&early, asked, Effort));
+            assert_eq!(canvas_model_text(Runtime::CodexCli, &m).0, "Codex", "not `Codex · opus`");
+            assert_eq!((m.text.as_str(), m.from), ("기본값", Source::Waiting));
+            assert_eq!((e.text.as_str(), e.from), ("기본 강도", Source::Waiting));
+            assert!(node_defaults_now(Some(&early), asked, "g", 7, Runtime::CodexCli).is_none());
+        }
+        // The same answer is the node's own once the node is on Claude.
+        assert!(node_defaults_now(Some(&early), &asked_codex, "g", 7, Runtime::ClaudeCli).is_some());
+
+        // Read for Codex: used, even if the app's runtimes were noted before the edit.
+        let late = answer(&codex, Some(Runtime::CodexCli));
+        for asked in [&asked_codex, &asked_claude] {
+            assert_eq!(shown(&late, asked, Model).text, "기본값 · GPT-6.1 Sol");
+            assert_eq!(shown(&late, asked, Effort).text, "기본 · medium");
+        }
+        // Another graph's node is still another node.
+        assert!(node_defaults_now(Some(&late), &asked_codex, "other", 7, Runtime::CodexCli).is_none());
+
+        // An older backend doesn't say: what the app asked with decides, as before.
+        let older = answer(&codex, None);
+        assert_eq!(shown(&older, &asked_codex, Model).text, "기본값 · GPT-6.1 Sol");
+        assert_eq!(shown(&older, &asked_claude, Model).text, "기본값");
+        let other: AskedRuntimes = ("other".into(), HashMap::from([(7, Runtime::CodexCli)]));
+        assert_eq!(shown(&older, &other, Effort).text, "기본 강도");
     }
 
     /// 22b: the model field skips the `값을 앱이 몰라요` lines (effort only); Antigravity's effort
