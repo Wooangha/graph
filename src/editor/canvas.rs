@@ -726,6 +726,8 @@ impl GraphEditor {
         for (&id, st) in &s.nodes {
             live.queued_total += st.queued();
             let Some(n) = self.graph.node(id) else { continue };
+            // One judgment for the count and what the card says it does (pending-messages spec 4.1, 8.4).
+            let waiting = self.waiting_at(&s, id);
             let (live_line, idle_warn) = match st.status {
                 Status::Running => {
                     // From when it started, not when it was sent (pending-messages spec 4.3).
@@ -734,10 +736,9 @@ impl GraphEditor {
                         .and_then(|rid| s.requests.get(&rid))
                         .map(|r| super::activity::waiting::clock_start(r.created_ms, r.started_ms))
                         .or_else(|| newest_open.get(&id).copied());
-                    let waiting = super::activity::waiting::waiting_user_requests(st, &s.requests);
                     let (left, right, color, warn) = running_card_telemetry(
                         &st.log,
-                        &waiting,
+                        &waiting.user_requests,
                         active_created_ms,
                         now_ms,
                         st.idle_ms(),
@@ -772,8 +773,7 @@ impl GraphEditor {
             };
             let asks = asked.contains_key(&id);
             // The same count as the log's `대기 N ↓` and the overview (pending-messages spec 4.1).
-            let queued = self.waiting_at(&s, id).count;
-            live.cards.insert(id, CardLive { status: st.status, queued, live_line, idle_warn, asks });
+            live.cards.insert(id, CardLive { status: st.status, queued: waiting.count, live_line, idle_warn, asks });
         }
         live
     }

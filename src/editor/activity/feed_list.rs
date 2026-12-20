@@ -32,6 +32,11 @@ pub enum RowId {
 const WAIT_BAND: u64 = 1 << 63;
 
 impl RowId {
+    /// A row of the waiting area at the end of a node's log.
+    pub fn is_waiting(self) -> bool {
+        matches!(self, RowId::WaitHead | RowId::WaitOthers | RowId::WaitMine(_))
+    }
+
     /// The same identity as one number.
     pub fn num(self) -> u64 {
         match self {
@@ -189,6 +194,8 @@ mod tests {
         nums.dedup();
         assert_eq!(nums.len(), others.len() + waiting.len());
         assert!(waiting.iter().all(|r| r.num() > team_card && r.num() < u64::MAX - 4));
+        // The rows at the top of the range are no waiting rows, though their top bit is set too.
+        assert!(waiting.iter().all(|r| r.is_waiting()) && !others.iter().any(|r| r.is_waiting()));
     }
 
     #[test]

@@ -2299,7 +2299,7 @@ impl GraphEditor {
             p.draft.as_ref().map(|d| d.0.text.len()).hash(&mut h);
             p.retry.is_some().hash(&mut h);
             p.queue_len.hash(&mut h);
-            for key in keys.iter().filter(|k| k.id.num() >> 63 == 1) {
+            for key in keys.iter().filter(|k| k.id.is_waiting()) {
                 (key.id.num(), key.sig).hash(&mut h);
             }
             h.finish()

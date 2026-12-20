@@ -201,6 +201,9 @@ pub struct WaitingView {
     pub counts_only: bool,
     /// What the screen saw for the grace: every waiting item, its grace included.
     pub keys: Vec<GraceKey>,
+    /// The user's requests that wait, in their grace or not: what a node is doing goes past
+    /// them (spec 8.4).
+    pub user_requests: HashSet<u64>,
 }
 
 /// What waits at `st`, as the screen shows it. `graph` keys the grace; `paused` is the graph's;
@@ -228,6 +231,13 @@ pub fn waiting_view(
     let answers_only = queue.is_empty() && st.inbox.iter().any(|item| !item.is_notice());
     let items = waiting_inbox(st, requests);
     let restart = queue.len() > items.len();
+    let user_requests: HashSet<u64> = items
+        .iter()
+        .filter_map(|item| match item {
+            InboxItem::Request(id) if requests.get(id).is_some_and(|r| r.from == Party::User) => Some(*id),
+            _ => None,
+        })
+        .collect();
     // An older backend: only a count.
     if st.mirror_queued > 0 && st.inbox.is_empty() {
         grace.keep(graph, node, &[]);
@@ -236,11 +246,12 @@ pub fn waiting_view(
             count: st.mirror_queued,
             counts_only: true,
             strip_head: strip_head(phase, st.mirror_queued, false, false),
+            user_requests,
             ..Default::default()
         };
     }
     let quiet = !running && !paused && !held && !retry;
-    let mut view = WaitingView::default();
+    let mut view = WaitingView { user_requests, ..Default::default() };
     let mut replies_only = true;
     for item in &items {
         let key = GraceKey::new(graph.to_string(), node, item);
@@ -251,10 +262,11 @@ pub fn waiting_view(
         if !grace.waits(key, now, quiet && queue.first() == Some(item)) {
             continue;
         }
-        view.count += 1;
+        // Counted only where it is drawn, so the count and the area agree.
         match item {
             InboxItem::Request(id) => {
                 let Some(req) = requests.get(id) else { continue };
+                view.count += 1;
                 if req.from == Party::User {
                     view.mine.push(MyWaiting {
                         req: req.id,
@@ -277,6 +289,7 @@ pub fn waiting_view(
                 });
             }
             InboxItem::Reply { child, from, content, error, .. } => {
+                view.count += 1;
                 if *error {
                     view.others.errors += 1;
                 } else {
@@ -307,18 +320,6 @@ pub fn hides(e: &LogEntry, mine: &[MyWaiting]) -> bool {
             Some(id) => mine.iter().any(|m| m.req == id),
             None => mine.iter().any(|m| e.sent_at(&m.text, m.created_ms)),
         }
-}
-
-/// The user's requests that wait at `st`, in their grace or not: what a node is doing goes past
-/// them (spec 8.4).
-pub fn waiting_user_requests(st: &NodeState, requests: &HashMap<u64, Request>) -> HashSet<u64> {
-    waiting_inbox(st, requests)
-        .into_iter()
-        .filter_map(|item| match item {
-            InboxItem::Request(id) if requests.get(&id).is_some_and(|r| r.from == Party::User) => Some(id),
-            _ => None,
-        })
-        .collect()
 }
 
 /// How many lines a waiting message shows folded: up to three while three or fewer wait, one
@@ -492,6 +493,8 @@ mod tests {
         let mut grace = Grace::default();
         let view = waiting_view(&st, &requests, "g", 1, false, false, &mut grace, Instant::now(), &name);
         assert_eq!(view.count, 5);
+        assert_eq!(view.count, view.mine.len() + view.others.rows.len(), "what is counted is drawn");
+        assert_eq!(view.user_requests, HashSet::from([1]));
         assert_eq!(view.mine.iter().map(|m| m.req).collect::<Vec<_>>(), vec![1]);
         assert_eq!((view.others.requests, view.others.replies, view.others.errors), (2, 1, 1));
         assert_eq!(view.others.summary(), ("다른 에이전트 · 요청 2 · 답장 1".into(), Some("오류 1".into())));
@@ -506,6 +509,8 @@ mod tests {
         let t0 = Instant::now();
         let view = waiting_view(&st, &requests, "g", 1, false, false, &mut grace, t0, &name);
         assert_eq!(view.count, 4);
+        assert_eq!(view.count, view.mine.len() + view.others.rows.len());
+        assert_eq!(view.user_requests, HashSet::from([1]), "in its grace too: the card goes past it");
         assert_eq!(view.others.replies, 0);
         let later = waiting_view(&st, &requests, "g", 1, false, false, &mut grace, t0 + GRACE, &name);
         assert_eq!(later.count, 5);

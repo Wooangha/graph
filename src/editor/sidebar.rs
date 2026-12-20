@@ -2500,12 +2500,11 @@ impl GraphEditor {
                 .filter(|n| !n.archived)
                 .map(|n| {
                     let st = s.nodes.get(&n.id);
-                    let waiting = self.waiting_at(&s, n.id).count;
+                    let waiting = self.waiting_at(&s, n.id);
                     let status = st.map(|x| x.status).unwrap_or(Status::Idle);
                     let (line, line_color) = match (status, st) {
                         (Status::Running, Some(st)) => {
-                            let waiting = super::activity::waiting::waiting_user_requests(st, &s.requests);
-                            let line = super::canvas::latest_turn_activity(&st.log, &waiting);
+                            let line = super::canvas::latest_turn_activity(&st.log, &waiting.user_requests);
                             (line.unwrap_or_else(|| "작업 중".into()), ACCENT)
                         }
                         (Status::Waiting, _) => {
@@ -2524,7 +2523,7 @@ impl GraphEditor {
                         }
                         (Status::Error, Some(st)) => (super::canvas::error_telemetry_text(&st.log), RED),
                         // The same count as the log's `대기 N ↓` (pending-messages spec 4.1).
-                        (_, Some(_)) if waiting > 0 => (format!("대기열 {waiting}건"), MUTED),
+                        (_, Some(_)) if waiting.count > 0 => (format!("대기열 {}건", waiting.count), MUTED),
                         _ if !n.description.trim().is_empty() => (n.description.clone(), FAINT),
                         _ => (n.runtime.label().to_string(), FAINT),
                     };
