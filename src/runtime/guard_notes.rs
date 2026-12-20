@@ -31,8 +31,17 @@ pub struct Notes {
 
 /// The notes for an agent on `runtime` with these permissions, given what its backend found out
 /// (`None`: an older backend, or a CLI that isn't checked). Only `Unsupported` warns: what wasn't
-/// checked isn't called unsafe.
-pub fn permission_notes(runtime: Runtime, allow_shell: bool, allow_web: bool, guards: Option<&Guards>) -> Notes {
+/// checked isn't called unsafe. `no_sandbox`: the agent's `샌드박스 없이 실행` switch (8).
+pub fn permission_notes(
+    runtime: Runtime,
+    allow_shell: bool,
+    allow_web: bool,
+    no_sandbox: bool,
+    guards: Option<&Guards>,
+) -> Notes {
+    // Codex without its sandbox: its commands are online whatever the web switch says, as
+    // Claude's are.
+    let unsandboxed = runtime == Runtime::CodexCli && allow_shell && no_sandbox;
     let unsupported = |pick: fn(&Guards) -> GuardState| {
         runtime == Runtime::CodexCli && guards.is_some_and(|g| pick(g) == GuardState::Unsupported)
     };
@@ -49,6 +58,8 @@ pub fn permission_notes(runtime: Runtime, allow_shell: bool, allow_web: bool, gu
         // Codex's sandbox follows the web switch for its commands once it takes the settings
         // (2.2); the others' commands are never kept offline.
         web_explain: match runtime {
+            Runtime::CodexCli if unsandboxed && !allow_web => WEB_EXPLAIN_SHELL,
+            Runtime::CodexCli if unsandboxed => WEB_EXPLAIN,
             Runtime::CodexCli if allow_shell && guards.is_some_and(|g| g.net_on && g.web_off == GuardState::Ok) => {
                 WEB_EXPLAIN_CODEX_SHELL
             }
@@ -106,7 +117,7 @@ mod tests {
         let (codex, claude, agy) = (Runtime::CodexCli, Runtime::ClaudeCli, Runtime::Agy);
         let none = guards(Unsupported, Unsupported, Unsupported);
         let fine = guards(Ok, Ok, Ok);
-        let notes = |rt, shell, web, g: Option<&Guards>| permission_notes(rt, shell, web, g);
+        let notes = |rt, shell, web, g: Option<&Guards>| permission_notes(rt, shell, web, false, g);
 
         // Codex with every limit unsupported, everything off: all three warnings.
         let n = notes(codex, false, false, Some(&none));
@@ -148,6 +159,39 @@ mod tests {
                 assert_eq!(n.web_explain, want, "{rt:?} shell={shell} web={web}");
             }
         }
+    }
+
+    /// Security-gaps spec 8: a Codex agent run without its sandbox (commands on) has its commands
+    /// online whatever the web switch says, as Claude's are; read-only, the switch does nothing.
+    #[test]
+    fn without_the_sandbox_codex_says_what_claude_says() {
+        let (codex, claude, agy) = (Runtime::CodexCli, Runtime::ClaudeCli, Runtime::Agy);
+        let fine = guards(Ok, Ok, Ok);
+        let none = guards(Unsupported, Unsupported, Unsupported);
+        for g in [Some(&fine), Some(&none), None] {
+            assert_eq!(permission_notes(codex, true, false, true, g).web_explain, WEB_EXPLAIN_SHELL, "{g:?}");
+            assert_eq!(permission_notes(codex, true, true, true, g).web_explain, WEB_EXPLAIN, "{g:?}");
+            for web in [true, false] {
+                // Read-only: as without the switch.
+                assert_eq!(
+                    permission_notes(codex, false, web, true, g),
+                    permission_notes(codex, false, web, false, g),
+                    "{g:?}"
+                );
+                for rt in [claude, agy] {
+                    for shell in [true, false] {
+                        assert_eq!(
+                            permission_notes(rt, shell, web, true, g),
+                            permission_notes(rt, shell, web, false, g),
+                            "{rt:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // The warnings stay: Codex's own web search and the apps still rely on its settings.
+        let n = permission_notes(codex, true, false, true, Some(&none));
+        assert_eq!(n.web_warn, vec![WEB_WARN, APPS_WARN]);
     }
 
     #[test]

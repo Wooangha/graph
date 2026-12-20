@@ -107,6 +107,9 @@ impl ClipNode {
             // Not copied: a pasted agent can't edit the graph until the user allows it, as an
             // agent `edit_graph` adds can't (docs/graph-edit-mcp-spec.md 2).
             allow_edit_graph: _,
+            // Not copied either: only the user turns it on, for an agent they chose
+            // (docs/security-gaps-spec.md 8).
+            no_sandbox: _,
             standin,
         } = n.clone();
         Self {
@@ -524,6 +527,22 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert!(!g.node(*added.iter().next().unwrap()).unwrap().allow_edit_graph);
         assert!(g.node(a).unwrap().allow_edit_graph, "the original keeps it");
+    }
+
+    #[test]
+    fn a_pasted_agent_runs_in_the_sandbox() {
+        let (mut g, a, ..) = sample();
+        g.node_mut(a).unwrap().no_sandbox = true;
+        let text = Clip::capture(&g, &HashSet::from([a])).unwrap().to_json();
+        assert!(!text.contains("no_sandbox"), "{text}");
+        // Not even from a clip someone wrote by hand.
+        let forged = text.replacen("\"allow_shell\"", "\"no_sandbox\":true,\"allow_shell\"", 1);
+        assert_ne!(forged, text);
+        for clip in [text, forged] {
+            let added = paste(&mut g, Clip::parse(&clip).unwrap(), None);
+            assert!(!g.node(*added.iter().next().unwrap()).unwrap().no_sandbox);
+        }
+        assert!(g.node(a).unwrap().no_sandbox, "the original keeps it");
     }
 
     #[test]

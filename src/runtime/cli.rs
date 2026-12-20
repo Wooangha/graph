@@ -406,7 +406,13 @@ pub(super) fn build_codex_command_with(
 ) -> (Command, String) {
     let n = &job.node;
     let mut cmd = Command::new(program);
-    let sandbox = if n.allow_shell { "workspace-write" } else { "read-only" };
+    let sandbox = if n.runs_without_sandbox() {
+        "danger-full-access"
+    } else if n.allow_shell {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
     let model = if n.model.trim().is_empty() { n.runtime.default_model() } else { n.model.trim() };
 
     cmd.arg("exec");

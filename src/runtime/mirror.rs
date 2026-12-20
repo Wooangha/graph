@@ -153,6 +153,9 @@ pub struct Binding {
     /// The backend's graph has the stand-in settings (`limits.long_block`): it runs agents on
     /// another CLI through a long limit (quota-routing spec 5, 9).
     standin_api: AtomicBool,
+    /// The backend's agents have `no_sandbox`: it knows the switch and runs Codex by it
+    /// (`docs/security-gaps-spec.md` 8). An older one would drop it; the screen hides it.
+    no_sandbox_api: AtomicBool,
 }
 
 /// Queued work for the backend, sent in order. One queued graph push sends every diff waiting.
@@ -410,6 +413,7 @@ impl AgentRuntime {
             hold: AtomicBool::new(false),
             new_backend: AtomicBool::new(false),
             standin_api: AtomicBool::new(false),
+            no_sandbox_api: AtomicBool::new(false),
         });
         let rt = Self {
             state: Arc::new(Mutex::new(State {
@@ -546,6 +550,13 @@ impl AgentRuntime {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn backend_has_standin(&self) -> bool {
         self.remote.as_ref().is_none_or(|b| b.standin_api.load(Ordering::Relaxed))
+    }
+
+    /// Whether the backend knows the `샌드박스 없이 실행` switch (security-gaps spec 8): an older
+    /// one, even on this PC, would drop it, and the screen hides it.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn backend_has_no_sandbox(&self) -> bool {
+        self.remote.as_ref().is_none_or(|b| b.no_sandbox_api.load(Ordering::Relaxed))
     }
 
     /// Reads `node`'s whole log from the backend, and how many older entries are lost. Blocks on
@@ -788,6 +799,10 @@ impl AgentRuntime {
         let graph = if rev >= known_rev { Graph::deserialize(&v["graph"]).ok() } else { None };
         if let (Some(b), Some(limits)) = (&self.remote, v["graph"].get("limits")) {
             b.standin_api.store(limits.get("long_block").is_some(), Ordering::Relaxed);
+        }
+        // Every agent of a backend that knows the switch has the key; with no agent, nothing is known.
+        if let (Some(b), Some(agent)) = (&self.remote, v["graph"]["nodes"].get(0)) {
+            b.no_sandbox_api.store(agent.get("no_sandbox").is_some(), Ordering::Relaxed);
         }
         let total_usage: super::Usage = decode(&v["total_usage"]);
         let group_turns: HashMap<u64, u32> = decode(&v["group_turns"]);
@@ -1278,6 +1293,7 @@ mod tests {
             hold: AtomicBool::new(false),
             new_backend: AtomicBool::new(false),
             standin_api: AtomicBool::new(false),
+            no_sandbox_api: AtomicBool::new(false),
         }
     }
 
@@ -1307,6 +1323,37 @@ mod tests {
             "budget_fraction": 99.0,
             "budget_warning": true,
         })
+    }
+
+    /// Security-gaps spec 8: the switch comes from the backend with its agents; a backend whose
+    /// agents lack the key doesn't know it, and the screen hides it.
+    #[test]
+    fn the_no_sandbox_switch_comes_over_and_an_older_backend_hides_it() {
+        assert!(AgentRuntime::inert().backend_has_no_sandbox(), "a graph run here knows it");
+        let mut rt = AgentRuntime::inert();
+        let binding = Arc::new(binding("g"));
+        rt.remote = Some(binding.clone());
+        assert!(!rt.backend_has_no_sandbox(), "not known before the first answer");
+        let mut v = usage_snapshot(100, 0);
+        v["graph"]["nodes"][0]["runtime"] = json!("CodexCli");
+        v["graph"]["nodes"][0]["no_sandbox"] = json!(true);
+        rt.apply_mirror(&v);
+        assert!(rt.backend_has_no_sandbox());
+        assert!(rt.lock().graph.nodes[0].no_sandbox);
+        // What the app sends back has it.
+        let sent = serde_json::to_value(&rt.lock().graph).unwrap();
+        assert_eq!(sent["nodes"][0]["no_sandbox"], json!(true));
+
+        let mut old = usage_snapshot(101, 0);
+        old["graph"]["nodes"][0].as_object_mut().unwrap().remove("no_sandbox");
+        rt.apply_mirror(&old);
+        assert!(!rt.backend_has_no_sandbox());
+        assert!(!rt.lock().graph.nodes[0].no_sandbox);
+        // A graph without agents says nothing either way.
+        let mut empty = usage_snapshot(102, 0);
+        empty["graph"]["nodes"] = json!([]);
+        rt.apply_mirror(&empty);
+        assert!(!rt.backend_has_no_sandbox());
     }
 
     #[test]

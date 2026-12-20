@@ -1722,6 +1722,7 @@ impl GraphEditor {
             node.runtime,
             node.allow_shell,
             node.allow_web,
+            node.no_sandbox && self.runtime.backend_has_no_sandbox(),
             cli.and_then(|h| h.guards.as_ref()),
         );
         let trust = "파일을 고치고 명령을 실행할 수 있어요 · 이 PC의 다른 그래프도 건드릴 수 있을 만큼 신뢰해야 해요";
@@ -1761,6 +1762,7 @@ impl GraphEditor {
         );
 
         let edit_graph = self.edit_graph_switch(node, cx);
+        let no_sandbox = self.no_sandbox_switch(node, cx);
 
         let archived = node.archived;
         let archive = toggle_line(
@@ -1993,7 +1995,8 @@ impl GraphEditor {
                     .child(permission)
                     .child(web)
                     .child(spawn)
-                    .child(edit_graph),
+                    .child(edit_graph)
+                    .children(no_sandbox),
             )
             .child(
                 div()

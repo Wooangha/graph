@@ -32,6 +32,7 @@ mod remote_backend_card;
 mod remote_fs_modal;
 mod remote_images;
 mod remote_panel;
+mod sandbox_ui;
 mod setup_ui;
 mod sharp_image;
 mod shortcuts;

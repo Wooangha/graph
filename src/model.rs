@@ -258,6 +258,14 @@ pub struct AgentNode {
     /// (`docs/graph-edit-mcp-spec.md` 2). Off by default and for every agent an agent makes;
     /// always written, so an older editor that leaves it out doesn't turn it off.
     pub allow_edit_graph: bool,
+    /// Run a Codex agent with commands on outside Codex's sandbox (`sandbox_mode="danger-full-access"`):
+    /// the GPU, the network and files outside its folder, with the user's own rights
+    /// (`docs/security-gaps-spec.md` 8). Off by default; only the user turns it on: `edit_graph`
+    /// can't, a child never has it, a pasted agent doesn't keep it, a stand-in run never uses it.
+    /// Always written, so an older editor that leaves it out doesn't turn it off; a value this
+    /// version can't read is off.
+    #[serde(deserialize_with = "lenient")]
+    pub no_sandbox: bool,
     /// Retired: kept with its log, receives nothing.
     pub archived: bool,
     /// The agent that created this one, if it was created dynamically.
@@ -287,6 +295,14 @@ pub struct AgentNode {
     /// (`docs/quota-routing-spec.md` 5.1). Only the user changes it: `edit_graph` can't.
     #[serde(deserialize_with = "lenient")]
     pub standin: AgentStandin,
+}
+
+impl AgentNode {
+    /// Its turns run outside Codex's sandbox: [`Self::no_sandbox`] on a Codex agent that may run
+    /// commands. A read-only agent keeps its read-only sandbox.
+    pub fn runs_without_sandbox(&self) -> bool {
+        self.runtime == Runtime::CodexCli && self.allow_shell && self.no_sandbox
+    }
 }
 
 /// An agent's own choice of the CLI that stands in for its CLI (quota-routing spec 5.1).
@@ -335,6 +351,7 @@ impl Default for AgentNode {
             allow_web: true,
             allow_spawn: false,
             allow_edit_graph: false,
+            no_sandbox: false,
             archived: false,
             spawned_by: None,
             spawn_depth: 0,

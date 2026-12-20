@@ -328,3 +328,69 @@ qa 확인 (이 PC, 계정을 쓰지 않음, `AI_GRAPH_STORE`를 임시 폴더로
 - Antigravity `is_under`(acp.rs:460)도 링크나 대소문자 표기에 뚫리는지는 확인하지 못했어요(이미 있던 일). 구현할 때 같은 정규화를 쓰고 시험을 하나 더해 주세요.
 - `exec resume`에도 `-c` 키가 첫 `exec`과 똑같이 적용되는지는 계정을 써야 확인돼요(시험 20에 넣었어요) [추정: 같아요].
 - 원격 웹 콘솔(`src/remote/server.rs`의 JS)에 따로 있는 권한 안내 문구가 있는지는 보지 못했어요.
+
+## 8. 샌드박스 없이 실행 (Codex, 사용자 결정 2026-12-20)
+
+### 8.1 뜻
+- Codex 에이전트마다 `샌드박스 없이 실행` 스위치(`AgentNode.no_sandbox`)가 있어요. 기본은 꺼짐이에요.
+- 켜면 Codex의 `workspace-write` 샌드박스(macOS Seatbelt, Linux bubblewrap) 없이 돌아요. 명령이 이 PC 사용자 권한으로 GPU(Metal/IOKit), 네트워크, 작업 폴더 밖 파일까지 써요.
+- 쓰는 곳: MLX의 `No Metal device available` 같은 오류예요. 샌드박스가 Metal 접근을 막아서 나요.
+- 실제로 적용되는 조건은 `runtime == Codex && allow_shell && no_sandbox`예요(`AgentNode::runs_without_sandbox`). 명령 실행이 꺼진 Codex는 그대로 `read-only`이고, 이 스위치는 효과가 없어요. Claude와 Antigravity에도 효과가 없어요.
+
+### 8.2 인자 (`build_codex_command_with`, `guard_args`)
+| no_sandbox | 명령 실행 | 웹 | `sandbox_mode` | `web_search` | `network_access` | `features.apps` |
+|---|---|---|---|---|---|---|
+| 켜짐 | 켜짐 | 켜짐 | `danger-full-access` | (없음) | (없음) | `false` |
+| 켜짐 | 켜짐 | 꺼짐 | `danger-full-access` | `disabled` | `false` | `false` |
+| 켜짐 | 꺼짐 | 아무거나 | `read-only` (꺼짐과 같음) | 웹을 따름 | 웹을 따름 | `false` |
+| 꺼짐 | | | 2장 그대로 | | | |
+
+- 저장소 묶음(2.1)은 명령 실행이 꺼진 노드에만 붙어요. 그래서 이 스위치가 적용되는 노드에는 해당하지 않아요.
+- 웹이 꺼졌을 때: 웹 묶음(2.2)을 지금처럼 넘겨요. `web_search="disabled"`로 Codex 자체 웹 검색은 여전히 꺼져요. `network_access=false`는 샌드박스가 없어서 효과가 없지만, 넘겨도 해롭지 않아요.
+- 웹이 켜졌을 때: `network_access=true`(2.2)를 넘기지 않아요. 샌드박스가 없으니 뜻이 없어요.
+- 연결 앱 끄기(2.3)는 그대로예요.
+- 명령으로 하는 접속(`curl` 등)은 Claude처럼 막지 못해요.
+- 표의 판정은 묶음마다 `Ok`일 때 기준이에요. `Ok`가 아닌 묶음은 2.4대로 빠져요.
+
+### 8.3 누가 바꾸나
+- 사용자만 바꿔요.
+  - `edit_graph`의 `update_agent`와 `add_agent`는 이 칸을 받지 않아요(`no_sandbox doesn't apply to …`). 대신 실행 설정과 같아요.
+  - `add_agent`로 만든 에이전트는 언제나 꺼짐이에요.
+- `spawn_node`·`spawn_group`·`add_member`로 만든 자식은 물려받지 않아요. 인자로 줘도 언제나 꺼짐이에요.
+- 복사해 붙인 에이전트도 갖지 않아요. 손으로 쓴 클립에 들어 있어도 꺼짐이에요. `allow_edit_graph`와 같아요.
+- 그래프 편집 규약 2.2의 "더 강한 에이전트" 비교에 들어가요. 저장된 값 기준이고 실행 환경과 상관없어요. 그래서 이 칸이 없는 에이전트는 이 칸이 켜진 에이전트(명령 실행이 꺼진 경우 포함)와 그 연결을 고칠 수 없어요. `get_graph`의 `permissions`에 `no_sandbox`로 보여요.
+- 대신 실행(quota-routing 5.3)은 언제나 샌드박스를 써요. `standin_node`가 이 칸을 끄고 실행해요. 원래 에이전트의 값은 그대로예요.
+
+### 8.4 저장과 이전 판본
+- 언제나 저장해요. 그래서 이 칸을 모르는 옛 앱이 그래프를 통째로 저장해도 백엔드가 알던 값을 지켜요(그래프 편집 규약 5.3, 빠진 칸은 그대로). diff로 저장하는 옛 앱은 이 칸을 건드리지 않아요.
+- 옛 파일에서 빠져 있으면 꺼짐이에요. 읽을 수 없는 값(글, 숫자 등)도 꺼짐이고, 나머지는 그대로 열려요.
+- 화면은 백엔드가 이 칸을 아는지 미러의 그래프로 봐요. 에이전트 객체에 `no_sandbox` 키가 있으면 알아요(`backend_has_no_sandbox`, 대신 실행 설정의 `standin_api`와 같은 방식). 이 PC의 백엔드라도 이전 빌드면 모르고, 그때는 스위치를 숨겨요. 이전 백엔드는 이 칸을 버리고, 샌드박스 안에서 돌려요.
+
+### 8.5 화면
+- 에이전트 설정의 권한 칸, `그래프 편집` 아래에 둬요. Codex일 때만 보여요.
+  - 제목: `샌드박스 없이 실행`
+  - 툴팁: `GPU, 네트워크, 작업 폴더 밖 파일까지 이 PC 사용자 권한으로 써요. 믿는 작업에만 켜요.`
+- 명령 실행이 꺼져 있으면 흐리게 하고 `파일 수정 · 명령 실행을 켜야 적용돼요`를 적어요. 누를 수 없어요.
+- 켜져 있고 실제로 적용되면 스위치 아래에 `AMBER` 줄을 둬요: `⚠ 샌드박스 없이 실행 중 · 명령이 이 PC의 모든 파일과 네트워크에 닿아요`. 캔버스 카드에는 두지 않았어요(권한 줄로 정함).
+- 웹 토글 툴팁(`permission_notes`, 5.1)은 적용된 Codex에서 이렇게 돼요.
+  - 웹이 꺼지면 Claude와 같은 `웹 검색·가져오기 도구를 막아요. 명령으로 하는 접속(curl 등)은 막지 못해요`예요.
+  - 웹이 켜지면 기본 글이에요. 2.2의 "끄면 둘 다 막아요"는 틀린 말이 되니 쓰지 않아요.
+  - 5.1의 경고(웹 끄기·연결 앱 미지원)는 그대로 보여요.
+- 순수 함수 `no_sandbox_look`(sandbox_ui.rs)과 `permission_notes`의 시험이 화면 확인을 대신해요.
+
+### 8.6 시험
+- `no_sandbox_runs_with_full_access_only_with_commands_on`(codex_guard): 8.2 표의 여덟 줄. Claude는 같은 명령이고, Antigravity는 적용되지 않아요.
+- `no_sandbox_tests.rs`
+  - `edit_graph` 거절과 자식은 꺼짐
+  - 권한 비교
+  - 옛 파일과 이상한 값
+  - 옛 앱 저장과 diff, 실행 취소, 다시 시작
+  - 대신 실행
+- `the_no_sandbox_switch_comes_over_and_an_older_backend_hides_it`(mirror)
+- `a_pasted_agent_runs_in_the_sandbox`(clip)
+- `without_the_sandbox_codex_says_what_claude_says`(guard_notes)
+- 스위치 모양(sandbox_ui)
+
+### 8.7 확인하지 못한 것
+- 실제 Codex 턴에서 `danger-full-access`로 MLX가 Metal을 쓰는지는 돌려 보지 않았어요(macOS, 계정을 씀).
+- 그 모드에서 `web_search="disabled"`가 Codex 자체 웹 검색을 여전히 막는지 [추정: 막아요, 샌드박스와 따로인 설정이에요].

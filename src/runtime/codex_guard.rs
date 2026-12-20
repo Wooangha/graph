@@ -99,7 +99,8 @@ pub(super) fn guard_args(node: &AgentNode, guards: &Guards, store_root: &Path) -
             out.extend(bundle_args(bundle, store));
         }
     }
-    if node.allow_shell && node.allow_web && guards.web_off == GuardState::Ok {
+    // Without the sandbox its commands are online anyway; the setting would mean nothing.
+    if node.allow_shell && node.allow_web && !node.runs_without_sandbox() && guards.web_off == GuardState::Ok {
         out.extend(["-c".to_string(), NET_ON.to_string()]);
     }
     out
@@ -768,6 +769,59 @@ mod tests {
         let checked = config_check_args(Bundle::Web, &store());
         let key = NET_ON.split('=').next().unwrap();
         assert!(checked.iter().any(|a| a.starts_with(&format!("{key}="))), "{checked:?}");
+    }
+
+    /// Security-gaps spec 8: `no_sandbox` × commands × web. Only with commands on does Codex run
+    /// outside its sandbox; its commands are then online anyway, so `network_access=true` is left
+    /// out, while Codex's own web search still follows the web switch and the apps stay off.
+    #[test]
+    fn no_sandbox_runs_with_full_access_only_with_commands_on() {
+        let args = |no_sandbox: bool, shell: bool, web: bool| {
+            let mut j = job(shell, web);
+            j.node.no_sandbox = no_sandbox;
+            let (cmd, _) = crate::runtime::cli::build_codex_command_with(&j, Path::new("codex"), &guards(Ok, Ok, Ok));
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let setting = |args: &[String], key: &str| -> Vec<String> {
+            args.windows(2)
+                .filter(|p| p[0] == "-c" && p[1].starts_with(&format!("{key}=")))
+                .map(|p| p[1][key.len() + 1..].to_string())
+                .collect()
+        };
+        // (no_sandbox, commands, web) → sandbox_mode, web_search, network_access.
+        type Row = (bool, bool, bool, &'static str, &'static [&'static str], &'static [&'static str]);
+        let rows: [Row; 8] = [
+            (true, true, true, "\"danger-full-access\"", &[], &[]),
+            (true, true, false, "\"danger-full-access\"", &["\"disabled\""], &["false"]),
+            (true, false, true, "\"read-only\"", &[], &[]),
+            (true, false, false, "\"read-only\"", &["\"disabled\""], &["false"]),
+            (false, true, true, "\"workspace-write\"", &[], &["true"]),
+            (false, true, false, "\"workspace-write\"", &["\"disabled\""], &["false"]),
+            (false, false, true, "\"read-only\"", &[], &[]),
+            (false, false, false, "\"read-only\"", &["\"disabled\""], &["false"]),
+        ];
+        for (no_sandbox, shell, web, mode, search, net) in rows {
+            let a = args(no_sandbox, shell, web);
+            let row = format!("no_sandbox={no_sandbox} commands={shell} web={web}");
+            assert_eq!(setting(&a, "sandbox_mode"), [mode], "{row}");
+            assert_eq!(setting(&a, "web_search"), search, "{row}");
+            assert_eq!(setting(&a, "sandbox_workspace_write.network_access"), net, "{row}");
+            assert_eq!(setting(&a, "features.apps"), ["false"], "{row}");
+            // A read-only agent keeps the store out, with the switch on or off.
+            assert_eq!(has_setting(&a, "default_permissions="), !shell, "{row}");
+        }
+        // Claude and Antigravity have no such switch: the same turn either way.
+        let claude = |no_sandbox: bool| {
+            let mut j = job(true, false);
+            j.node.runtime = Runtime::ClaudeCli;
+            j.node.no_sandbox = no_sandbox;
+            assert!(!j.node.runs_without_sandbox());
+            let (cmd, _) = crate::runtime::cli::build_claude_command(&j, Path::new("claude"), Path::new("mcp.json"));
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(claude(true), claude(false));
+        let agy = AgentNode { runtime: Runtime::Agy, allow_shell: true, no_sandbox: true, ..AgentNode::default() };
+        assert!(!agy.runs_without_sandbox());
     }
 
     /// Test 4: apps are off for every node once checked, apart from the web group.

@@ -76,6 +76,8 @@ mod graph_tests;
 #[cfg(test)]
 mod limit_tests;
 #[cfg(test)]
+mod no_sandbox_tests;
+#[cfg(test)]
 mod notice_tests;
 #[cfg(test)]
 mod outside_tests;

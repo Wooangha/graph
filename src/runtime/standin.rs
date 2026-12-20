@@ -226,6 +226,8 @@ pub fn standin_node(g: &Graph, node: &AgentNode, target: Runtime) -> AgentNode {
         runtime: target,
         model: String::new(),
         effort: if takes { effort } else { String::new() },
+        // A stand-in run is always in its CLI's sandbox: the switch is the user's for the agent's own.
+        no_sandbox: false,
         ..node.clone()
     }
 }

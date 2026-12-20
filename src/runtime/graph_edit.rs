@@ -72,6 +72,7 @@ pub(super) fn stronger(g: &Graph, me: &AgentNode, other: &AgentNode) -> Option<S
         ("files", other.allow_shell && !me.allow_shell),
         ("web", other.allow_web && !me.allow_web),
         ("spawn", other.allow_spawn && !me.allow_spawn),
+        ("no_sandbox", other.no_sandbox && !me.no_sandbox),
     ]
     .into_iter()
     .filter(|(_, more)| *more)
@@ -868,6 +869,7 @@ pub(super) fn graph_locked(s: &State, caller: u64, args: &Value) -> Result<Value
                 ("web", n.allow_web),
                 ("spawn", n.allow_spawn),
                 ("edit_graph", n.allow_edit_graph),
+                ("no_sandbox", n.no_sandbox),
             ]
             .into_iter()
             .filter(|(_, on)| *on)
