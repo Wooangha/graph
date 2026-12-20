@@ -92,7 +92,8 @@
 - 웹이 켜진 노드:
   - 명령 실행도 켜졌으면 `-c sandbox_workspace_write.network_access=true`를 넘겨요(사용자 결정, 2026-12-20). 웹 스위치의 뜻을 Claude와 같게 맞춰요. 켜면 웹 검색 도구와 명령(`curl`, 모델 파일 받기 등)이 모두 인터넷을 써요. 웹 검색 쪽은 지금처럼 Codex 기본값과 사용자 설정을 따라요.
   - 명령 실행이 꺼졌으면(`read-only`) 아무것도 넘기지 않아요. 이 키는 `workspace-write`에만 뜻이 있어요.
-  - 판본 판정은 웹 묶음의 것을 써요(`web_off`). 그 점검이 같은 키를 `false`로 넘겨 확인하므로, `Ok`면 이 판본은 키를 알아요. `Ok`가 아니면 넘기지 않아요. 모르는 키로 턴이 깨지지 않게 하려는 거예요. 그때 명령의 네트워크는 이전처럼 막혀요.
+  - 판본 판정은 웹 묶음의 것을 써요(`web_off`). 그 점검이 같은 키를 `false`로 넘겨 확인하므로, `Ok`면 이 판본은 키를 알아요. `Ok`가 아니면 넘기지 않아요. 모르는 키로 턴이 깨지지 않게 하려는 거예요. 그때 명령의 네트워크는 이전처럼 Codex 기본값(막힘)과 사용자 설정을 따라요.
+  - 이렇게 하는 백엔드는 `/api/health`의 `guards`에 `"net_on": true`를 실어요. 화면은 이 값과 `web_off = Ok`가 함께 있을 때만 툴팁에 명령의 인터넷 접속을 말해요(5.1). 이전 백엔드는 이 값을 보내지 않아요.
 
 ### 2.3 연결 앱 끄기 (모든 Codex 노드)
 ```
@@ -235,7 +236,7 @@ pub enum GuardState { Ok, Unsupported, #[default] #[serde(other)] Unknown }
 | Claude 또는 Antigravity, 명령 실행 켜짐, 웹 꺼짐 | 웹 토글 툴팁(`explain`) | `웹 검색·가져오기 도구를 막아요. 명령으로 하는 접속(curl 등)은 막지 못해요` |
 | 그 밖 | 웹 토글 툴팁 | 지금 글 그대로: `켜면 웹을 검색하고 페이지를 가져올 수 있어요. 끄면 웹에 접근하지 않아요.` |
 
-- Codex는 명령 실행이 켜져 있으면 웹 스위치가 명령의 네트워크도 정해요(2.2): 끄면 샌드박스가 막고, 켜면 열어요. 그래서 명령 실행이 켜지고 웹 판정이 `Ok`인 Codex의 웹 토글 툴팁은 `켜면 웹을 검색하고 페이지를 가져오고, 명령(curl 등)으로도 인터넷에 접속할 수 있어요. 끄면 둘 다 막아요.`예요. 판정이 `Ok`가 아니거나 명령 실행이 꺼진 Codex는 지금 글 그대로예요.
+- Codex는 명령 실행이 켜져 있으면 웹 스위치가 명령의 네트워크도 정해요(2.2): 끄면 샌드박스가 막고, 켜면 열어요. 그래서 명령 실행이 켜지고 웹 판정이 `Ok`인 Codex의 웹 토글 툴팁은 `켜면 웹을 검색하고 페이지를 가져오고, 명령(curl 등)으로도 인터넷에 접속할 수 있어요. 끄면 둘 다 막아요.`예요. 판정이 `Ok`가 아니거나, 백엔드가 `net_on`을 보내지 않거나(이전 백엔드), 명령 실행이 꺼진 Codex는 지금 글 그대로예요.
 - 경고는 점검 결과가 `Unsupported`일 때만 보여요. `Unknown`이나 이전 백엔드(`guards` 없음)면 보이지 않아요. 확인하지 못한 것을 위험하다고 하지 않아요.
 
 ### 5.2 실행 환경 점검 카드
@@ -263,6 +264,7 @@ pub enum GuardState { Ok, Unsupported, #[default] #[serde(other)] Unknown }
 1. 명령 실행이 꺼진 Codex 노드: `store_read = Ok`이면 명령에 2.1의 `-c`들이 있고, `Unsupported`나 `Unknown`이면 없어요. 명령 실행이 켜진 노드에는 언제나 없어요.
 2. 저장소 경로에 빈칸, `"`, 역슬래시(`C:\Users\a b\.ai-graph`)가 있어도 `-c` 값이 올바른 TOML이에요. `toml::from_str`로 다시 읽으면 같은 경로가 나와요(`toml`을 `[dev-dependencies]`에 더해요. `docs/runtime-defaults-spec.md`가 구현되면 일반 의존성으로 이미 들어와 있을 거예요). 저장소가 링크면 Unix에서는 `canonicalize` 표기가, Windows에서는 두 표기가 모두 `"none"`으로 들어가요(2.1).
 3. 웹이 꺼진 Codex 노드: `web_off = Ok`이면 `web_search="disabled"`와 `sandbox_workspace_write.network_access=false`가 있어요. `Unsupported`나 `Unknown`이면 둘 다 없어요. 웹이 켜져 있으면 언제나 없어요.
+3a. 네 조합(명령 실행 켜짐·꺼짐 × 웹 켜짐·꺼짐): 명령 실행과 웹이 모두 켜지고 `web_off = Ok`일 때만 `sandbox_workspace_write.network_access=true`가 있어요. `Unsupported`나 `Unknown`이면 없어요. 명령 실행이 꺼진 노드에는 언제나 없어요. 툴팁은 `net_on`이 없는 이전 백엔드에서 지금 글이에요.
 4. `apps_off = Ok`이면 모든 Codex 노드에 `features.apps=false`가 있고, 아니면 없어요. 웹 묶음과 따로 판정돼요(한쪽만 `Ok`인 경우도 시험해요).
 5. 설정 점검 판정(3.1): 묶음마다 다음 결과가 나와요.
    - 종료 0이고 조건 맞음 → `Ok`

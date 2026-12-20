@@ -582,7 +582,13 @@ impl Memo {
             s.unknowns = 0;
             false
         };
-        let guards = Guards { store_read: outcome.store, web_off: outcome.web, apps_off: outcome.apps, cannot_check };
+        let guards = Guards {
+            store_read: outcome.store,
+            web_off: outcome.web,
+            apps_off: outcome.apps,
+            cannot_check,
+            net_on: true,
+        };
         s.guards = Some(guards);
         s.settled = cannot_check || !outcome.has_unknown();
         drop(s);
@@ -639,7 +645,7 @@ mod tests {
     }
 
     fn guards(store_read: GuardState, web_off: GuardState, apps_off: GuardState) -> Guards {
-        Guards { store_read, web_off, apps_off, cannot_check: false }
+        Guards { store_read, web_off, apps_off, cannot_check: false, net_on: true }
     }
 
     fn turn_args(allow_shell: bool, allow_web: bool, g: Guards) -> Vec<String> {

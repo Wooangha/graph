@@ -4,8 +4,13 @@
 use super::*;
 use crate::model::{AgentNode, AgentStandin, Graph, LongBlock, Runtime};
 
-const ALL_OK: Guards =
-    Guards { store_read: GuardState::Ok, web_off: GuardState::Ok, apps_off: GuardState::Ok, cannot_check: false };
+const ALL_OK: Guards = Guards {
+    store_read: GuardState::Ok,
+    web_off: GuardState::Ok,
+    apps_off: GuardState::Ok,
+    cannot_check: false,
+    net_on: true,
+};
 
 fn agent(runtime: Runtime, allow_shell: bool, allow_web: bool) -> AgentNode {
     AgentNode { runtime, allow_shell, allow_web, ..AgentNode::default() }
@@ -42,6 +47,7 @@ fn codex_stands_in_only_where_its_checks_keep_what_is_off() {
             web_off: GuardState::Unsupported,
             apps_off: GuardState::Unsupported,
             cannot_check: true,
+            net_on: true,
         }),
     ] {
         for (from, to, shell, web, ok) in table(guards) {
@@ -52,7 +58,13 @@ fn codex_stands_in_only_where_its_checks_keep_what_is_off() {
     // Every check Ok: every combination.
     assert!(table(Some(ALL_OK)).iter().all(|row| row.4));
     // Each check covers its own permission only.
-    let only = |store, web, apps| Guards { store_read: store, web_off: web, apps_off: apps, cannot_check: false };
+    let only = |store, web, apps| Guards {
+        store_read: store,
+        web_off: web,
+        apps_off: apps,
+        cannot_check: false,
+        net_on: true,
+    };
     use GuardState::{Ok as Y, Unknown as N};
     for (guards, read_only, no_web) in [
         (only(Y, N, N), true, false),

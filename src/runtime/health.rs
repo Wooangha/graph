@@ -221,6 +221,11 @@ pub struct Guards {
     /// The checks can't run on this machine (3.5).
     #[serde(default)]
     pub cannot_check: bool,
+    /// This backend lets the commands of an agent with commands and the web on reach the internet
+    /// (2.2, when `web_off` is `Ok`). Older backends don't send it: their Codex commands stay
+    /// offline, and the web toggle says so.
+    #[serde(default)]
+    pub net_on: bool,
 }
 
 impl RuntimeHealth {
@@ -1150,7 +1155,8 @@ mod tests {
                 store_read: GuardState::Ok,
                 web_off: GuardState::Unknown,
                 apps_off: GuardState::Unknown,
-                cannot_check: false
+                cannot_check: false,
+                net_on: false,
             }
         );
         let sent = serde_json::to_value(Guards { store_read: GuardState::Unsupported, ..Guards::default() }).unwrap();

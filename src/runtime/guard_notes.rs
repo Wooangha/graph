@@ -49,7 +49,7 @@ pub fn permission_notes(runtime: Runtime, allow_shell: bool, allow_web: bool, gu
         // Codex's sandbox follows the web switch for its commands once it takes the settings
         // (2.2); the others' commands are never kept offline.
         web_explain: match runtime {
-            Runtime::CodexCli if allow_shell && guards.is_some_and(|g| g.web_off == GuardState::Ok) => {
+            Runtime::CodexCli if allow_shell && guards.is_some_and(|g| g.net_on && g.web_off == GuardState::Ok) => {
                 WEB_EXPLAIN_CODEX_SHELL
             }
             Runtime::ClaudeCli | Runtime::Agy if allow_shell && !allow_web => WEB_EXPLAIN_SHELL,
@@ -98,7 +98,7 @@ mod tests {
     use GuardState::{Ok, Unknown, Unsupported};
 
     fn guards(store_read: GuardState, web_off: GuardState, apps_off: GuardState) -> Guards {
-        Guards { store_read, web_off, apps_off, cannot_check: false }
+        Guards { store_read, web_off, apps_off, cannot_check: false, net_on: true }
     }
 
     #[test]
@@ -133,7 +133,9 @@ mod tests {
         for web in [true, false] {
             assert_eq!(notes(codex, true, web, Some(&fine)).web_explain, WEB_EXPLAIN_CODEX_SHELL);
             assert_eq!(notes(codex, false, web, Some(&fine)).web_explain, WEB_EXPLAIN);
-            for g in [Some(&none), Some(&guards(Ok, Unknown, Ok)), None] {
+            // An older backend that checks but doesn't open the commands' network.
+            let older = Guards { net_on: false, ..fine };
+            for g in [Some(&none), Some(&guards(Ok, Unknown, Ok)), Some(&older), None] {
                 assert_eq!(notes(codex, true, web, g).web_explain, WEB_EXPLAIN, "{g:?}");
             }
         }
@@ -178,7 +180,11 @@ mod tests {
         let h: super::super::health::RuntimeHealth = serde_json::from_str(old).unwrap();
         assert!(h.guards.is_none());
         let newer: Guards = serde_json::from_str(r#"{"store_read":"ok","web_off":"something-new"}"#).unwrap();
-        assert_eq!(newer, Guards { store_read: Ok, web_off: Unknown, apps_off: Unknown, cannot_check: false });
+        assert_eq!(
+            newer,
+            Guards { store_read: Ok, web_off: Unknown, apps_off: Unknown, cannot_check: false, net_on: false },
+            "an older backend's: its commands stay offline"
+        );
         let g = guards(Ok, Unsupported, Unknown);
         assert_eq!(serde_json::from_str::<Guards>(&serde_json::to_string(&g).unwrap()).unwrap(), g);
     }
