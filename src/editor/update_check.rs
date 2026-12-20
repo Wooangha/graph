@@ -2,21 +2,26 @@
 //! (and whenever `지금 확인` is pressed) whether a newer version is out, says so once per version,
 //! downloads and checks it when asked, and restarts into it (macOS 4.3, Windows 4.4). The work
 //! itself is `crate::app_update`; this is the screen. When macOS refuses the swap the card offers
-//! to allow it or to replace the app in Finder (4.3 "막힐 때"). Linux and apps built from source
-//! get the notice and `릴리스 보기`.
+//! to allow it or to replace the app in Finder (4.3 "막힐 때"). A Mac app macOS translocated is offered
+//! to clear its quarantine mark and open again (2.2). Linux and apps built from source get the
+//! notice and `릴리스 보기`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, div, prelude::*, px,
-    relative, rgb,
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent, ScrollHandle,
+    Stateful, StyledText, div, prelude::*, px, relative, rgb,
 };
 
-use crate::app_update::{self, Blocker, Check, Platform, Progress, Reason, Source, Stage, Staged, UpdateError};
+use crate::app_update::{
+    self, Blocker, Check, Platform, Progress, Reason, Source, Stage, Staged, TRANSLOCATED_GUIDE, UnquarantineError,
+    UpdateError,
+};
 use crate::machines::MachineId;
 use crate::release::{self, APP_VERSION};
 
@@ -97,6 +102,10 @@ pub(super) enum UpdateState {
     Failed { version: Option<String>, reason: String },
     /// `macOS가 막음` (4.3 "막힐 때"): the swap was refused and put back; `staged` is still ready.
     MacBlocked { staged: Staged, step: MacStep },
+    /// `격리 푸는 중` (2.2): `격리 풀고 다시 열기` was pressed; on success this app ends.
+    Unquarantining { version: String },
+    /// `격리 풀기 실패` (2.2): the red line says which half failed, the guide stays under it.
+    UnquarantineFailed { version: String, original: PathBuf, error: UnquarantineError },
 }
 
 /// Where the user is in 4.3 "막힐 때".
@@ -123,7 +132,9 @@ impl UpdateState {
             | UpdateState::NotYet { version }
             | UpdateState::CantHere { version, .. }
             | UpdateState::Downloading { version, .. }
-            | UpdateState::Swapping { version } => Some(version),
+            | UpdateState::Swapping { version }
+            | UpdateState::Unquarantining { version, .. }
+            | UpdateState::UnquarantineFailed { version, .. } => Some(version),
             UpdateState::Ready { staged } | UpdateState::MacBlocked { staged, .. } => Some(&staged.version),
             UpdateState::Failed { version, .. } => version.as_deref(),
             UpdateState::Unchecked
@@ -133,9 +144,22 @@ impl UpdateState {
         }
     }
 
-    /// Downloading, checking the download or swapping: nothing else starts meanwhile.
+    /// Downloading, checking the download, swapping or clearing the quarantine mark: nothing else
+    /// starts meanwhile.
     fn busy(&self) -> bool {
-        matches!(self, UpdateState::Downloading { .. } | UpdateState::Swapping { .. })
+        matches!(
+            self,
+            UpdateState::Downloading { .. } | UpdateState::Swapping { .. } | UpdateState::Unquarantining { .. }
+        )
+    }
+
+    /// The bundle `격리 풀고 다시 열기` works on (2.2), when the card offers it.
+    fn unquarantine_target(&self) -> Option<&PathBuf> {
+        match self {
+            UpdateState::CantHere { blocker: Blocker::Translocated { original: Some(original) }, .. }
+            | UpdateState::UnquarantineFailed { original, .. } => Some(original),
+            _ => None,
+        }
     }
 }
 
@@ -162,13 +186,20 @@ pub(super) enum UpdateButton {
     FinderSwap,
     /// `Wovi 끄기`, after `Finder에서 바꾸기`.
     QuitForFinder,
+    /// `격리 풀고 다시 열기` (2.2): a translocated app whose original bundle is known.
+    Unquarantine,
+    /// `다시 시도` after `격리 풀고 다시 열기` failed.
+    RetryUnquarantine,
 }
 
 impl UpdateButton {
     pub(super) fn label(self) -> &'static str {
         match self {
             UpdateButton::CheckNow => "지금 확인",
-            UpdateButton::RetryCheck | UpdateButton::RetryUpdate | UpdateButton::RetryAllowed => "다시 시도",
+            UpdateButton::RetryCheck
+            | UpdateButton::RetryUpdate
+            | UpdateButton::RetryAllowed
+            | UpdateButton::RetryUnquarantine => "다시 시도",
             UpdateButton::Update => "업데이트",
             UpdateButton::Changes => "바뀐 점 보기",
             UpdateButton::CheckAgain => "다시 확인",
@@ -178,6 +209,7 @@ impl UpdateButton {
             UpdateButton::AllowMac => "허락하고 다시 시도",
             UpdateButton::FinderSwap => "Finder에서 바꾸기",
             UpdateButton::QuitForFinder => "Wovi 끄기",
+            UpdateButton::Unquarantine => "격리 풀고 다시 열기",
         }
     }
 
@@ -196,6 +228,8 @@ impl UpdateButton {
             UpdateButton::RetryAllowed => "update-mac-retry",
             UpdateButton::FinderSwap => "update-mac-finder",
             UpdateButton::QuitForFinder => "update-mac-quit",
+            UpdateButton::Unquarantine => "update-mac-unquarantine",
+            UpdateButton::RetryUnquarantine => "update-mac-unquarantine-retry",
         }
     }
 
@@ -210,6 +244,7 @@ impl UpdateButton {
                 | UpdateButton::AllowMac
                 | UpdateButton::RetryAllowed
                 | UpdateButton::QuitForFinder
+                | UpdateButton::Unquarantine
         )
     }
 }
@@ -223,7 +258,7 @@ pub(super) struct StatusLine {
     /// How far the download is (0..=1), for the thin bar under the line.
     pub progress: Option<f32>,
     pub buttons: Vec<UpdateButton>,
-    /// An explanation under the line (4.3 "막힐 때").
+    /// An explanation under the line (4.3 "막힐 때", a failed `격리 풀고 다시 열기`).
     pub note: Option<&'static str>,
     /// ` · 시험용 피드` (`AMBER`) after the text (3.1).
     pub feed: bool,
@@ -268,8 +303,17 @@ pub(super) fn status_line(state: &UpdateState, current: &str, feed: bool) -> Sta
             vec![B::CheckAgain, B::Changes],
         ),
         UpdateState::CantHere { version, blocker } => {
-            line(format!("v{version} 버전이 나왔어요. {}", blocker.text()), TEXT, vec![B::ReleasePage])
+            let buttons = match blocker {
+                Blocker::Translocated { original: Some(_) } => vec![B::Unquarantine, B::ReleasePage],
+                _ => vec![B::ReleasePage],
+            };
+            line(format!("v{version} 버전이 나왔어요. {}", blocker.text()), TEXT, buttons)
         }
+        UpdateState::Unquarantining { .. } => line("격리를 푸는 중…".into(), MUTED, vec![]),
+        UpdateState::UnquarantineFailed { error, .. } => StatusLine {
+            note: Some(TRANSLOCATED_GUIDE),
+            ..line(error.text(), RED, vec![B::RetryUnquarantine, B::ReleasePage])
+        },
         UpdateState::Downloading { version, progress, cancel } => match progress.stage() {
             Stage::Verifying => line("받은 파일을 확인하는 중…".into(), MUTED, vec![]),
             Stage::Starting | Stage::Downloading => {
@@ -559,9 +603,11 @@ impl GraphEditor {
             UpdateState::Ready { staged } | UpdateState::MacBlocked { staged, .. } => {
                 next.version().is_some_and(|v| release::is_newer(v, &staged.version))
             }
-            UpdateState::Downloading { .. } | UpdateState::Swapping { .. } => false,
+            UpdateState::Downloading { .. } | UpdateState::Swapping { .. } | UpdateState::Unquarantining { .. } => {
+                false
+            }
             // A failure stays until the user does something about it.
-            UpdateState::Failed { .. } => manual,
+            UpdateState::Failed { .. } | UpdateState::UnquarantineFailed { .. } => manual,
             _ => true,
         };
         if shown {
@@ -681,6 +727,37 @@ impl GraphEditor {
             _ => return,
         };
         self.update.state = UpdateState::MacBlocked { staged, step: next };
+    }
+
+    /// `격리 풀고 다시 열기` and its `다시 시도` (2.2, 4.3): clears the quarantine mark on the original
+    /// bundle and opens it off the UI thread, then ends this app as an update does (4.5). Failed:
+    /// the red line with the guide under it.
+    fn unquarantine_and_reopen(&mut self, cx: &mut Context<Self>) {
+        let (Some(original), Some(version)) =
+            (self.update.state.unquarantine_target().cloned(), self.update.state.version().map(str::to_string))
+        else {
+            return;
+        };
+        self.update.state = UpdateState::Unquarantining { version: version.clone() };
+        cx.spawn(async move |this, cx| {
+            let target = original.clone();
+            let got = cx.background_executor().spawn(async move { app_update::unquarantine_and_reopen(&target) }).await;
+            this.update(cx, |this, cx| match got {
+                Ok(()) => {
+                    // The app opened again from `original` is not translocated; this copy ends.
+                    this.save_and_stop_all();
+                    cx.quit();
+                }
+                Err(e) => {
+                    eprintln!("업데이트: 격리 풀기 ({}): {e:?}", original.display());
+                    this.update.state = UpdateState::UnquarantineFailed { version, original, error: e };
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     /// `취소` while downloading.
@@ -820,6 +897,7 @@ impl GraphEditor {
             | UpdateButton::RetryAllowed
             | UpdateButton::FinderSwap
             | UpdateButton::QuitForFinder => self.press_mac_button(button, cx),
+            UpdateButton::Unquarantine | UpdateButton::RetryUnquarantine => self.unquarantine_and_reopen(cx),
         }
     }
 
@@ -836,79 +914,48 @@ impl GraphEditor {
         self.update.focus.borrow_mut().entry(id).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
     }
 
-    /// A card button: Tab reaches it, Enter and Space press it (gpui turns them into a click on the
-    /// focused element).
+    /// A card button ([`card_button`]): Tab reaches it, Enter and Space press it (gpui turns them
+    /// into a click on the focused element).
     fn update_card_button(
         &self,
         id: &'static str,
         label: &'static str,
         primary: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> Stateful<Div> {
         let focus = self.update_focus(id, cx);
-        ghost(id)
-            .track_focus(&focus)
-            .flex_none()
-            .whitespace_nowrap()
-            .text_xs()
-            .border_1()
-            .when(primary, |d| {
-                d.border_color(alpha(ACCENT, 0x77))
-                    .bg(alpha(ACCENT, 0x18))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(ACCENT))
-            })
-            .when(!primary, |d| d.border_color(rgb(BORDER)))
-            .focus(|s| s.border_color(alpha(ACCENT, 0xdd)))
-            .child(label)
+        card_button(id, label, primary).track_focus(&focus)
     }
 
     /// The 앱 업데이트 card (2), right below the 알림 card.
     pub(super) fn render_update_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let line = status_line(&self.update.state, APP_VERSION, self.update.source.is_feed());
-        let text = div()
-            .id("update-status")
-            .flex_1()
-            .min_w(px(180.))
+        let buttons = line
+            .buttons
+            .iter()
+            .map(|&b| {
+                self.update_card_button(b.id(), b.label(), b.primary(), cx)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.press_update_button(b, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let status = div()
             .flex()
-            .flex_wrap()
-            .items_baseline()
-            .gap_x_1()
-            .text_sm()
-            .line_height(relative(1.45))
-            .child(div().text_color(rgb(line.color)).child(line.text.clone()))
-            .when(line.feed, |d| d.child(div().flex_none().text_color(rgb(AMBER)).child("· 시험용 피드")))
-            .when_some(line.tooltip.clone(), |d, t| d.tooltip(tip(t)));
-        let buttons = line.buttons.iter().map(|&b| {
-            self.update_card_button(b.id(), b.label(), b.primary(), cx).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    this.press_update_button(b, cx);
-                    cx.notify();
-                },
-            ))
-        });
-        let status =
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    // Narrow: the text wraps and the buttons go to the next line, whole.
-                    div().flex().flex_wrap().items_center().gap_2().child(text).when(!line.buttons.is_empty(), |d| {
-                        d.child(div().flex_none().flex().gap_2().children(buttons))
-                    }),
-                )
-                .children(line.note.map(|note| {
-                    div().id("update-note").text_xs().line_height(relative(1.45)).text_color(rgb(MUTED)).child(note)
-                }))
-                .children(line.progress.map(|frac| {
-                    div()
-                        .w_full()
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(rgb(RAISED))
-                        .child(div().h_full().w(relative(frac)).rounded_full().bg(rgb(ACCENT)))
-                }));
+            .flex_col()
+            .gap_2()
+            .child(line_with_buttons(status_text(&line), buttons))
+            .children(line.note.map(note_text))
+            .children(line.progress.map(|frac| {
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(rgb(RAISED))
+                    .child(div().h_full().w(relative(frac)).rounded_full().bg(rgb(ACCENT)))
+            }));
 
         let on = self.update_check.enabled;
         let toggle = toggle_row(
@@ -932,21 +979,7 @@ impl GraphEditor {
             } else {
                 restart.opacity(0.45).cursor_default().tooltip(tip(BACKEND_BUSY))
             };
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(180.))
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(rgb(AMBER))
-                        .child(BACKEND_LINE),
-                )
-                .child(restart)
+            line_with_buttons(backend_text(), vec![restart.into_any_element()])
         });
 
         div()
@@ -975,6 +1008,84 @@ impl GraphEditor {
             )
             .into_any_element()
     }
+}
+
+/// The least width the text of a card line keeps beside its buttons; with less room the buttons go
+/// to the next line (2.5).
+const TEXT_MIN_W: f32 = 180.;
+
+/// A card line (2.5): `text` ([`wrapping_text`]) takes the room its buttons leave and wraps in it.
+/// When that room would be under [`TEXT_MIN_W`] the buttons go to the next line, whole; their
+/// labels are never cut.
+fn line_with_buttons(text: impl IntoElement, buttons: Vec<AnyElement>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(text)
+        .when(!buttons.is_empty(), |d| d.child(div().flex_none().flex().gap_2().children(buttons)))
+}
+
+/// The text side of [`line_with_buttons`]: a block holding one text element. `flex_1` with a fixed
+/// `min_w` lets it be narrower than its text on one line (an `auto` minimum would be exactly that:
+/// gpui measures a text's min-content width without wrapping), and the text, a block child,
+/// wraps at the block's width. A text inside another flex item would not.
+fn wrapping_text() -> Div {
+    div().flex_1().min_w(px(TEXT_MIN_W)).whitespace_normal()
+}
+
+/// The status line's text (2.1), with ` · 시험용 피드` in `AMBER` as part of the same text (3.1).
+fn status_text(line: &StatusLine) -> Stateful<Div> {
+    let mut text = line.text.clone();
+    let mut marks = Vec::new();
+    if line.feed {
+        let start = text.len();
+        text.push_str(" · 시험용 피드");
+        marks.push((start..text.len(), HighlightStyle { color: Some(rgb(AMBER).into()), ..Default::default() }));
+    }
+    wrapping_text()
+        .id("update-status")
+        .text_sm()
+        .line_height(relative(1.45))
+        .text_color(rgb(line.color))
+        .child(StyledText::new(text).with_highlights(marks))
+        .when_some(line.tooltip.clone(), |d, t| d.tooltip(tip(t)))
+}
+
+/// The explanation line under the status line, the card's full width.
+fn note_text(note: &'static str) -> Stateful<Div> {
+    div()
+        .id("update-note")
+        .min_w_0()
+        .whitespace_normal()
+        .text_xs()
+        .line_height(relative(1.45))
+        .text_color(rgb(MUTED))
+        .child(note)
+}
+
+/// The 2.3 line's text.
+fn backend_text() -> Div {
+    wrapping_text().text_xs().line_height(relative(1.45)).text_color(rgb(AMBER)).child(BACKEND_LINE)
+}
+
+/// How a card button looks: its label whole on one line, never shrunk.
+fn card_button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
+    ghost(id)
+        .flex_none()
+        .whitespace_nowrap()
+        .text_xs()
+        .border_1()
+        .when(primary, |d| {
+            d.border_color(alpha(ACCENT, 0x77))
+                .bg(alpha(ACCENT, 0x18))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(ACCENT))
+        })
+        .when(!primary, |d| d.border_color(rgb(BORDER)))
+        .focus(|s| s.border_color(alpha(ACCENT, 0xdd)))
+        .child(label)
 }
 
 #[cfg(test)]
@@ -1117,6 +1228,8 @@ mod tests {
             UpdateButton::RetryAllowed,
             UpdateButton::FinderSwap,
             UpdateButton::QuitForFinder,
+            UpdateButton::Unquarantine,
+            UpdateButton::RetryUnquarantine,
         ];
         let ids: std::collections::HashSet<_> = all.iter().map(|b| b.id()).collect();
         assert_eq!(ids.len(), all.len());
@@ -1151,16 +1264,22 @@ mod tests {
         assert!(!status_line(&UpdateState::Checking, "0.3.1", true).feed);
     }
 
-    /// macOS where it can't swap (2.2): the release link and the core's sentence, nothing else.
+    /// macOS where it can't swap (2.2): a translocated app whose original is not known (or can't be
+    /// written) gets the guide and the release link, nothing else.
     #[test]
     fn macos_shows_the_release_link() {
-        let state = UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::Translocated };
+        let state =
+            UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::Translocated { original: None } };
         let line = status_line(&state, "0.3.1", false);
         assert_eq!(
             line.text,
-            "v0.4.0 버전이 나왔어요. 앱을 응용 프로그램 폴더로 옮긴 뒤 다시 열면 여기서 업데이트할 수 있어요."
+            "v0.4.0 버전이 나왔어요. macOS가 이 앱을 격리된 임시 위치에서 열었어요(격리 실행). Finder에서 Wovi.app을 \
+             응용 프로그램 폴더로 옮겨 다시 열어 주세요. 이미 거기 있으면 터미널에서 xattr -dr com.apple.quarantine \
+             /Applications/Wovi.app을 실행한 뒤 다시 열어 주세요."
         );
         assert_eq!(buttons(&line), ["릴리스 보기"]);
+        assert_eq!((line.color, line.note), (TEXT, None));
+        assert_eq!(state.unquarantine_target(), None);
         let built = UpdateState::CantHere { version: "0.4.0".into(), blocker: Blocker::BuiltFromSource };
         assert_eq!(
             status_line(&built, "0.3.1", false).text,
@@ -1189,8 +1308,9 @@ mod tests {
         .unwrap();
         let with_file = UpdateCheck { asset: Some(asset), ..newer.clone() };
         assert!(matches!(state_from_saved(&with_file, None, None), UpdateState::Available { .. }));
-        let mac = state_from_saved(&with_file, None, Some(&Blocker::Translocated));
-        assert!(matches!(mac, UpdateState::CantHere { blocker: Blocker::Translocated, .. }));
+        let translocated = Blocker::Translocated { original: Some(PathBuf::from("/Applications/Wovi.app")) };
+        let mac = state_from_saved(&with_file, None, Some(&translocated));
+        assert!(matches!(&mac, UpdateState::CantHere { blocker, .. } if *blocker == translocated));
         // A refused macOS swap is not saved: after a restart the version is `준비됨` again.
         assert!(matches!(state_from_saved(&with_file, Some(&mac_staged()), None), UpdateState::Ready { .. }));
     }
@@ -1229,6 +1349,212 @@ mod tests {
         assert_eq!(card_index(SettingsCard::DefaultModel), 0);
         for card in SETTINGS_CARDS {
             assert_eq!(SETTINGS_CARDS.iter().filter(|c| **c == card).count(), 1, "{card:?} once");
+        }
+    }
+
+    /// 2.2: a translocated app whose original bundle is known offers `격리 풀고 다시 열기` first; while
+    /// it runs nothing else starts; a failure is red, keeps the guide under it and offers `다시
+    /// 시도` on the same bundle.
+    #[test]
+    fn a_translocated_mac_app_offers_to_clear_the_quarantine() {
+        let original = PathBuf::from("/Applications/Wovi.app");
+        let blocker = Blocker::Translocated { original: Some(original.clone()) };
+        let state = UpdateState::CantHere { version: "0.4.0".into(), blocker };
+        let line = status_line(&state, "0.3.1", false);
+        assert_eq!(
+            line.text,
+            "v0.4.0 버전이 나왔어요. macOS가 이 앱을 격리된 임시 위치에서 열었어요(격리 실행). 응용 프로그램 폴더에 \
+             있어도 내려받은 앱을 손으로 바꾸면 이렇게 돼요. 격리를 풀고 다시 열면 여기서 업데이트할 수 있어요."
+        );
+        assert_eq!(buttons(&line), ["격리 풀고 다시 열기", "릴리스 보기"]);
+        assert!(UpdateButton::Unquarantine.primary() && !UpdateButton::RetryUnquarantine.primary());
+        assert_eq!(state.unquarantine_target(), Some(&original));
+
+        let running = UpdateState::Unquarantining { version: "0.4.0".into() };
+        let line = status_line(&running, "0.3.1", false);
+        assert_eq!((line.text.as_str(), line.color, line.buttons.len()), ("격리를 푸는 중…", MUTED, 0));
+        assert!(running.busy() && may_close(&running));
+        assert_eq!(running.unquarantine_target(), None, "not twice");
+
+        let error = UnquarantineError::Clear("Operation not permitted".into());
+        let failed = UpdateState::UnquarantineFailed { version: "0.4.0".into(), original: original.clone(), error };
+        let line = status_line(&failed, "0.3.1", false);
+        assert_eq!((line.text.as_str(), line.color), ("격리를 풀지 못했어요: Operation not permitted", RED));
+        assert_eq!(line.note, Some(TRANSLOCATED_GUIDE));
+        assert_eq!(buttons(&line), ["다시 시도", "릴리스 보기"]);
+        assert_eq!(failed.unquarantine_target(), Some(&original));
+        assert_eq!(failed.version(), Some("0.4.0"), "릴리스 보기 opens the new version's page");
+        assert!(!failed.busy() && may_close(&failed));
+        let error = UnquarantineError::Reopen("open: no".into());
+        let reopen = UpdateState::UnquarantineFailed { version: "0.4.0".into(), original, error };
+        assert_eq!(status_line(&reopen, "0.3.1", false).text, "격리는 풀었지만 다시 열지 못했어요: open: no");
+    }
+
+    /// 2.5 in a real gpui layout (the headless platform, as the inbox glance test, with a window that
+    /// lays out but draws nothing): long lines wrap beside their buttons without running under
+    /// them; with too little room the buttons go below, whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_card_lines_wrap_and_never_run_under_their_buttons() {
+        use std::rc::Rc;
+
+        use gpui::{Bounds, Pixels, Render, Window, WindowBounds, WindowOptions, canvas, point, size};
+
+        type Seen = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
+        /// Records the bounds of the element it is put in (absolute, so it takes no room).
+        fn probe(seen: &Seen, key: String) -> impl IntoElement {
+            let seen = seen.clone();
+            canvas(
+                move |b, _, _| {
+                    seen.borrow_mut().insert(key, b);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        }
+        struct Cards(Box<dyn Fn() -> AnyElement>);
+        impl Render for Cards {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.0)()
+            }
+        }
+
+        let translocated = |original: Option<&str>| UpdateState::CantHere {
+            version: "0.3.5".into(),
+            blocker: Blocker::Translocated { original: original.map(PathBuf::from) },
+        };
+        let failed = UpdateState::UnquarantineFailed {
+            version: "0.3.5".into(),
+            original: "/Applications/Wovi.app".into(),
+            error: UnquarantineError::Clear("xattr: [Errno 1] Operation not permitted".into()),
+        };
+        let lines: Vec<StatusLine> = vec![
+            status_line(&translocated(None), "0.3.4", false),
+            status_line(&translocated(Some("/Applications/Wovi.app")), "0.3.4", true),
+            status_line(&failed, "0.3.4", false),
+        ];
+        // The width of the card's inside: a narrow settings column, a usual one, a wide one.
+        let widths = [240.0f32, 300., 420., 560., 760.];
+        let seen: Seen = Rc::default();
+        let build = {
+            let seen = seen.clone();
+            let lines = lines.clone();
+            move || {
+                let mut rows = Vec::new();
+                for w in widths {
+                    for (i, line) in lines.iter().enumerate() {
+                        let key = |part: &str| format!("{w}/{i}/{part}");
+                        let buttons = line
+                            .buttons
+                            .iter()
+                            .enumerate()
+                            .map(|(j, b)| {
+                                card_button(b.id(), b.label(), b.primary())
+                                    .child(probe(&seen, key(&format!("button{j}"))))
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let text = status_text(line).child(probe(&seen, key("text")));
+                        let status = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(line_with_buttons(text, buttons))
+                            .children(line.note.map(|n| note_text(n).child(probe(&seen, key("note")))));
+                        rows.push(div().w(px(w)).relative().child(status).child(probe(&seen, key("row"))));
+                    }
+                    let restart = card_button("update-restart-app", "앱 다시 시작", false)
+                        .child(probe(&seen, format!("{w}/backend/button0")));
+                    let backend = line_with_buttons(
+                        backend_text().relative().child(probe(&seen, format!("{w}/backend/text"))),
+                        vec![restart.into_any_element()],
+                    );
+                    rows.push(div().w(px(w)).relative().child(backend).child(probe(&seen, format!("{w}/backend/row"))));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_4()
+                    .font_family(super::super::theme::UI_FONT)
+                    .children(rows)
+                    .into_any_element()
+            }
+        };
+
+        let opened: Rc<RefCell<Option<String>>> = Rc::default();
+        let app = gpui::Application::with_platform(gpui_platform::current_platform(true));
+        let result = opened.clone();
+        app.run(move |cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(8000.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            // Opening draws the window once: the probes have their bounds by then.
+            let task = cx.open_window(options, move |_, cx| cx.new(|_| Cards(Box::new(build))));
+            cx.spawn(async move |cx| {
+                *result.borrow_mut() = Some(match task.await {
+                    Ok(_) => "opened".into(),
+                    Err(e) => format!("{e:#}"),
+                });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(opened.borrow().as_deref(), Some("opened"));
+
+        let seen = seen.borrow();
+        let at = |key: String| *seen.get(&key).unwrap_or_else(|| panic!("{key} was not laid out"));
+        let overlap = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
+        };
+        // (row, buttons, line height, longer than one line can hold): the two translocation lines
+        // are always; the failure and the backend line only at the narrower cards.
+        let mut rows: Vec<(String, usize, f32, bool)> = Vec::new();
+        for w in widths {
+            for (i, line) in lines.iter().enumerate() {
+                // `text_sm` (14 px) at 1.45.
+                rows.push((format!("{w}/{i}"), line.buttons.len(), 14. * 1.45, i < 2 || w <= 420.));
+            }
+            rows.push((format!("{w}/backend"), 1, 12. * 1.45, w <= 420.));
+        }
+        for (row, button_count, line_h, long) in rows {
+            let (text, frame) = (at(format!("{row}/text")), at(format!("{row}/row")));
+            // Wrapped: more than one line, inside the card's width.
+            if long {
+                assert!(text.size.height > px(line_h * 1.5), "{row}: one line, {text:?}");
+            }
+            assert!(
+                text.right() <= frame.right() + px(0.5) && text.left() >= frame.left(),
+                "{row}: {text:?} {frame:?}"
+            );
+            let buttons: Vec<_> = (0..button_count).map(|j| at(format!("{row}/button{j}"))).collect();
+            for (j, b) in buttons.iter().enumerate() {
+                assert!(!overlap(text, *b), "{row}: the text runs under button {j}: {text:?} {b:?}");
+                assert!(b.right() <= frame.right() + px(0.5), "{row}: button {j} is cut: {b:?} {frame:?}");
+            }
+            let first = buttons[0];
+            let beside = first.left() >= text.right() && first.top() < text.bottom();
+            let below = first.top() >= text.bottom();
+            assert!(beside || below, "{row}: {text:?} {first:?}");
+            // At the narrowest card there is no room for 180 px of text and the buttons: below.
+            if row.starts_with("240/") {
+                assert!(below, "{row}: the buttons go to the next line: {text:?} {first:?}");
+            }
+            // At the widest, the text keeps its place beside them.
+            if row.starts_with("760/") {
+                assert!(beside, "{row}: the buttons stay beside: {text:?} {first:?}");
+            }
+            if let Some(note) = seen.get(&format!("{row}/note")) {
+                assert!(note.top() >= text.bottom() && note.right() <= frame.right() + px(0.5), "{row}: {note:?}");
+                assert!(note.size.height > px(12. * 1.45 * 1.5), "{row}: the guide wraps: {note:?}");
+            }
         }
     }
 

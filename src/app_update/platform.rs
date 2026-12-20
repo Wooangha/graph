@@ -5,6 +5,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::translocation::{system_original, valid_original};
+
 /// Windows: no console window for the tools the update runs.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -67,6 +69,12 @@ impl Platform {
     }
 }
 
+/// 2.2, translocated, with `격리 풀고 다시 열기`.
+pub const TRANSLOCATED_FIXABLE: &str = "macOS가 이 앱을 격리된 임시 위치에서 열었어요(격리 실행). 응용 프로그램 폴더에 있어도 내려받은 앱을 손으로 바꾸면 이렇게 돼요. 격리를 풀고 다시 열면 여기서 업데이트할 수 있어요.";
+/// 2.2, translocated, where the app came from is not known or can't be written: what to do by hand.
+/// Also the explanation under a failed `격리 풀고 다시 열기`.
+pub const TRANSLOCATED_GUIDE: &str = "macOS가 이 앱을 격리된 임시 위치에서 열었어요(격리 실행). Finder에서 Wovi.app을 응용 프로그램 폴더로 옮겨 다시 열어 주세요. 이미 거기 있으면 터미널에서 xattr -dr com.apple.quarantine /Applications/Wovi.app을 실행한 뒤 다시 열어 주세요.";
+
 /// Why this app can't replace itself, known before `업데이트` is pressed (2.2). The card then says
 /// `v{새} 버전이 나왔어요. {text}` with `릴리스 보기`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,8 +83,10 @@ pub enum Blocker {
     Unsupported,
     /// Built with cargo, not from a release zip (3.3).
     BuiltFromSource,
-    /// macOS runs the app from a read-only copy (App Translocation).
-    Translocated,
+    /// macOS runs the app from a read-only copy (App Translocation). `original`: the bundle it was
+    /// copied from, when the system names it, it is this app and its folder can be written; then
+    /// the card offers `격리 풀고 다시 열기` (4.3). `None`: the card only says what to do.
+    Translocated { original: Option<PathBuf> },
     /// The app's folder can't be written: `P` on macOS, `D` on Windows.
     NotWritable(PathBuf),
 }
@@ -86,7 +96,8 @@ impl Blocker {
         match self {
             Blocker::Unsupported => "이 PC용 앱은 여기서 업데이트하지 않아요. 릴리스에서 받아 주세요.".into(),
             Blocker::BuiltFromSource => "직접 빌드한 앱이라 여기서 업데이트하지 않아요.".into(),
-            Blocker::Translocated => "앱을 응용 프로그램 폴더로 옮긴 뒤 다시 열면 여기서 업데이트할 수 있어요.".into(),
+            Blocker::Translocated { original: Some(_) } => TRANSLOCATED_FIXABLE.into(),
+            Blocker::Translocated { original: None } => TRANSLOCATED_GUIDE.into(),
             Blocker::NotWritable(dir) => format!("앱이 있는 폴더에 쓸 권한이 없어요: {}", dir.display()),
         }
     }
@@ -134,7 +145,7 @@ pub fn update_blocker(platform: Platform, exe: &Path, dir_writable: bool) -> Opt
         return Some(Blocker::BuiltFromSource);
     }
     if platform.os == Os::Mac && exe.to_string_lossy().contains("/AppTranslocation/") {
-        return Some(Blocker::Translocated);
+        return Some(Blocker::Translocated { original: None });
     }
     let dir = update_dir(platform, exe)?;
     (!dir_writable).then_some(Blocker::NotWritable(dir))
@@ -153,8 +164,20 @@ pub fn update_blocker_now() -> Option<Blocker> {
             let writable = update_dir(platform, &exe).is_some_and(|dir| dir_writable(&dir));
             update_blocker(platform, &exe, writable)
         }
+        Some(Blocker::Translocated { .. }) => {
+            Some(Blocker::Translocated { original: translocated_original(platform, &exe) })
+        }
         before => before,
     }
+}
+
+/// Where the translocated app at `exe` came from (4.3): the system's answer for its bundle, if it
+/// is this app ([`valid_original`]) and its folder can be written (the quarantine mark is taken off
+/// there). `None` off macOS.
+fn translocated_original(platform: Platform, exe: &Path) -> Option<PathBuf> {
+    let bundle = update_target(platform, exe)?;
+    let original = valid_original(&system_original(&bundle)?, exe.file_name()?, Path::is_file)?;
+    dir_writable(original.parent()?).then_some(original)
 }
 
 /// Whether a file can be created in `dir` (it is removed again).
@@ -218,7 +241,9 @@ mod tests {
 
         let app = Path::new("/Applications/Wovi.app/Contents/MacOS/wovi");
         let moved = Path::new("/private/var/folders/x/AppTranslocation/1234/d/Wovi.app/Contents/MacOS/wovi");
-        assert_eq!(update_blocker(MAC_ARM, moved, true), Some(Blocker::Translocated));
+        // The pure rule doesn't know where it came from: `update_blocker_now` asks the system.
+        assert_eq!(update_blocker(MAC_ARM, moved, true), Some(Blocker::Translocated { original: None }));
+        assert_eq!(update_blocker(MAC_ARM, moved, false), Some(Blocker::Translocated { original: None }));
         let no_write = update_blocker(MAC_ARM, app, false);
         assert_eq!(no_write, Some(Blocker::NotWritable(PathBuf::from("/Applications"))));
         assert_eq!(no_write.unwrap().text(), "앱이 있는 폴더에 쓸 권한이 없어요: /Applications");
@@ -240,10 +265,26 @@ mod tests {
 
         assert_eq!(Blocker::BuiltFromSource.text(), "직접 빌드한 앱이라 여기서 업데이트하지 않아요.");
         assert_eq!(Blocker::Unsupported.text(), "이 PC용 앱은 여기서 업데이트하지 않아요. 릴리스에서 받아 주세요.");
+        let fixable = Blocker::Translocated { original: Some(PathBuf::from("/Applications/Wovi.app")) };
         assert_eq!(
-            Blocker::Translocated.text(),
-            "앱을 응용 프로그램 폴더로 옮긴 뒤 다시 열면 여기서 업데이트할 수 있어요."
+            fixable.text(),
+            "macOS가 이 앱을 격리된 임시 위치에서 열었어요(격리 실행). 응용 프로그램 폴더에 있어도 내려받은 앱을 손으로 \
+             바꾸면 이렇게 돼요. 격리를 풀고 다시 열면 여기서 업데이트할 수 있어요."
         );
+        assert_eq!(
+            Blocker::Translocated { original: None }.text(),
+            "macOS가 이 앱을 격리된 임시 위치에서 열었어요(격리 실행). Finder에서 Wovi.app을 응용 프로그램 폴더로 옮겨 \
+             다시 열어 주세요. 이미 거기 있으면 터미널에서 xattr -dr com.apple.quarantine /Applications/Wovi.app을 \
+             실행한 뒤 다시 열어 주세요."
+        );
+    }
+
+    /// Off macOS a translocated-looking path never gets an original (no system to ask).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn no_original_is_found_off_macos() {
+        let moved = Path::new("/private/var/folders/x/AppTranslocation/1/d/Wovi.app/Contents/MacOS/wovi");
+        assert_eq!(translocated_original(MAC_ARM, moved), None);
     }
 
     #[test]

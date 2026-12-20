@@ -27,6 +27,8 @@ The Mac app is new and has only been tried on build servers. It needs macOS 11 o
 
 macOS asks for this again after each new download.
 
+If you replace the app in Applications with a newly unzipped one, macOS may run it from a read-only temporary copy (the 앱 업데이트 card then says 격리 실행). Press **격리 풀고 다시 열기** on the card, or run `xattr -dr com.apple.quarantine /Applications/Wovi.app` in Terminal and open the app again.
+
 </details>
 
 **2. Follow the first-run screen.** It asks for a work folder (**작업 폴더**), shows which CLIs were found (**CLI 확인**) and lets you start (**시작하기**) from a template, a single agent or an empty graph.

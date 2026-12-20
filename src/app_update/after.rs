@@ -344,7 +344,7 @@ fn finder_args(bundle: &Path, folder: &Path) -> ([std::ffi::OsString; 2], [std::
 }
 
 /// `/usr/bin/open {args}`, with its complaint in the error.
-fn run_open(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+pub(super) fn run_open(args: &[std::ffi::OsString]) -> std::io::Result<()> {
     let out = tool_command(tool("open")).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
     if out.status.success() {
         return Ok(());

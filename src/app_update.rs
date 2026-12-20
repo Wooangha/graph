@@ -17,6 +17,8 @@
 //!    then `다시 시작` again, or [`show_swap_in_finder`] and quit.
 //!
 //! 6. The 2.3 line's `앱 다시 시작`: [`relaunch_self`] (no swap), then the same quit.
+//! 7. A translocated Mac app (2.2) whose [`Blocker`] names the original bundle: `격리 풀고 다시
+//!    열기` is [`unquarantine_and_reopen`] off the UI thread, then the same quit.
 //!
 //! The pure rules the screen also needs: [`remote_action`] (7), [`crate::client::backend_replaceable`]
 //! (2.3).
@@ -30,6 +32,7 @@ mod release_info;
 mod remote;
 mod state;
 mod swap;
+mod translocation;
 mod unpack;
 
 // `ai-graph machine install` (both builds).
@@ -44,9 +47,10 @@ pub use self::{
     },
     download::{Progress, Stage},
     error::{Reason, UpdateError},
-    platform::{Blocker, Platform, update_blocker_now},
+    platform::{Blocker, Platform, TRANSLOCATED_GUIDE, update_blocker_now},
     prepare::prepare_update,
     release_info::{Check, Source, assess, fetch_release},
     remote::{RemoteAction, remote_action},
     state::{Staged, UpdateCheck},
+    translocation::{UnquarantineError, unquarantine_and_reopen},
 };
