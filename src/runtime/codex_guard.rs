@@ -27,6 +27,9 @@ const OUTPUT_MAX: usize = 4 * 1024 * 1024;
 const UNKNOWN_LIMIT: u32 = 3;
 /// The file a read-only sandbox must not read, in `turns/<backend pid>/` (3.3).
 const PROBE_NAME: &str = ".guard-probe";
+/// Commands reach the internet: for a node with commands and the web on (2.2). The web group's
+/// check proves this Codex knows the key (it passes it as `false`).
+pub(super) const NET_ON: &str = "sandbox_workspace_write.network_access=true";
 /// Codex's connected apps, as model tools.
 const APPS_TOOLS: &str = "mcp__codex_apps__";
 
@@ -95,6 +98,9 @@ pub(super) fn guard_args(node: &AgentNode, guards: &Guards, store_root: &Path) -
             let store = store.get_or_insert_with(|| store_spellings(store_root));
             out.extend(bundle_args(bundle, store));
         }
+    }
+    if node.allow_shell && node.allow_web && guards.web_off == GuardState::Ok {
+        out.extend(["-c".to_string(), NET_ON.to_string()]);
     }
     out
 }
@@ -720,6 +726,42 @@ mod tests {
             assert_eq!(web(&turn_args(true, false, guards(Ok, state, Ok))), (false, false));
         }
         assert_eq!(web(&turn_args(true, true, guards(Ok, Ok, Ok))), (false, false), "web on: Codex's own");
+    }
+
+    /// 2.2: with commands and the web on, commands go online too; every other pair as before.
+    #[test]
+    fn commands_go_online_only_with_commands_and_the_web_on() {
+        let net = |args: &[String]| {
+            let values: Vec<String> = args
+                .windows(2)
+                .filter(|p| p[0] == "-c" && p[1].starts_with("sandbox_workspace_write.network_access="))
+                .map(|p| p[1].rsplit('=').next().unwrap().to_string())
+                .collect();
+            (values, args.windows(2).any(|p| p[0] == "-c" && p[1] == "web_search=\"disabled\""))
+        };
+        let sandbox = |args: &[String]| args.iter().find(|a| a.starts_with("sandbox_mode=")).cloned().unwrap();
+        let ok = guards(Ok, Ok, Ok);
+        // (commands, web) → network_access values, web search off.
+        let rows: [(bool, bool, Vec<String>, bool); 4] = [
+            (true, true, vec!["true".into()], false),
+            (true, false, vec!["false".into()], true),
+            (false, true, vec![], false),
+            (false, false, vec!["false".into()], true),
+        ];
+        for (shell, web, values, search_off) in rows {
+            let args = turn_args(shell, web, ok);
+            assert_eq!(net(&args), (values, search_off), "commands={shell} web={web}");
+            let want = if shell { "workspace-write" } else { "read-only" };
+            assert_eq!(sandbox(&args), format!("sandbox_mode=\"{want}\""));
+        }
+        // A Codex whose web check isn't `Ok` may not know the key: nothing, as before.
+        for state in [Unsupported, Unknown] {
+            assert_eq!(net(&turn_args(true, true, guards(Ok, state, Ok))), (Vec::<String>::new(), false), "{state:?}");
+        }
+        // The value the check passes is `false`: the key is the one checked.
+        let checked = config_check_args(Bundle::Web, &store());
+        let key = NET_ON.split('=').next().unwrap();
+        assert!(checked.iter().any(|a| a.starts_with(&format!("{key}="))), "{checked:?}");
     }
 
     /// Test 4: apps are off for every node once checked, apart from the web group.

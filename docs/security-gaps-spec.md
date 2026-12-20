@@ -37,7 +37,7 @@
   - 들어 있는 것: github, gmail, google_drive, google_calendar, google_contacts, microsoft_outlook_email, sites, automations 등
   - 사용자 계정에 연결된 바깥 서비스를 읽고 쓰는 도구예요. 그래서 웹 끄기와도, 명령 실행 끄기와도 상관없이 바깥으로 나가는 길이에요.
   - `-c features.apps=false`(또는 `--disable apps`)를 넘기면 0개가 돼요(확인함).
-- 명령 실행: `workspace-write` 샌드박스는 사용자 설정이 `[sandbox_workspace_write] network_access = true`가 아니면 네트워크를 막아요(바이너리 안내문). 사용자가 그 설정을 켜 두면 웹을 꺼도 `curl`이 나가요.
+- 명령 실행: `workspace-write` 샌드박스는 사용자 설정이 `[sandbox_workspace_write] network_access = true`가 아니면 네트워크를 막아요(바이너리 안내문). 사용자가 그 설정을 켜 두면 웹을 꺼도 `curl`이 나가요. (뒤의 결정, 2026-12-20: 명령 실행과 웹이 모두 켜진 노드에는 앱이 `network_access=true`를 넘겨 명령도 인터넷을 써요. 2.2)
 - 브라우저와 컴퓨터 사용(`browser_use`, `computer_use`, `in_app_browser`) 기능 깃발은 켜져 있어요. 하지만 `exec`의 도구 목록에는 보이지 않았어요 [추정: exec에서는 쓰이지 않음].
 
 ### 0.3 Antigravity의 웹 가져오기: **근거 있음, 동작은 [추정]**
@@ -55,7 +55,7 @@
 | 빈틈 | 막는 방법 | 막지 못할 때 |
 |---|---|---|
 | 1. 읽기 전용 Codex의 저장소 읽기 | 읽기 전용 Codex에 저장소만 `none`인 권한 프로필을 `-c`로 넘겨요 | 그 Codex 판본이 프로필을 모르면 넘기지 않고 경고해요. 턴은 그대로 돌아요 |
-| 2. Codex 웹 끄기 | 웹이 꺼지면 `web_search="disabled"`와 `sandbox_workspace_write.network_access=false`를 넘겨요. 연결 앱은 언제나 꺼요(`features.apps=false`) | 판본이 키를 모르면 넘기지 않고 경고해요 |
+| 2. Codex 웹 끄기 | 웹이 꺼지면 `web_search="disabled"`와 `sandbox_workspace_write.network_access=false`를 넘겨요. 명령 실행과 웹이 모두 켜지면 `sandbox_workspace_write.network_access=true`를 넘겨 명령도 인터넷을 써요(Claude와 같은 뜻). 연결 앱은 언제나 꺼요(`features.apps=false`) | 판본이 키를 모르면 넘기지 않고 경고해요. 그때 명령의 네트워크는 Codex 기본값(막힘)과 사용자 설정을 따라요 |
 | 3. Antigravity 가져오기 | 웹이 꺼진 노드는 `auto` 모드를 쓰지 않아요(`default`). 그래서 모든 도구가 우리에게 허락을 묻고, `approve()`는 아는 종류만 허락해요(웹 도구 이름, 모르는 종류, 모드 바꾸기는 거부) | 막지 못하는 경우는 없어요. 다만 명령으로 하는 접속은 막지 못한다고 문구로 알려요 |
 | 공통 | 백엔드가 계정을 쓰지 않는 `codex debug prompt-input`(설정)과 `codex sandbox`(효과)로 묶음마다 실제 적용 여부를 확인하고, 결과를 `/api/health`에 실어요 | 이전 백엔드는 이 값을 보내지 않아 화면이 추측하지 않아요. 점검을 할 수 없는 PC는 "확인하지 못했어요"를 보여 줘요 |
 
@@ -89,7 +89,10 @@
 ```
 - 두 번째 키는 명령 실행이 켜진 노드에서만 뜻이 있지만, 단순하게 하려고 웹이 꺼진 노드에는 늘 넘겨요.
 - 3.1에서 웹 묶음과 연결 앱 묶음은 따로 판정해요. 둘 중 하나만 아는 판본에서도 아는 쪽은 넘겨요.
-- 웹이 켜진 노드에는 아무것도 넘기지 않아요. 지금처럼 Codex 기본값과 사용자 설정을 따라요.
+- 웹이 켜진 노드:
+  - 명령 실행도 켜졌으면 `-c sandbox_workspace_write.network_access=true`를 넘겨요(사용자 결정, 2026-12-20). 웹 스위치의 뜻을 Claude와 같게 맞춰요. 켜면 웹 검색 도구와 명령(`curl`, 모델 파일 받기 등)이 모두 인터넷을 써요. 웹 검색 쪽은 지금처럼 Codex 기본값과 사용자 설정을 따라요.
+  - 명령 실행이 꺼졌으면(`read-only`) 아무것도 넘기지 않아요. 이 키는 `workspace-write`에만 뜻이 있어요.
+  - 판본 판정은 웹 묶음의 것을 써요(`web_off`). 그 점검이 같은 키를 `false`로 넘겨 확인하므로, `Ok`면 이 판본은 키를 알아요. `Ok`가 아니면 넘기지 않아요. 모르는 키로 턴이 깨지지 않게 하려는 거예요. 그때 명령의 네트워크는 이전처럼 막혀요.
 
 ### 2.3 연결 앱 끄기 (모든 Codex 노드)
 ```
@@ -232,7 +235,7 @@ pub enum GuardState { Ok, Unsupported, #[default] #[serde(other)] Unknown }
 | Claude 또는 Antigravity, 명령 실행 켜짐, 웹 꺼짐 | 웹 토글 툴팁(`explain`) | `웹 검색·가져오기 도구를 막아요. 명령으로 하는 접속(curl 등)은 막지 못해요` |
 | 그 밖 | 웹 토글 툴팁 | 지금 글 그대로: `켜면 웹을 검색하고 페이지를 가져올 수 있어요. 끄면 웹에 접근하지 않아요.` |
 
-- Codex는 명령 실행이 켜져 있어도 샌드박스가 네트워크를 막아요(2.2에서 강제해요). 그래서 지금 글이 맞고, 바꾸지 않아요.
+- Codex는 명령 실행이 켜져 있으면 웹 스위치가 명령의 네트워크도 정해요(2.2): 끄면 샌드박스가 막고, 켜면 열어요. 그래서 명령 실행이 켜지고 웹 판정이 `Ok`인 Codex의 웹 토글 툴팁은 `켜면 웹을 검색하고 페이지를 가져오고, 명령(curl 등)으로도 인터넷에 접속할 수 있어요. 끄면 둘 다 막아요.`예요. 판정이 `Ok`가 아니거나 명령 실행이 꺼진 Codex는 지금 글 그대로예요.
 - 경고는 점검 결과가 `Unsupported`일 때만 보여요. `Unknown`이나 이전 백엔드(`guards` 없음)면 보이지 않아요. 확인하지 못한 것을 위험하다고 하지 않아요.
 
 ### 5.2 실행 환경 점검 카드

@@ -9,6 +9,10 @@ use crate::model::Runtime;
 pub const WEB_EXPLAIN: &str = "켜면 웹을 검색하고 페이지를 가져올 수 있어요. 끄면 웹에 접근하지 않아요.";
 /// The tooltip for a Claude or Antigravity agent that may run commands: its commands still go online.
 pub const WEB_EXPLAIN_SHELL: &str = "웹 검색·가져오기 도구를 막아요. 명령으로 하는 접속(curl 등)은 막지 못해요";
+/// The tooltip for a Codex agent that may run commands, on a Codex that takes the web settings:
+/// the web switch opens and closes its commands' network too.
+pub const WEB_EXPLAIN_CODEX_SHELL: &str =
+    "켜면 웹을 검색하고 페이지를 가져오고, 명령(curl 등)으로도 인터넷에 접속할 수 있어요. 끄면 둘 다 막아요.";
 pub const STORE_WARN: &str =
     "⚠ 이 Codex 버전은 읽기 전용이어도 앱 저장소 폴더(토큰 포함)를 읽을 수 있어요 · Codex를 업데이트해 주세요";
 pub const WEB_WARN: &str = "⚠ 이 Codex 버전에서는 웹 끄기가 적용되지 않아요 · Codex를 업데이트해 주세요";
@@ -42,11 +46,14 @@ pub fn permission_notes(runtime: Runtime, allow_shell: bool, allow_web: bool, gu
     Notes {
         shell_warn: (!allow_shell && unsupported(|g| g.store_read)).then_some(STORE_WARN),
         web_warn,
-        // Codex's sandbox keeps its commands offline too, so only the others need saying it.
-        web_explain: if runtime != Runtime::CodexCli && allow_shell && !allow_web {
-            WEB_EXPLAIN_SHELL
-        } else {
-            WEB_EXPLAIN
+        // Codex's sandbox follows the web switch for its commands once it takes the settings
+        // (2.2); the others' commands are never kept offline.
+        web_explain: match runtime {
+            Runtime::CodexCli if allow_shell && guards.is_some_and(|g| g.web_off == GuardState::Ok) => {
+                WEB_EXPLAIN_CODEX_SHELL
+            }
+            Runtime::ClaudeCli | Runtime::Agy if allow_shell && !allow_web => WEB_EXPLAIN_SHELL,
+            _ => WEB_EXPLAIN,
         },
     }
 }
@@ -121,8 +128,15 @@ mod tests {
         }
         let cannot = Guards { cannot_check: true, ..guards(Unknown, Unknown, Unknown) };
         assert_eq!(notes(codex, false, false, Some(&cannot)).web_warn, Vec::<&str>::new());
-        // Codex keeps its commands offline: the usual tooltip.
-        assert_eq!(notes(codex, true, false, Some(&fine)).web_explain, WEB_EXPLAIN);
+        // Codex with commands: the web switch is its commands' network too, once it takes the
+        // settings; read-only, or not known to take them, the usual tooltip.
+        for web in [true, false] {
+            assert_eq!(notes(codex, true, web, Some(&fine)).web_explain, WEB_EXPLAIN_CODEX_SHELL);
+            assert_eq!(notes(codex, false, web, Some(&fine)).web_explain, WEB_EXPLAIN);
+            for g in [Some(&none), Some(&guards(Ok, Unknown, Ok)), None] {
+                assert_eq!(notes(codex, true, web, g).web_explain, WEB_EXPLAIN, "{g:?}");
+            }
+        }
         // Claude and Antigravity never warn, and with commands on and the web off say what's left.
         for rt in [claude, agy] {
             for (shell, web) in [(true, true), (true, false), (false, true), (false, false)] {
