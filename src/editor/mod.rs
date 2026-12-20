@@ -2022,8 +2022,7 @@ impl GraphEditor {
         if let Some(n) = self.graph.node_mut(id)
             && n.runtime != rt
         {
-            n.runtime = rt;
-            n.model.clear();
+            n.switch_runtime(rt);
             self.sync();
             self.runtime.reset_session(id);
             self.rebuild_fields(cx);

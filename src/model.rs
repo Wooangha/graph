@@ -303,6 +303,18 @@ impl AgentNode {
     pub fn runs_without_sandbox(&self) -> bool {
         self.runtime == Runtime::CodexCli && self.allow_shell && self.no_sandbox
     }
+
+    /// The user picks another CLI on the agent settings: its own model goes, and so does
+    /// [`Self::no_sandbox`], which no other CLI shows. Left on, it would wait unseen and run
+    /// unsandboxed the moment the agent is Codex again (security-gaps spec 8.3).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn switch_runtime(&mut self, runtime: Runtime) {
+        if self.runtime != runtime {
+            self.runtime = runtime;
+            self.model.clear();
+            self.no_sandbox = false;
+        }
+    }
 }
 
 /// An agent's own choice of the CLI that stands in for its CLI (quota-routing spec 5.1).

@@ -170,3 +170,17 @@ fn a_stand_in_run_is_always_in_its_sandbox() {
         assert!(on.allow_shell, "the other permissions go with it");
     }
 }
+
+/// Picking another CLI turns the switch off: no other CLI shows it, and back on Codex it would
+/// run unsandboxed unseen.
+#[test]
+fn another_cli_turns_it_off() {
+    let mut n = AgentNode { runtime: Runtime::CodexCli, allow_shell: true, no_sandbox: true, ..AgentNode::default() };
+    n.model = "gpt-x".into();
+    n.switch_runtime(Runtime::CodexCli);
+    assert!(n.runs_without_sandbox() && n.model == "gpt-x", "the same CLI changes nothing");
+    n.switch_runtime(Runtime::ClaudeCli);
+    assert!(!n.no_sandbox && n.model.is_empty());
+    n.switch_runtime(Runtime::CodexCli);
+    assert!(!n.runs_without_sandbox(), "back on Codex: still off until the user turns it on");
+}
