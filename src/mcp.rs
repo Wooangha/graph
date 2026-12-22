@@ -22,6 +22,10 @@ fn negotiated_version(asked: Option<&str>) -> &'static str {
     PROTOCOL_VERSIONS.into_iter().find(|v| Some(*v) == asked).unwrap_or(PROTOCOL_VERSIONS[0])
 }
 
+/// A tool call's answer while the backend is stopping.
+const STOPPING: &str = "The backend is stopping, so this call may not be saved. Your turn stops now and is \
+    continued after the restart: check then whether it was done, and make the call again if not.";
+
 pub fn serve(server: Arc<tiny_http::Server>, rt: AgentRuntime) {
     for req in server.incoming_requests() {
         if rt.is_shutdown() {
@@ -149,7 +153,12 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
             let name = msg["params"]["name"].as_str().unwrap_or_default();
             let args = &msg["params"]["arguments"];
             let content = args["content"].as_str().or(args["message"].as_str());
-            let out = if !rt.tools_for(node).contains(&name) {
+            // An agent must not go on as if a message had gone out that a restart forgets. Its turn
+            // is continued then, so it can make the call again.
+            let change = rt.enter_change();
+            let out = if change.is_none() {
+                Err(STOPPING.to_string())
+            } else if !rt.tools_for(node).contains(&name) {
                 Err(format!("tool {name} is not available to you"))
             } else {
                 match name {
@@ -258,7 +267,8 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                     other => Err(format!("unknown tool {other}")),
                 }
             };
-            match out {
+            let kept = change.is_none_or(|c| c.is_kept());
+            match out.and_then(|v| if kept { Ok(v) } else { Err(STOPPING.to_string()) }) {
                 Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }], "isError": false }),
                 Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
             }
@@ -656,7 +666,8 @@ mod tests {
     use crate::runtime::AgentRuntime;
 
     use super::{
-        PROTOCOL_VERSIONS, agent_schema, group_schema, handle, log_limit, negotiated_version, parse_token, tool_defs,
+        PROTOCOL_VERSIONS, STOPPING, agent_schema, group_schema, handle, log_limit, negotiated_version, parse_token,
+        tool_defs,
     };
 
     struct RunningMcp(AgentRuntime);
@@ -753,6 +764,23 @@ mod tests {
         assert_eq!(parse_token("/mcp/"), None);
         assert_eq!(parse_token("/other/abc123"), None);
         assert_eq!(parse_token("abc123"), None);
+    }
+
+    #[test]
+    fn a_tool_call_while_the_backend_stops_says_so_and_does_nothing() {
+        let mut g = Graph::default();
+        let gid = g.add_group(crate::model::GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+        let m = g.group(gid).unwrap().members.clone();
+        let rt = RunningMcp(AgentRuntime::start().unwrap());
+        rt.0.load_project(&crate::model::Project { graph: g, ..Default::default() });
+        let gate = std::sync::Arc::new(crate::runtime::change_gate::ChangeGate::default());
+        rt.0.share_gate(gate.clone());
+        let notify = |text: &str| call(&rt.0, m[0], "notify", json!({ "target": m[1].to_string(), "content": text }));
+        assert_eq!(notify("one")["isError"], false);
+        assert!(gate.close(std::time::Duration::ZERO), "the call before is over");
+        let late = notify("two");
+        assert_eq!((late["isError"].as_bool(), late["content"][0]["text"].as_str()), (Some(true), Some(STOPPING)));
+        assert_eq!(rt.0.lock().nodes[&m[1]].notices.len(), 1);
     }
 
     #[test]

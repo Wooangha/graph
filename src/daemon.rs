@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::graph_logs::GraphLogs;
 use crate::model::{Graph, Project};
+use crate::runtime::change_gate::{CLOSE_WAIT, ChangeGate};
 use crate::runtime::cli_jobs::{CliJobs, JobState, Sources};
 use crate::runtime::{AgentRuntime, LogEntry, LogKind, Party, RequestStatus, SaveBatch, Status};
 use crate::store::{self, Store, StoreIndex};
@@ -221,6 +222,8 @@ pub struct Hub {
     pub terminal: TerminalRunner,
     pub started_ms: i64,
     quit: AtomicBool,
+    /// Every change from outside goes through it, so that the last save has what was taken.
+    pub gate: Arc<ChangeGate>,
     /// One `if_replaceable` stop at a time: another must not let turns start again meanwhile.
     quitting: Mutex<()>,
     /// Last save error per graph, shown to clients.
@@ -275,6 +278,7 @@ impl Hub {
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
             quit: AtomicBool::new(false),
+            gate: Arc::default(),
             quitting: Mutex::new(()),
             save_errors: Mutex::new(HashMap::new()),
             inbox: Mutex::default(),
@@ -411,6 +415,7 @@ impl Hub {
         let project = self.store.load_graph(id)?;
         let rt = AgentRuntime::start_with(self.slots.clone())?;
         rt.share_blocks(self.blocks.clone(), id);
+        rt.share_gate(self.gate.clone());
         rt.share_defaults(self.defaults.clone());
         rt.share_models(self.models.clone());
         rt.resume_project(&project, self.settings().auto_resume);
@@ -589,12 +594,16 @@ impl Hub {
         Ok(())
     }
 
-    /// Saves everything, then stops all running turns without failing their requests, so the
-    /// next start can continue them.
+    /// Takes no more changes, saves everything, then stops all running turns without failing
+    /// their requests, so the next start can continue them.
     pub fn shutdown(&self) {
         // No install or update may start any more. One that runs goes on by itself.
         self.cli_jobs.close().ok();
         self.quit.store(true, Ordering::Relaxed);
+        // Before the graphs are listed: a change that is running may load one.
+        if !self.gate.close(CLOSE_WAIT) {
+            crate::daemon_log::line("종료 전에 끝나지 않은 요청이 있어요. 그 요청은 저장되지 않았을 수 있어요");
+        }
         let loaded: Vec<Arc<Loaded>> =
             self.graphs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for g in &loaded {

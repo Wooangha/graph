@@ -11,6 +11,7 @@
 mod acp;
 mod ask;
 mod blocks;
+pub mod change_gate;
 mod cli;
 mod codex_guard;
 mod graph_change;
@@ -203,6 +204,7 @@ impl AgentRuntime {
                 saving: Default::default(),
                 create_graph: None,
                 blocks: Default::default(),
+                gate: Default::default(),
                 defaults: Default::default(),
                 models: Default::default(),
                 trim_keep: Default::default(),
@@ -248,6 +250,17 @@ impl AgentRuntime {
     /// Makes this runtime note what Claude's models run as in the backend's table.
     pub fn share_models(&self, models: Arc<ModelsSeen>) {
         self.lock().models = models;
+    }
+
+    /// Makes the agents' tool calls take part in the backend's stop.
+    pub fn share_gate(&self, gate: Arc<change_gate::ChangeGate>) {
+        self.lock().gate = gate;
+    }
+
+    /// Starts a change an agent asked for; `None` once the backend is stopping.
+    pub fn enter_change(&self) -> Option<change_gate::Change> {
+        let gate = self.lock().gate.clone();
+        gate.enter()
     }
 
     pub fn is_shutdown(&self) -> bool {

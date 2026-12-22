@@ -48,6 +48,8 @@ pub struct State {
     pub create_graph: Option<CreateGraph>,
     /// The backend's usage-limit blocks, shared with its other graphs. Lock it after this state.
     pub blocks: super::blocks::BlockLink,
+    /// The backend's last save against changes that arrive meanwhile.
+    pub gate: std::sync::Arc<super::change_gate::ChangeGate>,
     /// The CLIs' own defaults, shared with the backend's other graphs. Lock it last.
     pub defaults: std::sync::Arc<super::defaults::RuntimeDefaults>,
     /// What each Claude setting last ran as, shared with the backend's other graphs. Only look at

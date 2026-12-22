@@ -10,6 +10,26 @@ pub(super) fn api_err(code: u16, msg: impl Into<String>) -> (u16, String) {
     (code, msg.into())
 }
 
+/// Whether a call changes what the backend saves, so it is refused once the backend is stopping.
+/// A new route counts as one unless it is named here.
+pub(super) fn changes_state(method: &tiny_http::Method, segs: &[&str]) -> bool {
+    if *method == tiny_http::Method::Get {
+        return false;
+    }
+    // Waits for changes and makes none; hears of the stop by itself.
+    let polls = matches!(segs, ["api", "mirror"] | ["api", "g", _, "mirror"]);
+    // Nothing of these is in the last save: the stop itself, the CLIs and their check, the
+    // terminal, and files that are on the disk when the call answers.
+    let not_saved = matches!(segs, ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments", ..]);
+    !polls && !not_saved
+}
+
+/// The refusal of a change by a backend that is stopping. Clients keep what they sent.
+pub(super) const STOPPING: &str = "백엔드를 종료하는 중이라 받지 못했어요. 백엔드가 다시 켜지면 다시 시도해 주세요";
+/// The answer to a change that took so long that the last save may not have it.
+pub(super) const STOPPED_MEANWHILE: &str =
+    "백엔드를 종료하는 중이라 저장했는지 알 수 없어요. 백엔드가 다시 켜지면 확인해 주세요";
+
 pub(super) fn route<'a>(
     hub: impl FnOnce() -> &'a Hub,
     method: &tiny_http::Method,

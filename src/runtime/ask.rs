@@ -777,8 +777,8 @@ impl AgentRuntime {
                     Some(api) if api.status == 409 => {
                         AnswerError::Closed { reason: api.message.clone(), outcome: None }
                     }
-                    Some(api) if api.status == 400 => AnswerError::Invalid(api.message.clone()),
-                    _ => AnswerError::Invalid(format!("{e:#}")),
+                    Some(api) => AnswerError::Invalid(api.message.clone()),
+                    None => AnswerError::Invalid(format!("{e:#}")),
                 }),
             };
         }

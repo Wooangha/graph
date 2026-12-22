@@ -51,6 +51,13 @@ fn is_transport_error(error: &anyhow::Error) -> bool {
     error.chain().all(|c| c.downcast_ref::<RemoteApiError>().is_none())
 }
 
+/// Whether to send again what failed with `error`: it never arrived, or the backend is stopping
+/// and took nothing more (503). The backend that comes next gets it.
+fn is_sent_again(error: &anyhow::Error) -> bool {
+    is_transport_error(error)
+        || error.chain().any(|c| c.downcast_ref::<RemoteApiError>().is_some_and(|api| api.status == 503))
+}
+
 pub(super) fn action_error(error: &anyhow::Error) -> String {
     if let Some(api) = error.downcast_ref::<RemoteApiError>() {
         // How a backend answers a call it doesn't know. A missing graph, node or request is named.
@@ -275,7 +282,7 @@ impl Binding {
                 }
                 false
             }
-            Err(e) => is_transport_error(&e),
+            Err(e) => is_sent_again(&e),
         }
     }
 
@@ -319,7 +326,7 @@ impl Binding {
             Err(e) => {
                 let message = action_error(&e);
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
-                // The message for the user on top; the cause stays below for `is_transport_error`.
+                // The message for the user on top; the cause stays below for `is_sent_again`.
                 Err(e.context(message))
             }
         }
@@ -376,6 +383,7 @@ impl AgentRuntime {
                 saving: Default::default(),
                 create_graph: None,
                 blocks: Default::default(),
+                gate: Default::default(),
                 defaults: Default::default(),
                 models: Default::default(),
                 trim_keep: Default::default(),
@@ -433,6 +441,7 @@ impl AgentRuntime {
                 saving: Default::default(),
                 create_graph: None,
                 blocks: Default::default(),
+                gate: Default::default(),
                 defaults: Default::default(),
                 models: Default::default(),
                 trim_keep: Default::default(),
@@ -462,10 +471,11 @@ impl AgentRuntime {
             // Waits while the backend is unreachable (see `next_job`).
             while let Some(job) = b.next_job() {
                 // A send that never reached the backend (the tunnel just died) is kept and
-                // retried, or handed to the next connection; a refusal by the backend is final.
+                // retried, or handed to the next connection, as is what a stopping backend no longer
+                // takes; any other refusal by the backend is final.
                 let lost = match job {
                     Job::Post(rest, body) => match b.post_result(&rest, body.clone()) {
-                        Err(e) if is_transport_error(&e) => Some(Job::Post(rest, body)),
+                        Err(e) if is_sent_again(&e) => Some(Job::Post(rest, body)),
                         _ => None,
                     },
                     Job::PushGraph => sender.send_graph(&b).then_some(Job::PushGraph),
@@ -771,8 +781,8 @@ impl AgentRuntime {
             }
             Err(err) => {
                 *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {err:#}"));
-                let transport = is_transport_error(&err);
-                if !transport {
+                let again = is_sent_again(&err);
+                if !again {
                     // Refused as a whole (an older backend, or one that took none of it): what was
                     // sent is dropped, and what the editor shows goes back to what the backend has.
                     b.graph_rejections.fetch_add(1, Ordering::Relaxed);
@@ -783,7 +793,7 @@ impl AgentRuntime {
                     answered(&mut s, &mut e);
                 }
                 self.bump();
-                transport
+                again
             }
         }
     }
@@ -1615,7 +1625,10 @@ mod tests {
         let cut_off = anyhow::anyhow!("PUT /graph: invalid JSON response").context("메시지");
         assert!(is_transport_error(&cut_off), "a reply cut off by a dying server was never answered");
         let refused = anyhow::Error::new(RemoteApiError::refused(409, "보관한 에이전트예요")).context("메시지");
-        assert!(!is_transport_error(&refused));
+        assert!(!is_transport_error(&refused) && !is_sent_again(&refused));
+        assert!(is_sent_again(&io) && is_sent_again(&cut_off));
+        let stopping = anyhow::Error::new(RemoteApiError::refused(503, "종료하는 중")).context("메시지");
+        assert!(is_sent_again(&stopping), "the backend that comes next gets it");
     }
 
     #[test]

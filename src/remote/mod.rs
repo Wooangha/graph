@@ -60,6 +60,8 @@ pub use tunnel::*;
 
 #[cfg(test)]
 mod tests {
+    mod stopping;
+
     use super::*;
     use crate::model::Graph;
     use crate::runtime::LogKind;

@@ -2048,6 +2048,7 @@ mod tests {
             saving: Default::default(),
             create_graph: None,
             blocks: Default::default(),
+            gate: Default::default(),
             defaults: Default::default(),
             models: Default::default(),
             trim_keep: Default::default(),

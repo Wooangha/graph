@@ -147,9 +147,18 @@ pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
         tiny_http::Method::Post | tiny_http::Method::Delete | tiny_http::Method::Put => read_body(&mut req),
         _ => Ok(Value::Null),
     };
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // Until the answer is sent: the backend saves and stops only after that.
+    let mut change = None;
     let result = body.and_then(|body| {
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        route(|| ctx.hub.as_ref(), &method, &segs, &query, &body)
+        if changes_state(&method, &segs) {
+            change = Some(ctx.hub.gate.enter().ok_or_else(|| api_err(503, STOPPING))?);
+        }
+        let answer = route(|| ctx.hub.as_ref(), &method, &segs, &query, &body)?;
+        match &change {
+            Some(change) if !change.is_kept() => Err(api_err(503, STOPPED_MEANWHILE)),
+            _ => Ok(answer),
+        }
     });
     match result {
         Ok(v) => respond_json(req, 200, &v),
