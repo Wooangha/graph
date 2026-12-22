@@ -9,6 +9,7 @@ pub mod waiting;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
@@ -30,6 +31,7 @@ use super::components::{OneLine, chip, copy_button, dot, ghost, status_word, tip
 use super::markdown::{InlineOptions, render_markdown, render_markdown_muted, render_markdown_with_options};
 use super::message_menu::{MessageTarget, Rewrite};
 use super::palette::pretty_key;
+use super::steer_ui::{ChatKey, SteerButton};
 use super::theme::{
     ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, CODE_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, GREEN,
     LOG_RENDER_MAX, MONO, MUTED, PANEL, PURPLE, RAISED, RED, SURFACE, TEXT, USER_BUBBLE_BG, alpha, preview,
@@ -569,11 +571,13 @@ pub struct SendFeedback {
     pub message: String,
     /// The composer text when it was set; typing anything else dismisses it.
     pub text: String,
+    /// It goes by itself then (`지금 전하기`'s line).
+    pub until: Option<Instant>,
 }
 
 impl SendFeedback {
     pub fn visible(&self, key: &(String, u64), current_text: &str) -> bool {
-        self.key == *key && self.text == current_text
+        self.key == *key && self.text == current_text && self.until.is_none_or(|t| Instant::now() < t)
     }
 }
 
@@ -666,6 +670,8 @@ pub struct ActivityUi {
     pub last_view_sig: u64,
     /// Result of the last send: an error to show inline, or the "queued" note.
     pub send_feedback: Option<SendFeedback>,
+    /// The waiting message whose `지금 전하기` hasn't come back yet.
+    pub steering_wait: Option<u64>,
     /// When the screen first saw each waiting message (pending-messages spec 3, "시작할 때").
     pub waiting_grace: RefCell<waiting::Grace>,
     /// Waiting messages of the user opened in full (`전체 보기`), by request.
@@ -715,6 +721,7 @@ impl ActivityUi {
             chat_scroll: ScrollHandle::new(),
             tl_agents: HashSet::new(),
             send_feedback: None,
+            steering_wait: None,
             last_view_sig: 0,
             waiting_grace: RefCell::default(),
             wait_open: HashSet::new(),
@@ -800,6 +807,7 @@ enum FeedRow {
 enum WaitButton {
     ToBottom,
     Others,
+    Steer(u64),
     Edit(u64),
     Cancel(u64),
     Whole(u64),
@@ -937,6 +945,7 @@ pub fn export_markdown(
     // An empty result only says that a command is done.
     for e in log.iter().filter(|e| e.kind != LogKind::ToolResult || !e.text.trim().is_empty()) {
         let (label, code) = match e.kind {
+            LogKind::UserIn if e.joined => ("나 (작업 중에 덧붙임)", false),
             LogKind::UserIn => ("나", false),
             LogKind::Assistant if closing.contains(&e.seq) => ("마무리 글", false),
             LogKind::Assistant => (name, false),
@@ -1017,11 +1026,14 @@ struct NodeSnap {
     notices: usize,
     retry: Option<(u64, RequestStatus)>,
     working_tool: Option<String>,
+    steering: bool,
 }
 
 /// What the status strip above the composer shows.
 struct StripInfo {
     run: Option<RunInfo>,
+    /// The step is being stopped to pass the user's words on (steer spec 4).
+    steering: bool,
     timeout_min: u32,
     /// The tool call in progress.
     tool: String,
@@ -1193,9 +1205,18 @@ fn text_hash(text: &impl std::hash::Hash) -> u64 {
 /// (pending-messages spec 3, "시작할 때"), its one time otherwise.
 fn sent_and_started(e: &LogEntry) -> String {
     match &e.sent_time {
-        Some(sent) if *sent != e.time => format!("{sent} 보냄 · {} 시작", e.time),
+        // One that joined running work never started by itself (steer spec 4).
+        Some(sent) if *sent != e.time => format!("{sent} 보냄 · {} {}", e.time, if e.joined { "전함" } else { "시작" }),
         _ => e.time.clone(),
     }
+}
+
+/// The small head over the user's words that joined a request (steer spec 4).
+fn joined_head(e: &LogEntry) -> Option<String> {
+    e.joined.then(|| match e.turn_req {
+        Some(req) => format!("작업 중에 덧붙임 · 요청 #{req}"),
+        None => "작업 중에 덧붙임".to_string(),
+    })
 }
 
 fn is_turn_summary_system(e: &LogEntry) -> bool {
@@ -1207,7 +1228,8 @@ fn is_turn_summary_system(e: &LogEntry) -> bool {
 fn came_during(message: &LogEntry, turn: &ActivityItem) -> bool {
     let ActivityItem::Turn { steps, .. } = turn else { return false };
     let before = steps.iter().rev().find(|s| s.seq < message.seq);
-    message.turn_id.is_some() && before.is_some_and(|s| s.turn_id == message.turn_id)
+    // Words that joined the work carry the number of the turn that reads them (steer spec 3).
+    message.joined || message.turn_id.is_some() && before.is_some_and(|s| s.turn_id == message.turn_id)
 }
 
 /// A line among a turn's steps as the turn shows it: a failed call an older log wrote as an error
@@ -1521,6 +1543,7 @@ impl GraphEditor {
                         waiting,
                         notices: st.notices.len(),
                         retry: retryable_request(id, s.requests.values()),
+                        steering: st.steering(),
                     }
                 }
                 None => {
@@ -1546,6 +1569,7 @@ impl GraphEditor {
             notices,
             retry,
             working_tool,
+            steering,
         } = snap;
         let node_meta = self.graph.node(id).map(|n| (n.name.clone(), n.runtime.color()));
         let timeout_min = self.graph.node(id).map_or(30, |n| n.timeout_min);
@@ -1576,6 +1600,7 @@ impl GraphEditor {
             (run.is_some() || waiting.count > 0 || waiting.strip_head.is_some() || notices > 0).then(|| {
                 let info = StripInfo {
                     run,
+                    steering,
                     timeout_min,
                     tool: working_tool.unwrap_or_default(),
                     head: waiting.strip_head,
@@ -1631,8 +1656,9 @@ impl GraphEditor {
     /// "대기 N ↓" goes to the waiting area at the end of the log. Unread notices add a faint
     /// "알림 N", which is all an idle node shows.
     fn render_status_strip(&self, node: u64, info: StripInfo, cx: &mut Context<Self>) -> AnyElement {
-        let StripInfo { run, timeout_min, tool, head, waiting, counts_only, notices } = info;
+        let StripInfo { run, steering, timeout_min, tool, head, waiting, counts_only, notices } = info;
         let head = match (run, head) {
+            (Some(_), _) if steering => Some("덧붙인 말로 바꾸는 중…".to_string()),
             (Some(run), _) => Some(match run.elapsed_ms {
                 Some(ms) => format!("실행 중 {}", fmt_span(ms)),
                 None => "실행 중".to_string(),
@@ -1833,6 +1859,14 @@ impl GraphEditor {
         let editing = self.rewriting(req);
         let (text, images) = waiting::text_and_images(&msg.text);
         let folds = waiting::folds(&msg.text, lines);
+        // Into the running work instead (steer spec 4), only while that can be.
+        let steer = (self.steer_view(node, Some(req)).button == SteerButton::Ready).then(|| {
+            self.wait_button(("wait-steer", req), WaitButton::Steer(req), cx)
+                .text_color(rgb(MUTED))
+                .child("지금 전하기")
+                .tooltip(tip("지금 하던 단계를 멈추고, 한 일은 둔 채 이 말로 이어서 해요"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.steer_waiting(node, req, cx)))
+        });
         let header = div()
             .flex()
             .items_center()
@@ -1847,6 +1881,7 @@ impl GraphEditor {
             )
             .child(div().flex_none().text_size(px(FS_META)).text_color(rgb(FAINT)).child(msg.sent.clone()))
             .child(div().flex_1())
+            .children(steer)
             .child(
                 self.wait_button(("wait-edit", req), WaitButton::Edit(req), cx)
                     .text_color(rgb(MUTED))
@@ -2576,9 +2611,13 @@ impl GraphEditor {
             .selected
             .map(|sel| (self.active_graph_id.clone(), sel))
             .zip(self.act.send_feedback.as_ref())
-            .filter(|(key, fb)| fb.visible(key, &chat_text) && (fb.error || queue_len == 0))
+            .filter(|(key, fb)| fb.visible(key, &chat_text) && (fb.error || fb.until.is_some() || queue_len == 0))
             .map(|(_, fb)| {
-                let color = if fb.error { RED } else { AMBER };
+                let (icon, color) = match (fb.error, fb.until) {
+                    (true, _) => ("⚠", RED),
+                    (false, Some(_)) => ("✓", GREEN),
+                    (false, None) => ("⏳", AMBER),
+                };
                 div()
                     .w_full()
                     .px_2p5()
@@ -2590,7 +2629,7 @@ impl GraphEditor {
                     .text_size(px(FS_BODY_SM))
                     .line_height(relative(1.45))
                     .text_color(rgb(color))
-                    .child(format!("{} {}", if fb.error { "⚠" } else { "⏳" }, fb.message))
+                    .child(format!("{icon} {}", fb.message))
             });
         let to_row = to.map(|(label, color)| {
             div()
@@ -2610,6 +2649,12 @@ impl GraphEditor {
                         .child(label),
                 )
         });
+        // Whether this answers the agent's questions or is a new request (4.6): drawn first, the
+        // button reads what it shows.
+        let answer_strip = self.render_answer_strip(cx);
+        let steer = self.selected.map(|sel| self.steer_view(self.graph.recipient(sel).unwrap_or(sel), None));
+        let empty = chat_text.trim().is_empty() && self.pending_images.is_empty();
+        let steer_button = steer.as_ref().and_then(|view| self.render_steer_button(view, empty, cx));
         div()
             .flex_none()
             .w_full()
@@ -2636,8 +2681,8 @@ impl GraphEditor {
                     .border_color(rgb(BORDER_STRONG))
                     .children(to_row)
                     .children(self.render_rewrite_row(cx))
-                    // Whether this answers the agent's questions or is a new request (4.6).
-                    .children(self.render_answer_strip(cx))
+                    .children(answer_strip)
+                    .children(steer.as_ref().and_then(|view| self.render_joins_line(view)))
                     .when(!self.pending_images.is_empty(), |d| d.child(self.render_pending_images(cx)))
                     // A definite width all the way down lets the composer wrap (even URLs
                     // without spaces) instead of growing past the panel.
@@ -2669,9 +2714,11 @@ impl GraphEditor {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_chat_images(cx))),
                             )
                             .child(div().flex_1())
+                            .children(steer_button)
                             .child(
                                 div()
                                     .id("send")
+                                    .flex_none()
                                     .size(px(28.))
                                     .rounded_full()
                                     .flex()
@@ -2683,7 +2730,9 @@ impl GraphEditor {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(0xec9578)))
                                     .child("↑")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_chat(cx))),
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chat_key(ChatKey::Enter, cx);
+                                    })),
                             ),
                     ),
             )
@@ -3494,6 +3543,7 @@ impl GraphEditor {
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .children(joined_head(entry).map(time))
                         .child(
                             div()
                                 .flex()
@@ -3976,6 +4026,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_step_the_words_that_joined_and_the_next_turn_are_three_blocks() {
+        let at = |seq, kind, turn, id: &str| LogEntry {
+            call_id: (!id.is_empty()).then(|| id.into()),
+            turn_id: Some(turn),
+            turn_req: Some(12),
+            ..mk(seq, kind, "x")
+        };
+        let log = vec![
+            at(1, LogKind::Tool, 4, "a"),
+            LogEntry { joined: true, ..at(2, LogKind::UserIn, 5, "") },
+            at(3, LogKind::ToolResult, 4, "a"),
+            at(4, LogKind::System, 4, ""),
+            at(5, LogKind::Tool, 5, "b"),
+            at(6, LogKind::ToolResult, 5, "b"),
+        ];
+        let (items, _) = prepare_activity_items(&log, ActivityFilter::All, Some(5));
+        let steps = |item: &ActivityItem| match item {
+            ActivityItem::Turn { steps, .. } => steps.iter().map(|s| s.seq).collect(),
+            _ => vec![],
+        };
+        assert_eq!(items.iter().map(steps).collect::<Vec<_>>(), [vec![1, 3], vec![], vec![], vec![5, 6]]);
+        assert!(matches!(&items[1], ActivityItem::Message(e) if e.joined));
+    }
+
+    #[test]
     fn only_calls_of_the_running_turn_show_how_long_they_take() {
         let call = |turn| LogEntry { ms: 1_000, turn_id: turn, call_id: Some("a".into()), ..mk(1, LogKind::Tool, "x") };
         let running = RunningTurn { id: 4, now_ms: 81_000 };
@@ -4240,12 +4315,18 @@ mod tests {
     #[test]
     fn send_feedback_shows_only_for_its_composer_and_text() {
         let key = ("g".to_string(), 3u64);
-        let err = SendFeedback { key: key.clone(), error: true, message: "x".into(), text: "안녕".into() };
+        let err =
+            SendFeedback { key: key.clone(), error: true, message: "x".into(), text: "안녕".into(), until: None };
         assert!(err.visible(&key, "안녕"));
         assert!(!err.visible(&key, "안녕!")); // typing dismisses it
         assert!(!err.visible(&("g".to_string(), 4), "안녕")); // another node
-        let queued = SendFeedback { key: key.clone(), error: false, message: "q".into(), text: String::new() };
+        let queued =
+            SendFeedback { key: key.clone(), error: false, message: "q".into(), text: String::new(), until: None };
         assert!(queued.visible(&key, ""));
+        // `지금 전하기`'s line goes by itself.
+        let ends = |until| SendFeedback { until: Some(until), ..queued.clone() };
+        assert!(ends(Instant::now() + std::time::Duration::from_secs(60)).visible(&key, ""));
+        assert!(!ends(Instant::now()).visible(&key, ""));
     }
 
     fn req(id: u64, from: Party, to: u64, status: RequestStatus, open: bool, content: &str) -> Request {
@@ -4468,6 +4549,12 @@ mod tests {
         let started = LogEntry { time: "22:31:05".into(), sent_time: Some("22:08:22".into()), ..Default::default() };
         assert_eq!(sent_and_started(&started), "22:08:22 보냄 · 22:31:05 시작");
         assert_eq!(sent_and_started(&LogEntry { sent_time: None, ..started.clone() }), "22:31:05");
+        let joined = LogEntry { joined: true, turn_req: Some(12), ..started.clone() };
+        assert_eq!(sent_and_started(&joined), "22:08:22 보냄 · 22:31:05 전함");
+        assert_eq!(joined_head(&joined).as_deref(), Some("작업 중에 덧붙임 · 요청 #12"));
+        assert_eq!(joined_head(&started), None);
+        let md = export_markdown("a", "", &[LogEntry { kind: LogKind::UserIn, ..joined }], 0, None);
+        assert!(md.contains("나 (작업 중에 덧붙임)"), "{md}");
     }
 
     /// The folds the cards show, as `fold_marks` names them.

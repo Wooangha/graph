@@ -48,6 +48,7 @@ actions!(
         DeleteWordRight,
         Newline,
         ShiftNewline,
+        SubmitSecondary,
         Escape,
         Paste,
         Cut,
@@ -123,6 +124,10 @@ pub struct Changed;
 
 /// Emitted when Enter is pressed in a single-line field.
 pub struct Submit;
+
+/// Emitted when the chat composer's second sending key is pressed (Ctrl+Enter, ⌘+Enter on macOS;
+/// bound in `editor/shortcuts.rs`).
+pub struct SubmitOther;
 
 /// Emitted for each clipboard image pasted into an editable chat composer.
 pub struct PasteImage(pub gpui::Image);
@@ -451,6 +456,7 @@ pub struct TextInput {
 
 impl EventEmitter<Changed> for TextInput {}
 impl EventEmitter<Submit> for TextInput {}
+impl EventEmitter<SubmitOther> for TextInput {}
 impl EventEmitter<PasteImage> for TextInput {}
 impl EventEmitter<LinkClicked> for TextInput {}
 
@@ -831,6 +837,15 @@ impl TextInput {
         }
     }
 
+    /// Only the chat composer has a second sending key: elsewhere it goes on as if unbound.
+    fn submit_secondary(&mut self, _: &SubmitSecondary, _: &mut Window, cx: &mut Context<Self>) {
+        match secondary_enter(self.is_composing(), self.submit_on_enter) {
+            SecondaryEnter::Send => cx.emit(SubmitOther),
+            SecondaryEnter::Nothing => {}
+            SecondaryEnter::PassOn => cx.propagate(),
+        }
+    }
+
     /// Esc is the IME's while it composes. Otherwise it goes on to the outer bindings (closing
     /// the palette, cancelling a rename) and key handlers (closing a dialog).
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
@@ -1161,6 +1176,23 @@ enum EnterKey {
     Nothing,
     Submit,
     Newline,
+}
+
+/// What Ctrl+Enter (⌘+Enter) does in a field.
+#[derive(Debug, PartialEq, Eq)]
+enum SecondaryEnter {
+    Send,
+    /// The IME commits the syllable with it, as with Enter.
+    Nothing,
+    PassOn,
+}
+
+fn secondary_enter(composing: bool, chat: bool) -> SecondaryEnter {
+    match (chat, composing) {
+        (false, _) => SecondaryEnter::PassOn,
+        (true, true) => SecondaryEnter::Nothing,
+        (true, false) => SecondaryEnter::Send,
+    }
 }
 
 /// Whether Esc goes on to the outer bindings and key handlers: not while the IME composes, as
@@ -1899,6 +1931,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::unless_composing(Self::delete_word_right)))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::shift_newline))
+            .on_action(cx.listener(Self::submit_secondary))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
@@ -1990,9 +2023,9 @@ fn offset_from_utf16_str(s: &str, offset: usize) -> usize {
 mod tests {
     use super::{
         COALESCE_WINDOW, CharClass, ClipboardPaste, EditHistory, EditKind, EditSnapshot, EnterKey, MAX_UNDO_HISTORY,
-        TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content, edit_key_acts,
-        enter_key, escape_passes_on, next_word_boundary, offset_from_utf16_str, prev_word_boundary, redo_history,
-        single_line_scroll, styled_text_runs, undo_history,
+        SecondaryEnter, TextStyleSpan, apply_history_edit, caret_reveal_offset, char_class, clipboard_paste_content,
+        edit_key_acts, enter_key, escape_passes_on, next_word_boundary, offset_from_utf16_str, prev_word_boundary,
+        redo_history, secondary_enter, single_line_scroll, styled_text_runs, undo_history,
     };
     use gpui::{ClipboardEntry, FontStyle, FontWeight, Image, ImageFormat, TextRun, font, px, rgb};
     use std::ops::Range;
@@ -2693,6 +2726,15 @@ mod tests {
         assert!(press(&mut ed, false, (true, true)));
         assert!(!press(&mut ed, true, (true, true)));
         assert_eq!(ed.content, "안녕\n");
+    }
+
+    #[test]
+    fn the_second_sending_key_is_the_chat_composers_alone_and_waits_for_the_ime() {
+        assert_eq!(secondary_enter(false, true), SecondaryEnter::Send);
+        assert_eq!(secondary_enter(true, true), SecondaryEnter::Nothing, "a syllable isn't committed yet");
+        for composing in [false, true] {
+            assert_eq!(secondary_enter(composing, false), SecondaryEnter::PassOn);
+        }
     }
 
     #[test]

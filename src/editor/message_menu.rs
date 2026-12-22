@@ -13,6 +13,7 @@ use crate::runtime::{InboxItem, LogEntry, MessageReceipt, NodeState, Party, ReqI
 use super::activity::ChatDraft;
 use super::components::ghost;
 use super::sidebar::{menu_item, menu_sep, toolbar_menu_panel};
+use super::steer_ui::SteerButton;
 use super::theme::{ACCENT, AMBER, FAINT, FS_BODY_SM, FS_META, MUTED, RED, alpha};
 use super::{GraphEditor, Tab};
 
@@ -45,6 +46,8 @@ pub(super) fn message_state(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MessageAction {
     CopySelection,
+    /// Into the request the agent works on (steer spec 4).
+    Steer,
     Edit,
     Cancel,
     Stop,
@@ -58,6 +61,7 @@ impl MessageAction {
     fn label(self) -> &'static str {
         match self {
             Self::CopySelection => "선택 복사",
+            Self::Steer => "지금 전하기",
             Self::Edit => "수정",
             Self::Cancel => "대기 취소",
             Self::Stop => "중지",
@@ -77,10 +81,14 @@ impl MessageAction {
     }
 }
 
-/// What the menu offers for a message in `state`; `selection`: some log text is selected.
-pub(super) fn message_actions(state: MessageState, selection: bool) -> Vec<MessageAction> {
+/// What the menu offers for a message in `state`; `selection`: some log text is selected;
+/// `steer`: `지금 전하기` can take it.
+pub(super) fn message_actions(state: MessageState, selection: bool, steer: bool) -> Vec<MessageAction> {
     use MessageAction::*;
     let mut out = if selection { vec![CopySelection] } else { Vec::new() };
+    if steer && state == MessageState::Waiting {
+        out.push(Steer);
+    }
     out.extend(match state {
         MessageState::Waiting => [Edit, Cancel, Copy],
         MessageState::Running => [Stop, StopAndEdit, Copy],
@@ -158,7 +166,8 @@ impl GraphEditor {
             }
             this.toolbar_menu = None;
             this.nav_menu = None;
-            let actions = message_actions(state, selected.is_some());
+            let steer = request.is_some() && this.steer_view(node, request).button == SteerButton::Ready;
+            let actions = message_actions(state, selected.is_some(), steer);
             this.message_menu = Some(MessageMenu { request, node, text, selected, actions, at: e.position });
             cx.notify();
         })
@@ -247,6 +256,11 @@ impl GraphEditor {
         match action {
             MessageAction::CopySelection => self.copy_text("message-menu".into(), selected.unwrap_or_default(), cx),
             MessageAction::Copy => self.copy_text("message-menu".into(), text, cx),
+            MessageAction::Steer => {
+                if let Some(rid) = request {
+                    self.steer_waiting(node, rid, cx);
+                }
+            }
             MessageAction::Cancel => {
                 if let Some(rid) = request {
                     self.cancel_request(rid, cx);
@@ -446,14 +460,16 @@ mod tests {
 
     #[test]
     fn the_menu_offers_what_the_request_still_allows() {
-        assert_eq!(message_actions(MessageState::Waiting, false), [Edit, Cancel, Copy]);
-        assert_eq!(message_actions(MessageState::Running, false), [Stop, StopAndEdit, Copy]);
-        assert_eq!(message_actions(MessageState::Closed, false), [EditAndResend, Resend, Copy]);
+        assert_eq!(message_actions(MessageState::Waiting, false, false), [Edit, Cancel, Copy]);
+        assert_eq!(message_actions(MessageState::Running, false, true), [Stop, StopAndEdit, Copy]);
+        assert_eq!(message_actions(MessageState::Closed, false, true), [EditAndResend, Resend, Copy]);
         for state in [MessageState::Waiting, MessageState::Running, MessageState::Closed] {
-            let with = message_actions(state, true);
+            let with = message_actions(state, true, false);
             assert_eq!(with[0], CopySelection);
-            assert_eq!(with[1..], message_actions(state, false));
+            assert_eq!(with[1..], message_actions(state, false, false));
         }
+        // `지금 전하기` only on a waiting message, before the rest.
+        assert_eq!(message_actions(MessageState::Waiting, false, true), [Steer, Edit, Cancel, Copy]);
     }
 
     #[test]

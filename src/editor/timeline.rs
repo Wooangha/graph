@@ -109,7 +109,7 @@ impl GraphEditor {
                     RequestStatus::Answered => ("완료".to_string(), GREEN),
                     RequestStatus::Error => ("오류".to_string(), RED),
                     RequestStatus::Interrupted => ("중단".to_string(), MUTED),
-                    RequestStatus::Cancelled => ("취소".to_string(), MUTED),
+                    RequestStatus::Cancelled => (cancelled_label(req), MUTED),
                 };
                 let dur = if req.created_ms > 0 {
                     let end = req.finished_ms.unwrap_or(now_ms);
@@ -127,6 +127,7 @@ impl GraphEditor {
                 let reply_preview = req.reply.as_deref().map(|r| preview(r, 110));
                 let full_reply = req.reply.clone();
                 let full_content = req.content.clone();
+                let added = req.added.clone();
                 let late = req.late_replies;
                 let usage = usage_label(&req.usage, totals.get(&rid).unwrap_or(&req.usage), cost_gaps.contains(&rid));
                 let indent = (depth.min(4) as f32) * 16.0;
@@ -189,6 +190,38 @@ impl GraphEditor {
                             .child(rep_md)
                     });
 
+                    let added_blocks: Vec<AnyElement> = added
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| {
+                            let words = render_markdown(
+                                &format!("tl-add-{rid}-{i}"),
+                                text,
+                                self.copied_key.as_deref(),
+                                &self.log_views,
+                                cx,
+                            );
+                            div()
+                                .p_3()
+                                .rounded_lg()
+                                .bg(rgb(BG))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(MUTED))
+                                        .child("덧붙임"),
+                                )
+                                .child(words)
+                                .into_any_element()
+                        })
+                        .collect();
+
                     div()
                         .mt_1()
                         .flex()
@@ -226,6 +259,7 @@ impl GraphEditor {
                                 )
                                 .child(req_md),
                         )
+                        .children(added_blocks)
                         .children(reply_block)
                         .child(
                             div()
@@ -425,6 +459,13 @@ impl GraphEditor {
                                 .text_color(rgb(MUTED))
                                 .child(preview(&full_content, 120)),
                         )
+                        .children(added.iter().map(|text| {
+                            div()
+                                .text_xs()
+                                .line_height(relative(1.5))
+                                .text_color(rgb(MUTED))
+                                .child(format!("덧붙임 · {}", preview(text, 110)))
+                        }))
                         .when_some(reply_preview, |d, r| {
                             d.child(
                                 div()
@@ -651,6 +692,11 @@ fn usage_label(own: &Usage, total: &Usage, cost_gaps: bool) -> Option<UsageLabel
     Some(UsageLabel { text: label, partial_cost: total.has_cost && cost_gaps })
 }
 
+/// How a cancelled request reads: one the user passed on joined another (steer spec 4).
+fn cancelled_label(r: &Request) -> String {
+    r.joined_into.map_or_else(|| "취소".to_string(), |n| format!("#{n}에 덧붙임"))
+}
+
 /// True when no agent chip is on, or the request was sent by / to one of the chosen agents.
 fn request_has_agent(r: &Request, agents: &HashSet<u64>) -> bool {
     agents.is_empty() || agents.contains(&r.to) || matches!(r.from, Party::Node(n) if agents.contains(&n))
@@ -749,6 +795,14 @@ mod tests {
             usage_label(&Usage::default(), &total, true),
             Some(UsageLabel { text: "하위 합계 950 토큰 · $0.250+".into(), partial_cost: true })
         );
+    }
+
+    #[test]
+    fn a_request_that_joined_another_says_which() {
+        let mut r = req(7, Party::User, 1, "m", None);
+        assert_eq!(cancelled_label(&r), "취소");
+        r.joined_into = Some(12);
+        assert_eq!(cancelled_label(&r), "#12에 덧붙임");
     }
 
     #[test]

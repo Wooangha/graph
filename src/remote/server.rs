@@ -549,7 +549,7 @@ async function pollLog(){
     const d=el("div","e "+e.kind);d.dataset.seq=e.seq;
     // An edited waiting message comes again under its request: the old text was never delivered.
     if(e.kind==="UserIn"&&e.req_id){for(const o of box.querySelectorAll(`.UserIn[data-rid="${e.req_id}"]`))o.remove();d.dataset.rid=e.req_id;}
-    d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}`),document.createTextNode(e.text));box.append(d);}
+    d.append(el("span","k",`${e.time} ${KIND[e.kind]||e.kind}${e.joined?" (작업 중에 덧붙임)":""}`),document.createTextNode(e.text));box.append(d);}
   while(box.childNodes.length>2000)box.firstChild.remove();
   if(!box.childNodes.length)box.append(el("div","empty","로그가 없어요"));
   logNext=j.next_seq;
@@ -564,7 +564,7 @@ function renderTimeline(){
   for(const r of reqs){
     const c=el("div","req");const hd=el("div","hd");
     const asking=r.status==="Open"&&r.ask&&r.ask.to_user;
-    hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),asking?el("span","badge interrupted","답 기다림"):el("span","badge "+String(r.status).toLowerCase(),LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
+    hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),asking?el("span","badge interrupted","답 기다림"):el("span","badge "+String(r.status).toLowerCase(),r.joined_into?`#${r.joined_into}에 덧붙임`:LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
     c.append(hd,el("div","c",short(r.content,600)));
     if(r.reply)c.append(el("div","r",short(r.reply,800)));
     box.append(c);

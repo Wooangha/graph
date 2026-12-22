@@ -38,6 +38,7 @@ mod sharp_image;
 mod shortcuts;
 mod sidebar;
 mod standin_ui;
+mod steer_ui;
 mod templates;
 mod term_view;
 mod terminal_panel;
@@ -66,10 +67,11 @@ use crate::machines::MachineId;
 use crate::model::{Graph, GroupKind, NODE_H, NODE_W, Project, Runtime};
 use crate::runtime::AgentRuntime;
 use crate::store::StoreIndex;
-use crate::text_input::{Changed, PasteImage, Submit, TextInput};
+use crate::text_input::{Changed, PasteImage, Submit, SubmitOther, TextInput};
 use term_view::TerminalView;
 
 use activity::ActivityFilter;
+use steer_ui::ChatSend;
 use terminal_panel::{TERMINAL_DEFAULT_H, clamp_terminal_height};
 use theme::{
     BG, GROUP_HEAD, GROUP_PAD, NAV_W, SIDEBAR_DEFAULT_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, TEXT, load_app_defaults,
@@ -334,6 +336,7 @@ pub struct GraphEditor {
     pub(super) sidebar_width: f32,
     pub(super) chat: Entity<TextInput>,
     _chat_sub: Subscription,
+    _chat_other_sub: Subscription,
     _chat_image_sub: Subscription,
     pub(super) pending_images: Vec<PathBuf>,
     /// The message in the composer was sent before: where it goes, and the draft it replaced.
@@ -465,6 +468,14 @@ fn api_message(e: &anyhow::Error) -> String {
     e.downcast_ref::<crate::remote::RemoteApiError>().map_or_else(|| format!("{e:#}"), |e| e.message.clone())
 }
 
+/// What became of what the composer sent.
+enum Sent {
+    /// A waiting message's text changed.
+    Edited,
+    Message(crate::runtime::ChatReceipt),
+    Steered(crate::runtime::SteerOutcome),
+}
+
 impl GraphEditor {
     /// `local` is this PC's backend; `remote`, if given, is the machine to show first.
     pub fn new(
@@ -504,7 +515,11 @@ impl GraphEditor {
             }
         };
         let chat = cx.new(|cx| TextInput::new(cx, "", "메시지 보내기… (Shift+Enter 줄바꿈)").chat());
-        let chat_sub = cx.subscribe(&chat, |this: &mut Self, _, _: &Submit, cx| this.send_chat(cx));
+        let chat_sub =
+            cx.subscribe(&chat, |this: &mut Self, _, _: &Submit, cx| this.chat_key(steer_ui::ChatKey::Enter, cx));
+        let chat_other_sub = cx.subscribe(&chat, |this: &mut Self, _, _: &SubmitOther, cx| {
+            this.chat_key(steer_ui::ChatKey::Secondary, cx);
+        });
         let chat_image_sub = cx.subscribe(&chat, |this: &mut Self, _, image: &PasteImage, cx| {
             let ext = match image.0.format() {
                 gpui::ImageFormat::Png => "png",
@@ -651,6 +666,7 @@ impl GraphEditor {
             sidebar_width: SIDEBAR_DEFAULT_W,
             chat,
             _chat_sub: chat_sub,
+            _chat_other_sub: chat_other_sub,
             _chat_image_sub: chat_image_sub,
             pending_images: Vec::new(),
             chat_drafts: HashMap::new(),
@@ -1858,7 +1874,14 @@ impl GraphEditor {
         self.request_delete_selected(cx);
     }
 
+    /// Sends the composer's text as an ordinary message.
     pub(super) fn send_chat(&mut self, cx: &mut Context<Self>) {
+        self.send_chat_as(ChatSend::Message, None, cx);
+    }
+
+    /// Sends the composer's text: as a message, or into the request the agent works on
+    /// (`working_on`: which one the screen showed).
+    fn send_chat_as(&mut self, how: ChatSend, working_on: Option<u64>, cx: &mut Context<Self>) {
         let Some(sel) = self.selected else { return };
         let id = self.graph.recipient(sel).unwrap_or(sel);
         let raw = self.chat.read(cx).text().to_string();
@@ -1894,9 +1917,10 @@ impl GraphEditor {
                         None => images,
                     };
                     let message = crate::attachments::compose_message_with_images(&text, &images);
-                    match edits {
-                        Some(rid) => runtime.edit_queued(rid, message).map(|()| None),
-                        None => runtime.chat_message(id, message, intent).map(Some),
+                    match (edits, how) {
+                        (Some(rid), _) => runtime.edit_queued(rid, message).map(|()| Sent::Edited),
+                        (None, ChatSend::Message) => runtime.chat_message(id, message, intent).map(Sent::Message),
+                        (None, ChatSend::Steer) => runtime.steer(id, message, None, working_on).map(Sent::Steered),
                     }
                 })
                 .await;
@@ -1915,7 +1939,7 @@ impl GraphEditor {
                     // The questions closed first: nothing went, the text stays, the strip asks
                     // whether to send it as a new request.
                     Err(_) if answered => {}
-                    Ok(receipt) => {
+                    Ok(sent) => {
                         if here && this.selected == Some(key.1) && this.chat.read(cx).text() == raw {
                             this.chat.update(cx, |c, cx| c.set_text("", cx));
                             this.pending_images.retain(|p| !sent_images.contains(p));
@@ -1929,12 +1953,21 @@ impl GraphEditor {
                         if let Some(rid) = edits {
                             this.notice(format!("대기 중인 요청 #{rid}을(를) 고쳤어요."));
                         }
-                        let note = receipt.and_then(|r| activity::queued_note(r.request_id, r.queued, &r.answered));
+                        let (note, until) = match sent {
+                            Sent::Edited => (None, None),
+                            Sent::Message(r) => (activity::queued_note(r.request_id, r.queued, &r.answered), None),
+                            Sent::Steered(outcome) => {
+                                let until = std::time::Instant::now() + steer_ui::SENT_LINE_FOR;
+                                this.clear_sent_line_later(until, cx);
+                                (Some(steer_ui::sent_line(outcome)), Some(until))
+                            }
+                        };
                         this.act.send_feedback = note.map(|message| activity::SendFeedback {
                             key,
                             error: false,
                             message,
                             text: String::new(),
+                            until,
                         });
                         if here {
                             this.tab = Tab::Activity;
@@ -1944,11 +1977,13 @@ impl GraphEditor {
                         this.act.send_feedback = Some(activity::SendFeedback {
                             key,
                             error: true,
-                            message: format!(
-                                "{}: {e}",
-                                if edits.is_some() { "고치지 못했어요" } else { "보내지 못했어요" }
-                            ),
+                            message: match (edits, how) {
+                                (Some(_), _) => format!("고치지 못했어요: {e}"),
+                                (None, ChatSend::Message) => format!("보내지 못했어요: {e}"),
+                                (None, ChatSend::Steer) => format!("전하지 못했어요: {}", api_message(&e)),
+                            },
                             text: raw,
+                            until: None,
                         });
                     }
                 }

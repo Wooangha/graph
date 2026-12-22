@@ -4,7 +4,7 @@
 
 use gpui::{App, KeyBinding};
 
-use crate::text_input::key_binding;
+use crate::text_input::{SubmitSecondary, key_binding};
 
 use super::{
     CancelRename, ClearSelection, ClosePalette, CopySelected, DeleteSelected, DuplicateSelected, FindInLog, FitView,
@@ -152,6 +152,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
         in_terminal: false,
     },
     Shortcut {
+        desc: "일하는 에이전트에게 지금 전하기 (메시지 입력창)",
+        bindings: &[bind!("secondary-enter", SubmitSecondary, Some("TextInput"))],
+        in_terminal: false,
+    },
+    Shortcut {
         desc: "이 단축키 목록",
         bindings: &[bind!("shift-/", ShowShortcuts, CANVAS), bind!("f1", ShowShortcuts, None)],
         in_terminal: false,
@@ -248,6 +253,9 @@ mod tests {
         let text_keys =
             ["secondary-a", "secondary-c", "secondary-v", "secondary-x", "secondary-z", "secondary-shift-z"];
         let text_keys = text_keys.into_iter().chain(["secondary-y", "left", "right", "up", "down", "delete"]);
+        // The composer's second sending key is the text field's own.
+        let own = SHORTCUTS.iter().flat_map(|s| s.bindings).filter(|b| b.key == "secondary-enter");
+        assert_eq!(own.map(|b| b.context).collect::<Vec<_>>(), [Some("TextInput")]);
         for k in text_keys.chain(["backspace", "home", "end", "enter"]) {
             for b in SHORTCUTS.iter().flat_map(|s| s.bindings).filter(|b| b.key == k) {
                 assert!(matches!(b.context, Some("GraphCanvas" | "Palette > TextInput")), "{k} in {:?}", b.context);
