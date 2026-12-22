@@ -217,7 +217,7 @@ fn the_app_hears_the_refusal_and_sends_its_own_actions_again_later() {
     });
     let waiting = f.rt.user_message(f.node, "waits".into()).unwrap().request_id;
     boss_asks(&f, 900, 901, &[]);
-    assert!(f.hub.gate.close(Duration::ZERO));
+    assert!(f.hub.gate.close(CLOSE_WAIT));
 
     let chat = mirror.chat_message(f.node, "words".into(), MessageIntent::NewRequest).unwrap_err();
     assert_eq!(chat.to_string(), STOPPING);
