@@ -147,19 +147,22 @@ fn every_message_said_to_be_taken_is_there_after_the_restart() {
     let f = fixture();
     let path = format!("/api/node/{}/message", f.node);
     let count = AtomicU64::new(0);
+    let stopped = AtomicBool::new(false);
     let sent: Vec<(String, Answer)> = std::thread::scope(|scope| {
         let clients: Vec<_> = (0..6)
             .map(|who| {
-                let (f, path, count) = (&f, &path, &count);
+                let (f, path, count, stopped) = (&f, &path, &count, &stopped);
                 scope.spawn(move || {
                     let mut sent = Vec::new();
                     loop {
+                        // Sent after the stop, it is the last one, whatever the answer.
+                        let last = stopped.load(Ordering::Relaxed);
                         let text = format!("{who}-{}", sent.len());
                         let answer = post(f, path, json!({ "content": text, "new_request": true }));
                         count.fetch_add(1, Ordering::Relaxed);
-                        let stopped = answer.is_err();
+                        let refused = answer.is_err();
                         sent.push((text, answer));
-                        if stopped {
+                        if refused || last {
                             return sent;
                         }
                     }
@@ -168,6 +171,7 @@ fn every_message_said_to_be_taken_is_there_after_the_restart() {
             .collect();
         wait_until("messages arrive", || count.load(Ordering::Relaxed) >= 12);
         f.hub.shutdown();
+        stopped.store(true, Ordering::Relaxed);
         clients.into_iter().flat_map(|c| c.join().unwrap()).collect()
     });
     let next = restarted(&f);
