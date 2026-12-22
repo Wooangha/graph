@@ -921,6 +921,59 @@ fn a_stand_in_that_takes_the_request_over_is_given_the_words_last() {
 
 // ---- S5: the table ----
 
+/// A stand-in reads what a stopped step hadn't, then fails: the agent's own session still has to be
+/// given it (review 438).
+#[test]
+fn what_only_a_stand_in_read_goes_again_to_the_agents_own_session() {
+    for replies in [true, false] {
+        let t = team_with(|g, _| g.limits.long_block = LongBlock::StandIn);
+        t.rt.lock().ready = ReadySource::fixed(Runtime::ALL.map(|r| (r, Readiness::READY)));
+        let (_, job) = t.working();
+        let unread = if replies {
+            t.rt.tool_send(t.dev, "qa", "check").unwrap();
+            t.done(&job, "waiting");
+            let qa = t.turn_of(t.qa);
+            t.done(&qa, "it is fine");
+            "it is fine"
+        } else {
+            t.done(&job, "done");
+            t.send("the second task");
+            "the second task"
+        };
+        let job = t.turn();
+        t.steer("in docs");
+        t.stops(&job);
+        let key = BlockKey { runtime: Runtime::CodexCli, scope: QuotaScope::Account };
+        t.blocks.record(key, (t.now + 3 * 86_400) * 1000, QuotaWindow::Weekly, "x", "g", t.now * 1000);
+        let next = (0..3).find_map(|_| t.rt.collect_tick_at(t.now).pop()).expect("it stands in");
+        assert_eq!(next.node.runtime, Runtime::ClaudeCli);
+        assert!(next.prompt.contains(unread) && next.prompt.contains("in docs"), "{}", next.prompt);
+        t.works(&next);
+        t.rt.standin_off(t.dev).unwrap();
+        t.fails(&next, "error: connection reset by peer");
+        t.blocks.clear_covering(Runtime::CodexCli, None);
+        let later = t.now + 4 * 86_400;
+        let own = (0..20).find_map(|i| t.rt.collect_tick_at(later + i * 600).pop()).expect("a turn of its own");
+        assert_eq!(own.node.runtime, Runtime::CodexCli);
+        assert!(own.prompt.contains(unread) && own.prompt.contains("in docs"), "{}", own.prompt);
+    }
+}
+
+/// Antigravity may start a new session without saying so: the request goes along every time.
+#[test]
+fn antigravity_is_given_the_request_with_the_words() {
+    for (runtime, times) in [(Runtime::Agy, 1), (Runtime::CodexCli, 0)] {
+        let t = team_with(|g, dev| g.node_mut(dev).unwrap().runtime = runtime);
+        let (r, job) = t.working();
+        t.steer("in docs");
+        t.stops(&job);
+        let prompt = t.turn().prompt;
+        assert_eq!(count(&prompt, "the task"), times, "{prompt}");
+        assert_eq!(count(&prompt, "in docs"), 1);
+        assert!(prompt.contains(&format!("continue request #{r}")));
+    }
+}
+
 #[test]
 fn steer_allowed_refuses_as_the_table_says() {
     type Set = fn(&mut super::NodeState);

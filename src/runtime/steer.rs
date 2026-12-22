@@ -13,7 +13,7 @@ use super::{
     AgentRuntime, InboxItem, LogKind, NodeState, Party, ReqId, Request, RequestStatus, State, Status, scheduler,
     waiting_inbox,
 };
-use crate::model::Project;
+use crate::model::{Project, Runtime};
 
 /// Why an agent doesn't take the words now (steer spec 3, the table). The API's 409 says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +267,8 @@ impl NodeState {
     /// What the next turn is given again if the turn on `item`, which got `given` of the words,
     /// is cut off now.
     fn cut_off(&self, item: Option<&InboxItem>, given: usize) -> SteerAgain {
-        if self.turn_read && self.has_session() {
+        // A stand-in's turn: what it read is not in the agent's own session.
+        if self.turn_read && self.has_session() && !self.turn_standin {
             return SteerAgain::default();
         }
         if given > 0 {
@@ -468,10 +469,13 @@ impl State {
         let n = self.nodes.get_mut(&id).filter(|n| n.steer_for == Some(r) && !n.steer_notes.is_empty())?;
         n.steer_sent = n.steer_notes.len();
         let (words, again, fresh) = (n.steer_notes.join(NOTE_BREAK), n.steer_again.clone(), !n.has_session());
+        // Antigravity opens a new session by itself when it can't take the old one up (`acp.rs`),
+        // which a killed step makes likelier: it always gets the request too.
+        let may_forget = self.graph.node(id).is_some_and(|cfg| cfg.runtime == Runtime::Agy);
         let req = self.requests.get(&r)?;
         let sender = self.party_name(req.from);
         let mut prompt = String::new();
-        if fresh || again.request {
+        if fresh || again.request || may_forget {
             prompt.push_str(&scheduler::request_text(req, &sender, nonce));
             prompt.push_str("\n\n");
         }
