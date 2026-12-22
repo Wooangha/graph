@@ -582,6 +582,14 @@ pub(super) fn parse_claude(v: &Value) -> Vec<Ev> {
 
 fn parse_claude_assistant(v: &Value, out: &mut Vec<Ev>) {
     let synthetic = v["message"]["model"] == "<synthetic>";
+    // A subagent's answer (its `parent_tool_use_id` names the call it belongs to) can be another
+    // model's than the agent's own.
+    if !synthetic
+        && v["parent_tool_use_id"].is_null()
+        && let Some(model) = v["message"]["model"].as_str().map(str::trim).filter(|m| !m.is_empty())
+    {
+        out.push(Ev::Model(model.to_string()));
+    }
     for b in v["message"]["content"].as_array().into_iter().flatten() {
         match b["type"].as_str() {
             Some("text") => {

@@ -1671,6 +1671,22 @@ mod tests {
         assert_eq!(code, 401);
     }
 
+    /// `docs/model-version-spec.md` V9: `/api/graphs` has the backend's table, empty at first, and
+    /// a graph's turns note in it. V4: a restarted backend reads it again.
+    #[test]
+    fn v9_graphs_tell_what_each_claude_setting_ran_as() {
+        let f = fixture();
+        let told = || client(&f).call("GET", "/api/graphs", None).unwrap()["claude_models"].clone();
+        assert_eq!(told(), json!([]), "an empty table, not a missing field");
+        let models = f.rt.lock().models.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        models.note("opus", "claude-opus-5-6", now);
+        assert_eq!(told(), json!([{ "asked": "opus", "id": "claude-opus-5-6", "ms": now }]));
+        let again = Hub::open(crate::store::Store::in_dir(f.dir.clone())).unwrap();
+        assert_eq!(serde_json::to_value(again.claude_models()).unwrap(), told());
+        again.shutdown();
+    }
+
     /// `docs/runtime-defaults-spec.md` 6, items 6, 19, 24–27: `/api/health` reads the CLIs'
     /// defaults again first, per machine and per agent's folder, with nothing else from the files.
     #[test]

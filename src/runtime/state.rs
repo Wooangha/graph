@@ -50,6 +50,9 @@ pub struct State {
     pub blocks: super::blocks::BlockLink,
     /// The CLIs' own defaults, shared with the backend's other graphs. Lock it last.
     pub defaults: std::sync::Arc<super::defaults::RuntimeDefaults>,
+    /// What each Claude setting last ran as, shared with the backend's other graphs. Only look at
+    /// it while holding this state's lock: noting a model can write a file.
+    pub models: std::sync::Arc<super::ModelsSeen>,
     /// What a mirror cut from the log whose older history the editor holds (log-history 5.1).
     pub trim_keep: super::trimmed::TrimKeep,
     /// Where the stand-in rules read whether a CLI is installed and signed in

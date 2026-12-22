@@ -78,6 +78,7 @@ pub(super) fn route<'a>(
                 "index": hub.index(),
                 "status": hub.graphs_status(),
                 "blocks": hub.blocks_status(),
+                "claude_models": hub.claude_models(),
                 "inbox_rev": hub.inbox_rev(),
                 "started_ms": hub.started_ms,
             }));

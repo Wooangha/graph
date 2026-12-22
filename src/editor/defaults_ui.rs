@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::Context;
 
+use crate::capabilities::{SeenModel, claude_label, claude_label_or_id, claude_model_text, ran_as};
 use crate::client::Backend;
 use crate::model::{AgentNode, Graph, Runtime};
 use crate::runtime::defaults::{CliDefaults, Origin};
@@ -59,6 +60,10 @@ pub struct Shown {
     pub from: Source,
     /// Antigravity effort that only follows the model (3.4).
     pub disabled: bool,
+    /// The Claude model in use is a fixed version, not an alias (`docs/model-version-spec.md` 3).
+    pub pinned: bool,
+    /// What the Claude setting in use last ran as on that machine, and when; `None` when not seen.
+    pub ran: Option<SeenModel>,
 }
 
 impl Shown {
@@ -75,23 +80,46 @@ pub fn list_name(names: &[(String, String)], id: &str) -> String {
 
 /// What a model or effort field shows (3.1, 3.2). An agent's own pick wins, then (in an agent's
 /// field) the project's default, then what `cli` read; the card only looks at `cli`. `names` is
-/// the runtime's model list (empty while it loads). The texts differ by runtime only through
-/// what was read (the Codex model is the app's).
+/// the runtime's model list (empty while it loads). `seen`: what each Claude setting last ran as
+/// on that machine (`docs/model-version-spec.md` 3), which gives Claude's models their version;
+/// the other CLIs' names have theirs, and their texts differ only through what was read (the
+/// Codex model is the app's).
+#[allow(clippy::too_many_arguments)]
 pub fn shown_default(
     scope: Scope,
-    _runtime: Runtime,
+    runtime: Runtime,
     node_value: &str,
     graph_value: &str,
     cli: Option<&CliDefaults>,
     field: Field,
     names: &[(String, String)],
+    seen: &[SeenModel],
 ) -> Shown {
-    let name = |v: &str| if field == Field::Model { list_name(names, v) } else { v.to_string() };
-    let shown = |text: String, value: Option<String>, from: Source| Shown { text, value, from, disabled: false };
+    let claude = (runtime, field) == (Runtime::ClaudeCli, Field::Model);
+    let seen = if claude { seen } else { &[] };
+    let name = |v: &str| match field {
+        Field::Model if claude => claude_model_text(v, names, seen),
+        Field::Model => list_name(names, v),
+        Field::Effort => v.to_string(),
+    };
+    let shown = |text: String, value: Option<String>, from: Source| Shown {
+        text,
+        value,
+        from,
+        disabled: false,
+        pinned: false,
+        ran: None,
+    };
+    // Of the setting `v`, which `value` names.
+    let set = |v: &str, text: String, value: String, from: Source| Shown {
+        pinned: claude && claude_label(v).is_some(),
+        ran: ran_as(seen, v).cloned(),
+        ..shown(text, Some(value), from)
+    };
     let (node, graph) = (node_value.trim(), graph_value.trim());
     if scope == Scope::Agent && !node.is_empty() {
         let v = name(node);
-        return shown(v.clone(), Some(v), Source::Agent);
+        return set(node, v.clone(), v, Source::Agent);
     }
     if scope == Scope::Agent && !graph.is_empty() {
         let v = name(graph);
@@ -99,7 +127,7 @@ pub fn shown_default(
             Field::Model => format!("기본값 · {v}"),
             Field::Effort => format!("기본 · {v}"),
         };
-        return shown(text, Some(v), Source::Project);
+        return set(graph, text, v, Source::Project);
     }
     let Some(cli) = cli else {
         // Waiting, or an older backend: the texts from before (3.6).
@@ -123,15 +151,20 @@ pub fn shown_default(
                 (Scope::Agent, Field::Model) => format!("기본값 · {v}"),
                 (_, Field::Effort) => format!("기본 · {v}"),
             };
-            shown(text, Some(v), Source::Cli(f.from.clone()))
+            set(&f.value, text, v, Source::Cli(f.from.clone()))
         }
         None => {
-            let text = match (scope, field) {
-                (Scope::Project, Field::Model) => "CLI가 정함",
-                (Scope::Agent, Field::Model) => "기본값 · CLI가 정함",
-                (_, Field::Effort) => "기본 강도",
+            // No model in the CLI's settings: what the CLI's own default last ran as.
+            let ran = ran_as(seen, "").cloned();
+            let value = ran.as_ref().map(|r| claude_label_or_id(&r.id));
+            let text = match (scope, field, &value) {
+                (Scope::Project, Field::Model, Some(v)) => format!("CLI가 정함 · {v}"),
+                (Scope::Agent, Field::Model, Some(v)) => format!("기본값 · {v}"),
+                (Scope::Project, Field::Model, None) => "CLI가 정함".to_string(),
+                (Scope::Agent, Field::Model, None) => "기본값 · CLI가 정함".to_string(),
+                (_, Field::Effort, _) => "기본 강도".to_string(),
             };
-            shown(text.to_string(), None, Source::NotFound(cli.problems.clone()))
+            Shown { ran, ..shown(text, value, Source::NotFound(cli.problems.clone())) }
         }
     }
 }
@@ -201,11 +234,13 @@ impl AgyEffort {
     pub fn shown(&self, shown: Shown) -> Shown {
         match self {
             Self::Disabled => shown.follow_model(),
-            Self::Choose { suffix: Some((s, from)), .. } => {
-                Shown {
-                    text: format!("기본 · {s}"), value: Some(s.to_string()), from: from.clone(), disabled: false
-                }
-            }
+            Self::Choose { suffix: Some((s, from)), .. } => Shown {
+                text: format!("기본 · {s}"),
+                value: Some(s.to_string()),
+                from: from.clone(),
+                disabled: false,
+                ..shown
+            },
             Self::Choose { suffix: None, .. } => shown,
         }
     }
@@ -244,12 +279,18 @@ pub fn agy_effort(scope: Scope, model: &str, project_model: &str, known: Option<
     AgyEffort::Choose { efforts, suffix: real_suffix.map(|s| (s, from(real.to_string()))) }
 }
 
-/// The text of a canvas card's model (3.5): on the card, then in its tooltip.
+/// The text of a canvas card's model (3.5): on the card, then in its tooltip, which also says when
+/// it is the default and when it is a fixed version (`docs/model-version-spec.md` 4.2).
 pub fn canvas_model_text(runtime: Runtime, shown: &Shown) -> (String, String) {
     match &shown.value {
         Some(v) => {
             let card = format!("{} · {v}", runtime.label());
-            let tip = if shown.from == Source::Agent { card.clone() } else { format!("{card} (기본값)") };
+            let tip = match (shown.from != Source::Agent, shown.pinned) {
+                (false, false) => card.clone(),
+                (true, false) => format!("{card} (기본값)"),
+                (false, true) => format!("{card} (고정)"),
+                (true, true) => format!("{card} (기본값, 고정)"),
+            };
             (card, tip)
         }
         None => (runtime.label().to_string(), runtime.label().to_string()),
@@ -350,6 +391,21 @@ impl GraphEditor {
         node_defaults_now(self.health.as_ref(), &self.health_runtimes, &self.active_graph_id, node.id, node.runtime)
     }
 
+    /// The model `node` is set to run with, for its canvas card and its usage row.
+    pub(super) fn node_model_shown(&self, node: &AgentNode) -> Shown {
+        let rt = node.runtime;
+        shown_default(
+            Scope::Agent,
+            rt,
+            &node.model,
+            self.graph.default_models.get(&rt).map_or("", |m| m.as_str()),
+            self.node_cli_defaults(node),
+            Field::Model,
+            &self.model_names(rt),
+            self.claude_models().unwrap_or_default(),
+        )
+    }
+
     /// A graph opened after the shown health answer was asked: the backend read its agents with
     /// the runtimes the graph was just loaded with, so those are what the answer is for.
     pub(super) fn note_graph_loaded(&mut self) {
@@ -430,6 +486,27 @@ mod tests {
     use super::*;
     use crate::runtime::defaults::Found;
     use crate::runtime::health::{RuntimeHealth, WorkdirHealth};
+
+    fn seen(asked: &str, id: &str, ms: i64) -> SeenModel {
+        SeenModel { asked: asked.into(), id: id.into(), ms }
+    }
+
+    /// As when no model was seen to run (or the backend is older): most of these tests.
+    fn shown_default(
+        scope: Scope,
+        runtime: Runtime,
+        node_value: &str,
+        graph_value: &str,
+        cli: Option<&CliDefaults>,
+        field: Field,
+        names: &[(String, String)],
+    ) -> Shown {
+        super::shown_default(scope, runtime, node_value, graph_value, cli, field, names, &[])
+    }
+
+    fn shown_from(from: Source) -> Shown {
+        Shown { text: String::new(), value: None, from, disabled: false, pinned: false, ran: None }
+    }
 
     fn claude_names() -> Vec<(String, String)> {
         Runtime::ClaudeCli.model_options()
@@ -519,9 +596,11 @@ mod tests {
             shown_default(Project, Claude, "haiku", "sonnet", Some(&claude), Model, &names).text,
             "CLI 설정 · Opus"
         );
-        // A model not in the list keeps its id.
-        let custom = cli(Some(file("claude-opus-9", "~/.claude/settings.json", "model")), None);
-        assert_eq!(text(Project, Claude, &custom, Model, &names), "CLI 설정 · claude-opus-9");
+        // A model not in the list: by its version when its name can be read, else its id.
+        let fixed = cli(Some(file("claude-opus-9", "~/.claude/settings.json", "model")), None);
+        assert_eq!(text(Project, Claude, &fixed, Model, &names), "CLI 설정 · Opus 9");
+        let custom = cli(Some(file("my-proxy/model", "~/.claude/settings.json", "model")), None);
+        assert_eq!(text(Project, Claude, &custom, Model, &names), "CLI 설정 · my-proxy/model");
         // Waiting or an older backend: the texts from before.
         for (scope, field, want) in [
             (Project, Model, "CLI 기본값"),
@@ -538,7 +617,7 @@ mod tests {
     fn rd_t21_source_text_gives_every_line_of_the_table() {
         use Field::{Effort, Model};
         use Runtime::{Agy, ClaudeCli as Claude, CodexCli as Codex};
-        let at = |from: Source| Shown { text: String::new(), value: None, from, disabled: false };
+        let at = shown_from;
         let file = Source::Cli(Origin::File { path: "~/.claude/settings.json".into(), key: "model".into() });
         for (machine, m) in [(None, "이 PC"), (Some("서버"), "서버")] {
             let src = |rt, field, from: Source| source_text(machine, rt, field, &at(from));
@@ -830,6 +909,92 @@ mod tests {
         assert_eq!(canvas_model_text(Runtime::CodexCli, &codex).0, "Codex · gpt-9");
     }
 
+    /// `docs/model-version-spec.md` V5: the version in every text of a Claude model, whichever
+    /// setting it comes from.
+    #[test]
+    fn v5_defaults_show_the_version_that_ran() {
+        use Scope::{Agent, Project};
+        let names = claude_names();
+        let rows = [seen("opus", "claude-opus-5-6", 5), seen("claude-opus-5-5", "claude-opus-5-5", 3)];
+        let opus = cli(Some(file("opus", "~/.claude/settings.json", "model")), None);
+        let rt = Runtime::ClaudeCli;
+        let shown = |scope, node: &str, graph: &str, c: Option<&CliDefaults>| {
+            super::shown_default(scope, rt, node, graph, c, Field::Model, &names, &rows)
+        };
+        let own = shown(Agent, "opus", "", Some(&opus));
+        assert_eq!((own.text.as_str(), own.pinned), ("Opus 5.6", false));
+        assert_eq!(own.ran.as_ref().map(|r| (r.id.as_str(), r.ms)), Some(("claude-opus-5-6", 5)));
+        assert_eq!(shown(Agent, "", "opus", Some(&opus)).text, "기본값 · Opus 5.6");
+        assert_eq!(shown(Agent, "", "", Some(&opus)).text, "기본값 · Opus 5.6");
+        assert_eq!(shown(Project, "", "", Some(&opus)).text, "CLI 설정 · Opus 5.6");
+        // An alias that never ran, a fixed version, and a default that is one.
+        let sonnet = shown(Agent, "sonnet", "", Some(&opus));
+        assert_eq!((sonnet.text.as_str(), sonnet.ran), ("Sonnet", None));
+        let fixed = shown(Agent, "claude-opus-5-5", "", Some(&opus));
+        assert_eq!((fixed.text.as_str(), fixed.pinned), ("Opus 5.5", true));
+        let default_fixed = shown(Agent, "", "claude-opus-5-5", Some(&opus));
+        assert_eq!((default_fixed.text.as_str(), default_fixed.pinned), ("기본값 · Opus 5.5", true));
+        // The setting isn't known yet: no guess.
+        assert_eq!(shown(Agent, "", "", None).text, "기본값");
+        assert_eq!(shown(Project, "", "", None).text, "CLI 기본값");
+        // The effort has no version, nor have the other CLIs' models: Claude's table isn't theirs.
+        let effort =
+            super::shown_default(Agent, rt, "", "", Some(&cli(None, None)), Field::Effort, &names, &[seen("", "x", 1)]);
+        assert_eq!((effort.text.as_str(), effort.ran), ("기본 강도", None));
+        for rt in [Runtime::CodexCli, Runtime::Agy] {
+            let rows = [seen("", "claude-opus-5-6", 1), seen("gpt-9", "claude-opus-5-6", 1)];
+            let of = |node: &str, c: &CliDefaults| {
+                super::shown_default(Agent, rt, node, "", Some(c), Field::Model, &names, &rows).text
+            };
+            assert_eq!(of("gpt-9", &opus), "gpt-9", "{rt:?}");
+            assert_eq!(of("", &cli(None, None)), "기본값 · CLI가 정함", "{rt:?}");
+        }
+    }
+
+    /// V5: no model in Claude's own settings (`asked = ""`), before and after it ran.
+    #[test]
+    fn v5_the_clis_own_default_shows_what_it_ran_as() {
+        use Scope::{Agent, Project};
+        let names = claude_names();
+        let none = cli(None, None);
+        let shown = |scope, rows: &[SeenModel]| {
+            super::shown_default(scope, Runtime::ClaudeCli, "", "", Some(&none), Field::Model, &names, rows)
+        };
+        // Another setting's row says nothing about it.
+        let other = [seen("opus", "claude-opus-5-6", 9)];
+        assert_eq!(shown(Agent, &other).text, "기본값 · CLI가 정함");
+        assert_eq!(shown(Project, &other).text, "CLI가 정함");
+        assert_eq!(shown(Agent, &other).value, None);
+        let ran = [seen("", "claude-opus-5-6", 9)];
+        assert_eq!(shown(Agent, &ran).text, "기본값 · Opus 5.6");
+        assert_eq!(shown(Project, &ran).text, "CLI가 정함 · Opus 5.6");
+        assert_eq!(shown(Agent, &ran).from, Source::NotFound(vec![]), "the source line stays");
+        assert_eq!(
+            canvas_model_text(Runtime::ClaudeCli, &shown(Agent, &ran)),
+            ("Claude · Opus 5.6".to_string(), "Claude · Opus 5.6 (기본값)".to_string())
+        );
+        assert_eq!(shown(Project, &[seen("", "my-proxy/model", 1)]).text, "CLI가 정함 · my-proxy/model");
+    }
+
+    /// V5 (4.2): the canvas card; whether it is fixed is only in its tooltip.
+    #[test]
+    fn v5_the_canvas_card_shows_the_version() {
+        let names = claude_names();
+        let rt = Runtime::ClaudeCli;
+        let rows = [seen("opus", "claude-opus-5-6", 1)];
+        let opus = cli(Some(file("opus", "~/.claude/settings.json", "model")), None);
+        let card = |node: &str, graph: &str| {
+            let s = super::shown_default(Scope::Agent, rt, node, graph, Some(&opus), Field::Model, &names, &rows);
+            canvas_model_text(rt, &s)
+        };
+        let both = |card: &str, tip: &str| (card.to_string(), tip.to_string());
+        assert_eq!(card("opus", ""), both("Claude · Opus 5.6", "Claude · Opus 5.6"));
+        assert_eq!(card("", ""), both("Claude · Opus 5.6", "Claude · Opus 5.6 (기본값)"));
+        assert_eq!(card("claude-opus-5-5", ""), both("Claude · Opus 5.5", "Claude · Opus 5.5 (고정)"));
+        assert_eq!(card("", "claude-opus-5-5"), both("Claude · Opus 5.5", "Claude · Opus 5.5 (기본값, 고정)"));
+        assert_eq!(card("sonnet", ""), both("Claude · Sonnet", "Claude · Sonnet"));
+    }
+
     fn report(key_defaults: Option<CliDefaults>) -> HealthReport {
         HealthReport {
             checked_ms: 0,
@@ -1009,7 +1174,7 @@ mod tests {
     fn rd_t22b_model_tooltips_skip_effort_problems_and_agy_suffix_has_its_own() {
         use Field::{Effort, Model};
         use Runtime::{Agy, ClaudeCli as Claude, CodexCli as Codex};
-        let at = |from: Source| Shown { text: String::new(), value: None, from, disabled: false };
+        let at = shown_from;
         let unknown_effort = "~/.claude/settings.json: \"effortLevel\" 값을 앱이 몰라요".to_string();
         let broken = "~/.claude/settings.local.json: 형식이 잘못됐어요 (3:5)".to_string();
         // Only an effort line: the model reads as if there were no problems.
@@ -1036,8 +1201,7 @@ mod tests {
         let suffix = Shown {
             text: "기본 · high".into(),
             value: Some("high".into()),
-            from: Source::ModelId("gemini-4-neon-high".into()),
-            disabled: false,
+            ..shown_from(Source::ModelId("gemini-4-neon-high".into()))
         };
         for machine in [None, Some("서버")] {
             assert_eq!(

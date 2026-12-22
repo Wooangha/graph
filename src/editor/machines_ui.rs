@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, div, prelude::*, px, rgb};
 
+use crate::capabilities::SeenModel;
 use crate::client::{Backend, StoreClient};
 use crate::machines::conn::{PollAction, Reconnect};
 use crate::machines::{self, ConnState, ConnectInfo, ConnectStep, MachineCfg, MachineId};
@@ -80,6 +81,9 @@ pub(super) struct MachineConn {
     /// Whether the last `/api/graphs` answer had `blocks` (a backend that tells `replaceable`);
     /// `None` before the first answer. For the 앱 업데이트 card's `앱 다시 시작` (2.3).
     pub(super) sends_blocks: Option<bool>,
+    /// What each Claude setting last ran as there (`docs/model-version-spec.md` 6), from the last
+    /// `/api/graphs` answer. `None`: an older backend, which doesn't tell, or no answer yet.
+    pub(super) claude_models: Option<Vec<SeenModel>>,
     pub(super) unread: UnreadTracker,
     /// The graph last shown from this machine, to come back to it.
     pub(super) last_graph: Option<String>,
@@ -121,6 +125,7 @@ impl MachineConn {
             status: HashMap::new(),
             blocks: Vec::new(),
             sends_blocks: None,
+            claude_models: None,
             unread: UnreadTracker::default(),
             last_graph: None,
             reconnect: Reconnect::default(),
@@ -201,6 +206,21 @@ impl MachineConn {
         self.step = None;
         self.reconnect.connected();
         self.status_in_flight = None;
+        // Another backend may answer now: the old one's versions aren't its.
+        self.claude_models = None;
+    }
+
+    /// The user disconnected it: nothing of the connection stays.
+    fn disconnect(&mut self) {
+        self.cancel_connect();
+        self.epoch = next_machine_epoch();
+        self.stop_tunnel();
+        self.backend = None;
+        self.status_in_flight = None;
+        self.claude_models = None;
+        self.reconnect.cancel();
+        self.step = None;
+        self.state = ConnState::Off;
     }
 
     fn stop_tunnel(&mut self) {
@@ -240,6 +260,18 @@ pub(super) fn state_badge(state: &ConnState) -> (&'static str, u32, &'static str
         ConnState::Error(_) => ("!", RED, "오류"),
         ConnState::Off => ("○", FAINT, "꺼짐"),
     }
+}
+
+/// The `claude_models` of a `/api/graphs` answer; `None` from an older backend. A row this version
+/// can't read is left out.
+fn parse_claude_models(graphs: &serde_json::Value) -> Option<Vec<SeenModel>> {
+    let rows = graphs["claude_models"].as_array()?;
+    Some(rows.iter().filter_map(|row| serde_json::from_value(row.clone()).ok()).collect())
+}
+
+/// The table of machine `id`, and only its own.
+fn claude_models_of<'a>(machines: &'a [MachineConn], id: &MachineId) -> Option<&'a [SeenModel]> {
+    machines.iter().find(|m| m.id == *id)?.claude_models.as_deref()
 }
 
 /// Whether two configs reach the machine the same way (only the name or fold state differ).
@@ -293,6 +325,12 @@ impl GraphEditor {
     /// The backend of the machine on screen. Never another machine's: `None` until it has one.
     pub(super) fn backend(&self) -> Option<&Backend> {
         self.machine(&self.active_machine).and_then(|m| m.backend.as_ref())
+    }
+
+    /// What each Claude setting last ran as on the machine on screen, never another's. `None`: its
+    /// backend is older and doesn't tell (or hasn't answered yet); empty: nothing ran there yet.
+    pub(super) fn claude_models(&self) -> Option<&[SeenModel]> {
+        claude_models_of(&self.machines, &self.active_machine)
     }
 
     /// The machine on screen is reachable and a graph is attached: edits may go out.
@@ -780,6 +818,7 @@ impl GraphEditor {
                 let blocks = super::attention::parse_blocks(&v);
                 m.blocks = blocks.clone();
                 m.sends_blocks = Some(v.get("blocks").is_some());
+                m.claude_models = parse_claude_models(&v);
                 // The inbox reads `/api/inbox` when this says it changed (ask-user spec 4).
                 let for_inbox = v.clone();
                 if active {
@@ -836,14 +875,7 @@ impl GraphEditor {
             self.open_graph(MachineId::Local, None, cx);
         }
         if let Some(m) = self.machine_mut(&id) {
-            m.cancel_connect();
-            m.epoch = next_machine_epoch();
-            m.stop_tunnel();
-            m.backend = None;
-            m.status_in_flight = None;
-            m.reconnect.cancel();
-            m.step = None;
-            m.state = ConnState::Off;
+            m.disconnect();
         }
         self.terminals.remove(&id);
         if self.pending_open.as_ref().is_some_and(|p| p.machine == id) {
@@ -1501,5 +1533,72 @@ mod tests {
             replacement.epoch, removed_install_epoch,
             "the old callback must not match the replacement's active installation"
         );
+    }
+
+    /// A `/api/graphs` answer of a backend that has seen `opus` run as `id`.
+    fn graphs_with(id: &str) -> serde_json::Value {
+        serde_json::json!({ "claude_models": [{ "asked": "opus", "id": id, "ms": 1 }] })
+    }
+
+    /// `docs/model-version-spec.md` V9: an older backend's answer isn't an empty table.
+    #[test]
+    fn v9_an_older_backend_is_told_from_an_empty_table() {
+        use serde_json::json;
+        assert_eq!(parse_claude_models(&json!({ "index": {}, "status": {}, "blocks": [] })), None);
+        assert_eq!(parse_claude_models(&json!({ "claude_models": [] })), Some(vec![]));
+        let newer = json!({ "claude_models": [
+            { "asked": "opus", "id": "claude-opus-5-6", "ms": 7, "later": true },
+            { "asked": 1 },
+        ] });
+        let row = SeenModel { asked: "opus".into(), id: "claude-opus-5-6".into(), ms: 7 };
+        assert_eq!(parse_claude_models(&newer), Some(vec![row]));
+    }
+
+    /// V9: the screens read the machine they show, never another's table in its place.
+    #[test]
+    fn v9_another_machine_shows_its_own_versions_or_none() {
+        let remote = |id: &str, graphs: Option<serde_json::Value>| {
+            let mut m = MachineConn::remote(MachineCfg { id: id.into(), target: id.into(), ..Default::default() });
+            m.claude_models = graphs.as_ref().and_then(parse_claude_models);
+            m
+        };
+        let machines = [
+            remote("a", Some(graphs_with("claude-opus-5-6"))),
+            remote("b", Some(graphs_with("claude-opus-5-5"))),
+            remote("older", Some(serde_json::json!({ "index": {} }))),
+            remote("off", None),
+        ];
+        let on = |id: &str| {
+            let rows = claude_models_of(&machines, &MachineId::Remote(id.into()));
+            rows.map(|r| crate::capabilities::ran_as(r, "opus").unwrap().id.clone())
+        };
+        assert_eq!((on("a").as_deref(), on("b").as_deref()), (Some("claude-opus-5-6"), Some("claude-opus-5-5")));
+        assert_eq!((on("older"), on("off"), on("gone")), (None, None, None));
+    }
+
+    /// V9: a new connection starts with nothing of the last one, and so does a disconnected machine.
+    #[test]
+    fn v9_reconnecting_or_disconnecting_forgets_the_versions() {
+        let mut m = MachineConn::remote(MachineCfg { id: "w".into(), target: "w".into(), ..Default::default() });
+        assert_eq!(m.claude_models, None);
+        m.claude_models = parse_claude_models(&graphs_with("claude-opus-5-5"));
+        assert!(m.claude_models.is_some());
+        let backend = Backend {
+            client: crate::remote::RemoteClient::new(1, "t".into()),
+            remote_label: Some("w".into()),
+            info: Default::default(),
+            features: Default::default(),
+        };
+        let info: ConnectInfo = serde_json::from_value(serde_json::json!({ "ok": true })).unwrap();
+        m.accept(backend, Arc::new(SshTunnel::idle()), &info);
+        assert!(m.connected());
+        assert_eq!(m.claude_models, None);
+
+        m.claude_models = parse_claude_models(&graphs_with("claude-opus-5-5"));
+        let epoch = m.epoch;
+        m.disconnect();
+        assert_eq!((m.claude_models.as_ref(), &m.state), (None, &ConnState::Off));
+        assert!(m.backend.is_none() && m.tunnel.is_none());
+        assert_ne!(m.epoch, epoch, "an answer still on its way is not taken in");
     }
 }

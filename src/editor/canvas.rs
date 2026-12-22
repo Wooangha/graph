@@ -1381,17 +1381,7 @@ impl GraphEditor {
             alpha(status_color(status), 0xbb)
         };
         // What it runs with, by its list name; `(기본값)` only in the tooltip (runtime-defaults 3.5).
-        let project_model = self.graph.default_models.get(&n.runtime).map_or("", |m| m.as_str());
-        let shown = super::defaults_ui::shown_default(
-            super::defaults_ui::Scope::Agent,
-            n.runtime,
-            &n.model,
-            project_model,
-            self.node_cli_defaults(n),
-            super::defaults_ui::Field::Model,
-            &self.model_names(n.runtime),
-        );
-        let (model, model_tip) = super::defaults_ui::canvas_model_text(n.runtime, &shown);
+        let (model, model_tip) = super::defaults_ui::canvas_model_text(n.runtime, &self.node_model_shown(n));
         let description = n.description.trim();
         let parent = n.spawned_by.and_then(|p| self.graph.node(p));
         let mut tooltip = match &live_line {

@@ -34,6 +34,8 @@ pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
 pub mod guard_notes;
 pub mod health;
 mod mirror;
+mod models_seen;
+pub use models_seen::{MODELS_SEEN_FILE, ModelsSeen};
 mod outside;
 pub use outside::{held_agents, limited_agents, waits_only_outside};
 mod pending;
@@ -78,6 +80,8 @@ mod graph_edits_tests;
 mod graph_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod models_seen_tests;
 #[cfg(test)]
 mod no_sandbox_tests;
 #[cfg(test)]
@@ -200,6 +204,7 @@ impl AgentRuntime {
                 create_graph: None,
                 blocks: Default::default(),
                 defaults: Default::default(),
+                models: Default::default(),
                 trim_keep: Default::default(),
                 ready: Default::default(),
             })),
@@ -238,6 +243,11 @@ impl AgentRuntime {
     /// Makes this runtime look at the backend's snapshot of the CLIs' defaults.
     pub fn share_defaults(&self, defaults: Arc<defaults::RuntimeDefaults>) {
         self.lock().defaults = defaults;
+    }
+
+    /// Makes this runtime note what Claude's models run as in the backend's table.
+    pub fn share_models(&self, models: Arc<ModelsSeen>) {
+        self.lock().models = models;
     }
 
     pub fn is_shutdown(&self) -> bool {

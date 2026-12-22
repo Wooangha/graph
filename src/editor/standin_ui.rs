@@ -35,9 +35,15 @@ const FOLLOW_GRAPH: &str = "graph";
 const NEVER: &str = "never";
 
 /// 으로 after a Hangul final consonant other than ㄹ, 로 otherwise. The CLIs' names end in a vowel
-/// as read in Korean: `Claude로`, `Codex로`, `Antigravity로`.
+/// as read in Korean: `Claude로`, `Codex로`, `Antigravity로`. A number is read in Korean too
+/// (`5.6으로`, `5.5로`), and M and N by their names, for a model's version (`Opus 5.6 (1M)으로`).
 pub(super) fn ro(word: &str) -> &'static str {
-    let last = word.chars().last().map_or(0, u32::from);
+    let last = word.trim_end_matches([')', ']']).chars().last();
+    // 영, 삼, 육; 엠, 엔.
+    if last.is_some_and(|c| matches!(c, '0' | '3' | '6' | 'M' | 'm' | 'N' | 'n')) {
+        return "으로";
+    }
+    let last = last.map_or(0, u32::from);
     match (0xAC00..=0xD7A3).contains(&last).then(|| (last - 0xAC00) % 28) {
         Some(final_consonant) if final_consonant != 0 && final_consonant != 8 => "으로",
         _ => "로",
@@ -734,6 +740,8 @@ mod tests {
             ["Claude로", "Codex로", "Antigravity로"]
         );
         assert_eq!((ro("한도"), ro("서울"), ro("집"), ro("")), ("로", "로", "으로", "로"));
+        let versions = ["Opus 5.6", "Opus 5.5", "Opus 5.10", "Opus 5.1", "Opus 4.8 (1M)", "claude-opus-4-8[1m]"];
+        assert_eq!(versions.map(ro), ["으로", "로", "으로", "로", "으로", "으로"]);
     }
 
     /// 자 1: `묻기` has the button, `기다리기` none and is off the badge; partly or wholly refused.

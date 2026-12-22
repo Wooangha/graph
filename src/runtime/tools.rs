@@ -98,6 +98,9 @@ impl AgentRuntime {
                     "last_tool": last_tool,
                     "open_requests_from_me": open_requests_from_me,
                 });
+                if let Some(version) = s.model_version(p) {
+                    peer["model_version"] = json!(version);
+                }
                 // Asking the user and waiting for the answer: no need to hurry it (ask-user 1.6).
                 if s.waits_for_user(p.id) {
                     peer["waiting_for_user"] = json!(true);

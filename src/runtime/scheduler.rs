@@ -107,6 +107,8 @@ pub(super) enum Ev {
     /// "You've hit your limit"): shown and kept like [`Ev::Text`], but no sign the model answered.
     CliText(String),
     Draft(String),
+    /// The model that answered (`docs/model-version-spec.md` 2), taken out before the others apply.
+    Model(String),
     Final(String),
     Failed(String),
     ClaudeQuotaRejected(crate::quota::ClaudeRejection),
@@ -258,10 +260,7 @@ fn normalize_claude_usage(node: &mut NodeState, events: Vec<Ev>) -> Vec<Ev> {
             if current_session && (cumulative.is_some() || baseline.is_none()) {
                 node.claude_cost = Some(super::ClaudeCostBaseline { session_id: session, total_cost_usd: cumulative });
             }
-            let text = cost.map_or_else(
-                || "턴 종료 · 비용을 확인하지 못했어요".into(),
-                |cost| format!("턴 종료 · 비용 ${cost:.4}"),
-            );
+            let text = super::models_seen::turn_end_line(node.turn_model.as_deref(), cost);
             normalized.push(Ev::summary(text, input, output, cost));
             normalized.push(Ev::Usage { input, output, cost });
         } else {
@@ -314,6 +313,7 @@ pub(super) fn apply_events_to_node(node: &mut NodeState, events: Vec<Ev>, out: &
                     out.final_text = text;
                 }
             }
+            Ev::Model(_) => {}
             Ev::Failed(msg) => out.error = Some(msg),
             Ev::ClaudeQuotaRejected(info) => {
                 let current = out.claude_rejection.get_or_insert_with(Default::default);
@@ -612,7 +612,7 @@ impl AgentRuntime {
         &self,
         id: u64,
         seq: u64,
-        events: Vec<Ev>,
+        mut events: Vec<Ev>,
         out: &mut TurnOutcome,
         last_touch: &mut Instant,
     ) -> bool {
@@ -628,6 +628,9 @@ impl AgentRuntime {
         if !s.nodes.get(&id).is_some_and(|n| n.turn_seq == seq && n.finished_seq != Some(seq)) {
             return false;
         }
+        // Not a change of the graph: it is noted below, and alone it redraws nothing.
+        let seen = s.take_model(id, &mut events);
+        let redraw = !events.is_empty();
         let request = s.nodes.get(&id).and_then(|n| n.active);
         // A probe whose model has begun to answer got past the limit (it fails at the start).
         if events.iter().any(|e| match e {
@@ -669,7 +672,12 @@ impl AgentRuntime {
         apply_events_to_node(n, events, out);
         n.swap_out_standin(own_first_done);
         drop(s);
-        self.bump();
+        if redraw {
+            self.bump();
+        }
+        if let Some(seen) = seen {
+            seen.note();
+        }
         true
     }
 
@@ -1930,6 +1938,7 @@ fn begin_turn(
     if let Some(req) = active.and_then(|id| s.requests.get_mut(&id)) {
         req.started_ms.get_or_insert_with(|| chrono::Local::now().timestamp_millis());
     }
+    s.begin_model(id, &node_cfg);
     let system = s.system_text(&node_cfg);
     // No folder: an empty path, which the launcher refuses before starting anything.
     let workdir = s.graph.workdir_for(&node_cfg).unwrap_or_default();
@@ -2040,6 +2049,7 @@ mod tests {
             create_graph: None,
             blocks: Default::default(),
             defaults: Default::default(),
+            models: Default::default(),
             trim_keep: Default::default(),
             ready: Default::default(),
         };

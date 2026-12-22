@@ -607,6 +607,10 @@ pub struct NodeState {
     pub(super) session_epoch: u64,
     pub(super) turn_session_epoch: u64,
     pub(super) turn_runtime: Option<crate::model::Runtime>,
+    /// The model the running turn asked its CLI for, and the one its CLI last said answered
+    /// (`docs/model-version-spec.md` 2). Never saved.
+    pub(super) turn_asked: String,
+    pub(super) turn_model: Option<String>,
     pub token: String,
     pub(super) process: Option<Arc<Mutex<super::proc::ProcessTree>>>,
     /// Numbers this node's turns: answers from an older turn (a CLI still exiting after a stop)
@@ -722,6 +726,8 @@ impl NodeState {
             session_epoch: 0,
             turn_session_epoch: 0,
             turn_runtime: None,
+            turn_asked: String::new(),
+            turn_model: None,
             token,
             process: None,
             turn_seq: 0,

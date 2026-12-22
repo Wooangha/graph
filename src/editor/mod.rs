@@ -6,6 +6,7 @@ mod askpass_ui;
 mod attention;
 mod budget_ui;
 mod canvas;
+mod claude_ui;
 mod cli_ui;
 mod clip;
 mod components;

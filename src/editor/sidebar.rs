@@ -12,11 +12,14 @@ use crate::quota::{self, QuotaInfo};
 use crate::quota_ahead;
 use crate::runtime::{Status, Usage};
 
+use super::claude_ui;
 use super::components::{
     OneLine, PARTIAL_COST_TIP, card, chip, cost_label, dot, ghost, icon_button, limit_meter, meta_text, meter_color,
     section_label, setting, status_pill, summed_usage, tab_button, tip, toggle_line, toggle_row, usage_breakdown,
 };
-use super::defaults_ui::{Field, Scope, Shown, agy_effort, runtime_defaults, shown_default, source_text};
+use super::defaults_ui::{
+    Field, Scope, Shown, agy_effort, canvas_model_text, runtime_defaults, shown_default, source_text,
+};
 use super::limits_ui::{
     bumped_running, cap_text, finite_cap, near_cap, spawn_hint, toggled_running, unlimited_advice, unlimited_tip,
 };
@@ -718,11 +721,23 @@ impl GraphEditor {
             let current = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
             let current_effort = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
             let (cli, names) = (runtime_defaults(self.health.as_ref(), rt), self.model_names(rt));
+            let shown = |graph: &str, field| {
+                shown_default(
+                    Scope::Project,
+                    rt,
+                    "",
+                    graph,
+                    cli,
+                    field,
+                    &names,
+                    self.claude_models().unwrap_or_default(),
+                )
+            };
             let defaults = FieldDefaults {
                 scope: Scope::Project,
                 project_model: current.clone(),
-                model: shown_default(Scope::Project, rt, "", &current, cli, Field::Model, &names),
-                effort: shown_default(Scope::Project, rt, "", &current_effort, cli, Field::Effort, &names),
+                model: shown(&current, Field::Model),
+                effort: shown(&current_effort, Field::Effort),
             };
             let (model, effort) = self.model_effort_dropdowns(
                 &format!("dm-{}", rt.label()),
@@ -1024,6 +1039,7 @@ impl GraphEditor {
     /// Turn and agent budgets with meters, plus tokens and cost per runtime and per agent.
     fn render_usage_card(&self) -> impl IntoElement + use<> {
         struct Row {
+            id: u64,
             name: String,
             runtime: Runtime,
             usage: Usage,
@@ -1041,6 +1057,7 @@ impl GraphEditor {
                 .filter_map(|n| {
                     let st = s.nodes.get(&n.id)?;
                     Some(Row {
+                        id: n.id,
                         name: n.name.clone(),
                         runtime: n.runtime,
                         usage: st.usage,
@@ -1099,32 +1116,15 @@ impl GraphEditor {
             );
         }
         let agent_rows = rows.iter().filter(|r| r.turns > 0 || r.usage.has_usage).map(|r| {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div().flex().items_center().gap_2().child(dot(r.runtime.color(), 6.)).child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(rgb(TEXT))
-                            .child(r.name.clone()),
-                    ),
-                )
-                .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(FAINT)).child(format!(
-                    "{} · {}",
-                    cap_text("턴", u64::from(r.turns), r.max_turns),
-                    usage_breakdown(&r.usage, false).text
-                )))
-                .children(
-                    r.standin
-                        .iter()
-                        .map(|l| div().w_full().whitespace_normal().text_xs().text_color(rgb(FAINT)).child(l.clone())),
-                )
+            let model = self.graph.node(r.id).map(|n| canvas_model_text(n.runtime, &self.node_model_shown(n)).0);
+            let head =
+                usage_head(r.runtime, usage_name(r.name.clone()), model.map(|m| usage_model(("usage-model", r.id), m)));
+            let numbers = format!(
+                "{} · {}",
+                cap_text("턴", u64::from(r.turns), r.max_turns),
+                usage_breakdown(&r.usage, false).text
+            );
+            usage_row(head, std::iter::once(numbers).chain(r.standin.iter().cloned()).map(usage_line))
         });
         let any_agent = rows.iter().any(|r| r.turns > 0 || r.usage.has_usage);
 
@@ -1620,10 +1620,13 @@ impl GraphEditor {
         let project_model = self.graph.default_models.get(&rt).cloned().unwrap_or_default();
         let project_effort = self.graph.default_efforts.get(&rt).cloned().unwrap_or_default();
         let (cli, names) = (self.node_cli_defaults(node), self.model_names(rt));
+        let shown = |graph: &str, field| {
+            shown_default(Scope::Agent, rt, "", graph, cli, field, &names, self.claude_models().unwrap_or_default())
+        };
         let defaults = FieldDefaults {
             scope: Scope::Agent,
-            model: shown_default(Scope::Agent, rt, "", &project_model, cli, Field::Model, &names),
-            effort: shown_default(Scope::Agent, rt, "", &project_effort, cli, Field::Effort, &names),
+            model: shown(&project_model, Field::Model),
+            effort: shown(&project_effort, Field::Effort),
             project_model,
         };
         let (model_select, effort_select) = self.model_effort_dropdowns(
@@ -2660,6 +2663,71 @@ impl GraphEditor {
 /// Called with the value picked from a dropdown.
 pub(super) type Pick = Rc<dyn Fn(&mut GraphEditor, String, &mut Context<GraphEditor>)>;
 
+const USAGE_MODEL_TIP: &str = "지금 쓰는 모델이에요. 사용량에는 전에 쓴 모델의 것도 들어 있어요";
+
+/// An agent's row in the usage tab: whose it is, then its numbers on lines of their own.
+fn usage_row(head: gpui::Div, lines: impl IntoIterator<Item = gpui::Div>) -> gpui::Div {
+    div().w_full().flex().flex_col().gap_2().child(head).children(lines)
+}
+
+fn usage_line(text: String) -> gpui::Div {
+    div().w_full().whitespace_normal().text_xs().text_color(rgb(FAINT)).child(text)
+}
+
+/// The first line of an agent's row in the usage tab: whose it is, then the model it is set to run
+/// with. The name takes the room it needs; the model is what gets cut (model-version spec 4.3).
+fn usage_head(rt: Runtime, name: gpui::Div, model: Option<gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(dot(rt.color(), 6.))
+        .child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap_2().child(name).children(model))
+}
+
+fn usage_name(name: String) -> gpui::Div {
+    div().relative().flex_none().max_w_full().one_line().text_xs().text_color(rgb(TEXT)).child(name)
+}
+
+/// The tooltip starts with the whole text when it is cut short, as a dropdown's does.
+fn usage_model(id: impl Into<gpui::ElementId>, text: String) -> gpui::Stateful<gpui::Div> {
+    let cut: Rc<std::cell::Cell<bool>> = Rc::default();
+    let full = text.clone();
+    div()
+        .id(id.into())
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .one_line()
+        .text_xs()
+        .text_color(rgb(FAINT))
+        .child(text.clone())
+        .child(measure_cut(text, cut.clone()))
+        .tooltip(move |window, cx| {
+            tip(closed_tooltip(&full, cut.get(), Some(USAGE_MODEL_TIP)).unwrap_or_default())(window, cx)
+        })
+}
+
+/// Measures `text` against the box it is put in at each paint: whether it is `cut` short there.
+fn measure_cut(text: impl Into<SharedString>, cut: Rc<std::cell::Cell<bool>>) -> impl IntoElement {
+    let text = text.into();
+    gpui::canvas(
+        move |bounds, window, _| {
+            let style = window.text_style();
+            let size = style.font_size.to_pixels(window.rem_size());
+            let run = style.to_run(text.len());
+            let width = window.text_system().shape_line(text, size, &[run], None).width;
+            cut.set(width > bounds.size.width);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// One item of a dropdown, with a faint second line under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DropOption {
@@ -2737,6 +2805,43 @@ fn popup_rows(options: &[DropOption], disabled_reason: Option<&str>) -> Vec<Popu
         Some(reason) => vec![PopupRow::Reason(reason.to_string())],
         None => (0..options.len()).map(PopupRow::Pick).collect(),
     }
+}
+
+/// The box of an open dropdown's rows.
+fn drop_panel(id: SharedString) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .occlude()
+        .min_w(px(200.))
+        .max_w(px(320.))
+        .max_h(px(320.))
+        .overflow_y_scroll()
+        .p_1()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .shadow_lg()
+        .text_sm()
+        .text_color(rgb(TEXT))
+}
+
+/// One option in it; `on`: the one in use.
+fn drop_row(id: SharedString, on: bool, text: gpui::Div) -> gpui::Stateful<gpui::Div> {
+    menu_item(id)
+        .when(on, |d| d.bg(alpha(ACCENT, 0x22)))
+        .child(div().w(px(12.)).text_xs().text_color(rgb(ACCENT)).child(if on { "✓" } else { "" }))
+        .child(text)
+}
+
+/// An option's name, and its second line. A name an agent or a file wrote can be longer than the
+/// box: it wraps rather than being cut.
+fn drop_text(label: String, sub: Option<String>) -> gpui::Div {
+    div().flex_1().min_w_0().flex().flex_col().child(div().whitespace_normal().child(label)).children(
+        sub.map(|s| div().text_xs().line_height(relative(1.4)).text_color(rgb(FAINT)).whitespace_normal().child(s)),
+    )
 }
 
 /// Keys that open (or close) a dropdown that has the focus, as a click does.
@@ -2833,31 +2938,14 @@ impl GraphEditor {
         let open = self.open_select.as_deref() == Some(key.as_str());
         let (focus, cut) = self.dropdown_handles(&key, cx);
         let list = open.then(|| {
-            let mut panel = div()
-                .id(SharedString::from(format!("{key}-list")))
-                .occlude()
-                .min_w(px(200.))
-                .max_w(px(320.))
-                .max_h(px(320.))
-                .overflow_y_scroll()
-                .p_1()
-                .flex()
-                .flex_col()
-                .rounded_lg()
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .shadow_lg()
-                .text_sm()
-                .text_color(rgb(TEXT))
-                .on_mouse_down_out(cx.listener({
-                    let key = key.clone();
-                    // Before what was pressed takes the focus itself (this runs first).
-                    move |this, _: &MouseDownEvent, window, cx| {
-                        this.close_dropdown(window, cx);
-                        this.popup_dismissed = Some((key.clone(), std::time::Instant::now()));
-                    }
-                }));
+            let mut panel = drop_panel(SharedString::from(format!("{key}-list"))).on_mouse_down_out(cx.listener({
+                let key = key.clone();
+                // Before what was pressed takes the focus itself (this runs first).
+                move |this, _: &MouseDownEvent, window, cx| {
+                    this.close_dropdown(window, cx);
+                    this.popup_dismissed = Some((key.clone(), std::time::Instant::now()));
+                }
+            }));
             for row in popup_rows(&options, disabled_reason.as_deref()) {
                 let i = match row {
                     PopupRow::Reason(reason) => {
@@ -2879,52 +2967,19 @@ impl GraphEditor {
                 let on = value == current;
                 let pick = pick.clone();
                 panel = panel.child(
-                    menu_item(SharedString::from(format!("{key}-opt-{i}")))
-                        .when(on, |d| d.bg(alpha(ACCENT, 0x22)))
-                        .child(div().w(px(12.)).text_xs().text_color(rgb(ACCENT)).child(if on { "✓" } else { "" }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().whitespace_nowrap().child(label))
-                                .children(sub.map(|s| {
-                                    div()
-                                        .text_xs()
-                                        .line_height(relative(1.4))
-                                        .text_color(rgb(FAINT))
-                                        .whitespace_normal()
-                                        .child(s)
-                                })),
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    drop_row(SharedString::from(format!("{key}-opt-{i}")), on, drop_text(label, sub)).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.close_dropdown(window, cx);
                             pick(this, value.clone(), cx);
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 );
             }
             deferred(anchored().anchor(Anchor::TopLeft).offset(point(px(0.), px(34.))).snap_to_window().child(panel))
         });
         // Measures the closed text against its box at each paint: cut short, the tooltip leads with it.
-        let measure = {
-            let (cut, text) = (cut.clone(), SharedString::from(label.clone()));
-            gpui::canvas(
-                move |bounds, window, _| {
-                    let style = window.text_style();
-                    let size = style.font_size.to_pixels(window.rem_size());
-                    let run = style.to_run(text.len());
-                    let width = window.text_system().shape_line(text, size, &[run], None).width;
-                    cut.set(width > bounds.size.width);
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-        };
+        let measure = measure_cut(label.clone(), cut.clone());
         let source = disabled_reason.or(tooltip);
         let has_tooltip = source.is_some() || cut.get();
         let full = label.clone();
@@ -3022,7 +3077,8 @@ impl GraphEditor {
     /// The model and effort dropdowns for one runtime. Antigravity bakes effort into the model id
     /// (`gemini-4-neon-high`), so its model list shows families and its effort list shows only the
     /// efforts that family comes in. Left empty, each reads as `defaults`, with where its value
-    /// comes from in its tooltip and under its empty item.
+    /// comes from in its tooltip and under its empty item. Claude's list and tooltips have the
+    /// versions that ran on this machine (`docs/model-version-spec.md` 4.1).
     #[allow(clippy::too_many_arguments)]
     fn model_effort_dropdowns(
         &self,
@@ -3036,6 +3092,7 @@ impl GraphEditor {
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let machine = self.source_machine();
+        let (seen, now) = (self.claude_models(), chrono::Utc::now().timestamp_millis());
         let model_source = source_text(machine.as_deref(), rt, Field::Model, &defaults.model);
         let default =
             DropOption { value: String::new(), label: defaults.model.text.clone(), sub: model_source.clone() };
@@ -3066,6 +3123,10 @@ impl GraphEditor {
                 set_model(this, id, cx)
             });
             (opts, base.to_string(), pick)
+        } else if let Some(names) = known.as_ref().filter(|_| rt == Runtime::ClaudeCli) {
+            let model = model.trim();
+            let opts = claude_ui::model_options(default, names, model, seen.unwrap_or_default(), now);
+            (opts, model.to_string(), set_model)
         } else {
             let mut opts: Vec<DropOption> =
                 known.unwrap_or_default().into_iter().map(|(v, l)| DropOption::new(v, l)).collect();
@@ -3089,7 +3150,13 @@ impl GraphEditor {
         })
         .chain(efforts.into_iter().map(|e| DropOption::new(e, e)))
         .collect();
-        let model_tip = model_source.filter(|_| model.trim().is_empty());
+        let model_tip = match model.trim() {
+            "" => claude_ui::default_tip(model_source, &defaults.model, now),
+            picked if rt == Runtime::ClaudeCli => {
+                claude_ui::picked_tip(picked, &self.model_names(rt), seen, machine.as_deref(), now)
+            }
+            _ => None,
+        };
         let effort_tip = effort_source.filter(|_| effort.trim().is_empty() && !effort_shown.disabled);
         let m = self.dropdown(format!("{key}-model"), model_opts, &model_current, set_model, model_tip, None, cx);
         let e =
@@ -3101,6 +3168,180 @@ impl GraphEditor {
 #[cfg(test)]
 mod model_list_tests {
     use super::*;
+
+    /// `docs/model-version-spec.md` V14 in a real gpui layout (the headless platform, as the update
+    /// card's test), at the narrowest sidebar: in an agent's usage row the model gives way to the
+    /// name and never to the numbers, and the model list's rows neither overlap nor get cut.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v14_usage_rows_and_the_model_list_fit_the_narrowest_sidebar() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+
+        use gpui::{Bounds, Pixels, Render, WindowBounds, WindowOptions, size};
+
+        use crate::capabilities::SeenModel;
+        use crate::editor::theme::{SIDEBAR_MIN_W, UI_FONT};
+
+        type Cut = Rc<Cell<bool>>;
+        type Seen = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
+        /// Records the bounds of the element it is put in (absolute, so it takes no room).
+        fn probe(seen: &Seen, key: String) -> impl IntoElement {
+            let seen = seen.clone();
+            gpui::canvas(
+                move |b, _, _| {
+                    seen.borrow_mut().insert(key, b);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        }
+        struct Page(Box<dyn Fn() -> AnyElement>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.0)()
+            }
+        }
+
+        let long_name = "아주 긴 이름의 에이전트 ".repeat(8);
+        // The agent, its model, and which of the two is cut short.
+        let agents: Vec<(String, &str, bool, bool)> = vec![
+            ("head".into(), "Claude · Opus 5.6", false, false),
+            ("dev-lead".into(), "Codex · gpt-6.1-sol", false, false),
+            ("오래 걸리는 조사를 맡은 에이전트".into(), "Antigravity · Gemini 4 Neon (High)", false, true),
+            (long_name, "Claude · Opus 5.6", true, true),
+        ];
+        let numbers = "턴 1234 / 5678 · 입력 123.4M · 출력 56.7M · $1234.567";
+        let row = |asked: &str, id: &str| SeenModel { asked: asked.into(), id: id.into(), ms: 0 };
+        let rows = [
+            row("opus", "claude-opus-5-6"),
+            row("sonnet", "claude-opus-5-5"),
+            row("opus[1m]", "us.anthropic.claude-opus-4-1-20250805-v1:0[1m]"),
+        ];
+        let default = DropOption {
+            value: String::new(),
+            label: "기본값 · Opus 5.6".into(),
+            sub: Some("이 PC의 ~/.claude/settings.json에 있는 \"model\" 값이에요".into()),
+        };
+        let names = Runtime::ClaudeCli.model_options();
+        // The value in use can be any name an agent or a file wrote.
+        let current = "my-company-proxy.example.com/anthropic/a-model-of-our-own";
+        let options = claude_ui::model_options(default, &names, current, &rows, 200 * 86_400_000);
+        assert_eq!(options.len(), 1 + 4 + 4);
+
+        let seen: Seen = Rc::default();
+        // Whether a name or a model is cut short, by the measure the tooltip goes by.
+        let cuts: Rc<Vec<(Cut, Cut)>> = Rc::new(agents.iter().map(|_| Default::default()).collect());
+        // Lists without second lines, as the effort's and Antigravity's: the box takes their width.
+        let plain = ["high", "기본 · xhigh", "Gemini 4 Neon Deep Think (Preview)"];
+        let build = {
+            let (seen, cuts, agents, options) = (seen.clone(), cuts.clone(), agents.clone(), options.clone());
+            move || {
+                let usage = agents.iter().enumerate().map(|(i, (name, model, ..))| {
+                    let key = |part: &str| format!("{i}/{part}");
+                    let (name_cut, model_cut) = &cuts[i];
+                    let head = usage_head(
+                        Runtime::ClaudeCli,
+                        usage_name(name.clone())
+                            .child(measure_cut(name.clone(), name_cut.clone()))
+                            .child(probe(&seen, key("name"))),
+                        Some(
+                            usage_model(("model", i), model.to_string())
+                                .child(measure_cut(model.to_string(), model_cut.clone()))
+                                .child(probe(&seen, key("model"))),
+                        ),
+                    );
+                    let line = usage_line(numbers.into()).relative().child(probe(&seen, key("numbers")));
+                    usage_row(head, [line]).relative().child(probe(&seen, key("row")))
+                });
+                let list = options.iter().enumerate().map(|(i, o)| {
+                    let text = drop_text(o.label.clone(), o.sub.clone()).relative();
+                    drop_row(format!("opt-{i}").into(), i == 5, text.child(probe(&seen, format!("text{i}"))))
+                        .relative()
+                        .child(probe(&seen, format!("opt{i}")))
+                });
+                let panel = drop_panel("list".into()).relative().child(probe(&seen, "panel".into())).children(list);
+                div()
+                    .w(px(SIDEBAR_MIN_W))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_4()
+                    .font_family(UI_FONT)
+                    .child(card().w_full().relative().child(probe(&seen, "card".into())).children(usage))
+                    .child(panel)
+                    .children(plain.map(|label| {
+                        let text = drop_text(label.into(), None).relative().child(probe(&seen, label.into()));
+                        drop_panel(format!("{label}-list").into()).child(drop_row("plain".into(), false, text))
+                    }))
+                    .into_any_element()
+            }
+        };
+
+        let opened: Rc<RefCell<Option<String>>> = Rc::default();
+        let app = gpui::Application::with_platform(gpui_platform::current_platform(true));
+        let result = opened.clone();
+        app.run(move |cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(3000.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            // Opening draws the window once: the probes have their bounds by then.
+            let task = cx.open_window(options, move |_, cx| cx.new(|_| Page(Box::new(build))));
+            cx.spawn(async move |cx| {
+                *result.borrow_mut() = Some(match task.await {
+                    Ok(_) => "opened".into(),
+                    Err(e) => format!("{e:#}"),
+                });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(opened.borrow().as_deref(), Some("opened"));
+
+        let seen = seen.borrow();
+        let at = |key: &str| *seen.get(key).unwrap_or_else(|| panic!("{key} was not laid out"));
+        let slack = px(0.5);
+        let inside = at("card");
+        let inside = (inside.left() + px(16.), inside.right() - px(16.));
+        for (i, (_, _, name_cut, model_cut)) in agents.iter().enumerate() {
+            let part = |p: &str| at(&format!("{i}/{p}"));
+            let (name, model, line, row) = (part("name"), part("model"), part("numbers"), part("row"));
+            assert_eq!((cuts[i].0.get(), cuts[i].1.get()), (*name_cut, *model_cut), "{i}: {name:?} {model:?}");
+            assert!(name.left() >= inside.0 && name.right() <= inside.1 + slack, "{i}: {name:?} {inside:?}");
+            assert!(model.left() >= name.right(), "{i}: the model is after the name: {name:?} {model:?}");
+            assert!(*name_cut || model.right() <= inside.1 + slack, "{i}: {model:?} {inside:?}");
+            assert!(name.size.height < px(12. * 1.8 * 1.5), "{i}: one line: {name:?}");
+            assert!(line.top() >= name.bottom() && line.top() >= model.bottom(), "{i}: {name:?} {model:?} {line:?}");
+            assert_eq!((line.left(), line.right()), (row.left(), row.right()), "{i}: the numbers have the whole row");
+            assert!(row.right() <= inside.1 + slack && line.bottom() <= row.bottom() + slack, "{i}: {row:?}");
+        }
+        // Short names don't wrap, whatever the width of their list.
+        let one_line = at("high").size.height;
+        for label in plain {
+            assert_eq!(at(label).size.height, one_line, "{label}");
+        }
+        let panel = at("panel");
+        assert!(panel.right() <= px(SIDEBAR_MIN_W), "{panel:?}");
+        for (i, o) in options.iter().enumerate() {
+            let (text, row) = (at(&format!("text{i}")), at(&format!("opt{i}")));
+            assert!(row.left() >= panel.left() && row.right() <= panel.right(), "{}: {row:?} {panel:?}", o.label);
+            assert!(text.top() >= row.top() && text.bottom() <= row.bottom() + slack, "{}: {text:?} {row:?}", o.label);
+            assert!(text.right() <= row.right(), "{}: {text:?} {row:?}", o.label);
+            // Taller than one line: a name with a second line, and the long one, which wraps.
+            assert!(text.size.height > one_line * 1.5, "{}: {text:?}", o.label);
+            if let Some(next) = seen.get(&format!("opt{}", i + 1)) {
+                assert!(next.top() + slack >= row.bottom(), "{}: {row:?} {next:?}", o.label);
+            }
+        }
+    }
 
     /// A disabled dropdown (`docs/runtime-defaults-spec.md` 3.3, test 22): a click, Enter or Space
     /// opens it to its reason alone, with nothing to pick.

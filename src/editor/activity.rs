@@ -3891,6 +3891,11 @@ mod tests {
         let usage = Some(crate::runtime::Usage::default());
         assert!(is_turn_summary_system(&LogEntry { usage, ..mk(3, LogKind::System, "turn ended") }));
         assert!(is_turn_summary_system(&mk(3, LogKind::System, "턴 종료 · 비용 $0.01")));
+        // With the model that ran (`docs/model-version-spec.md` V10), also from a log without `usage`.
+        for text in ["턴 종료 · Opus 5.6 · 비용 $0.0123", "턴 종료 · Opus 5.6 · 비용을 확인하지 못했어요"]
+        {
+            assert!(is_turn_summary_system(&mk(3, LogKind::System, text)), "{text}");
+        }
         assert!(!is_turn_summary_system(&mk(3, LogKind::System, "알림 · lead: 턴 종료 · 아님")));
 
         let unnamed = LogEntry { tool_name: Some("list_peers".into()), ..mk(4, LogKind::Tool, "") };

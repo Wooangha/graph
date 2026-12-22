@@ -4,6 +4,7 @@
 //! Profiles are short, practical hints, not benchmarks. Codex model descriptions come from Codex's
 //! own model catalog when it exists, so new models describe themselves.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{AgentNode, Runtime};
@@ -93,6 +94,126 @@ pub fn agy_families(options: &[(String, String)]) -> Vec<AgyFamily> {
         f.efforts.dedup();
     }
     out
+}
+
+/// A model Claude's CLI said it really ran (`id`, "claude-opus-5-6") for what it was asked to run
+/// (`asked`: an alias, a full name, or "" for its own default), and when that was last seen
+/// (`docs/model-version-spec.md` 2). Saved by the backend and sent in `/api/graphs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenModel {
+    pub asked: String,
+    pub id: String,
+    /// Unix ms.
+    pub ms: i64,
+}
+
+/// What `asked` last ran as: the newest row for it (the later one of two at the same time).
+pub fn ran_as<'a>(seen: &'a [SeenModel], asked: &str) -> Option<&'a SeenModel> {
+    seen.iter().filter(|s| s.asked == asked).max_by_key(|s| s.ms)
+}
+
+/// A Claude model name taken apart (spec 3).
+struct ClaudeName<'a> {
+    words: Vec<&'a str>,
+    /// One or two numbers, the major one first.
+    version: Vec<&'a str>,
+    /// Asked for with the long context (`[1m]`).
+    long: bool,
+}
+
+/// Reads a Claude model name by its shape alone, so new models read without a change here. `None`:
+/// another shape.
+fn parse_claude_name(lower: &str) -> Option<ClaudeName<'_>> {
+    let (_, rest) = lower.trim().split_once("claude-")?;
+    let (rest, long) = rest.strip_suffix("[1m]").map_or((rest, false), |r| (r, true));
+    let rest = strip_bedrock_version(rest);
+    let rest = strip_date(rest);
+    let rest = rest.strip_suffix("-latest").unwrap_or(rest);
+    let parts: Vec<&str> = rest.split('-').collect();
+    let is_word = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase());
+    let is_number = |p: &&str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    // The numbers stand together, after the words or before them.
+    let numbers_first = parts.first().is_some_and(is_number);
+    let split = parts.iter().position(|p| is_number(p) != numbers_first)?;
+    let (head, tail) = parts.split_at(split);
+    let (version, words) = if numbers_first { (head, tail) } else { (tail, head) };
+    let fits = words.iter().all(is_word) && version.iter().all(is_number) && version.len() <= 2;
+    fits.then(|| ClaudeName { words: words.to_vec(), version: version.to_vec(), long })
+}
+
+/// `…-v1:0` and `…-v1` → `…`.
+fn strip_bedrock_version(name: &str) -> &str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match name.rsplit_once("-v") {
+        Some((base, v)) if v.split_once(':').map_or(digits(v), |(a, b)| digits(a) && digits(b)) => base,
+        _ => name,
+    }
+}
+
+/// `…-20251001` and `…@20251001` → `…`.
+fn strip_date(name: &str) -> &str {
+    match name.rsplit_once(['-', '@']) {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// How a Claude model name is shown: `claude-opus-5-6` → `Opus 5.6` (spec 3). `None` for an alias
+/// and for a name of another shape: show it as it is, never a guess.
+pub fn claude_label(id: &str) -> Option<String> {
+    let lower = id.to_ascii_lowercase();
+    let name = parse_claude_name(&lower)?;
+    let words: Vec<String> = name
+        .words
+        .iter()
+        .map(|w| {
+            let (first, rest) = w.split_at(1);
+            first.to_ascii_uppercase() + rest
+        })
+        .collect();
+    let long = if name.long { " (1M)" } else { "" };
+    Some(format!("{} {}{long}", words.join(" "), name.version.join(".")))
+}
+
+/// Which family and version a Claude model name says, to group and sort names.
+#[cfg(any(feature = "gui", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeVersion {
+    /// Lower case, as the aliases are: `opus`.
+    pub family: String,
+    /// Major then minor, as numbers: 5.10 is above 5.9.
+    pub version: Vec<u32>,
+    /// Asked for with the long context (`[1m]`).
+    pub long: bool,
+}
+
+/// [`ClaudeVersion`] of the names [`claude_label`] reads; `None` for the others.
+#[cfg(any(feature = "gui", test))]
+pub fn claude_version(id: &str) -> Option<ClaudeVersion> {
+    let lower = id.to_ascii_lowercase();
+    let name = parse_claude_name(&lower)?;
+    let version = name.version.iter().map(|n| n.parse()).collect::<Result<_, _>>().ok()?;
+    Some(ClaudeVersion { family: name.words.join(" "), version, long: name.long })
+}
+
+/// [`claude_label`], or the name itself when it can't be read.
+pub fn claude_label_or_id(id: &str) -> String {
+    claude_label(id).unwrap_or_else(|| id.to_string())
+}
+
+/// What a Claude model setting shows (spec 3): the version it names, else the version it last ran
+/// as (`seen`: that machine's), else its name in the model list `names`, else itself. A version of
+/// another family than the setting says is shown with it: `opusplan · Opus 5.6`.
+#[cfg(any(feature = "gui", test))]
+pub fn claude_model_text(value: &str, names: &[(String, String)], seen: &[SeenModel]) -> String {
+    if let Some(label) = claude_label(value) {
+        return label;
+    }
+    let name = names.iter().find(|(id, _)| !id.is_empty() && id == value).map_or(value, |(_, label)| label.as_str());
+    let Some(ran) = ran_as(seen, value) else { return name.to_string() };
+    let text = claude_label_or_id(&ran.id);
+    let same = name.is_empty() || text.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    if same { text } else { format!("{name} · {text}") }
 }
 
 /// One profile: what the agent is good at, what to avoid, and relative speed/cost.
@@ -298,5 +419,152 @@ mod tests {
         let neon = profile(Runtime::Agy, "gemini-4-neon-xhigh", "");
         assert!(neon.summary.contains("xhigh effort"), "{}", neon.summary);
         assert!(profile(Runtime::CodexCli, "", "").one_line().contains("precise"));
+    }
+
+    fn seen(asked: &str, id: &str, ms: i64) -> SeenModel {
+        SeenModel { asked: asked.into(), id: id.into(), ms }
+    }
+
+    /// `docs/model-version-spec.md` V1: every row of the table in 3, and what must not be read.
+    #[test]
+    fn v1_claude_names_read_by_their_shape() {
+        for (id, label) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-opus-5", "Opus 5"),
+            ("claude-3-5-haiku-20241022", "Haiku 3.5"),
+            ("claude-opus-4-8[1m]", "Opus 4.8 (1M)"),
+            ("us.anthropic.claude-opus-4-1-20250805-v1:0", "Opus 4.1"),
+            ("claude-newname-7-1", "Newname 7.1"),
+            // The other endings the rules name, and more than one word.
+            ("claude-opus-4-1@20250805", "Opus 4.1"),
+            ("anthropic.claude-opus-4-6-v1", "Opus 4.6"),
+            ("claude-3-5-haiku-latest", "Haiku 3.5"),
+            ("Claude-Opus-5-10", "Opus 5.10"),
+            ("claude-new-name-7", "New Name 7"),
+        ] {
+            assert_eq!(claude_label(id).as_deref(), Some(label), "{id}");
+        }
+        for id in [
+            "opus",
+            "claude-opus",
+            "my-proxy/model",
+            "",
+            "claude-",
+            "claude-5-6",
+            "claude-opus-5-6-1",
+            "claude-opus-5-fast-1",
+            "claude-opus-5-fast",
+            "claude-opus-123",
+            "claude-오퍼스-5-6",
+            "클로드-opus-5",
+            "claude-opus--5",
+            "claude-opus-20250805",
+            "gpt-6.1-sol",
+        ] {
+            assert_eq!(claude_label(id), None, "{id}");
+        }
+    }
+
+    /// V6 (the order): versions compare as numbers, and whatever is around a name doesn't count.
+    #[test]
+    fn v6_versions_compare_as_numbers() {
+        let v = |id: &str| claude_version(id).unwrap();
+        assert!(v("claude-opus-5-10").version > v("claude-opus-5-9").version);
+        assert!(v("claude-opus-5-1").version > v("claude-opus-5").version);
+        assert!(v("claude-opus-10").version > v("claude-opus-9-9").version);
+        assert_eq!(v("claude-3-5-haiku-20241022"), v("us.anthropic.Claude-Haiku-3-5-v1:0"));
+        let long = v("claude-new-name-4-8[1m]");
+        assert_eq!((long.family.as_str(), long.version, long.long), ("new name", vec![4, 8], true));
+        assert_eq!(claude_version("opus"), None);
+    }
+
+    /// V3 (the lookup): the newest row of that setting; of two at one time, the later one.
+    #[test]
+    fn v3_ran_as_is_the_newest_row_of_what_was_asked() {
+        let rows =
+            [seen("opus", "claude-opus-5-6", 20), seen("opus", "claude-opus-5-5", 10), seen("", "claude-opus-9", 30)];
+        assert_eq!(ran_as(&rows, "opus").unwrap().id, "claude-opus-5-6");
+        assert_eq!(ran_as(&rows, "").unwrap().id, "claude-opus-9");
+        assert_eq!(ran_as(&rows, "sonnet"), None);
+        assert_eq!(ran_as(&[seen("a", "x", 1), seen("a", "y", 1)], "a").unwrap().id, "y");
+    }
+
+    /// V5, the pure part: what one setting shows.
+    #[test]
+    fn v5_a_model_setting_shows_its_version() {
+        let names = Runtime::ClaudeCli.model_options();
+        let rows = [
+            seen("opus", "claude-opus-5-6", 1),
+            seen("sonnet", "claude-opus-5-6", 1),
+            seen("opusplan", "claude-opus-5-6", 1),
+            seen("haiku", "my-proxy/model", 1),
+            seen("my-proxy/model", "my-proxy/model", 1),
+            seen("claude-opus-5-5", "claude-opus-5-6", 1),
+            seen("", "claude-opus-5-6", 1),
+        ];
+        let text = |value: &str| claude_model_text(value, &names, &rows);
+        assert_eq!(text("claude-opus-5-5"), "Opus 5.5", "pinned: the version it names");
+        assert_eq!(text("opus"), "Opus 5.6");
+        assert_eq!(text("fable"), "Fable", "never ran here");
+        assert_eq!(text("sonnet"), "Sonnet · Opus 5.6", "an alias that runs another family");
+        assert_eq!(text("opusplan"), "opusplan · Opus 5.6");
+        assert_eq!(text("haiku"), "Haiku · my-proxy/model", "a name that can't be read is shown as it is");
+        assert_eq!(text("my-proxy/model"), "my-proxy/model");
+        assert_eq!(text("other/model"), "other/model");
+        assert_eq!(text(""), "Opus 5.6", "the caller says whose default it is");
+        // Without a table: as before the versions.
+        assert_eq!(claude_model_text("opus", &names, &[]), "Opus");
+        assert_eq!(claude_model_text("opus", &[], &rows), "opus · Opus 5.6");
+    }
+
+    /// V11: no table of Claude versions. Covers the alias list the app offers and, in every source
+    /// file, the lines that aren't comments or tests: none may name a numbered Claude model. It
+    /// can't see a table that writes a family and its number apart.
+    #[test]
+    fn v11_no_claude_version_is_written_in_the_code() {
+        for (id, label) in Runtime::ClaudeCli.model_options() {
+            assert!(!format!("{id}{label}").contains(|c: char| c.is_ascii_digit()), "{id}: {label}");
+        }
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        /// A family of the alias list with a number after it: `opus-5`, `Opus 5`.
+        fn names_a_version(line: &str) -> bool {
+            let line = line.to_ascii_lowercase();
+            ["fable", "opus", "sonnet", "haiku"].iter().any(|family| {
+                line.match_indices(family).any(|(at, _)| {
+                    let mut after = line[at + family.len()..].chars();
+                    after.next().is_some_and(|c| matches!(c, '-' | ' '))
+                        && after.next().is_some_and(|c| c.is_ascii_digit())
+                })
+            })
+        }
+        assert!(names_a_version("(\"claude-opus-5-6\", x)") && names_a_version("\"Opus 5.6\""));
+        let mut files = Vec::new();
+        rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 50, "the sources are where they are looked for");
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Without the bodies of `mod tests {`, `mod layout_tests {`.
+            let mut in_tests = false;
+            let code = text.lines().filter(|l| {
+                in_tests = if in_tests { *l != "}" } else { l.starts_with("mod ") && l.ends_with("tests {") };
+                !in_tests
+            });
+            for line in code.filter(|l| !l.trim_start().starts_with("//")) {
+                assert!(!names_a_version(line), "{}: {line}", path.display());
+            }
+        }
     }
 }

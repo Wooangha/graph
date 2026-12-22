@@ -214,6 +214,8 @@ pub struct Hub {
     blocks: Arc<crate::runtime::RuntimeBlocks>,
     /// The CLIs' own defaults, read outside every lock (`docs/runtime-defaults-spec.md` 2.3).
     defaults: Arc<crate::runtime::defaults::RuntimeDefaults>,
+    /// What each Claude setting last ran as, in any graph (`models-seen.json`).
+    models: Arc<crate::runtime::ModelsSeen>,
     /// Installs and updates of this machine's CLIs.
     pub cli_jobs: Arc<CliJobs>,
     pub terminal: TerminalRunner,
@@ -255,6 +257,10 @@ impl Hub {
             store.root().join(crate::runtime::BLOCKS_FILE),
             chrono::Utc::now().timestamp_millis(),
         ));
+        let models = Arc::new(crate::runtime::ModelsSeen::open(
+            store.root().join(crate::runtime::MODELS_SEEN_FILE),
+            chrono::Utc::now().timestamp_millis(),
+        ));
         let hub = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             store,
@@ -264,6 +270,7 @@ impl Hub {
             slots,
             blocks,
             defaults: Arc::default(),
+            models,
             cli_jobs,
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
@@ -364,6 +371,11 @@ impl Hub {
         &self.blocks
     }
 
+    /// What each Claude setting last ran as on this machine, for clients (`/api/graphs`).
+    pub fn claude_models(&self) -> Vec<crate::capabilities::SeenModel> {
+        self.models.list()
+    }
+
     pub fn index(&self) -> StoreIndex {
         self.index.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -400,6 +412,7 @@ impl Hub {
         let rt = AgentRuntime::start_with(self.slots.clone())?;
         rt.share_blocks(self.blocks.clone(), id);
         rt.share_defaults(self.defaults.clone());
+        rt.share_models(self.models.clone());
         rt.resume_project(&project, self.settings().auto_resume);
         let log_dir = self.store.logs_dir(id);
         let hub = self.me.clone();

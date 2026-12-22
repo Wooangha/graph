@@ -14,6 +14,12 @@ pub struct SshTunnel {
 }
 
 impl SshTunnel {
+    /// A tunnel with no `ssh` behind it, for tests of what holds one.
+    #[cfg(all(test, feature = "gui"))]
+    pub fn idle() -> Self {
+        Self { target: "test".into(), local_port: 0, child: Mutex::default(), stderr: Arc::default() }
+    }
+
     /// Starts `ssh` forwarding `127.0.0.1:<local_port>` → the target's `127.0.0.1:<remote_port>`.
     /// `local_port: None` picks a free port. Fails right away if `ssh` can't start or exits at once
     /// (bad host, auth, or the forward can't be set up); use [`SshTunnel::wait_ready`] to wait until

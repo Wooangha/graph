@@ -49,6 +49,7 @@ fn state() -> State {
         create_graph: None,
         blocks: Default::default(),
         defaults: Default::default(),
+        models: Default::default(),
         trim_keep: Default::default(),
         ready: Default::default(),
     };
@@ -80,6 +81,7 @@ fn offline(graph: Graph) -> AgentRuntime {
             create_graph: None,
             blocks: Default::default(),
             defaults: Default::default(),
+            models: Default::default(),
             trim_keep: Default::default(),
             ready: Default::default(),
         })),
@@ -1435,6 +1437,7 @@ fn turn_budget_enforces_node_group_and_global_limits() {
         create_graph: None,
         blocks: Default::default(),
         defaults: Default::default(),
+        models: Default::default(),
         trim_keep: Default::default(),
         ready: Default::default(),
     };
