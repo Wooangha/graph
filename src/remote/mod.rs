@@ -140,6 +140,19 @@ mod tests {
     }
 
     #[test]
+    fn the_features_are_read_when_the_app_connects_here_and_over_ssh() {
+        let f = fixture();
+        assert!(connect(&f, "pc").can_steer());
+        let info = crate::daemon::DaemonInfo {
+            pid: std::process::id(),
+            port: f.server.port(),
+            token: f.server.token().to_string(),
+            ..Default::default()
+        };
+        assert!(crate::client::attach_daemon(info).can_steer());
+    }
+
+    #[test]
     fn a_cli_is_updated_over_the_api_and_the_backend_stays_up_meanwhile() {
         use crate::runtime::cli_jobs::{JobState, fake::FakeCli};
         let cli = FakeCli::new(Some("1.0"));
@@ -620,6 +633,7 @@ mod tests {
             details: Some("before\n---\nafter".into()),
             graph_edit: Some(9),
             graph_edit_kind: Some(crate::runtime::GraphEditLine::Changed),
+            joined: true,
         };
         {
             let mut s = f.rt.lock();
@@ -1399,6 +1413,52 @@ mod tests {
         assert_eq!(question(&f, 902).ask.unwrap().outcome, Some(crate::runtime::AskOutcome::Delegated));
     }
 
+    /// `POST /api/node/{id}/steer` (steer spec 3): what it answers, and its refusals.
+    #[test]
+    fn the_steer_route_joins_queues_and_refuses_in_words() {
+        use crate::runtime::{InboxItem, RequestStatus, Status};
+        let f = fixture();
+        let c = client(&f);
+        let path = format!("/api/node/{}/steer", f.node);
+        let steer = |body: Value| c.call("POST", &path, Some(&body));
+        let refused = |body: Value| {
+            let e = steer(body).unwrap_err().downcast::<RemoteApiError>().unwrap();
+            (e.status, e.message)
+        };
+        let no = |status: u16, text: &str| (status, text.to_string());
+        assert_eq!(refused(json!({ "text": "words" })), no(409, "지금 일하는 중이 아니에요"));
+        assert_eq!(refused(json!({ "text": " " })), no(400, "메시지를 입력해 주세요"));
+        assert_eq!(refused(json!({ "text": "words", "working_on": "x" })).0, 400);
+        // A turn runs on `working`; `waiting` waits. No CLI is started.
+        let (working, waiting) = {
+            let mut s = f.rt.lock();
+            s.nodes.get_mut(&f.node).unwrap().status = Status::Running;
+            drop(s);
+            let working = f.rt.user_message(f.node, "the task".into()).unwrap().request_id;
+            let waiting = f.rt.user_message(f.node, "use tabs".into()).unwrap().request_id;
+            let mut s = f.rt.lock();
+            s.requests.get_mut(&working).unwrap().started_ms = Some(1);
+            let n = s.nodes.get_mut(&f.node).unwrap();
+            n.active = Some(working);
+            n.inbox.retain(|item| *item != InboxItem::Request(working));
+            (working, waiting)
+        };
+        assert_eq!(refused(json!({ "request": working })), no(409, "이미 시작한 요청이에요"));
+        assert_eq!(refused(json!({ "request": 9999 })), no(409, "대기 중인 내 메시지만 전할 수 있어요"));
+        // It saw another request: nothing is stopped, the words wait.
+        let queued = steer(json!({ "text": "words", "working_on": 9999 })).unwrap();
+        let new = queued["queued"].as_u64().unwrap();
+        assert_eq!(queued, json!({ "queued": new }));
+        assert_eq!(f.rt.lock().requests[&new].content, "words");
+        let joined = steer(json!({ "request": waiting, "working_on": working })).unwrap();
+        assert_eq!(joined, json!({ "joined": working }));
+        let s = f.rt.lock();
+        let m = &s.requests[&waiting];
+        assert_eq!((m.status, m.joined_into), (RequestStatus::Cancelled, Some(working)));
+        let line = s.nodes[&f.node].log.iter().find(|e| e.req_id == Some(waiting)).unwrap();
+        assert!(line.joined && line.text == "use tabs");
+    }
+
     #[test]
     fn a_chat_message_answers_the_open_questions_unless_it_says_it_is_a_new_request() {
         let f = fixture();
@@ -1826,6 +1886,7 @@ mod backend_tests {
             client: test_client(server.port(), server.token().to_string()),
             remote_label: None,
             info: Default::default(),
+            features: Vec::new(),
         };
         let backend_rt = hub.graph(&meta.id).unwrap().rt.clone();
 

@@ -49,6 +49,9 @@ mod standin_engine;
 pub use standin::{RuntimeUsage, Standin, StandinBlock};
 pub(crate) use standin::{known_standins, known_usage_by_runtime};
 mod state;
+mod steer;
+#[cfg_attr(not(feature = "gui"), allow(unused_imports))]
+pub use steer::{SavedSteer, SteerOutcome, SteerRefusal, steer_allowed};
 #[cfg(any(feature = "gui", test))]
 mod timeline;
 mod tools;
@@ -97,6 +100,8 @@ mod setup_notice_tests;
 mod standin_engine_tests;
 #[cfg(test)]
 mod standin_settings_tests;
+#[cfg(test)]
+mod steer_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -425,6 +430,7 @@ impl AgentRuntime {
             if had {
                 n.push_log(LogKind::System, "■ 멈췄던 작업을 버렸어요");
             }
+            n.drop_steer_stopped();
             s.log_unstarted_stop(id, queued);
         }
         for r in s.requests.values_mut().filter(|r| r.open && r.ask.is_none()) {
@@ -617,6 +623,7 @@ impl AgentRuntime {
             for r in legacy {
                 s.deliver_reply(r, LEGACY_QUESTION.into(), true);
             }
+            steer::restore(&mut s, project);
             requeue_orphans(&mut s);
             let ids: Vec<u64> = s.nodes.keys().copied().collect();
             for &id in &ids {
@@ -672,50 +679,10 @@ impl AgentRuntime {
             return Ok(serde_json::from_value(v)?);
         }
         let mut s = self.lock();
-        let cfg = s.graph.node(node).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요 (#{node})"))?;
-        anyhow::ensure!(!cfg.archived, "보관한 에이전트예요. 먼저 복원해 주세요");
-        anyhow::ensure!(!text.trim().is_empty(), "메시지를 입력해 주세요");
-        let st = s.nodes.get(&node).ok_or_else(|| anyhow::anyhow!("대상 에이전트의 실행 상태가 없어요"))?;
-        let queued = s.paused || st.status == Status::Running || st.active.is_some() || !st.inbox.is_empty();
-        // Reset turn budgets when starting a fresh task while the graph is idle.
-        let any_active = s.nodes.values().any(|n| n.status == Status::Running || !n.inbox.is_empty())
-            || s.requests.values().any(|r| r.open);
-        if !any_active {
-            // Say so: otherwise the turn budget looks like it refilled by itself.
-            if s.total_turns > 0 {
-                let used = s.total_turns;
-                s.log(node, LogKind::System, format!("↺ 새 작업이라 턴 예산을 다시 0부터 세요 (지난 작업 {used}턴)"));
-            }
-            s.total_turns = 0;
-            s.group_turns.clear();
-            for n in s.nodes.values_mut() {
-                n.turns = 0;
-                if n.status == Status::Error {
-                    n.status = Status::Idle;
-                }
-            }
-        } else {
-            // Only the user's answers are awaited: a new task, but other agents keep their errors.
-            s.restart_counts_for_user(node);
-            if let Some(n) = s.nodes.get_mut(&node)
-                && n.status == Status::Error
-            {
-                n.status = Status::Idle;
-            }
-        }
-        let request_id = s.new_request(Party::User, node, text.clone(), None);
-        if let Some(n) = s.nodes.get_mut(&node)
-            && (n.quota_retry_at_ms.is_some() || n.retry.is_some_and(|retry| retry.kind == health::FailureKind::Quota))
-        {
-            n.end_wait();
-            n.net_retries = 0;
-            // Waiting for a usage-limit block: the user's message tests at once whether it is over.
-            n.probe_now = true;
-        }
-        s.log_with(node, LogKind::UserIn, text, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
+        let receipt = user_message_locked(&mut s, node, text)?;
         drop(s);
         self.bump();
-        Ok(MessageReceipt { request_id, queued })
+        Ok(receipt)
     }
 
     /// Retries a failed or interrupted request as a new user request.
@@ -785,6 +752,8 @@ impl AgentRuntime {
             return Ok(());
         }
         let old = std::mem::replace(&mut req.content, content.clone());
+        // The log has the words it came with, not these.
+        req.words_logged = false;
         let sent_ms = req.created_ms;
         let sent_time = req.created_at.clone();
         if let Some(n) = s.nodes.get_mut(&to) {
@@ -873,6 +842,7 @@ impl AgentRuntime {
                 stop_turn(n);
             }
             n.push_log(LogKind::System, "■ 전체 정지");
+            n.drop_steer_stopped();
         }
         for (id, requests) in queued {
             s.log_unstarted_stop(id, requests);
@@ -1022,6 +992,59 @@ impl AgentRuntime {
         drop(s);
         self.bump();
     }
+}
+
+/// [`AgentRuntime::user_message`] under the lock.
+pub(super) fn user_message_locked(s: &mut State, node: u64, text: String) -> anyhow::Result<MessageReceipt> {
+    let cfg = s.graph.node(node).ok_or_else(|| anyhow::anyhow!("대상 에이전트가 없어요 (#{node})"))?;
+    anyhow::ensure!(!cfg.archived, "보관한 에이전트예요. 먼저 복원해 주세요");
+    anyhow::ensure!(!text.trim().is_empty(), "메시지를 입력해 주세요");
+    let st = s.nodes.get(&node).ok_or_else(|| anyhow::anyhow!("대상 에이전트의 실행 상태가 없어요"))?;
+    let queued = s.paused || st.status == Status::Running || st.active.is_some() || !st.inbox.is_empty();
+    let request_id = new_user_request(s, node, text.clone());
+    s.log_with(node, LogKind::UserIn, text, LogMeta { req_id: Some(request_id), ..LogMeta::default() });
+    Ok(MessageReceipt { request_id, queued })
+}
+
+/// A new request of the user's for `node`, at the end of its queue: the turn budgets start over with
+/// a fresh task, and a usage-limit wait is tested at once. The caller writes its log line.
+fn new_user_request(s: &mut State, node: u64, text: String) -> ReqId {
+    // Reset turn budgets when starting a fresh task while the graph is idle.
+    let any_active = s.nodes.values().any(|n| n.status == Status::Running || !n.inbox.is_empty())
+        || s.requests.values().any(|r| r.open);
+    if !any_active {
+        // Say so: otherwise the turn budget looks like it refilled by itself.
+        if s.total_turns > 0 {
+            let used = s.total_turns;
+            s.log(node, LogKind::System, format!("↺ 새 작업이라 턴 예산을 다시 0부터 세요 (지난 작업 {used}턴)"));
+        }
+        s.total_turns = 0;
+        s.group_turns.clear();
+        for n in s.nodes.values_mut() {
+            n.turns = 0;
+            if n.status == Status::Error {
+                n.status = Status::Idle;
+            }
+        }
+    } else {
+        // Only the user's answers are awaited: a new task, but other agents keep their errors.
+        s.restart_counts_for_user(node);
+        if let Some(n) = s.nodes.get_mut(&node)
+            && n.status == Status::Error
+        {
+            n.status = Status::Idle;
+        }
+    }
+    let request_id = s.new_request(Party::User, node, text, None);
+    if let Some(n) = s.nodes.get_mut(&node)
+        && (n.quota_retry_at_ms.is_some() || n.retry.is_some_and(|retry| retry.kind == health::FailureKind::Quota))
+    {
+        n.end_wait();
+        n.net_retries = 0;
+        // Waiting for a usage-limit block: the user's message tests at once whether it is over.
+        n.probe_now = true;
+    }
+    request_id
 }
 
 fn set_archived_locked(s: &mut State, node: u64, archived: bool, source: ChangeSource) {
@@ -1176,6 +1199,7 @@ fn stop_node_locked(s: &mut State, node: u64) {
             } else {
                 n.push_log(LogKind::System, "■ 중지됨");
             }
+            n.drop_steer_stopped();
         }
         // Fail all open requests immediately so callers wake up and stopped parents stay closed.
         let mut rest: Vec<_> = s

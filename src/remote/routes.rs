@@ -34,6 +34,8 @@ pub(super) fn route<'a>(
                 "build_id": crate::client::build_id(),
                 "app_version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
+                // What an app may find missing on an older backend, by name.
+                "features": crate::client::FEATURES,
             }));
         }
         (Get, ["api", "health"]) => {
@@ -471,6 +473,9 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
                 "held_by_block": st.held_by_block,
                 "standin": st.standin,
                 "usage_by_runtime": st.usage_by_runtime,
+                "turn_standin": st.turn_standin(),
+                "steering": st.steering(),
+                "stopping": st.stopping(),
                 "retry": st.retry,
                 "first_seq": first,
                 "next_seq": next,
@@ -788,6 +793,21 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
         "stop" => {
             rt.stop_node(id);
             Ok(json!({ "ok": true }))
+        }
+        // `지금 전하기`: the user's words join the request it works on (steer spec 3).
+        "steer" => {
+            let number = |key: &str| match &body[key] {
+                Value::Null => Ok(None),
+                v => v.as_u64().map(Some).ok_or_else(|| api_err(400, format!("`{key}` is a request id"))),
+            };
+            let (request, working_on) = (number("request")?, number("working_on")?);
+            let text = body["text"].as_str().unwrap_or_default();
+            if request.is_none() && text.trim().is_empty() {
+                return Err(api_err(400, "메시지를 입력해 주세요"));
+            }
+            let outcome =
+                rt.steer(id, text.to_string(), request, working_on).map_err(|e| api_err(409, e.to_string()))?;
+            Ok(serde_json::to_value(outcome).unwrap_or_default())
         }
         // The activity band's `[Claude로 대신하기]` and `[대신하기 그만]` (quota-routing spec 5.3).
         "standin" => match body["on"].as_bool() {

@@ -606,11 +606,16 @@ impl State {
                     .is_some_and(|a| matches!(a.outcome, Some(AskOutcome::Answered { .. } | AskOutcome::Delegated)))
             })
             .collect();
+        let mut text = req.content.clone();
+        // What the user passed on while it ran (steer spec 3).
+        if !req.added.is_empty() {
+            text.push_str(&format!("\n\n작업 중에 덧붙인 말:\n{}", req.added.join("\n\n---\n\n")));
+        }
         if answered.is_empty() {
-            return req.content.clone();
+            return text;
         }
         answered.sort_unstable_by_key(|q| q.id);
-        let mut text = format!("{}\n\n앞서 물어서 받은 답:", req.content);
+        text.push_str("\n\n앞서 물어서 받은 답:");
         for q in answered {
             text.push('\n');
             text.push_str(&answer_body(q.ask.as_ref().unwrap()));

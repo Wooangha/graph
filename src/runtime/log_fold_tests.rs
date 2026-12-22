@@ -242,3 +242,32 @@ fn a_result_goes_back_to_its_call_only_as_the_app_pairs_it() {
     assert!(pieces.contains(&Piece::Steps(vec![1, 3])), "the first result is put back: {pieces:?}");
     assert!(pieces.contains(&Piece::Steps(vec![4, 5])), "the second is a step: {pieces:?}");
 }
+
+/// Steer spec 6, S8: the stopped turn, the words that joined, and the turn that goes on.
+#[test]
+fn words_that_joined_running_work_part_the_two_turns() {
+    let joined =
+        LogEntry { turn_req: Some(R), joined: true, ..line(4, LogKind::UserIn, "다른 폴더를 봐 줘", Some(2)) };
+    let log = vec![
+        request(1, 1),
+        step(2, LogKind::Tool, "c1", 1),
+        text(3, "보는 중", Some(1)),
+        joined,
+        // The stopped turn's last lines come after the words.
+        step(5, LogKind::ToolResult, "c1", 1),
+        text(6, "쓰다 만 글", Some(1)),
+        line(7, LogKind::System, "↪ 하던 단계를 멈추고 덧붙인 말로 이어서 해요", Some(1)),
+        step(8, LogKind::Tool, "c2", 2),
+        answer(9, R, "the result", Some(2)),
+        step(10, LogKind::ToolResult, "c2", 2),
+        text(11, "정리했어요", Some(2)),
+        end(12, 2),
+    ];
+    // The answer's closing text folds in its own turn; nothing of the stopped turn does.
+    assert_eq!(fold_marks(&log, None), [mark(11, 9, FoldKind::Closing)]);
+    let pieces = log_pieces(&log);
+    let steps: Vec<_> = pieces.iter().filter(|p| matches!(p, Piece::Steps(_))).cloned().collect();
+    assert_eq!(steps, [Piece::Steps(vec![1, 4]), Piece::Steps(vec![7, 9])], "{pieces:?}");
+    let at = |seq: usize| pieces.iter().position(|p| *p == Piece::Line(seq - 1)).unwrap();
+    assert!(at(4) < at(7), "{pieces:?}");
+}

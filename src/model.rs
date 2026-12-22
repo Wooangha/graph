@@ -1555,6 +1555,9 @@ pub struct Project {
     /// again on its own until that limit is over. One this version can't read is left out.
     #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "crate::runtime::known_standins")]
     pub standin_declined: HashMap<u64, crate::runtime::StandinBlock>,
+    /// The user's words an agent's next turn reads (`지금 전하기`), by node (steer spec 3, 7b).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub steer: HashMap<u64, crate::runtime::SavedSteer>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub dropped_entries: HashMap<u64, u64>,
     /// What the node log files held when this was read from a store.

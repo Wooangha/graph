@@ -31,6 +31,9 @@ pub struct DirListing {
     pub dirs: Vec<DirEntry>,
 }
 
+/// What this backend can do beyond its protocol version, by name (`/api/ping`'s `features`).
+pub const FEATURES: &[&str] = &["steer"];
+
 /// A connection to a backend.
 #[derive(Clone, Debug)]
 pub struct Backend {
@@ -39,10 +42,23 @@ pub struct Backend {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub remote_label: Option<String>,
     pub info: DaemonInfo,
+    /// The [`FEATURES`] it told when the app connected; none from an older backend.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub features: Vec<String>,
+}
+
+/// The features in a `/api/ping` answer.
+fn features(ping: &Value) -> Vec<String> {
+    serde_json::from_value(ping["features"].clone()).unwrap_or_default()
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))] // Desktop operations; CLI bootstrap uses the connection fields.
 impl Backend {
+    /// Whether the backend passes the user's words on to a running turn (`지금 전하기`).
+    pub fn can_steer(&self) -> bool {
+        self.features.iter().any(|f| f == "steer")
+    }
+
     pub fn store(&self) -> StoreClient {
         StoreClient { client: self.client.clone() }
     }
@@ -219,13 +235,14 @@ fn encode_query_component(value: &str) -> String {
     encoded
 }
 
-pub fn ping(info: &DaemonInfo) -> Result<()> {
+/// The daemon's `/api/ping` answer, if it is the process `info` names.
+pub fn ping(info: &DaemonInfo) -> Result<Value> {
     let c = RemoteClient::new(info.port, info.token.clone()).with_timeout(Duration::from_secs(2));
     let v = c.call("GET", "/api/ping", None)?;
     if v["pid"].as_u64().is_some_and(|p| p as u32 != info.pid) {
         bail!("another process answers on port {}", info.port);
     }
-    Ok(())
+    Ok(v)
 }
 
 /// Connects to this store's daemon, starting one if none answers. The daemon outlives the app.
@@ -237,7 +254,14 @@ pub fn connect_local() -> Result<Backend> {
             "백엔드는 이전 빌드 그대로예요: 에이전트가 일하는 중이라 바꾸지 않았어요. 일이 끝난 뒤 앱을 다시 켜면 바뀌어요."
         );
     }
-    Ok(local_backend(info))
+    Ok(attach_daemon(info))
+}
+
+/// The connection to this PC's running daemon, with what it says it can do.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn attach_daemon(info: DaemonInfo) -> Backend {
+    let features = ping(&info).map(|v| features(&v)).unwrap_or_default();
+    local_backend(info, features)
 }
 
 /// Finds this store's daemon, starting it when necessary, without opening a desktop window.
@@ -338,8 +362,8 @@ where
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-fn local_backend(info: DaemonInfo) -> Backend {
-    Backend { client: RemoteClient::new(info.port, info.token.clone()), remote_label: None, info }
+fn local_backend(info: DaemonInfo, features: Vec<String>) -> Backend {
+    Backend { client: RemoteClient::new(info.port, info.token.clone()), remote_label: None, info, features }
 }
 
 /// A backend on another PC, reached through a tunnel to `local_port`.
@@ -356,7 +380,7 @@ pub fn connect_remote(local_port: u16, token: String, label: String) -> Result<B
         app_version: v["app_version"].as_str().unwrap_or_default().to_string(),
         proto: v["proto"].as_u64().and_then(|p| p.try_into().ok()).unwrap_or(0),
     };
-    Ok(Backend { client, remote_label: Some(label), info })
+    Ok(Backend { client, remote_label: Some(label), info, features: features(&v) })
 }
 
 /// Starts `ai-graph daemon` fully detached (no console, survives the app). It runs from a copy of
@@ -531,6 +555,16 @@ impl StoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_backend_tells_no_features() {
+        let backend = |ping: Value| local_backend(DaemonInfo::default(), features(&ping));
+        assert!(!backend(json!({ "ok": true, "pid": 1, "proto": 3 })).can_steer(), "no list at all");
+        assert!(!backend(json!({ "features": ["other"] })).can_steer());
+        assert!(!backend(json!({ "features": "steer" })).can_steer(), "not a list");
+        assert!(backend(json!({ "features": ["other", "steer"] })).can_steer());
+        assert!(FEATURES.contains(&"steer"));
+    }
 
     #[test]
     fn a_backend_that_tells_replaceable_is_stopped_on_that_alone_and_an_older_one_by_the_old_rule() {

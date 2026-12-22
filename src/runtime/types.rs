@@ -59,6 +59,9 @@ pub enum KillReason {
     #[allow(dead_code)] // Used by the upcoming child-reply deadline.
     Deadline,
     Suspended,
+    /// The user's words join the request (`지금 전하기`, docs/steer-spec.md): the same request goes
+    /// on in a new turn. Not an error.
+    Steer,
 }
 
 impl KillReason {
@@ -69,6 +72,7 @@ impl KillReason {
             Self::WallClock => "최대 턴 실행 시간을 초과했어요",
             Self::Deadline => "요청 응답 기한을 초과했어요",
             Self::Suspended => "백엔드 종료로 작업을 일시 중단했어요",
+            Self::Steer => "덧붙인 말을 전하려고 멈췄어요",
         }
     }
 
@@ -197,6 +201,10 @@ pub struct LogEntry {
     /// editor then tells them apart by their words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_edit_kind: Option<GraphEditLine>,
+    /// The user's words that joined the request `turn_req` while its agent worked on it
+    /// (docs/steer-spec.md 3). `turn_id` is the turn that reads them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 /// The record lines of an agent's graph edit (`docs/graph-edit-mcp-spec.md` 6.2, 7).
@@ -218,7 +226,7 @@ impl LogEntry {
     /// Whether this is the message `text` sent at `ms`: the entry and its request are made
     /// together, a moment apart at most.
     pub fn sent_at(&self, text: &str, ms: i64) -> bool {
-        self.text == text && (self.ms as i64 - ms).abs() <= 1000
+        !self.joined && self.text == text && (self.ms as i64 - ms).abs() <= 1000
     }
 }
 
@@ -246,6 +254,7 @@ pub(super) struct LogMeta {
     pub details: Option<String>,
     pub graph_edit: Option<u64>,
     pub graph_edit_kind: Option<GraphEditLine>,
+    pub joined: bool,
 }
 
 impl LogMeta {
@@ -296,6 +305,18 @@ pub struct Request {
     /// sent the request its agent was handling. The request stays an ordinary request otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// The user passed this waiting message on to the request its agent worked on
+    /// (docs/steer-spec.md 3): closed as `Cancelled`, with no answer of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_into: Option<ReqId>,
+    /// The user's words that joined this request while its agent worked on it, oldest first
+    /// (steer spec 3). Sending it again takes them along.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// The user's words that came too late to join a request (steer spec 3, 5): the log has them
+    /// already, where they were passed on, so this request writes no message line of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub words_logged: bool,
 }
 
 impl Request {
@@ -637,6 +658,20 @@ pub struct NodeState {
     /// The stand-in run the user stopped while a turn of it ran: the rest of that turn is still
     /// the run's (its session and cost). Gone when the turn ends.
     pub(super) ended_standin: Option<super::standin::Standin>,
+    /// The user's words that joined request `steer_for` and no finished turn has read yet, oldest
+    /// first (steer spec 3). Kept until then: a retry or a restart gives them again.
+    pub(super) steer_notes: Vec<String>,
+    pub(super) steer_for: Option<ReqId>,
+    /// What the stopped turn may not have read: it goes again, before the words.
+    pub(super) steer_again: super::steer::SteerAgain,
+    /// How many of `steer_notes`, from the first, the running turn was given.
+    pub(super) steer_sent: usize,
+    /// Words that no turn will read are in the log under the next turn's number: skip it.
+    pub(super) steer_skip: bool,
+    /// The model has answered something in the running turn, so it has read its message.
+    pub(super) turn_read: bool,
+    /// The running turn started a new session.
+    pub(super) turn_first: bool,
 }
 
 impl NodeState {
@@ -712,6 +747,13 @@ impl NodeState {
             standin_declined: None,
             standin_finishing: false,
             ended_standin: None,
+            steer_notes: Vec::new(),
+            steer_for: None,
+            steer_again: Default::default(),
+            steer_sent: 0,
+            steer_skip: false,
+            turn_read: false,
+            turn_first: false,
         }
     }
 
@@ -819,6 +861,7 @@ impl NodeState {
             details: meta.details,
             graph_edit: meta.graph_edit,
             graph_edit_kind: meta.graph_edit_kind,
+            joined: meta.joined,
         });
         if let Some(draft) = &mut self.draft {
             draft.seq = self.next_seq;

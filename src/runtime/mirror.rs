@@ -17,7 +17,7 @@ use crate::graph_diff::GraphDiff;
 use crate::model::Graph;
 use crate::remote::{RemoteApiError, RemoteClient};
 
-use super::types::{InboxItem, LogEntry, LogKind, NodeState, Notice, Request, Status, drop_superseded};
+use super::types::{InboxItem, KillReason, LogEntry, LogKind, NodeState, Notice, Request, Status, drop_superseded};
 use super::{AgentRuntime, State};
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -978,6 +978,10 @@ struct MirrorNode {
     /// backend.
     standin: Option<super::Standin>,
     usage_by_runtime: std::collections::HashMap<crate::model::Runtime, super::RuntimeUsage>,
+    turn_standin: bool,
+    /// Why the running turn is being stopped, as far as the screen needs it: `Steer`, or
+    /// `Stopped` for every other reason (steer spec 2).
+    kill_reason: Option<KillReason>,
     retry: Option<super::types::RetryState>,
     draft: Option<LogEntry>,
     first_seq: Option<u64>,
@@ -1034,6 +1038,12 @@ impl MirrorNode {
             // out, the rest kept (quota-routing spec 5.1).
             standin: decode(&n["standin"]),
             usage_by_runtime: super::standin::known_runtimes(decode(&n["usage_by_runtime"])),
+            turn_standin: n["turn_standin"] == true,
+            kill_reason: match (&n["steering"], &n["stopping"]) {
+                (Value::Bool(true), _) => Some(KillReason::Steer),
+                (_, Value::Bool(true)) => Some(KillReason::Stopped),
+                _ => None,
+            },
             retry: decode(&n["retry"]),
             draft: decode(&n["draft"]),
             first_seq: n["first_seq"].as_u64(),
@@ -1069,6 +1079,8 @@ impl MirrorNode {
             || st.held_by_block != self.held_by_block
             || st.standin != self.standin
             || st.usage_by_runtime != self.usage_by_runtime
+            || st.turn_standin != self.turn_standin
+            || st.kill_reason != self.kill_reason
             || st.retry != self.retry
             || st.draft.as_ref().map(|d| &d.text) != self.draft.as_ref().map(|d| &d.text)
             || st.turn_seq != self.running_turn
@@ -1095,6 +1107,8 @@ impl MirrorNode {
         st.held_by_block = self.held_by_block;
         st.standin = self.standin;
         st.usage_by_runtime = self.usage_by_runtime;
+        st.turn_standin = self.turn_standin;
+        st.kill_reason = self.kill_reason;
         st.retry = self.retry;
         st.draft = self.draft;
         // `running_turn()` reads it while the node runs.
@@ -1323,6 +1337,59 @@ mod tests {
             "budget_fraction": 99.0,
             "budget_warning": true,
         })
+    }
+
+    /// Steer spec 2: the screen judges `지금 전하기` by the same function as the backend.
+    #[test]
+    fn why_a_turn_is_being_stopped_comes_over_as_far_as_steering_needs_it() {
+        use crate::runtime::{SteerRefusal, steer_allowed};
+        let mut rt = AgentRuntime::inert();
+        rt.remote = Some(Arc::new(binding("g")));
+        let mut rev = 100;
+        let mut judged = |fields: Value| {
+            rev += 1;
+            let mut v = usage_snapshot(rev, 0);
+            let node = &mut v["nodes"][0];
+            node["status"] = json!("running");
+            node["active"] = json!(7);
+            for (k, x) in fields.as_object().unwrap() {
+                node[k] = x.clone();
+            }
+            rt.apply_mirror(&v);
+            let s = rt.lock();
+            let (id, st) = s.nodes.iter().next().unwrap();
+            (steer_allowed(*id, st, &s.requests, None), st.steering())
+        };
+        assert_eq!(judged(json!({})), (Ok(()), false), "an older backend, or nothing being stopped");
+        assert_eq!(judged(json!({ "steering": true, "stopping": false })), (Ok(()), true));
+        assert_eq!(judged(json!({ "steering": false, "stopping": true })), (Err(SteerRefusal::Stopping), false));
+        assert_eq!(judged(json!({ "turn_standin": true })), (Err(SteerRefusal::StandingIn), false));
+        assert_eq!(judged(json!({ "steering": false, "stopping": false })), (Ok(()), false), "it goes away again");
+        assert_eq!(judged(json!({ "status": "waiting" })).0, Err(SteerRefusal::NotWorking));
+    }
+
+    /// Steer spec 6, S7: what a backend adds is passed over by an app that doesn't know it.
+    #[test]
+    fn a_mirror_with_fields_of_a_newer_backend_still_reads() {
+        let mut rt = AgentRuntime::inert();
+        rt.remote = Some(Arc::new(binding("g")));
+        let mut v = usage_snapshot(100, 0);
+        v["nodes"][0]["steering_like"] = json!(true);
+        let request = Request { id: 7, joined_into: Some(5), ..Default::default() };
+        let mut request = serde_json::to_value(&request).unwrap();
+        request["newer"] = json!({ "x": 1 });
+        v["requests"] = json!([request]);
+        let line = LogEntry { seq: 501, kind: LogKind::UserIn, joined: true, ..Default::default() };
+        let mut line = serde_json::to_value(&line).unwrap();
+        line["newer"] = json!(1);
+        v["nodes"][0]["log"] = json!([line]);
+        rt.apply_mirror(&v);
+        let s = rt.lock();
+        assert_eq!(s.requests[&7].joined_into, Some(5));
+        assert!(s.nodes.values().next().unwrap().log.iter().any(|e| e.joined));
+        // Without them nothing is written, as before.
+        assert!(serde_json::to_value(Request::default()).unwrap().get("joined_into").is_none());
+        assert!(serde_json::to_value(LogEntry::default()).unwrap().get("joined").is_none());
     }
 
     /// Security-gaps spec 8: the switch comes from the backend with its agents; a backend whose

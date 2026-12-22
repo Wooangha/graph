@@ -82,6 +82,8 @@ impl State {
         let mut out = HashSet::new();
         for n in self.nodes.values() {
             out.extend(n.active);
+            out.extend(n.steer_for);
+            out.extend(n.steer_again.replies.iter().map(|r| r.child));
             for item in n.inbox.iter().chain(&n.current) {
                 match item {
                     InboxItem::Request(r) => {
@@ -221,10 +223,11 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     let mut usage_by_runtime = HashMap::new();
     let mut standin_return = HashMap::new();
     let mut standin_declined = HashMap::new();
+    let mut steer = HashMap::new();
     let mut dropped_entries = HashMap::new();
     for n in &mut graph.nodes {
         if let Some(st) = s.nodes.get(&n.id) {
-            n.session_id = st.session_id.clone();
+            n.session_id = st.session_id.clone().filter(|_| !st.unread_first_step());
             next_seq.insert(n.id, st.log_next_seq());
             usage.insert(n.id, st.usage);
             if let Some(baseline) = &st.claude_cost {
@@ -258,6 +261,9 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             if let Some(block) = st.standin_declined {
                 standin_declined.insert(n.id, block);
             }
+            if let Some(words) = s.saved_steer(st) {
+                steer.insert(n.id, words);
+            }
             if with_logs {
                 logs.insert(n.id, st.log.clone());
                 dropped_entries.insert(n.id, st.dropped_entries);
@@ -276,11 +282,10 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             if !unread.is_empty() {
                 notices.insert(n.id, unread);
             }
-            let running = st.current.clone().filter(|_| st.status == Status::Running);
-            if running.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
-                // A batch is saved as separate replies; they are batched again on resume.
-                let mut running = running.iter().flat_map(InboxItem::flat);
-                let first = running.next();
+            // A batch is saved as separate replies; they are batched again on resume.
+            let mut running = s.saved_running(st).into_iter();
+            let first = running.next();
+            if first.is_some() || !st.inbox.is_empty() || st.quota_retry_at_ms.is_some() {
                 queues.insert(
                     n.id,
                     SavedQueue {
@@ -318,6 +323,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
         usage_by_runtime,
         standin_return,
         standin_declined,
+        steer,
         dropped_entries,
         log_files: HashMap::new(),
     }

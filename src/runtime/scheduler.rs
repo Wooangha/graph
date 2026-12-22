@@ -398,6 +398,7 @@ impl AgentRuntime {
                 changed |= n.notices.len() != before;
             }
             let Some(node_cfg) = s.graph.node(id).cloned() else { continue };
+            changed |= s.settle_steer(id, 0);
             let (running, has_mail) = {
                 let n = &s.nodes[&id];
                 (n.status == Status::Running, !n.inbox.is_empty())
@@ -504,6 +505,7 @@ impl AgentRuntime {
                 }
                 s.log(id, LogKind::Error, reason.clone());
                 fail_inbox_item(&mut s, id, item, &reason);
+                s.drop_steer_capped(id);
                 s.refresh_status(id);
                 continue;
             }
@@ -628,14 +630,16 @@ impl AgentRuntime {
         }
         let request = s.nodes.get(&id).and_then(|n| n.active);
         // A probe whose model has begun to answer got past the limit (it fails at the start).
-        if s.nodes[&id].probe.is_some()
-            && events.iter().any(|e| match e {
-                Ev::Text(_) | Ev::Draft(_) | Ev::LogWith(LogKind::Tool, ..) => true,
-                Ev::Final(text) => !text.trim().is_empty(),
-                _ => false,
-            })
-        {
-            settle_probe(&mut s, id);
+        if events.iter().any(|e| match e {
+            Ev::Text(_) | Ev::Draft(_) | Ev::LogWith(LogKind::Tool, ..) => true,
+            Ev::Final(text) => !text.trim().is_empty(),
+            _ => false,
+        }) {
+            let n = s.nodes.get_mut(&id).unwrap();
+            n.turn_read = true;
+            if n.probe.is_some() {
+                settle_probe(&mut s, id);
+            }
         }
         // A stand-in turn's session and cost baseline are the stand-in run's.
         let own_first_done = s.nodes.get_mut(&id).unwrap().swap_in_standin();
@@ -781,6 +785,8 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
     if let Some(draft) = n.draft.take() {
         n.push_log(LogKind::Assistant, draft.text);
     }
+    let given = super::steer::turn_ended(s, id, active, current_item.as_ref(), killed, out.error.is_some());
+    let n = s.nodes.get_mut(&id).unwrap();
     if killed == Some(KillReason::Suspended) {
         // The backend is shutting down: leave requests open so a restart re-runs this turn.
         n.turn_failed_note();
@@ -790,7 +796,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
     let sent = std::mem::take(&mut n.sent_notices);
     let peers_before = n.peers_before.take();
     let setup_before = n.setup_before.take();
-    if killed.is_none() && out.error.is_some() {
+    if (killed.is_none() && out.error.is_some()) || killed == Some(KillReason::Steer) {
         // The agent may never have read them.
         n.notices.splice(0..0, sent);
         if peers_before.is_some() {
@@ -804,6 +810,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
     n.turn_note = None;
 
     match (killed, out.error) {
+        (Some(KillReason::Steer), _) => s.go_on_steered(id, active),
         (Some(reason), _) => {
             let msg = reason.message();
             s.log(id, LogKind::Error, format!("■ {msg}"));
@@ -954,6 +961,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
             }
         }
     }
+    s.settle_steer(id, given);
     // A request the turn left open with nothing to wait for (its parts were cancelled meanwhile,
     // and the turn won't be retried on it) still gets a turn that finishes it.
     if let Some(r) = active {
@@ -1724,6 +1732,70 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
     (active, prompt + &message)
 }
 
+/// Request `req` as its agent reads it.
+pub(super) fn request_text(req: &super::Request, sender: &str, nonce: &str) -> String {
+    let r = req.id;
+    match (req.ask.is_some(), req.parent) {
+        // A question about a request this agent sent (ask-user spec 2.5).
+        (true, Some(p)) => format!(
+            "[request {r} from {sender} · #{nonce}]\nQuestion about your request {p}, which {sender} is still working on:\n{}\n--- end #{nonce}\n\n{sender} waits for your answer. Answer with reply_message(request_id={r}) or end your turn with the answer. If only the user can decide this, tell {sender} to ask the user directly.",
+            req.content
+        ),
+        _ => format!(
+            "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer once: reply_message(request_id={r}), or end your turn with the answer as your final message. If you send requests for it, answer after their replies arrive.",
+            req.content
+        ),
+    }
+}
+
+/// One reply (or answer to a question) as the agent that asked reads it; `parent` is the request
+/// it asked for.
+pub(super) fn reply_text(s: &State, reply: &ReplyItem, parent: Option<ReqId>, nonce: &str) -> String {
+    let ReplyItem { child, from, content, error, .. } = reply;
+    let question = s.requests.get(child).and_then(|q| q.ask.as_ref());
+    if question.is_some_and(|a| a.to_user) {
+        let of = parent.map_or_else(String::new, |p| format!(" (request {p})"));
+        return format!("[answer to your question {child}, from user · #{nonce}]{of}\n{content}\n--- end #{nonce}\n\n");
+    }
+    let sent_for = match parent {
+        Some(p) if s.requests.get(&p).is_some_and(|p| !p.open) => {
+            format!(" (you sent it while handling request {p}, which you already answered)")
+        }
+        Some(p) => format!(" (you sent it while handling request {p})"),
+        None => String::new(),
+    };
+    let tag = match (*error, question.is_some()) {
+        (true, _) => "error for your request",
+        (false, true) => "answer to your question",
+        (false, false) => "reply to your request",
+    };
+    format!("[{tag} {child}, from {} · #{nonce}]{sent_for}\n{content}\n--- end #{nonce}\n\n", s.name(*from))
+}
+
+/// What open request `p` still waits for, for its agent: other agents, and the user, said apart
+/// (ask-user spec 2.5). `None` when it waits for nothing.
+pub(super) fn still_open_text(s: &State, p: ReqId) -> Option<String> {
+    let (asked_user, pending): (Vec<ReqId>, Vec<ReqId>) =
+        s.open_children(p).into_iter().partition(|c| s.requests[c].is_user_question());
+    if pending.is_empty() && asked_user.is_empty() {
+        return None;
+    }
+    let list = |ids: &[ReqId]| ids.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
+    let mut text = String::new();
+    if !pending.is_empty() {
+        text.push_str(&format!("Replies still pending for request {p}: {} ({}). ", pending.len(), list(&pending)));
+    }
+    if !asked_user.is_empty() {
+        text.push_str(&format!(
+            "Questions to the user still open for request {p}: {} ({}). ",
+            asked_user.len(),
+            list(&asked_user)
+        ));
+    }
+    text.push_str(&format!("You can't answer {p} until they arrive; do any other work, then end your turn."));
+    Some(text)
+}
+
 fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Option<ReqId>, String) {
     // The message opens the turn `begin_turn` is about to start.
     let turn_id = s.nodes.get(&id).map(|n| n.turn_seq + 1);
@@ -1732,6 +1804,9 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             let Some(req) = s.requests.get(r).cloned() else {
                 return (None, format!("[request {r}] (no longer exists)"));
             };
+            if let Some(prompt) = s.steer_prompt(id, *r, nonce) {
+                return (Some(*r), prompt);
+            }
             if req.finish_due {
                 return (Some(*r), finish_prompt(s, id, *r, turn_id));
             }
@@ -1743,36 +1818,14 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                 let meta = LogMeta { turn_id, turn_req: Some(*r), ..LogMeta::message(*r, &sender) };
                 s.log_with(id, LogKind::RequestIn, format!("← {sender} (req {r}): {}", req.content), meta);
             }
-            let prompt = match (req.ask.is_some(), req.parent) {
-                // A question about a request this agent sent (ask-user spec 2.5).
-                (true, Some(p)) => format!(
-                    "[request {r} from {sender} · #{nonce}]\nQuestion about your request {p}, which {sender} is still working on:\n{}\n--- end #{nonce}\n\n{sender} waits for your answer. Answer with reply_message(request_id={r}) or end your turn with the answer. If only the user can decide this, tell {sender} to ask the user directly.",
-                    req.content
-                ),
-                _ => format!(
-                    "[request {r} from {sender} · #{nonce}]\n{}\n--- end #{nonce}\n\nWhen you are done, answer once: reply_message(request_id={r}), or end your turn with the answer as your final message. If you send requests for it, answer after their replies arrive.",
-                    req.content
-                ),
-            };
-            (Some(*r), prompt)
+            (Some(*r), request_text(&req, &sender, nonce))
         }
         notices if notices.is_notice() => super::limit_notice::notice_prompt(s, id, notices, nonce, turn_id),
         replies => {
             let parent = reply_parent(s, replies);
             let parent_req = parent.and_then(|p| s.requests.get(&p)).cloned();
-            // What it still waits for: other agents, and the user, said apart (ask-user spec 2.5).
-            let (asked_user, pending): (Vec<ReqId>, Vec<ReqId>) = parent
-                .map(|p| s.open_children(p))
-                .unwrap_or_default()
-                .into_iter()
-                .partition(|c| s.requests[c].is_user_question());
             // A late reply: the sender already answered the request it asked this for.
             let closed = parent_req.as_ref().is_some_and(|p| !p.open);
-            let parent_txt = match parent {
-                Some(p) if closed => format!(" (you sent it while handling request {p}, which you already answered)"),
-                Some(p) => format!(" (you sent it while handling request {p})"),
-                None => String::new(),
-            };
             let replies = replies.replies();
             let mut prompt = String::new();
             if replies.len() > 1 {
@@ -1780,17 +1833,15 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
             }
             let mut answers = false;
             let mut in_chat = false;
-            for ReplyItem { child, from, content, error, .. } in &replies {
+            for reply in &replies {
+                let ReplyItem { child, from, content, error, .. } = reply;
+                prompt.push_str(&reply_text(s, reply, parent, nonce));
                 let question = s.requests.get(child).and_then(|q| q.ask.clone());
                 if question.as_ref().is_some_and(|a| a.to_user) {
                     // Logged when it came (4.7); its header only the backend writes (5.5).
                     answers = true;
                     in_chat |=
                         matches!(question.and_then(|a| a.outcome), Some(AskOutcome::Answered { chat: true, .. }));
-                    let of = parent.map_or_else(String::new, |p| format!(" (request {p})"));
-                    prompt.push_str(&format!(
-                        "[answer to your question {child}, from user · #{nonce}]{of}\n{content}\n--- end #{nonce}\n\n"
-                    ));
                     continue;
                 }
                 let who = s.name(*from);
@@ -1800,14 +1851,6 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     format!("← {who} 답장 (req {child}): {content}"),
                     LogMeta { turn_id, turn_req: parent, ..LogMeta::message(*child, &who) },
                 );
-                let tag = match (*error, question.is_some()) {
-                    (true, _) => "error for your request",
-                    (false, true) => "answer to your question",
-                    (false, false) => "reply to your request",
-                };
-                prompt.push_str(&format!(
-                    "[{tag} {child}, from {who} · #{nonce}]{parent_txt}\n{content}\n--- end #{nonce}\n\n"
-                ));
             }
             if in_chat {
                 prompt.push_str("The user wrote this in your chat while the question was open; it may also contain something else.\n\n");
@@ -1828,7 +1871,9 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                     "Request {p} is already closed, so this reply came late and nobody is waiting for a final answer from this turn; reply_message({p}) no longer works. Continue the work if there is any left; use send_message or notify to tell someone."
                 ));
             } else if let Some(p) = parent {
-                if pending.is_empty() && asked_user.is_empty() {
+                if let Some(open) = still_open_text(s, p) {
+                    prompt.push_str(&format!("{open}{words}"));
+                } else {
                     if answers {
                         prompt.push_str(&format!(
                             "Request {p} is still open: continue it and answer it when you are done.{words}"
@@ -1838,25 +1883,6 @@ fn message_prompt(s: &mut State, id: u64, item: &InboxItem, nonce: &str) -> (Opt
                             "All replies for request {p} are in. Finish it: answer once, with reply_message(request_id={p}) or as your final message."
                         ));
                     }
-                } else {
-                    let list = |ids: &[ReqId]| ids.iter().map(ReqId::to_string).collect::<Vec<_>>().join(", ");
-                    if !pending.is_empty() {
-                        prompt.push_str(&format!(
-                            "Replies still pending for request {p}: {} ({}). ",
-                            pending.len(),
-                            list(&pending)
-                        ));
-                    }
-                    if !asked_user.is_empty() {
-                        prompt.push_str(&format!(
-                            "Questions to the user still open for request {p}: {} ({}). ",
-                            asked_user.len(),
-                            list(&asked_user)
-                        ));
-                    }
-                    prompt.push_str(&format!(
-                        "You can't answer {p} until they arrive; do any other work, then end your turn.{words}"
-                    ));
                 }
             } else if answers {
                 prompt.push_str(&format!(
@@ -1936,6 +1962,7 @@ fn begin_turn(
     n.draft = None;
     n.active = active;
     n.kill_reason = None;
+    n.turn_read = false;
     n.turn_runtime = Some(node_cfg.runtime);
     n.turn_session_epoch = n.session_epoch;
     n.probe_now = false;
@@ -1950,6 +1977,7 @@ fn begin_turn(
         Some(st) => (st.session_id.clone(), st.session_id.is_none()),
         None => (n.session_id.clone(), !n.first_turn_done),
     };
+    n.turn_first = first_turn;
     #[cfg(test)]
     let launcher = test_launcher(&node_cfg.name);
     TurnJob {
@@ -2320,6 +2348,9 @@ mod tests {
                     limit_notice_ms: None,
                     finish_due: false,
                     ask: None,
+                    joined_into: None,
+                    added: Vec::new(),
+                    words_logged: false,
                 },
             );
             s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));

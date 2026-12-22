@@ -48,6 +48,9 @@ impl State {
         else {
             return;
         };
+        if req.words_logged {
+            return;
+        }
         let Some(node) = self.nodes.get(&req.to) else { return };
         let waiting: HashSet<ReqId> = waiting_inbox(node, &self.requests)
             .into_iter()
