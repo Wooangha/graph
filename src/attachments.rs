@@ -107,6 +107,48 @@ pub fn attachment_roots() -> Vec<PathBuf> {
     vec![attachments_dir(), fallback_dir()]
 }
 
+/// Only the badge changes: the Markdown link and the stored path stay intact.
+#[cfg(feature = "gui")]
+pub fn attachment_badge_name(display: &str, url: &str) -> String {
+    let Some(path) = local_path(url) else {
+        return display.to_owned();
+    };
+    attachment_badge_name_in(display, &path, &attachment_roots()).to_owned()
+}
+
+#[cfg(any(feature = "gui", test))]
+fn attachment_badge_name_in<'a>(display: &'a str, path: &Path, roots: &[PathBuf]) -> &'a str {
+    if path.components().any(|c| c == std::path::Component::ParentDir)
+        || !roots.iter().any(|root| path.starts_with(root) && path != root)
+    {
+        return display;
+    }
+    // A descriptive or already-original link label wins over the copied basename.
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return display;
+    };
+    let matches_name = |text: &str| text == name || text.strip_prefix(name).is_some_and(|s| s.starts_with(':'));
+    if !matches_name(display) && !percent_decode(display).is_some_and(|text| matches_name(&text)) {
+        return display;
+    }
+    let Some((ms, rest)) = display.split_once('-') else {
+        return display;
+    };
+    let Some((serial, name)) = rest.split_once('-') else {
+        return display;
+    };
+    if ms.len() == 13
+        && ms.bytes().all(|b| b.is_ascii_digit())
+        && !serial.is_empty()
+        && serial.bytes().all(|b| b.is_ascii_digit())
+        && !name.is_empty()
+    {
+        name
+    } else {
+        display
+    }
+}
+
 /// This month's folder for new attachments, made if needed. The sibling folder, else the
 /// fallback one (with one warning in the backend's log).
 pub fn month_dir() -> anyhow::Result<PathBuf> {
@@ -1112,6 +1154,36 @@ mod tests {
         r#"\\server\share\a.png "caption""#,
         r#"file://server/share/a.png 'caption'"#,
     ];
+
+    #[test]
+    fn attachment_badges_hide_only_the_copy_prefix_inside_the_attachment_root() {
+        let root = PathBuf::from("attachments");
+        let roots = vec![root.clone()];
+        for (name, expected) in [
+            ("1798022771422-0-메모.txt", "메모.txt"),
+            ("1798022771422-12-1-2-메모.txt", "1-2-메모.txt"),
+            ("1-2-메모.txt", "1-2-메모.txt"),
+            ("179802277142-0-note.txt", "179802277142-0-note.txt"),
+            ("17980227714222-0-note.txt", "17980227714222-0-note.txt"),
+            ("1798022771422-no-note.txt", "1798022771422-no-note.txt"),
+            ("1798022771422--note.txt", "1798022771422--note.txt"),
+        ] {
+            let path = root.join("2026-12").join(name);
+            assert_eq!(attachment_badge_name_in(name, &path, &roots), expected);
+            assert_eq!(attachment_badge_name_in(name, &PathBuf::from("elsewhere").join(name), &roots), name);
+            assert_eq!(attachment_badge_name_in("already the original.txt", &path, &roots), "already the original.txt");
+        }
+        let name = "1798022771422-0-메모.txt";
+        let path = root.join("2026-12").join(name);
+        assert_eq!(
+            attachment_badge_name_in("1798022771422-0-original.txt", &path, &roots),
+            "1798022771422-0-original.txt"
+        );
+        assert_eq!(attachment_badge_name_in(name, &root.join("..").join(name), &roots), name);
+        assert_eq!(attachment_badge_name_in(&format!("{name}:L42"), &path, &roots), "메모.txt:L42");
+        let encoded = "1798022771422-0-%EB%A9%94%EB%AA%A8.txt";
+        assert_eq!(attachment_badge_name_in(encoded, &path, &roots), "%EB%A9%94%EB%AA%A8.txt");
+    }
 
     #[test]
     fn network_or_device_destinations_are_rejected_on_every_os() {

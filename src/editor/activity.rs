@@ -362,14 +362,21 @@ pub struct ChatDraft {
     pub(super) rewrite: Option<Box<Rewrite>>,
 }
 
+/// An edited in-place rewrite still owns its chips until that newer text is sent.
+pub(super) fn remove_sent_attachments(in_place: bool, current: &str, sent: &str) -> bool {
+    !in_place || current == sent
+}
+
 impl ChatDraft {
     /// The draft of a message that was sent while another agent was open: the attachments that
-    /// went are taken out, and the text when it is still what was sent (a rewrite then gives back
-    /// the message it put aside, with chips added meanwhile). Returns whether nothing is left.
+    /// went are taken out unless an in-place rewrite's text changed, and the text when it is
+    /// still what was sent (a rewrite then gives back the message it put aside, with chips added
+    /// meanwhile). Returns whether nothing is left.
     pub fn sent(&mut self, raw: &str, images: &[std::path::PathBuf], files: &[PendingFile]) -> bool {
-        // What went is out of the draft in any case; what was added meanwhile stays.
-        self.images.retain(|p| !images.contains(p));
-        self.files.retain(|f| !files.contains(f));
+        if remove_sent_attachments(self.rewrite.as_ref().is_some_and(|r| r.in_place), &self.text, raw) {
+            self.images.retain(|p| !images.contains(p));
+            self.files.retain(|f| !files.contains(f));
+        }
         if self.text != raw {
             return false;
         }
@@ -3992,6 +3999,42 @@ mod tests {
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq, ..Default::default() }
+    }
+
+    /// Review 474: an in-flight in-place rewrite keeps the newer draft's attachments.
+    #[test]
+    fn changed_in_place_rewrites_keep_their_sent_chips_until_the_next_send() {
+        for in_place in [false, true] {
+            for changed in [false, true] {
+                assert_eq!(
+                    remove_sent_attachments(in_place, if changed { "new" } else { "sent" }, "sent"),
+                    !(in_place && changed)
+                );
+            }
+        }
+        let image = std::path::PathBuf::from("/tmp/p.png");
+        let file = PendingFile { path: "/tmp/a.txt".into(), size: 1 };
+        let later = PendingFile { path: "/tmp/b.txt".into(), size: 2 };
+        let prior = ChatDraft { text: "prior draft".into(), ..Default::default() };
+        for in_place in [false, true] {
+            let mut draft = ChatDraft {
+                text: "new edit".into(),
+                images: vec![image.clone()],
+                files: vec![file.clone(), later.clone()],
+                rewrite: Some(Box::new(Rewrite { request: Some(1), in_place, prior: prior.clone() })),
+            };
+            assert!(!draft.sent("first edit", std::slice::from_ref(&image), std::slice::from_ref(&file)));
+            assert_eq!(draft.text, "new edit");
+            assert_eq!(draft.images.contains(&image), in_place);
+            assert_eq!(draft.files.contains(&file), in_place);
+            assert!(draft.files.contains(&later));
+            assert!(draft.rewrite.is_some());
+            assert!(!draft.sent("new edit", std::slice::from_ref(&image), std::slice::from_ref(&file)));
+            assert_eq!(draft.text, "prior draft");
+            assert!(draft.images.is_empty());
+            assert_eq!(draft.files, vec![later.clone()]);
+            assert!(draft.rewrite.is_none());
+        }
     }
 
     /// Review 460, 9: a message sent while another agent was opened leaves no draft behind;

@@ -39,8 +39,6 @@ impl DropZone {
     }
 }
 
-const GROUP: &str = "attach-drop";
-
 impl GraphEditor {
     /// `body` (an agent's log and composer; for a group, its leader's) as a place to drop files.
     /// While files are dragged over it a cover says what a drop does; it goes when the drag leaves.
@@ -66,10 +64,10 @@ impl GraphEditor {
             .text_color(rgb(if zone == DropZone::Attach { TEXT } else { MUTED }))
             .child(zone.words())
             .opacity(0.)
-            .group_drag_over::<ExternalPaths>(GROUP, |s| s.opacity(1.));
+            // GPUI 0.3 needs drag_over to create the cover's hitbox; group_drag_over alone does not.
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.));
         div()
             .id("attach-drop")
-            .group(GROUP)
             .relative()
             .flex_1()
             .min_h_0()

@@ -821,6 +821,7 @@ impl GraphEditor {
                     .child(health_card)
                     .child(templates_card)
                     .children(self.render_confirm(Confirm::ResetAllSessions, cx))
+                    .children(self.render_confirm(Confirm::ClearAttachments, cx))
                     .child(
                         div().flex().flex_col().gap_2().child(section_label("정리")).child(
                             div()
@@ -873,7 +874,6 @@ impl GraphEditor {
                                 ),
                         ),
                     )
-                    .children(self.render_confirm(Confirm::ClearAttachments, cx))
             }
             _ => {
                 let empty = self.graph.nodes.is_empty();

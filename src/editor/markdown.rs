@@ -476,6 +476,7 @@ fn parse_inline_inner(input: &str, options: InlineOptions, base: Option<InlineSt
                 } else {
                     label.trim().to_string()
                 };
+                let display = crate::attachments::attachment_badge_name(&display, url);
                 append_styled(&mut rt, &format!(" {display} "), Some(InlineStyle::FileLink));
             } else {
                 let label = links::clean_link_text(label.trim());
@@ -522,6 +523,7 @@ fn parse_inline_inner(input: &str, options: InlineOptions, base: Option<InlineSt
             && let Some(end_rel) = find_bare_url_end(rest)
         {
             let label = shorten_file_ref(&rest[..end_rel]);
+            let label = crate::attachments::attachment_badge_name(&label, &rest[..end_rel]);
             append_styled(&mut rt, &format!(" {label} "), Some(InlineStyle::FileLink));
             i += end_rel;
             continue;
@@ -1775,6 +1777,20 @@ fn hello() {
             matches!(blocks[7], MdBlock::CodeBlock { ref lang, ref code, .. } if lang == "rust" && code.contains("fn hello"))
         );
         assert_eq!(blocks[8], MdBlock::Rule);
+    }
+
+    #[test]
+    fn attachment_badges_change_only_the_visible_copy_name() {
+        let root = crate::attachments::attachments_dir();
+        let path = root.join("2026-12").join("1798022771422-0-메모.txt");
+        let message = crate::attachments::compose_message("read it", &[], &[path]);
+        let original = message.clone();
+        let rich = parse_inline(&message);
+        assert!(rich.plain.contains("메모.txt"));
+        assert!(!rich.plain.contains("1798022771422-0-"));
+        assert_eq!(message, original, "the link sent to the agent stays unchanged");
+        assert!(message.contains("1798022771422-0-"));
+        assert_eq!(rich.spans.iter().filter(|span| span.style == InlineStyle::FileLink).count(), 1);
     }
 
     #[test]

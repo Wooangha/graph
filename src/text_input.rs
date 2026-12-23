@@ -1266,8 +1266,7 @@ fn clipboard_paste_content(
             has_text = true;
         }
     }
-    // Copied files alone: attachments where the input takes them (attachments spec 5).
-    if !has_text && files {
+    if files {
         let paths: Vec<std::path::PathBuf> = entries
             .iter()
             .filter_map(|entry| match entry {
@@ -1276,7 +1275,7 @@ fn clipboard_paste_content(
             })
             .flatten()
             .collect();
-        if !paths.is_empty() {
+        if !paths.is_empty() && (!has_text || clipboard_text_is_file_list(&text, &paths)) {
             return Some(ClipboardPaste::Files(paths));
         }
     }
@@ -1292,6 +1291,49 @@ fn clipboard_paste_content(
         }
     }
     has_text.then_some(ClipboardPaste::Text(text))
+}
+
+/// macOS GPUI 0.3 pasteboard.rs returns ExternalPaths and a String together; its
+/// test_read_multiple_external_paths uses paths.join("\n"). Keep genuine accompanying prose.
+fn clipboard_text_is_file_list(text: &str, paths: &[std::path::PathBuf]) -> bool {
+    fn spaces(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    if paths.is_empty() {
+        return false;
+    }
+    let text = spaces(text);
+    if text.is_empty() {
+        return true;
+    }
+    let mut rest = text.as_str();
+    for path in paths {
+        let native = path.to_string_lossy();
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let slash_path = native.replace('\\', "/");
+        let mut url = url::Url::parse("file:///").expect("static file URL");
+        url.set_path(&slash_path);
+        let raw_url = format!("file://{}{}", if slash_path.starts_with('/') { "" } else { "/" }, slash_path);
+        let forms = [
+            spaces(&native),
+            spaces(&name),
+            spaces(url.as_str()),
+            spaces(&raw_url),
+            spaces(&url.as_str().replacen("file://", "file://localhost", 1)),
+        ];
+        let Some(tail) = forms
+            .iter()
+            .filter_map(|form| {
+                let tail = rest.strip_prefix(form.as_str())?;
+                (tail.is_empty() || tail.starts_with(' ')).then_some(tail.trim_start())
+            })
+            .min_by_key(|tail| tail.len())
+        else {
+            return false;
+        };
+        rest = tail;
+    }
+    rest.is_empty()
 }
 
 /// Character classes for word-wise movement: a word is a run of one class.
@@ -2172,6 +2214,50 @@ mod tests {
             clipboard_paste_content(&[ClipboardEntry::Image(bitmap.clone())], false, true, false),
             Some(ClipboardPaste::Images(vec![bitmap])),
         );
+    }
+
+    #[test]
+    fn macos_copied_files_ignore_only_their_alternate_text() {
+        // GPUI macOS pasteboard.rs::test_read_multiple_external_paths returns
+        // [ExternalPaths(paths), String(paths.join("\n"))], including names with spaces.
+        let paths = vec![std::path::PathBuf::from("/some file with spaces.txt"), "/image.png".into()];
+        let files = ClipboardEntry::ExternalPaths(gpui::ExternalPaths(paths.clone().into()));
+        for text in [
+            "/some file with spaces.txt\n/image.png",
+            "  /some   file with spaces.txt \r\n /image.png  ",
+            "some file with spaces.txt\nimage.png",
+            "file:///some%20file%20with%20spaces.txt\nfile:///image.png",
+            "file://localhost/some%20file%20with%20spaces.txt\nfile:///image.png",
+            "file:///some file with spaces.txt\n/image.png",
+            "  ",
+        ] {
+            assert!(super::clipboard_text_is_file_list(text, &paths), "{text:?}");
+            let entries = [files.clone(), ClipboardEntry::from(text.to_owned())];
+            assert_eq!(
+                clipboard_paste_content(&entries, false, true, true),
+                Some(ClipboardPaste::Files(paths.clone()))
+            );
+            assert_eq!(
+                clipboard_paste_content(&entries, false, true, false),
+                Some(ClipboardPaste::Text(text.to_owned()))
+            );
+            assert_eq!(clipboard_paste_content(&entries, true, true, true), None);
+        }
+        for text in [
+            "please read /some file with spaces.txt\n/image.png",
+            "/some file with spaces.txt",
+            "notes",
+            "/image.png other text",
+        ] {
+            assert!(!super::clipboard_text_is_file_list(text, &paths));
+            assert_eq!(
+                clipboard_paste_content(&[files.clone(), ClipboardEntry::from(text.to_owned())], false, true, true),
+                Some(ClipboardPaste::Text(text.to_owned()))
+            );
+        }
+        let korean = vec![std::path::PathBuf::from("/메모 한글.txt")];
+        assert!(super::clipboard_text_is_file_list("file:///%EB%A9%94%EB%AA%A8%20%ED%95%9C%EA%B8%80.txt", &korean));
+        assert!(!super::clipboard_text_is_file_list("", &[]));
     }
 
     #[test]

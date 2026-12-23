@@ -2006,8 +2006,14 @@ impl GraphEditor {
                     Ok(sent) => {
                         if here && this.selected == Some(key.1) {
                             // What went leaves the composer; text written meanwhile stays.
-                            this.pending_images.retain(|p| !sent_images.contains(p));
-                            this.pending_files.retain(|f| !sent_files.contains(f));
+                            if activity::remove_sent_attachments(
+                                this.rewrite.as_ref().is_some_and(|r| r.in_place),
+                                this.chat.read(cx).text(),
+                                &raw,
+                            ) {
+                                this.pending_images.retain(|p| !sent_images.contains(p));
+                                this.pending_files.retain(|f| !sent_files.contains(f));
+                            }
                             if this.chat.read(cx).text() == raw {
                                 this.chat.update(cx, |c, cx| c.set_text("", cx));
                                 this.end_rewrite(cx);
