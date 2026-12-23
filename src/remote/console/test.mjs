@@ -118,11 +118,13 @@ test("a log answer replaces what it covers, and a turn that is over is read agai
   same(merged({entries:[line(4,"Assistant","d")]},4),["1a","2b","3c","4d"]);
   same(merged({reset:true,entries:[line(9,"Assistant","z")]},4),["9z"]);
   same(merged({entries:[line(0,"Assistant","y")]},null),["0y","1a","2b","3c"]);
-  const at=(log,node)=>lib.logSince({loaded:true,...log},node);
+  const at=(log,node)=>lib.logSince({loaded:true,entries:[{seq:1}],...log},node);
   assert.equal(at({foldFrom:null,next:5},{log_next_seq:5,running_from:null}),null);
   assert.equal(at({foldFrom:null,next:5},{log_next_seq:8,running_from:null}),5);
   assert.equal(at({foldFrom:3,next:5},{log_next_seq:5,running_from:null}),3);
   assert.equal(at({foldFrom:3,next:5},{log_next_seq:9,running_from:7}),3);
+  // Of a long turn only the lines that are here.
+  assert.equal(at({foldFrom:3,next:500,entries:[{seq:400}]},{log_next_seq:500,running_from:null}),400);
   assert.equal(at({foldFrom:3,next:5},{log_next_seq:6,running_from:3}),5);
 });
 

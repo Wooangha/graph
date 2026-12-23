@@ -100,11 +100,13 @@ function mergeLog(entries,j,since){
   return [...by.values()].sort((a,b)=>a.seq-b.seq);
 }
 // Where to ask the log from: the lines of a turn seen running are judged when it is over, so
-// they are asked for again from its first line. `null`: nothing new.
+// they are asked for again from its first line, or from the first one here: what is above that
+// comes judged when it is asked for. `null`: nothing new.
+function refoldFrom(log){return Math.max(Math.min(log.foldFrom,log.next),log.entries.length?log.entries[0].seq:log.next);}
 function logSince(log,node){
   if(!log.loaded)return null;
   const over=log.foldFrom!==null&&node.running_from!==log.foldFrom;
-  if(over)return Math.min(log.foldFrom,log.next);
+  if(over)return refoldFrom(log);
   return node.log_next_seq!==log.next?log.next:null;
 }
 const STEP={Thinking:1,Tool:1,ToolResult:1,System:1};

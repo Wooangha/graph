@@ -24,7 +24,7 @@ async function lookAtLog(node){
     if(since===null)return;
     j=await ask(`since=${since}&max_text=${MAX_TEXT}`);
     // The turn ended between the two calls: its lines are judged now, from its first one.
-    if(j&&log.foldFrom!==null&&log.foldFrom<since&&(j.running_from??null)!==log.foldFrom){since=log.foldFrom;j=await ask(`since=${since}&max_text=${MAX_TEXT}`);}
+    if(j&&log.foldFrom!==null&&refoldFrom(log)<since&&(j.running_from??null)!==log.foldFrom){since=refoldFrom(log);j=await ask(`since=${since}&max_text=${MAX_TEXT}`);}
     if(!j)return;
     if(j.reset||j.next_seq<log.next){log.loaded=false;log.entries=[];}
   }

@@ -1,7 +1,7 @@
 // The screens: which one shows, on a phone and on a wide page, and what each looks at.
 // `route` is the graph and the agent looked at, and on a phone the screen. `tab` is the wide
 // page's, `sub` the phone's `에이전트 · 타임라인`. `order`: the agents as the phone lists them.
-const S={route:{screen:"graphs",graph:null,agent:null},phone:false,tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null};
+const S={route:{screen:"graphs",graph:null,agent:null},phone:false,tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0};
 const PHONE=matchMedia("(max-width:760px),(max-height:500px)");
 function agentShown(){return S.brief&&S.brief.nodes.find(n=>n.id===S.route.agent)||null;}
 function chatShown(){return S.route.agent!==null&&(S.phone?S.route.screen==="chat":S.tab==="log");}
@@ -88,13 +88,16 @@ async function lookAtScreen(){
     $("setupModal").classList.toggle("on",!g.length);
     if(g.length)go({screen:"agents",graph:g.some(x=>x.id===S.graphs.index.active_graph)?S.graphs.index.active_graph:g[0].id,agent:null},true);
   }else $("setupModal").classList.remove("on");
-  if(S.route.graph!==null&&!(S.phone&&lists)&&await lookAtBrief()&&S.brief){
+  // The terminal is read every second; the rest keeps its pace beside it.
+  const term=!S.phone&&S.tab==="term",due=!term||!S.brief||Date.now()-S.briefAt>=5000;
+  if(due&&S.route.graph!==null&&!(S.phone&&lists)&&await lookAtBrief()&&S.brief){
+    S.briefAt=Date.now();
     if(timelineShown())await lookAtTimeline();
     if(chatShown()&&S.brief.node)await lookAtLog(S.brief.node);
   }
-  if(!S.phone&&S.tab==="term")await pollTerm();
+  if(term)await pollTerm();
   render();
-  if(!S.phone&&S.tab==="term")return 1000;
+  if(term)return 1000;
   const n=agentShown();
   return chatShown()&&n&&n.status==="running"?2000:5000;
 }
