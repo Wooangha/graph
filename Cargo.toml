@@ -6,7 +6,7 @@ rust-version = "1.95"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:notify-rust", "dep:alacritty_terminal", "dep:portable-pty", "dep:image", "dep:url"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:notify-rust", "dep:alacritty_terminal", "dep:portable-pty", "dep:image", "dep:url", "dep:icu_normalizer"]
 
 [dependencies]
 gpui = { version = "0.3.0", optional = true }
@@ -26,6 +26,9 @@ notify-rust = { version = "4", optional = true }
 # The same version and formats as gpui's, so nothing extra is built.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"], optional = true }
 url = { version = "2.5", optional = true }
+# Compares names written in another Unicode form (macOS gives decomposed Hangul). Already built
+# for `url`, with the same feature, so nothing new is downloaded.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 # Reads Codex's config.toml for its default effort (docs/runtime-defaults-spec.md 2.2), and in tests
 # the TOML values passed to Codex with `-c`. Only the parser: the version and features already
 # built for the app, so nothing new is downloaded.

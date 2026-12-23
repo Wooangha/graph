@@ -1296,8 +1296,28 @@ fn clipboard_paste_content(
 /// macOS GPUI 0.3 pasteboard.rs returns ExternalPaths and a String together; its
 /// test_read_multiple_external_paths uses paths.join("\n"). Keep genuine accompanying prose.
 fn clipboard_text_is_file_list(text: &str, paths: &[std::path::PathBuf]) -> bool {
+    // One Unicode form and no percent escapes on both sides: macOS may write a name's Hangul
+    // decomposed in one and composed in the other.
     fn spaces(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
+        let bytes = s.as_bytes();
+        let mut raw = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+            match hex.filter(|_| bytes[i] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                Some(byte) => {
+                    raw.push(byte);
+                    i += 3;
+                }
+                None => {
+                    raw.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
+        let decoded = String::from_utf8_lossy(&raw);
+        let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&decoded);
+        nfc.split_whitespace().collect::<Vec<_>>().join(" ")
     }
     if paths.is_empty() {
         return false;
@@ -2258,6 +2278,53 @@ mod tests {
         let korean = vec![std::path::PathBuf::from("/메모 한글.txt")];
         assert!(super::clipboard_text_is_file_list("file:///%EB%A9%94%EB%AA%A8%20%ED%95%9C%EA%B8%80.txt", &korean));
         assert!(!super::clipboard_text_is_file_list("", &[]));
+
+        // qa: macOS may give the name's Hangul decomposed (NFD) in the text and composed (NFC) in
+        // the path, or the other way; as a path or in a URL, it is the same file.
+        let nfc = "메모 한글.txt";
+        let nfd: String = nfc
+            .chars()
+            .flat_map(|c| {
+                let s = c as u32;
+                if (0xAC00..=0xD7A3).contains(&s) {
+                    let i = s - 0xAC00;
+                    let t = i % 28;
+                    let mut jamo = vec![
+                        char::from_u32(0x1100 + i / 588).unwrap(),
+                        char::from_u32(0x1161 + (i % 588) / 28).unwrap(),
+                    ];
+                    if t > 0 {
+                        jamo.push(char::from_u32(0x11A7 + t).unwrap());
+                    }
+                    jamo
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        assert_ne!(nfd, nfc);
+        let encoded =
+            |s: &str| {
+                s.bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || b == b'.' {
+                            (b as char).to_string()
+                        } else {
+                            format!("%{b:02X}")
+                        }
+                    })
+                    .collect::<String>()
+            };
+        for (path, text) in [
+            (format!("/{nfc}"), format!("/{nfd}")),
+            (format!("/{nfd}"), format!("/{nfc}")),
+            (format!("/{nfc}"), format!("file:///{}", encoded(&nfd))),
+            (format!("/{nfd}"), format!("file:///{}", encoded(nfc))),
+        ] {
+            let paths = vec![std::path::PathBuf::from(&path)];
+            assert!(super::clipboard_text_is_file_list(&text, &paths), "{text:?}");
+            assert!(!super::clipboard_text_is_file_list(&format!("읽어 줘 {text}"), &paths));
+        }
     }
 
     #[test]

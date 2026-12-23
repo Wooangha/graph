@@ -503,6 +503,7 @@ fn parse_inline_inner(input: &str, options: InlineOptions, base: Option<InlineSt
         if bytes[i] == b'['
             && let Some((label, destination, consumed)) = parse_md_link(rest)
         {
+            let label = &unescape_image_alt(label);
             let url = md_link_destination(destination).unwrap_or(destination);
             let is_file = url.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
             if is_file {
@@ -678,7 +679,16 @@ fn find_underscore_bold_closing(s: &str) -> Option<usize> {
 }
 
 fn parse_md_link(s: &str) -> Option<(&str, &str, usize)> {
-    let close_bracket = s.find(']')?;
+    // `\]` is part of the label (an attachment named `보고서[1].pdf` is written `보고서\[1\].pdf`).
+    let bytes = s.as_bytes();
+    let mut cursor = 1;
+    let close_bracket = loop {
+        match bytes.get(cursor)? {
+            b'\\' if bytes.get(cursor + 1).is_some_and(|next| b"\\[]".contains(next)) => cursor += 2,
+            b']' => break cursor,
+            _ => cursor += 1,
+        }
+    };
     let after = &s[close_bracket + 1..];
     if !after.starts_with('(') {
         return None;
@@ -2124,6 +2134,21 @@ fn hello() {
         fn cpu() -> Option<std::time::Duration> {
             None
         }
+    }
+
+    /// qa: an attachment named `보고서[1].pdf` showed as the link's source instead of a badge.
+    #[test]
+    fn a_file_link_whose_label_has_escaped_brackets_is_a_badge() {
+        let rt = parse_inline("보기: [보고서 \\[1\\].pdf](<file:///tmp/%EB%B3%B4%EA%B3%A0%EC%84%9C%20%5B1%5D.pdf>) 끝");
+        assert_eq!(rt.plain, "보기:  보고서 [1].pdf  끝");
+        assert!(
+            rt.spans
+                .iter()
+                .any(|s| s.style == InlineStyle::FileLink && &rt.plain[s.range.clone()] == " 보고서 [1].pdf ")
+        );
+        // An unescaped `]` still ends the label, and a web link's label loses its escapes too.
+        assert!(parse_inline("[a]b](https://example.com)").plain.contains("b]("));
+        assert!(parse_inline("[x \\[1\\]](https://example.com)").plain.starts_with("x [1]"));
     }
 
     #[test]

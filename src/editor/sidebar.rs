@@ -42,6 +42,21 @@ thread_local! {
     /// Scroll position of the settings tab and the node or group (`true` = group) it belongs to.
     static SETTINGS_SCROLL: std::cell::RefCell<Option<((bool, u64), ScrollHandle)>> =
         const { std::cell::RefCell::new(None) };
+    /// The confirmation bar on screen and since when: a click that comes too soon after it
+    /// appeared was not meant for it.
+    static CONFIRM_SHOWN: std::cell::Cell<Option<(Confirm, std::time::Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How long a confirmation bar is on screen before its button counts. The bar can appear right
+/// under the pointer (the button that opened it moves away), and a quick second click must not
+/// confirm what was not read.
+const CONFIRM_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a click on a confirmation's button confirms: not the second click of a double click,
+/// and not one that comes before the bar could be read.
+fn confirm_click_counts(click_count: usize, shown_for: std::time::Duration) -> bool {
+    click_count <= 1 && shown_for >= CONFIRM_SETTLE
 }
 
 /// The settings tab's scroll handle for a node or group; another owner starts at the top. Its
@@ -835,6 +850,8 @@ impl GraphEditor {
                                         .child("모든 세션 초기화")
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm = Some(Confirm::ResetAllSessions);
+                                            // The bar shows above this row: the whole of it in view.
+                                            this.update.scroll.scroll_to_bottom();
                                             cx.notify();
                                         })),
                                 )
@@ -868,6 +885,7 @@ impl GraphEditor {
                                                 this.notice("첨부 폴더가 비어 있어요.");
                                             } else {
                                                 this.confirm = Some(Confirm::ClearAttachments);
+                                                this.update.scroll.scroll_to_bottom();
                                             }
                                             cx.notify();
                                         })),
@@ -2339,7 +2357,14 @@ impl GraphEditor {
     /// what is lost, including how many agents are running.
     fn render_confirm(&self, which: Confirm, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.confirm != Some(which) {
+            // Closed: the next time it opens, it is new.
+            if CONFIRM_SHOWN.get().is_some_and(|(shown, _)| shown == which) {
+                CONFIRM_SHOWN.set(None);
+            }
             return None;
+        }
+        if CONFIRM_SHOWN.get().is_none_or(|(shown, _)| shown != which) {
+            CONFIRM_SHOWN.set(Some((which, std::time::Instant::now())));
         }
         let (text, ok_label) = {
             let s = self.runtime.lock();
@@ -2428,11 +2453,20 @@ impl GraphEditor {
                         .border_color(alpha(RED, 0x88))
                         .text_color(rgb(RED))
                         .child(ok_label)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.run_confirm(which, cx))),
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            let shown_for = CONFIRM_SHOWN
+                                .get()
+                                .filter(|(shown, _)| *shown == which)
+                                .map_or(std::time::Duration::ZERO, |(_, at)| at.elapsed());
+                            if confirm_click_counts(e.click_count(), shown_for) {
+                                this.run_confirm(which, cx);
+                            }
+                        })),
                 )
                 .child(ghost("confirm-cancel").flex_none().border_1().border_color(rgb(BORDER)).child("취소").on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm = None;
+                        CONFIRM_SHOWN.set(None);
                         cx.notify();
                     }),
                 ))
@@ -2442,6 +2476,7 @@ impl GraphEditor {
 
     fn run_confirm(&mut self, which: Confirm, cx: &mut Context<Self>) {
         self.confirm = None;
+        CONFIRM_SHOWN.set(None);
         match which {
             Confirm::ResetAllSessions => {
                 self.runtime.reset_all_sessions();
@@ -3555,5 +3590,26 @@ mod model_list_tests {
         }
         assert!(loading_efforts(Runtime::Agy, "gemini-4-neon-high").is_empty());
         assert_eq!(loading_efforts(Runtime::Agy, ""), crate::capabilities::effort_options(Runtime::Agy));
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use std::time::Duration;
+
+    use super::{CONFIRM_SETTLE, confirm_click_counts};
+
+    /// qa: the bar opened under the pointer and the second click of a double click (0.12 s
+    /// apart) emptied the attachments folder. Neither that click nor a quick single one counts.
+    #[test]
+    fn a_confirmation_needs_a_single_click_after_the_bar_could_be_read() {
+        assert!(!confirm_click_counts(2, Duration::from_secs(5)), "a double click's second click");
+        assert!(!confirm_click_counts(3, Duration::from_secs(5)));
+        assert!(!confirm_click_counts(1, Duration::from_millis(120)), "right after the bar appeared");
+        assert!(!confirm_click_counts(1, Duration::ZERO));
+        assert!(confirm_click_counts(1, CONFIRM_SETTLE));
+        assert!(confirm_click_counts(1, Duration::from_secs(2)));
+        // A click from the keyboard has no count.
+        assert!(confirm_click_counts(0, Duration::from_secs(2)));
     }
 }

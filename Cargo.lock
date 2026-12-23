@@ -142,6 +142,7 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui_platform",
+ "icu_normalizer",
  "image",
  "libc",
  "notify-rust",

@@ -110,10 +110,14 @@ pub fn attachment_roots() -> Vec<PathBuf> {
 /// Only the badge changes: the Markdown link and the stored path stay intact.
 #[cfg(feature = "gui")]
 pub fn attachment_badge_name(display: &str, url: &str) -> String {
-    let Some(path) = local_path(url) else {
-        return display.to_owned();
-    };
-    attachment_badge_name_in(display, &path, &attachment_roots()).to_owned()
+    if let Some(path) = local_path(url) {
+        let badge = attachment_badge_name_in(display, &path, &attachment_roots());
+        if badge != display {
+            return badge.to_owned();
+        }
+    }
+    // A remote backend's copy is not in this PC's folders: known by its place alone.
+    remote_copy_name(url).map_or(display, |name| copy_badge(display, &name)).to_owned()
 }
 
 #[cfg(any(feature = "gui", test))]
@@ -123,10 +127,37 @@ fn attachment_badge_name_in<'a>(display: &'a str, path: &Path, roots: &[PathBuf]
     {
         return display;
     }
-    // A descriptive or already-original link label wins over the copied basename.
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return display;
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => copy_badge(display, name),
+        None => display,
+    }
+}
+
+/// The file name of a `file://` address shaped like a copy in some PC's attachments folder:
+/// `…/<folder>-attachments/YYYY-MM/<ms>-<n>-<name>`, with any slashes (a remote backend may be
+/// another OS). Anything else is not one, and keeps its name whole.
+#[cfg(any(feature = "gui", test))]
+fn remote_copy_name(url: &str) -> Option<String> {
+    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &url[7..])?;
+    let path = percent_decode(rest.split(['?', '#']).next()?)?;
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
+    if parts.contains(&"..") {
+        return None;
+    }
+    let [.., root, month, name] = parts.as_slice() else {
+        return None;
     };
+    let month_ok = month.len() == 7
+        && month.bytes().enumerate().all(|(i, b)| if i == 4 { b == b'-' } else { b.is_ascii_digit() })
+        && (1..=12).contains(&month[5..].parse::<u8>().ok()?);
+    let root_ok = root.len() > "-attachments".len() && root.ends_with("-attachments");
+    (month_ok && root_ok && !name.is_empty()).then(|| name.to_string())
+}
+
+/// `display` without the copy's `{ms}-{n}-` when it names the copy `name`.
+#[cfg(any(feature = "gui", test))]
+fn copy_badge<'a>(display: &'a str, name: &str) -> &'a str {
+    // A descriptive or already-original link label wins over the copied basename.
     let matches_name = |text: &str| text == name || text.strip_prefix(name).is_some_and(|s| s.starts_with(':'));
     if !matches_name(display) && !percent_decode(display).is_some_and(|text| matches_name(&text)) {
         return display;
@@ -1183,6 +1214,37 @@ mod tests {
         assert_eq!(attachment_badge_name_in(&format!("{name}:L42"), &path, &roots), "메모.txt:L42");
         let encoded = "1798022771422-0-%EB%A9%94%EB%AA%A8.txt";
         assert_eq!(attachment_badge_name_in(encoded, &path, &roots), "%EB%A9%94%EB%AA%A8.txt");
+    }
+
+    /// qa: a copy on a remote backend showed `{ms}-{n}-` in its badge. Its place says what it is,
+    /// on any OS; any other place keeps the name whole.
+    #[test]
+    fn a_remote_copy_is_known_by_its_place() {
+        let name = "1798022771422-0-메모.txt";
+        for url in [
+            format!("file:///home/u/.ai-graph-attachments/2026-12/{name}"),
+            "file:///home/u/.ai-graph-attachments/2026-12/1798022771422-0-%EB%A9%94%EB%AA%A8.txt".to_string(),
+            format!("file:///C:/Users/u/AppData/Roaming/ai-graph-attachments/2026-01/{name}"),
+            format!("file:///tmp/ai-graph-attachments/2026-12/{name}#L3"),
+        ] {
+            assert_eq!(remote_copy_name(&url).as_deref(), Some(name), "{url}");
+            assert_eq!(copy_badge(name, name), "메모.txt");
+        }
+        for url in [
+            format!("file:///home/u/attachments/2026-12/{name}"),
+            format!("file:///home/u/-attachments/2026-12/{name}"),
+            format!("file:///home/u/.ai-graph-attachments/2026-13/{name}"),
+            format!("file:///home/u/.ai-graph-attachments/26-12-1/{name}"),
+            format!("file:///home/u/.ai-graph-attachments/2026-12/sub/{name}"),
+            format!("file:///home/u/.ai-graph-attachments/2026-12/../2026-12/{name}"),
+            format!("https://h/.ai-graph-attachments/2026-12/{name}"),
+            format!("/home/u/.ai-graph-attachments/2026-12/{name}"),
+        ] {
+            assert_eq!(remote_copy_name(&url), None, "{url}");
+        }
+        // Only the copy's own prefix goes: a label that names something else stays.
+        assert_eq!(copy_badge("보고서", name), "보고서");
+        assert_eq!(copy_badge("1-2-메모.txt", "1-2-메모.txt"), "1-2-메모.txt");
     }
 
     #[test]
