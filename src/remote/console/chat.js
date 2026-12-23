@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent for as long as the tab lives:
 // {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
@@ -63,13 +63,41 @@ function atBottom(){const b=$("log");return b.scrollHeight-b.scrollTop-b.clientH
 // `log.follow`: the end was looked at last, and stays in sight. Whatever here changes the room or
 // the lines calls `noteScroll` first and `keepEnd` last. So a place other than `log.top` is
 // somebody's scrolling, also when its event hasn't come yet. (The browser moves the place only
-// when the room grows at the end, and then it is still the end.)
+// when the room grows at the end, and then it is still the end.) Another width moves everything:
+// that is no scrolling, and the lines are laid out again. A log out of sight has no place at all.
+let logWidth=0;
 function noteScroll(){
-  const top=$("log").scrollTop;
+  const b=$("log"),width=b.offsetWidth;
+  if(!width)return;
+  if(width!==logWidth){logWidth=width;layAgain();return;}
+  const top=b.scrollTop;
   if(log.top===null||top===log.top)return;
-  log.top=top;log.follow=atBottom();if(log.follow)$("newLines").hidden=true;
+  log.top=top;log.follow=atBottom();
+  if(log.follow)$("newLines").hidden=true;else noteReading();
 }
-function toBottom(){const b=$("log");log.follow=true;b.scrollTop=b.scrollHeight;log.top=b.scrollTop;$("newLines").hidden=true;}
+function toBottom(){
+  const b=$("log");log.follow=true;$("newLines").hidden=true;
+  if(b.offsetWidth){b.scrollTop=b.scrollHeight;log.top=b.scrollTop;}
+}
+// The piece at the top of what is read, and where it stands: pixels below the edge, or the part
+// of it that is above.
+function noteReading(){
+  const edge=$("log").getBoundingClientRect().top;
+  for(const [key,{e}] of log.shown){
+    const r=e.getBoundingClientRect();
+    if(r.bottom>edge){log.reading={key,below:Math.max(r.top-edge,0),above:Math.max(edge-r.top,0)/(r.height||1)};return;}
+  }
+}
+// Folded text is measured, so at another width all of it is made again. What was read stays.
+function layAgain(){
+  const b=$("log"),more=$("newLines").hidden,was=log.reading;
+  log.top=null;log.shown=new Map();b.replaceChildren();renderLog();
+  if(log.follow)return;
+  $("newLines").hidden=more;
+  const at=was&&log.shown.get(was.key);
+  if(at){const r=at.e.getBoundingClientRect();b.scrollTop+=r.top-b.getBoundingClientRect().top-was.below+was.above*r.height;}
+  log.top=b.scrollTop;noteReading();
+}
 function keepEnd(){if(log.follow)toBottom();}
 // Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
 // their button (`fitFolds`), so this doesn't guess at the width.
@@ -167,6 +195,7 @@ function renderLog(keep){
   if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
   else if(follow)toBottom();
   else if(made.length&&box.scrollHeight>height)$("newLines").hidden=false;
+  if(!log.follow&&log.top!==null)noteReading();
 }
 $("log").addEventListener("scroll",noteScroll,{passive:true});
 if(window.ResizeObserver)new ResizeObserver(keepEnd).observe($("log"));
@@ -228,6 +257,7 @@ function renderComposer(){
     draft.asNew=b.act==="new";draft.tried=null;saveDraft();renderComposer();
   });
   syncSend();
+  if($("msg").offsetWidth!==msgWidth)growComposer();
 }
 function canSend(){return online()&&S.route.agent!==null&&S.brief!==null;}
 function syncSend(){
@@ -236,7 +266,13 @@ function syncSend(){
   b.textContent=sending?"보내는 중…":"보내기";
   $("composer").hidden=S.route.agent===null;
 }
-function growComposer(){const t=$("msg");noteScroll();t.style.height="auto";t.style.height=t.scrollHeight+t.offsetHeight-t.clientHeight+"px";keepEnd();}
+// Out of sight it can't be measured: `renderComposer` does it once it is back, or has another width.
+let msgWidth=0;
+function growComposer(){
+  const t=$("msg");msgWidth=t.offsetWidth;
+  if(!msgWidth)return;
+  noteScroll();t.style.height="auto";t.style.height=t.scrollHeight+t.offsetHeight-t.clientHeight+"px";keepEnd();
+}
 $("msg").oninput=()=>{
   // Other words are another message.
   if($("msg").value!==draft.text){draft.text=$("msg").value;draft.tried=null;draft.closed=false;fail(null);}

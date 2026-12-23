@@ -245,20 +245,14 @@ function setLayout(){
   if(timelineToo){S.sub="timeline";render();}
   return true;
 }
-let width=0;
-function refit(){
-  // Folded text is measured: at another width it is laid out again.
-  if(innerWidth===width)return;
-  width=innerWidth;const follow=log.follow;log.shown=new Map();$("log").replaceChildren();
-  if(!$("v-log").hidden){renderLog();if(follow)toBottom();}
-  growComposer();
-}
+function refit(){noteScroll();growComposer();}
 PHONE.addEventListener("change",setLayout);
 window.addEventListener("resize",refit);
 // iOS has no `interactive-widget`: the keyboard covers the page, and only `visualViewport` says
 // how much is left. Not while the user zooms with two fingers, which changes it too.
 function fitKeyboard(){
   const v=window.visualViewport;if(!v||Math.abs(v.scale-1)>0.01)return;
+  noteScroll();
   const root=document.documentElement.style;
   root.setProperty("--vh",v.height+"px");root.setProperty("--vtop",v.offsetTop+"px");
   keepEnd();
@@ -266,7 +260,7 @@ function fitKeyboard(){
 if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);visualViewport.addEventListener("scroll",fitKeyboard);fitKeyboard();}
 
 (function start(){
-  S.phone=PHONE.matches;width=innerWidth;
+  S.phone=PHONE.matches;
   if(location.hash){enter(parseRoute(location.hash));return;}
   // Back to the last screen, with the ones above it to step back to.
   const last=lastRoute();

@@ -182,7 +182,8 @@ async 7(g){
   // The button looks at once, not when the wait of up to 15 seconds is over.
   await until("막 다시 해 봄",async()=>Date.now()-proxy.api().at(-1).at<400,17000);const tries=proxy.api().length;await p.tap("#connBand button","다시 시도");await until("바로 조회",async()=>proxy.api().length>tries,1500);
   await b.start();await b.call("GET",`/api/g/${g.shop}/state`);await say(g.shop,1,"다시 켠 뒤 말");
-  await until("띠 없음",async()=>await p.text("#connBand")===null,17000);
+  // 15 seconds after the last try, and a second try would come only after 30.
+  const on=Date.now();await until("띠 없음",async()=>await p.text("#connBand")===null,20000).catch(e=>{throw new Error(e.message+" "+JSON.stringify(proxy.api().filter(e=>e.at>on-500).map(e=>[e.at-on,e.status,e.path])));});
   await p.shows("#log","다시 켠 뒤 말",9000);await until("끝",async()=>await status(g.shop,1)==="idle");await wait(5500);
   const seen=await lines(),there=(await b.call("GET",`/api/g/${g.shop}/node/1/log`)).entries.filter(e=>["UserIn","Assistant","ReplyOut","Error"].includes(e.kind)&&e.folded_into==null).map(e=>e.seq);
   assert.deepEqual(seen,there,"줄이 빠지거나 겹치지 않음");
@@ -236,8 +237,25 @@ async 8(g){
   await r.js(()=>{document.querySelector("#log").scrollTop=0;});await wait(100);const before=await place();const count=await r.js(()=>document.querySelectorAll("#log .msg").length);
   await r.js(()=>document.querySelector("#log button.older").click());await until("앞의 줄",async()=>await r.js(()=>document.querySelectorAll("#log .msg").length)>count);
   const after=await r.js(seq=>Math.round(document.querySelector(`#log [data-seq="${seq}"]`).getBoundingClientRect().top),before[0]);assert.ok(Math.abs(after-before[1])<=60,`보던 자리 ${before[1]} → ${after}`);
+  // Turned, and with the keyboard: what is read stays at the top, and the end at the end.
+  const edge=q=>q.js(()=>{const l=document.querySelector("#log"),t=l.getBoundingClientRect().top,e=[...l.children].find(e=>e.getBoundingClientRect().bottom>t),b=e.getBoundingClientRect();return [e.dataset.seq||e.innerText.slice(0,40),b.top>=t?0:Math.round((t-b.top)/b.height*100)];});
+  const left=q=>q.js(()=>{const l=document.querySelector("#log");return Math.round(l.scrollHeight-l.scrollTop-l.clientHeight);});
+  const near=(a,b,what)=>assert.ok(a[0]===b[0]&&Math.abs(a[1]-b[1])<=8,`${what}: ${a} → ${b}`);
+  const half=async q=>{await q.js(()=>{const l=document.querySelector("#log");l.scrollTop=(l.scrollHeight-l.clientHeight)/2;});await wait(150);assert.ok(await left(q)>300);return edge(q);};
+  const read=await half(r);
+  for(const [w,h] of [[844,390],[390,844],[320,568],[1200,800],[390,844]]){await r.size(w,h);await wait(400);near(read,await edge(r),`돌린 뒤 ${w}×${h}`);assert.equal(await r.text("#newLines"),null);}
+  assert.equal(await r.js(()=>{const l=document.querySelector("#log");toBottom();l.scrollTop-=400;const at=l.scrollTop;fitKeyboard();return l.scrollTop-at;}),0,"키보드가 뜰 때 올린 자리");
+  await r.js(()=>toBottom());for(const [w,h] of [[844,390],[390,844]]){await r.size(w,h);await wait(400);assert.ok(await left(r)<=2,`끝을 보다가 ${w}×${h}`);}
   await r.close();
-  ok(8,"숨기면 0번, 보이면 한 번, 가만히 둔 10분·처음 열 때의 크기, 이전 내용 보기는 보던 자리를 지킴");
+  // The wide page: its size changes while another tab is shown.
+  const v=await fx.page(1200,800);await enter(v);await v.js(id=>{location.hash=`#/g/${id}/a/1`;},g.big);await v.shows("#log","정리한 답");await wait(300);
+  const tall=()=>v.js(()=>document.querySelector("#msg").offsetHeight),away=async(w,h)=>{await v.tap(".tab","타임라인");await wait(150);await v.size(w,h);await wait(150);await v.tap(".tab","로그");await wait(300);};
+  const empty=await tall();await away(1150,800);assert.equal(await tall(),empty,"빈 입력 칸");assert.ok(await left(v)<=2,"폭이 바뀌고 돌아온 끝");
+  await away(1150,600);assert.ok(await left(v)<=2,"낮아지고 돌아온 끝");await away(1150,800);assert.ok(await left(v)<=2,"높아지고 돌아온 끝");
+  await v.js(()=>{const m=document.querySelector("#msg");m.value="가\n나\n다\n라";m.oninput();});const four=await tall();assert.ok(four>empty+40);await away(1200,800);assert.equal(await tall(),four,"넉 줄 쓴 입력 칸");
+  const mid=await half(v);await away(1200,700);near(mid,await edge(v),"낮아지고 돌아온 자리");await away(1000,800);near(mid,await edge(v),"좁아지고 돌아온 자리");assert.equal(await tall(),four);
+  await v.close();
+  ok(8,"숨기면 0번, 보이면 한 번, 가만히 둔 10분·처음 열 때의 크기, 이전 내용 보기·돌리기·키보드·다른 탭에서 바뀐 크기에도 보던 자리와 입력 칸을 지킴");
 },
 async 9(g){
   const p=await fx.page(390,844);await enter(p);await go(p,`#/g/${g.shop}`);await p.shows("#agents","head");
