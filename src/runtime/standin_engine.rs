@@ -205,6 +205,7 @@ impl State {
             handed_over: false,
             claude_cost: None,
             peers_seen: None,
+            drawing: super::DrawingTold::default(),
         });
         n.push_log(
             LogKind::System,
@@ -424,7 +425,7 @@ impl NodeState {
             .find(|st| self.turn_standin && Some(st.runtime) == turn_runtime)
     }
 
-    fn turn_run_mut(&mut self) -> Option<&mut Standin> {
+    pub(super) fn turn_run_mut(&mut self) -> Option<&mut Standin> {
         let (on, turn_runtime) = (self.turn_standin, self.turn_runtime);
         [self.standin.as_mut(), self.ended_standin.as_mut()]
             .into_iter()

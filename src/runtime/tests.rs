@@ -418,6 +418,7 @@ impl Drop for RuntimeAttachmentFiles {
 fn image_test_job(prompt: String) -> TurnJob {
     TurnJob {
         setup_note: None,
+        drawing_guide: None,
         node: AgentNode { runtime: Runtime::CodexCli, ..AgentNode::default() },
         workdir: std::env::current_dir().expect("read runtime test workdir"),
         session: None,
@@ -1227,6 +1228,7 @@ fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
     let node = AgentNode { allow_shell: false, ..AgentNode::default() };
     let job = TurnJob {
         setup_note: None,
+        drawing_guide: None,
         node,
         workdir: PathBuf::from("."),
         session: None,
@@ -1272,6 +1274,7 @@ fn acp_approve_blocks_shell_bypass_and_allows_graph_tools() {
 fn acp_resume_fallback_preserves_system_prompt() {
     let job = TurnJob {
         setup_note: None,
+        drawing_guide: None,
         node: AgentNode::default(),
         workdir: PathBuf::from("."),
         session: Some("old-sid".into()),
@@ -1685,6 +1688,7 @@ fn drafts_update_one_bubble_and_commit_once() {
 fn acp_handles_updates_and_prompt_completion() {
     let job = TurnJob {
         setup_note: None,
+        drawing_guide: None,
         node: AgentNode::default(),
         workdir: PathBuf::from("."),
         session: None,

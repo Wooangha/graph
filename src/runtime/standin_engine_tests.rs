@@ -947,3 +947,62 @@ fn a_turn_of_a_stopped_run_that_hits_the_stand_ins_limit_waits_for_its_own() {
     drop(s);
     assert!(t.blocks.covering(Runtime::ClaudeCli, None).is_some(), "Claude's limit is still known");
 }
+
+// ---- What the run's session was told about drawings (drawing spec 6) ----
+
+/// The run's session and the agent's own are each told of the guide and of their own drawings, also
+/// when the run's turn fails or a restart cuts it off.
+#[test]
+fn the_run_and_the_own_session_are_told_of_drawings_apart() {
+    const FAILED: &str = "[drawing failed]";
+    let version = crate::drawing::guide::VERSION;
+    let t = graph(LongBlock::StandIn, &[("dev-core", Runtime::CodexCli)]);
+    let core = t.ids[0];
+    {
+        // Its own session is from before there was a guide.
+        let mut s = t.rt.lock();
+        let n = s.nodes.get_mut(&core).unwrap();
+        n.session_id = Some("codex-own".into());
+        n.first_turn_done = true;
+    }
+    let claude = |text: &str| {
+        let mut events = claude_turn("claude-1", 0.1);
+        events.insert(1, json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}));
+        events
+    };
+    let of_run = |t: &T| {
+        let st = t.standin(core).unwrap();
+        (st.drawing.version, st.drawing.problems)
+    };
+    t.block(Runtime::CodexCli, 3 * DAY);
+    t.send(core, "first");
+    let job = t.turn(t.now);
+    assert!(job.drawing_guide.is_none() && job.system.contains("Drawing: "), "its system prompt has it");
+    assert_eq!(of_run(&t), (version, 0));
+    stream(&t.rt, &job, &claude("```chart\n{\n```"), t.now);
+
+    t.send(core, "second");
+    let job = t.turn(t.now);
+    assert!(job.prompt.contains(FAILED), "{}", job.prompt);
+    assert_eq!(of_run(&t), (version, 1));
+    // Saved in the middle of it: not told yet.
+    let run = |t: &T| saved(t)["standin"][core.to_string()]["drawing"].clone();
+    assert_eq!(run(&t), json!({ "version": version, "problems": 0 }));
+    assert!(saved(&t).get("drawing_told").is_none(), "nothing of its own session's");
+    stream(&t.rt, &job, &[failure(Runtime::ClaudeCli, "it broke")], t.now);
+    assert_eq!(of_run(&t), (version, 0));
+
+    t.send(core, "third");
+    let job = t.turn(t.now);
+    assert!(job.prompt.contains(FAILED), "the failed turn may never have read it");
+    // The last turn of the run ends with a drawing that fails: its own session wrote none.
+    t.lift(Runtime::CodexCli);
+    assert_eq!(t.rt.standin_off(core), Ok(()));
+    stream(&t.rt, &job, &claude("```chart\n{\n```"), t.now);
+    t.send(core, "fourth");
+    let job = t.turn(t.now);
+    assert_eq!(job.node.runtime, Runtime::CodexCli);
+    assert!(!job.prompt.contains(FAILED) && job.drawing_guide.is_some(), "{}", job.prompt);
+    assert_eq!(t.rt.lock().nodes[&core].drawing.version, version);
+    assert!(saved(&t).get("drawing_told").is_none(), "being told");
+}

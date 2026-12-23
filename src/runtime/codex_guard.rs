@@ -633,6 +633,7 @@ mod tests {
     fn job(allow_shell: bool, allow_web: bool) -> TurnJob {
         TurnJob {
             setup_note: None,
+            drawing_guide: None,
             node: AgentNode { runtime: Runtime::CodexCli, allow_shell, allow_web, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,

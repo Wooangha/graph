@@ -1045,6 +1045,7 @@ fn steer_allowed_refuses_as_the_table_says() {
         block,
         handed_over: false,
         peers_seen: None,
+        drawing: Default::default(),
     });
     assert_eq!(check(&t, None), Err(SteerRefusal::StandingIn));
     let text = [

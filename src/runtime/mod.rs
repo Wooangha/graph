@@ -32,6 +32,10 @@ pub mod cli_jobs;
 pub mod defaults;
 mod defaults_read;
 pub(crate) use cli::{clean_stale_turn_files, set_turn_files_root};
+mod drawing_notes;
+pub use drawing_notes::DrawingTold;
+#[cfg(test)]
+mod drawing_notes_tests;
 pub mod guard_notes;
 pub mod health;
 mod mirror;
@@ -585,6 +589,7 @@ impl AgentRuntime {
             st.notices = project.notices.get(&n.id).cloned().unwrap_or_default();
             st.peers_seen = project.peers_seen.get(&n.id).cloned();
             st.setup_seen = project.setup_seen.get(&n.id).copied();
+            st.drawing = project.drawing_told.get(&n.id).cloned().unwrap_or_default();
             st.standin = project.standin.get(&n.id).cloned();
             st.usage_by_runtime = project.usage_by_runtime.get(&n.id).cloned().unwrap_or_default();
             st.standin_return = project.standin_return.get(&n.id).cloned();

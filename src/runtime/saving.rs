@@ -217,6 +217,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
     let mut notices = HashMap::new();
     let mut peers_seen = HashMap::new();
     let mut setup_seen = HashMap::new();
+    let mut drawing_told = HashMap::new();
     let mut usage = HashMap::new();
     let mut claude_cost = HashMap::new();
     let mut standin = HashMap::new();
@@ -244,6 +245,9 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
                 // A first turn cut off here runs again, and gets the handover again.
                 if st.status == Status::Running && st.turn_note == Some(super::standin_engine::TurnNote::Handover) {
                     run.handed_over = false;
+                }
+                if let Some(before) = st.drawing_before.as_ref().filter(|_| st.turn_standin) {
+                    run.drawing = before.clone();
                 }
                 standin.insert(n.id, run);
             }
@@ -277,6 +281,10 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
             }
             if let Some(setup) = st.setup_before.or(st.setup_seen) {
                 setup_seen.insert(n.id, setup);
+            }
+            let drawing = st.drawing_before.as_ref().filter(|_| !st.turn_standin).unwrap_or(&st.drawing);
+            if !drawing.is_empty() {
+                drawing_told.insert(n.id, drawing.clone());
             }
             let unread = st.unread_notices();
             if !unread.is_empty() {
@@ -314,6 +322,7 @@ fn snapshot_locked(s: &State, graph: &Graph, with_logs: bool) -> Project {
         notices,
         peers_seen,
         setup_seen,
+        drawing_told,
         total_turns: s.total_turns,
         group_turns: s.group_turns.clone(),
         total_usage: s.total_usage,

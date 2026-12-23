@@ -9,3 +9,4 @@ pub mod fence;
 pub mod figure;
 pub mod flow;
 pub mod flow_layout;
+pub mod guide;

@@ -369,6 +369,7 @@ fn every_cli_may_call_the_two_tools() {
     };
     let job = super::scheduler::TurnJob {
         setup_note: None,
+        drawing_guide: None,
         node,
         workdir: ".".into(),
         session: None,

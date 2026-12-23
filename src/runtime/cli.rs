@@ -371,7 +371,7 @@ pub(super) fn build_claude_command(job: &TurnJob, program: &Path, mcp_config: &P
     }
     let user_prompt = job.prompt_with_image_guidance();
     let prompt = if !is_batch(program) {
-        // Given the current system prompt every turn: no setup note.
+        // Given the current system prompt every turn: no setup note, no drawing guide.
         cmd.arg("--append-system-prompt").arg(&job.system);
         user_prompt
     } else if job.first_turn && !job.system.trim().is_empty() {
@@ -799,6 +799,7 @@ mod tests {
         let system = "Rule 1\nA & B \"quoted\" | <x> %PATH% ^caret";
         let job = TurnJob {
             setup_note: None,
+            drawing_guide: None,
             node: AgentNode { runtime: Runtime::ClaudeCli, ..AgentNode::default() },
             workdir: dir.clone(),
             session: None,
@@ -839,6 +840,7 @@ mod tests {
     fn claudes_mcp_config_carries_the_token_in_a_header_not_the_url() {
         let job = TurnJob {
             setup_note: None,
+            drawing_guide: None,
             node: AgentNode::default(),
             workdir: ".".into(),
             session: None,
@@ -904,6 +906,7 @@ mod tests {
     fn the_mcp_config_goes_in_a_file_and_an_exe_gets_the_system_prompt_as_a_flag() {
         let job = TurnJob {
             setup_note: None,
+            drawing_guide: None,
             node: AgentNode { runtime: Runtime::ClaudeCli, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,
@@ -935,6 +938,7 @@ mod tests {
     fn orchestration_tools_are_allowed_in_claude_and_codex_commands() {
         let job = TurnJob {
             setup_note: None,
+            drawing_guide: None,
             node: AgentNode { runtime: Runtime::CodexCli, allow_shell: false, ..AgentNode::default() },
             workdir: ".".into(),
             session: None,

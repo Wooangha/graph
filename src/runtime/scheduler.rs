@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::model::{AgentNode, Runtime as Rt};
 
 use super::cli::spawn_cli;
+use super::drawing_notes::DrawingNote;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
 use super::types::{LogMeta, NO_OUTPUT, Notice, ReplyItem, TOOL_FAILED};
@@ -46,6 +47,9 @@ pub(super) struct TurnJob {
     /// session was last told (graph-edit spec 4.1). Only a session that doesn't read the system
     /// prompt every turn is given it: see `with_setup_note`.
     pub(super) setup_note: Option<String>,
+    /// The drawing guide, for a session that was told of another one or of none (drawing spec
+    /// 6.1), and how much of `prompt` comes after it, in bytes. For the same sessions.
+    pub(super) drawing_guide: Option<(usize, String)>,
     /// The CLI to start instead of the one found on PATH (tests use a stand-in).
     pub(super) program: Option<PathBuf>,
     /// Which of the node's turns this is (see `NodeState::turn_seq`).
@@ -53,12 +57,19 @@ pub(super) struct TurnJob {
 }
 
 impl TurnJob {
-    /// `prompt` after the setup note, for a session that read its system prompt only when it
-    /// began (Codex, Antigravity, `claude.cmd`). A session's first turn has it all already.
-    pub(super) fn with_setup_note(&self, prompt: String) -> String {
+    /// `prompt` (this turn's, or what begins with it) after the setup note, and with the drawing
+    /// guide in it, for a session that read its system prompt only when it began (Codex,
+    /// Antigravity, `claude.cmd`). A session's first turn has it all already.
+    pub(super) fn with_setup_note(&self, mut prompt: String) -> String {
+        if self.first_turn {
+            return prompt;
+        }
+        if let Some((after, guide)) = &self.drawing_guide {
+            prompt.insert_str(self.prompt.len().saturating_sub(*after), &format!("{guide}\n\n"));
+        }
         match &self.setup_note {
-            Some(note) if !self.first_turn => format!("{note}\n\n{prompt}"),
-            _ => prompt,
+            Some(note) => format!("{note}\n\n{prompt}"),
+            None => prompt,
         }
     }
 
@@ -716,6 +727,7 @@ pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutc
 
 pub(super) fn finish_turn_locked_at(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: i64) -> bool {
     let Some((first, active)) = s.nodes.get(&id).map(|n| (n.log_next_seq(), n.active)) else { return false };
+    let ended_well = out.error.is_none() && s.nodes[&id].kill_reason.is_none();
     let finished = end_turn(s, id, seq, out, now_secs);
     if finished && let Some(n) = s.nodes.get_mut(&id) {
         // The node is no longer running, but its closing lines still belong to this turn, and
@@ -725,6 +737,9 @@ pub(super) fn finish_turn_locked_at(s: &mut State, id: u64, seq: u64, out: TurnO
             if e.turn_req.is_none() {
                 e.turn_req = active;
             }
+        }
+        if ended_well {
+            n.check_drawings(seq);
         }
     }
     finished
@@ -820,6 +835,7 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
     let sent = std::mem::take(&mut n.sent_notices);
     let peers_before = n.peers_before.take();
     let setup_before = n.setup_before.take();
+    let drawing_before = n.drawing_before.take();
     if (killed.is_none() && out.error.is_some()) || killed == Some(KillReason::Steer) {
         // The agent may never have read them.
         n.notices.splice(0..0, sent);
@@ -828,6 +844,9 @@ fn end_turn_inner(s: &mut State, id: u64, seq: u64, out: TurnOutcome, now_secs: 
         }
         if setup_before.is_some() {
             n.setup_seen = setup_before;
+        }
+        if let Some(before) = drawing_before {
+            n.drawing_untold(before);
         }
         n.turn_failed_note();
     }
@@ -1752,7 +1771,18 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
     if let Some(changes) = peer_changes(s, id) {
         prompt.push_str(&format!("[peers changed] since your last turn · #{nonce}\n{changes}\n--- end #{nonce}\n\n"));
     }
+    let note = s.nodes.get_mut(&id).and_then(|n| n.drawing_note(&nonce));
     let (active, message) = message_prompt(s, id, item, &nonce);
+    match note {
+        Some(DrawingNote::Problem(note)) => prompt.push_str(&format!("{note}\n\n")),
+        // Only the launcher knows whether the session reads its system prompt every turn.
+        Some(DrawingNote::Guide(guide)) => {
+            if let Some(n) = s.nodes.get_mut(&id) {
+                n.drawing_guide = Some((message.len(), guide));
+            }
+        }
+        None => {}
+    }
     (active, prompt + &message)
 }
 
@@ -2007,6 +2037,7 @@ fn begin_turn(
     let launcher = test_launcher(&node_cfg.name);
     TurnJob {
         setup_note,
+        drawing_guide: n.drawing_guide.take(),
         node: node_cfg,
         workdir,
         session,

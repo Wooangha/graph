@@ -557,6 +557,13 @@ pub struct NodeState {
     pub(super) setup_seen: Option<u64>,
     /// What `setup_seen` was before the running turn told a change; a failed turn goes back.
     pub(super) setup_before: Option<u64>,
+    /// What its session was told about drawings (drawing spec 6), and what that was before the
+    /// running turn was told more; a failed turn goes back.
+    pub(super) drawing: super::DrawingTold,
+    pub(super) drawing_before: Option<super::DrawingTold>,
+    /// The drawing guide for the turn about to start, and how much of the turn's prompt comes
+    /// after it, in bytes.
+    pub(super) drawing_guide: Option<(usize, String)>,
     pub log: Vec<LogEntry>,
     /// Log cursor survives clearing; a clear reserves a sequence number as a reset marker.
     pub(super) next_seq: u64,
@@ -698,6 +705,9 @@ impl NodeState {
             peers_before: None,
             setup_seen: None,
             setup_before: None,
+            drawing: super::DrawingTold::default(),
+            drawing_before: None,
+            drawing_guide: None,
             log: Vec::new(),
             next_seq: 0,
             draft: None,

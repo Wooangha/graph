@@ -314,6 +314,9 @@ pub struct Standin {
     /// prompt has the list. The agent's own session keeps what it was told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers_seen: Option<PeerList>,
+    /// What the stand-in session was told about drawings.
+    #[serde(default, skip_serializing_if = "super::DrawingTold::is_empty")]
+    pub drawing: super::DrawingTold,
 }
 
 /// What one CLI did for an agent: its turns and usage (5.3 `usage_by_runtime`).

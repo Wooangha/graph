@@ -1525,6 +1525,10 @@ pub struct Project {
     /// spec 4.1).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub setup_seen: HashMap<u64, u64>,
+    /// What each node's session was told about drawings (drawing spec 6.6). A session without it
+    /// began before agents were told of them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub drawing_told: HashMap<u64, crate::runtime::DrawingTold>,
     /// Graph-wide turn count of the task in progress.
     #[serde(default)]
     pub total_turns: u32,
