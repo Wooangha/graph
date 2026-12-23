@@ -131,7 +131,7 @@ fn a_session_from_before_is_given_the_guide_once_and_a_new_one_has_it() {
         let job = g.turn();
         let text = prompt(&job);
         assert_eq!(text.matches(GUIDE).count(), 1, "{runtime:?}: {text}");
-        assert!(text.contains(&HINT) && !text.contains("==="), "{text}");
+        assert!(text.contains(HINT) && !text.contains("==="), "{text}");
         // Shown nowhere in the chat.
         assert!(!g.rt.lock().nodes[&g.id].log.iter().any(|e| e.text.contains(HINT)));
         g.says(&job, "done");
@@ -146,7 +146,7 @@ fn a_session_from_before_is_given_the_guide_once_and_a_new_one_has_it() {
         let new = agent(runtime);
         let job = new.turn();
         let text = prompt(&job);
-        assert!(text.contains(&HINT) && !text.contains(GUIDE), "in its system prompt");
+        assert!(text.contains(HINT) && !text.contains(GUIDE), "in its system prompt");
         assert_eq!(new.told(), (VERSION, 0));
         new.says(&job, "done");
         assert!(!prompt(&new.turn()).contains(GUIDE));
@@ -158,12 +158,12 @@ fn claude_has_it_in_every_turn_s_system_prompt_and_claude_cmd_is_given_it() {
     let g = older(Runtime::ClaudeCli);
     let job = g.turn();
     assert!(!claude(&job, "/usr/bin/claude").contains(HINT));
-    assert!(job.system.contains(&HINT));
+    assert!(job.system.contains(HINT));
     let batch = claude(&job, "C:/npm/claude.cmd");
     assert_eq!(batch.matches(GUIDE).count(), 1, "{batch}");
     // Its first turn has the whole system prompt instead.
     let first = claude(&TurnJob { first_turn: true, ..job }, "C:/npm/claude.cmd");
-    assert!(!first.contains(GUIDE) && first.contains(&HINT));
+    assert!(!first.contains(GUIDE) && first.contains(HINT));
 }
 
 /// After the setup, the notices and the peers; before the message, whatever comes in front.
