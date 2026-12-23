@@ -1514,6 +1514,46 @@ mod tests {
         assert!(!state.to_string().contains("#0"), "{state}");
     }
 
+    /// Steer spec 4: the web console shows a message that joined a request inside that request, as
+    /// long as both are among the requests it gets.
+    #[test]
+    fn the_timeline_state_says_which_messages_show_inside_a_request() {
+        use crate::runtime::{Request, RequestStatus};
+        let f = fixture();
+        let put = |r: Request| {
+            f.rt.lock().requests.insert(r.id, r);
+            f.rt.bump();
+        };
+        put(Request { id: 500, to: f.node, added: vec!["now".into(), "use tabs".into()], ..Default::default() });
+        put(Request {
+            id: 501,
+            to: f.node,
+            content: "use tabs".into(),
+            status: RequestStatus::Cancelled,
+            joined_into: Some(500),
+            ..Default::default()
+        });
+        let c = client(&f);
+        let sent = || c.call("GET", "/api/state", None).unwrap()["requests"].as_array().unwrap().clone();
+        let of = |list: &[Value], id: u64| list.iter().find(|r| r["id"] == id).cloned();
+        let list = sent();
+        let (n, m) = (of(&list, 500).unwrap(), of(&list, 501).unwrap());
+        assert_eq!((n["added_from"].clone(), n.get("shown_in")), (json!([null, 501]), None));
+        assert_eq!((m["shown_in"].clone(), m.get("added_from")), (json!(500), None));
+        // The app's mirror works it out by itself: nothing is added to the kept requests.
+        assert!(!serde_json::to_string(&f.rt.lock().requests).unwrap().contains("shown_in"));
+
+        // The request is just past what is sent: the message has nowhere to show but its card.
+        for id in 502..500 + MAX_STATE_REQUESTS as u64 {
+            put(Request { id, to: f.node, ..Default::default() });
+        }
+        assert_eq!(of(&sent(), 501).unwrap()["shown_in"], 500, "the last request that still fits");
+        put(Request { id: 900, to: f.node, ..Default::default() });
+        let list = sent();
+        assert_eq!((list.len(), of(&list, 500)), (MAX_STATE_REQUESTS, None));
+        assert!(of(&list, 501).unwrap().get("shown_in").is_none());
+    }
+
     /// Ask-user stage 3 test 1, the backend's side: the web console's questions are `/api/inbox`'s,
     /// with every field its script reads; an agent's markup comes as text; the answer goes through
     /// the route the app uses and says whether the graph is paused.

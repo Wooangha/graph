@@ -689,6 +689,8 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
     let mut reqs: Vec<_> = s.requests.values().collect();
     reqs.sort_by_key(|r| r.id);
     let skip = reqs.len().saturating_sub(MAX_STATE_REQUESTS);
+    // Judged among the requests sent: a message whose request isn't there keeps its card.
+    let joined = crate::runtime::JoinedMessages::of(reqs[skip..].iter().copied());
     let requests: Vec<Value> = reqs[skip..]
         .iter()
         .map(|r| {
@@ -700,6 +702,13 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
             });
             // A question to the user goes to `사용자`, never `#0` (ask-user spec 2.1).
             v["to_name"] = json!(s.request_to_name(r));
+            // The user's words that joined a request show inside it (steer spec 4).
+            if let Some(shown_in) = joined.shown_in(r.id) {
+                v["shown_in"] = json!(shown_in);
+            }
+            if !r.added.is_empty() {
+                v["added_from"] = json!(joined.added_from(r));
+            }
             v
         })
         .collect();

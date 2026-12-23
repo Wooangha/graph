@@ -19,8 +19,8 @@ use gpui::{
 
 use crate::drawing::figure::Place;
 use crate::runtime::{
-    FoldKind, LogEntry, LogKind, NodeState, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED, fold_marks,
-    fold_marks_in, log_pieces, pair_steps, reply_body,
+    FoldKind, JoinedMessages, LogEntry, LogKind, NodeState, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED,
+    fold_marks, fold_marks_in, log_pieces, pair_steps, reply_body,
 };
 use crate::text_input::select::selection_layer;
 use crate::text_input::{Changed, Submit, TextInput};
@@ -2869,8 +2869,10 @@ impl GraphEditor {
         }
     }
 
-    /// A clicked `req N` badge: shows that request in the timeline, highlighted.
+    /// A clicked `req N` badge: shows that request in the timeline, highlighted. A message that
+    /// joined another request is shown inside that one (steer spec 4).
     pub(super) fn jump_to_timeline_request(&mut self, rid: u64, cx: &mut Context<Self>) {
+        let rid = JoinedMessages::of(self.runtime.lock().requests.values()).shown_in(rid).unwrap_or(rid);
         self.multi.clear();
         self.select(None, cx);
         self.overview_tab = OverviewTab::Timeline;

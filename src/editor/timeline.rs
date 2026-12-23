@@ -2,14 +2,17 @@
 //! status filters, Markdown-rendered expanded content, and quick node navigation.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, FontWeight, HighlightStyle, MouseButton, SharedString, StyledText, div,
+    prelude::*, px, relative, rgb,
 };
 
 use crate::drawing::figure::Place;
 use crate::runtime::{
-    Party, Request, RequestStatus, Usage, build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage,
+    JoinedMessages, Party, ReqId, Request, RequestStatus, Usage, build_request_tree, format_duration_ms,
+    subtree_cost_gaps, subtree_usage,
 };
 
 use super::GraphEditor;
@@ -18,11 +21,11 @@ use super::figure::fold_figures;
 use super::markdown::render_markdown;
 use super::message_menu::MessageTarget;
 use super::theme::{
-    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, GREEN, MONO, MUTED, PURPLE, RED, SURFACE, TEXT, alpha,
-    fmt_tokens, preview,
+    ACCENT, AMBER, BG, BLUE, BORDER, BORDER_STRONG, FAINT, FS_META, GREEN, MONO, MUTED, PURPLE, RED, SURFACE, TEXT,
+    alpha, fmt_tokens, preview,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimelineFilter {
     All,
     Open,
@@ -45,7 +48,8 @@ impl GraphEditor {
         // Before filtering: a hidden child still counts.
         let totals = subtree_usage(&all_reqs);
         let cost_gaps = subtree_cost_gaps(&all_reqs);
-        let total_count = all_reqs.len();
+        let joined = JoinedMessages::of(all_reqs.iter());
+        let total_count = all_reqs.len() - joined.len();
         let open_count = all_reqs.iter().filter(|r| r.open).count();
         let error_count = all_reqs.iter().filter(|r| r.status == RequestStatus::Error).count();
         let finished_count = total_count.saturating_sub(open_count);
@@ -80,17 +84,16 @@ impl GraphEditor {
         let query = self.act.tl_search.query.to_lowercase();
         self.log_views.set_highlight(&query);
         let agents = &self.act.tl_agents;
-        let filtered: Vec<Request> = all_reqs
-            .into_iter()
-            .filter(|r| match self.timeline_filter {
-                TimelineFilter::All => true,
-                TimelineFilter::Open => r.open,
-                TimelineFilter::Errors => r.status == RequestStatus::Error,
-            })
-            .filter(|r| request_has_agent(r, agents))
-            .filter(|r| request_matches(r, &query, &party_name(r.from), &to_name(r)))
+        let filtered = shown_cards(&all_reqs, &joined, self.timeline_filter, agents, |r| {
+            request_matches(r, &query, &party_name(r.from), &to_name(r))
+        });
+        let by_id: HashMap<u64, &Request> = filtered.iter().map(|r| (r.id, r)).collect();
+        // When each message shown inside another request was sent.
+        let sent_at: HashMap<ReqId, &str> = all_reqs
+            .iter()
+            .filter(|r| joined.shown_in(r.id).is_some())
+            .map(|r| (r.id, r.created_at.as_str()))
             .collect();
-        let by_id: HashMap<u64, Request> = filtered.iter().cloned().map(|r| (r.id, r)).collect();
         let ordered = build_request_tree(&filtered);
         let now_ms = chrono::Local::now().timestamp_millis();
         let focus = self.act.tl_focus;
@@ -98,7 +101,7 @@ impl GraphEditor {
         let rows: Vec<(u64, AnyElement)> = ordered
             .into_iter()
             .filter_map(|(rid, depth)| {
-                let req = by_id.get(&rid)?;
+                let req = *by_id.get(&rid)?;
                 let expanded = self.expanded_requests.contains(&rid);
                 let from_label = match req.from {
                     Party::User => "사용자".to_string(),
@@ -130,7 +133,7 @@ impl GraphEditor {
                 let reply_preview = req.reply.as_deref().map(|r| preview(&fold_figures(r), 110));
                 let full_reply = req.reply.clone();
                 let full_content = req.content.clone();
-                let added = req.added.clone();
+                let added: Vec<(&String, Option<ReqId>)> = req.added.iter().zip(joined.added_from(req)).collect();
                 let late = req.late_replies;
                 let usage = usage_label(&req.usage, totals.get(&rid).unwrap_or(&req.usage), cost_gaps.contains(&rid));
                 let indent = (depth.min(4) as f32) * 16.0;
@@ -198,7 +201,7 @@ impl GraphEditor {
                     let added_blocks: Vec<AnyElement> = added
                         .iter()
                         .enumerate()
-                        .map(|(i, text)| {
+                        .map(|(i, &(text, from))| {
                             let words = render_markdown(
                                 &format!("tl-add-{rid}-{i}"),
                                 text,
@@ -207,6 +210,11 @@ impl GraphEditor {
                                 &self.log_views,
                                 cx,
                             );
+                            let copy_key = format!("tl-add-cp-{rid}-{i}");
+                            let copied = self.copied_key.as_deref() == Some(copy_key.as_str());
+                            let button = copy_button(SharedString::from(format!("btn-{copy_key}")), copied);
+                            let raw = text.clone();
+                            let sent = from.map(|m| added_source(m, sent_at.get(&m).copied().unwrap_or_default()));
                             div()
                                 .p_3()
                                 .rounded_lg()
@@ -218,10 +226,32 @@ impl GraphEditor {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(MUTED))
-                                        .child("덧붙임"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_x_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(MUTED))
+                                                        .child("덧붙임"),
+                                                )
+                                                .children(sent.map(|sent| {
+                                                    div().text_size(px(FS_META)).text_color(rgb(FAINT)).child(sent)
+                                                })),
+                                        )
+                                        .child(button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.copy_text(copy_key.clone(), raw.clone(), cx);
+                                        }))),
                                 )
                                 .child(words)
                                 .into_any_element()
@@ -465,12 +495,14 @@ impl GraphEditor {
                                 .text_color(rgb(MUTED))
                                 .child(preview(&fold_figures(&full_content), 120)),
                         )
-                        .children(added.iter().map(|text| {
+                        .children(added.iter().map(|&(text, from)| {
+                            let (line, number) = added_line(&preview(&fold_figures(text), 110), from);
+                            let faint = HighlightStyle { color: Some(rgb(FAINT).into()), ..Default::default() };
                             div()
                                 .text_xs()
                                 .line_height(relative(1.5))
                                 .text_color(rgb(MUTED))
-                                .child(format!("덧붙임 · {}", preview(&fold_figures(text), 110)))
+                                .child(StyledText::new(line).with_highlights(number.map(|at| (at, faint))))
                         }))
                         .when_some(reply_preview, |d, r| {
                             d.child(
@@ -698,9 +730,56 @@ fn usage_label(own: &Usage, total: &Usage, cost_gaps: bool) -> Option<UsageLabel
     Some(UsageLabel { text: label, partial_cost: total.has_cost && cost_gaps })
 }
 
-/// How a cancelled request reads: one the user passed on joined another (steer spec 4).
+/// A folded card's line for words that joined it, and where in it the number of the waiting
+/// message they came from is (steer spec 4).
+fn added_line(words: &str, from: Option<ReqId>) -> (String, Option<Range<usize>>) {
+    let Some(from) = from else { return (format!("덧붙임 · {words}"), None) };
+    let (head, number) = ("덧붙임 ", format!("#{from}"));
+    let at = head.len()..head.len() + number.len();
+    (format!("{head}{number} · {words}"), Some(at))
+}
+
+/// The waiting message `from` that joined words came from, and when it was sent.
+fn added_source(from: ReqId, sent_at: &str) -> String {
+    if sent_at.is_empty() { format!("#{from}") } else { format!("#{from} · {sent_at} 보냄") }
+}
+
+/// How a cancelled request reads: one the user passed on joined another (steer spec 4). Only one
+/// with a card of its own shows it (see [`JoinedMessages`]).
 fn cancelled_label(r: &Request) -> String {
     r.joined_into.map_or_else(|| "취소".to_string(), |n| format!("#{n}에 덧붙임"))
+}
+
+/// The requests that get a card with `filter`, the agent chips and the search (`matches`) as they
+/// are. A message shown inside another request has none: the chips and the search find that one by
+/// the message too.
+fn shown_cards(
+    requests: &[Request],
+    joined: &JoinedMessages,
+    filter: TimelineFilter,
+    agents: &HashSet<u64>,
+    matches: impl Fn(&Request) -> bool,
+) -> Vec<Request> {
+    let mut messages: HashMap<ReqId, Vec<&Request>> = HashMap::new();
+    for m in requests {
+        if let Some(shown_in) = joined.shown_in(m.id) {
+            messages.entry(shown_in).or_default().push(m);
+        }
+    }
+    let found = |r: &Request, by: &dyn Fn(&Request) -> bool| {
+        by(r) || messages.get(&r.id).is_some_and(|inside| inside.iter().any(|m| by(m)))
+    };
+    requests
+        .iter()
+        .filter(|r| joined.shown_in(r.id).is_none())
+        .filter(|r| match filter {
+            TimelineFilter::All => true,
+            TimelineFilter::Open => r.open,
+            TimelineFilter::Errors => r.status == RequestStatus::Error,
+        })
+        .filter(|r| found(r, &|r| request_has_agent(r, agents)) && found(r, &matches))
+        .cloned()
+        .collect()
 }
 
 /// True when no agent chip is on, or the request was sent by / to one of the chosen agents.
@@ -708,11 +787,12 @@ fn request_has_agent(r: &Request, agents: &HashSet<u64>) -> bool {
     agents.is_empty() || agents.contains(&r.to) || matches!(r.from, Party::Node(n) if agents.contains(&n))
 }
 
-/// Timeline search: `query_lower` (already lowercase) against the request text, reply, the
-/// sender and receiver names, and `#id`.
+/// Timeline search: `query_lower` (already lowercase) against the request text, the words that
+/// joined it, reply, the sender and receiver names, and `#id`.
 fn request_matches(r: &Request, query_lower: &str, from_name: &str, to_name: &str) -> bool {
     query_lower.is_empty()
         || r.content.to_lowercase().contains(query_lower)
+        || r.added.iter().any(|words| words.to_lowercase().contains(query_lower))
         || r.reply.as_deref().is_some_and(|x| x.to_lowercase().contains(query_lower))
         || from_name.to_lowercase().contains(query_lower)
         || to_name.to_lowercase().contains(query_lower)
@@ -823,5 +903,97 @@ mod tests {
         assert!(request_has_agent(&r, &only_one));
         assert!(!request_has_agent(&user, &only_one));
         assert!(request_has_agent(&user, &[3].into()));
+    }
+
+    /// Request 484 of the lead's with three added words: from waiting messages 485 and 486, and
+    /// one typed right in; 487 joined it too, but its words are not there.
+    fn joined_team() -> Vec<Request> {
+        let message = |id, content: &str| Request {
+            status: RequestStatus::Cancelled,
+            joined_into: Some(484),
+            finished_ms: Some(id as i64),
+            ..req(id, Party::User, 2, content, None)
+        };
+        let mut n = req(484, Party::Node(1), 2, "Fix the parser", Some("고쳤어요"));
+        n.status = RequestStatus::Answered;
+        n.added = vec!["Use Tabs".into(), "look in docs".into(), "마지막 줄".into()];
+        let failed = Request { status: RequestStatus::Error, ..req(490, Party::User, 3, "docs of qa", None) };
+        let open = Request { open: true, ..req(491, Party::User, 1, "next", None) };
+        vec![n, message(485, "Use Tabs"), message(486, "마지막 줄"), message(487, "gone"), failed, open]
+    }
+
+    fn party(id: u64) -> &'static str {
+        ["", "Lead", "Dev", "QA"][id as usize]
+    }
+
+    fn found(r: &Request, query: &str) -> bool {
+        let from = if let Party::Node(n) = r.from { party(n) } else { "사용자" };
+        request_matches(r, query, from, party(r.to))
+    }
+
+    fn cards(reqs: &[Request], filter: TimelineFilter, agents: &[u64], query: &str) -> Vec<u64> {
+        let joined = JoinedMessages::of(reqs.iter());
+        let agents = agents.iter().copied().collect();
+        shown_cards(reqs, &joined, filter, &agents, |r| found(r, query)).iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn a_message_shown_inside_another_request_has_no_card_and_is_found_by_that_ones() {
+        use TimelineFilter::{All, Errors, Open};
+        let reqs = joined_team();
+        assert_eq!(cards(&reqs, All, &[], ""), [484, 487, 490, 491]);
+        assert_eq!(reqs.len() - JoinedMessages::of(reqs.iter()).len(), 4, "`전체` counts the cards");
+        assert_eq!(cards(&reqs, Open, &[], ""), [491]);
+        assert_eq!(cards(&reqs, Errors, &[], ""), [490]);
+        // Its number, its words and its sender.
+        assert_eq!(cards(&reqs, All, &[], "#485"), [484]);
+        assert_eq!(cards(&reqs, All, &[], "use tabs"), [484]);
+        assert_eq!(cards(&reqs, All, &[], "사용자"), [484, 487, 490, 491]);
+        // Words typed right in; one whose words aren't there keeps its card.
+        assert_eq!(cards(&reqs, All, &[], "in docs"), [484]);
+        assert_eq!(cards(&reqs, All, &[], "#487"), [487]);
+        assert_eq!(cards(&reqs, All, &[], "nowhere"), [0; 0]);
+        assert_eq!(cards(&reqs, All, &[2], ""), [484, 487]);
+        assert_eq!(cards(&reqs, All, &[3], "#485"), [0; 0]);
+        // While the request is open, its message's number finds it among the open ones too.
+        let mut open = reqs.clone();
+        (open[0].open, open[0].status) = (true, RequestStatus::Open);
+        assert_eq!(cards(&open, Open, &[], "#486"), [484]);
+    }
+
+    /// Whatever would list a message lists the request it is shown in.
+    #[test]
+    fn no_filter_hides_the_request_a_message_is_shown_in() {
+        let reqs = joined_team();
+        let joined = JoinedMessages::of(reqs.iter());
+        let nothing = JoinedMessages::default();
+        let mut checked = 0;
+        for filter in [TimelineFilter::All, TimelineFilter::Open, TimelineFilter::Errors] {
+            for agents in [vec![], vec![1], vec![2], vec![3], vec![1, 3]] {
+                let agents: HashSet<u64> = agents.into_iter().collect();
+                for query in ["", "#48", "#485", "#486", "use tabs", "마지막", "사용자", "lead", "dev", "docs"] {
+                    let list = |joined: &JoinedMessages| -> HashSet<u64> {
+                        shown_cards(&reqs, joined, filter, &agents, |r| found(r, query)).iter().map(|r| r.id).collect()
+                    };
+                    let (before, now) = (list(&nothing), list(&joined));
+                    for id in before {
+                        let card = joined.shown_in(id).unwrap_or(id);
+                        assert!(now.contains(&card), "{id}: {filter:?} {agents:?} {query:?}");
+                        checked += usize::from(card != id);
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn added_words_say_which_message_they_were() {
+        let (line, number) = added_line("use tabs", Some(485));
+        assert_eq!(line, "덧붙임 #485 · use tabs");
+        assert_eq!(&line[number.unwrap()], "#485");
+        assert_eq!(added_line("use tabs", None), ("덧붙임 · use tabs".to_string(), None));
+        assert_eq!(added_source(485, "22:08:22"), "#485 · 22:08:22 보냄");
+        assert_eq!(added_source(485, ""), "#485");
     }
 }

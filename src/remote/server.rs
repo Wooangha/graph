@@ -404,6 +404,7 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 .req .hd{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:4px}
 .req .hd b{color:var(--text)}
 .req .c{white-space:pre-wrap;word-break:break-word}
+.req .a{white-space:pre-wrap;word-break:break-word;margin-top:4px;color:var(--muted)}
 .req .r{white-space:pre-wrap;word-break:break-word;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);color:#cfd8c9}
 #term{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-all}
 #term .command{color:var(--accent)}#term .stderr{color:var(--err)}#term .system{color:var(--muted)}
@@ -603,10 +604,13 @@ function renderTimeline(){
   if(!reqs.length){box.append(el("div","empty","요청이 아직 없어요"));return;}
   const LBL={Open:"진행 중",Answered:"응답함",Error:"오류",Interrupted:"중단"};
   for(const r of reqs){
+    // A waiting message that joined a request shows inside that one.
+    if(r.shown_in!=null)continue;
     const c=el("div","req");const hd=el("div","hd");
     const asking=r.status==="Open"&&r.ask&&r.ask.to_user;
     hd.append(el("b",null,`#${r.id}`),el("span",null,`${r.from_name} → ${r.to_name}`),asking?el("span","badge interrupted","답 기다림"):el("span","badge "+String(r.status).toLowerCase(),r.joined_into?`#${r.joined_into}에 덧붙임`:LBL[r.status]||r.status),el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
     c.append(hd,el("div","c",short(r.content,600)));
+    (r.added||[]).forEach((t,i)=>{const from=(r.added_from||[])[i];c.append(el("div","a",`덧붙임${from!=null?` #${from}`:""} · ${short(t,600)}`));});
     if(r.reply)c.append(el("div","r",short(r.reply,800)));
     box.append(c);
   }
@@ -815,6 +819,19 @@ mod tests {
         // Text goes in through `el` (textContent) or text nodes only.
         let el = script.split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
         assert!(el.contains("e.textContent=text"));
+    }
+
+    /// Steer spec 4: a message that joined a request has no card; the request lists the words.
+    #[test]
+    fn console_timeline_shows_joined_messages_inside_their_request() {
+        let timeline = CONSOLE_HTML.split_once("function renderTimeline(){").unwrap().1.split_once("\n}").unwrap().0;
+        for part in
+            ["if(r.shown_in!=null)continue;", r#"el("div","a",`덧붙임${from!=null?` #${from}`:""} · ${short(t,600)}`)"#]
+        {
+            assert!(timeline.contains(part), "{part}");
+        }
+        let at = |part: &str| timeline.find(part).unwrap();
+        assert!(at("short(r.content") < at("r.added||[]") && at("r.added||[]") < at("short(r.reply"));
     }
 
     /// The console's script parses, where `node` is installed.

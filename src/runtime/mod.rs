@@ -59,7 +59,7 @@ mod state;
 mod steer;
 #[cfg_attr(not(feature = "gui"), allow(unused_imports))]
 pub use steer::{SavedSteer, SteerOutcome, SteerRefusal, steer_allowed};
-#[cfg(any(feature = "gui", test))]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod timeline;
 mod tools;
 mod trimmed;
@@ -114,6 +114,8 @@ mod steer_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod timeline_tests;
+#[cfg(test)]
 mod unlimited_tests;
 
 // The app's activity log reads and folds the log with these too (reply-rules spec 5.2).
@@ -123,6 +125,7 @@ pub use log_fold::{Piece, Step, fold_marks_in, log_pieces, pair_steps, reply_bod
 pub use mirror::OlderPage;
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
+pub use timeline::JoinedMessages;
 #[cfg(any(feature = "gui", test))]
 pub use timeline::{build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage};
 #[cfg_attr(not(feature = "gui"), allow(unused_imports))]

@@ -2,7 +2,64 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{ReqId, Request, Usage};
+use super::{ReqId, Request, RequestStatus, Usage};
+
+/// The user's waiting messages that joined a request being worked on (steer spec 4): a timeline
+/// shows each inside that request, by its words, and gives it no card of its own.
+#[derive(Debug, Default, PartialEq)]
+pub struct JoinedMessages {
+    /// By message: the request that shows it.
+    shown_in: HashMap<ReqId, ReqId>,
+    /// By that request: the message each of its `added` words came from.
+    added_from: HashMap<ReqId, Vec<Option<ReqId>>>,
+}
+
+impl JoinedMessages {
+    /// Pairs them by text. A message whose words aren't in a request of `requests` (that one is
+    /// gone, or the words became a request of their own) is not in here: it keeps its card.
+    pub fn of<'a>(requests: impl Iterator<Item = &'a Request> + Clone) -> Self {
+        let mut out = Self::default();
+        let mut messages: Vec<(&Request, ReqId)> = requests
+            .clone()
+            .filter(|m| !m.open && m.status == RequestStatus::Cancelled)
+            .filter_map(|m| Some((m, m.joined_into?)))
+            .collect();
+        // Called every frame, and most graphs have none.
+        if messages.is_empty() {
+            return out;
+        }
+        messages.sort_unstable_by_key(|(m, _)| (m.finished_ms, m.id));
+        // One that joined another itself has no card to show them in.
+        let targets: HashMap<ReqId, &Request> =
+            requests.filter(|r| r.joined_into.is_none() && !r.added.is_empty()).map(|r| (r.id, r)).collect();
+        for (m, into) in messages {
+            let Some(request) = targets.get(&into) else { continue };
+            let from = out.added_from.entry(into).or_insert_with(|| vec![None; request.added.len()]);
+            // The same words twice are two messages: each is used once, in the order they joined.
+            let free = request.added.iter().zip(from).find(|(words, from)| from.is_none() && **words == m.content);
+            if let Some((_, from)) = free {
+                *from = Some(m.id);
+                out.shown_in.insert(m.id, into);
+            }
+        }
+        out
+    }
+
+    /// How many requests have no card of their own.
+    pub fn len(&self) -> usize {
+        self.shown_in.len()
+    }
+
+    /// The request that shows message `id`; `None` for one with a card.
+    pub fn shown_in(&self, id: ReqId) -> Option<ReqId> {
+        self.shown_in.get(&id).copied()
+    }
+
+    /// For each of `request.added`, the message it came from; `None` for words typed right in.
+    pub fn added_from(&self, request: &Request) -> Vec<Option<ReqId>> {
+        self.added_from.get(&request.id).cloned().unwrap_or_else(|| vec![None; request.added.len()])
+    }
+}
 
 /// Orders requests as a parent→child tree for the timeline view: newest root requests first,
 /// and children chronologically under their parent. Returns `(request_id, depth)`.

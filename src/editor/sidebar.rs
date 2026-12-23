@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use crate::quota::{self, QuotaInfo};
 use crate::quota_ahead;
-use crate::runtime::{Status, Usage};
+use crate::runtime::{JoinedMessages, Status, Usage};
 
 use super::claude_ui;
 use super::components::{
@@ -1112,7 +1112,9 @@ impl GraphEditor {
                 })
                 .collect();
             let open = s.requests.values().filter(|r| r.open).count();
-            (s.total_turns, s.max_total_turns, open, s.requests.len(), rows)
+            // As many as the timeline has cards for (`전체`).
+            let total = s.requests.len() - JoinedMessages::of(s.requests.values()).len();
+            (s.total_turns, s.max_total_turns, open, total, rows)
         };
         let live = self.graph.nodes.iter().filter(|n| !n.archived).count() as u64;
         let max_nodes = finite_cap(self.graph.limits.max_nodes);

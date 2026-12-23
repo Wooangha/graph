@@ -11,8 +11,8 @@ use super::scheduler::{Ev, TurnJob, TurnOutcome, finish_turn_locked_at};
 use super::standin::{Readiness, ReadySource};
 use super::types::KillReason;
 use super::{
-    AgentRuntime, BlockKey, InboxItem, LogEntry, LogKind, ReqId, Request, RequestStatus, RuntimeBlocks, Status,
-    SteerOutcome, SteerRefusal, UserAnswer, steer_allowed,
+    AgentRuntime, BlockKey, InboxItem, JoinedMessages, LogEntry, LogKind, ReqId, Request, RequestStatus, RuntimeBlocks,
+    Status, SteerOutcome, SteerRefusal, UserAnswer, steer_allowed,
 };
 use crate::model::{Graph, LongBlock, Runtime};
 use crate::quota::{QuotaScope, QuotaWindow};
@@ -850,6 +850,48 @@ fn words_of_a_turn_that_failed_for_good_make_no_request() {
             assert_eq!(t.req(again).content, format!("{first}\n\n작업 중에 덧붙인 말:\nin docs"));
         }
     }
+}
+
+/// Spec 4: the timeline finds the words of a passed on message in the request they joined, also
+/// after a restart, next to words typed right in.
+#[test]
+fn a_message_passed_on_shows_inside_the_request_it_joined() {
+    let t = team();
+    let (r, job) = t.working();
+    let (first, second) = (t.send("use tabs"), t.send("use tabs"));
+    t.steer("look in docs");
+    t.pass_on(second).unwrap();
+    t.pass_on(first).unwrap();
+    t.stops(&job);
+    for t in [&t, &t.reopened()] {
+        let s = t.rt.lock();
+        let joined = JoinedMessages::of(s.requests.values());
+        assert_eq!((joined.shown_in(first), joined.shown_in(second), joined.len()), (Some(r), Some(r), 2));
+        let mut from = joined.added_from(&s.requests[&r]);
+        assert_eq!(from.remove(0), None);
+        from.sort_unstable();
+        assert_eq!(from, [Some(first), Some(second)]);
+    }
+}
+
+/// Its words became a request of their own: the message is not in the other one, so it keeps its
+/// card, and one that was read before stays inside.
+#[test]
+fn a_message_whose_words_became_another_request_keeps_its_card() {
+    let t = team();
+    let (r, job) = t.working();
+    let (read, late) = (t.send("alpha"), t.send("beta"));
+    t.pass_on(read).unwrap();
+    t.stops(&job);
+    let next = t.turn();
+    t.pass_on(late).unwrap();
+    super::interrupt_request(t.rt.lock().requests.get_mut(&r).unwrap(), 1);
+    t.stops(&next);
+    let new = t.became_request("beta");
+    let s = t.rt.lock();
+    let joined = JoinedMessages::of(s.requests.values());
+    assert_eq!((joined.shown_in(read), joined.shown_in(late), joined.shown_in(new)), (Some(r), None, None));
+    assert_eq!(joined.added_from(&s.requests[&r]), [Some(read)]);
 }
 
 /// Words that became a request of their own don't go a second time with the one they were for.
