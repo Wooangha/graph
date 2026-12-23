@@ -56,6 +56,10 @@ Phone-server limits (opt-in; the existing HTTP server remains unlimited):
   `Server::close`. RAII guards remove finished sockets, including on unwind or
   worker-start failure. Over-cap sockets close immediately; a limited accept
   loop survives transient accept errors and failed worker creation.
+- `Connection::abort` is `shutdown` plus, on Windows, `CancelIoEx`: there a read
+  or write that is already blocked isn't ended by `shutdown` (seen in CI) and
+  would keep its thread until the timeout. It is the crate's only `unsafe`, so
+  `forbid(unsafe_code)` is `deny` on Windows and stays `forbid` elsewhere.
 - `Server::close` stops acceptance and shuts down all tracked sockets without
   joining workers or waiting for port release. Limited-server drop calls it.
   Unlimited-server drop retains the original lifecycle, including responding

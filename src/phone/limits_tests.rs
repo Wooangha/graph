@@ -405,7 +405,8 @@ fn close_interrupts_a_body_read_and_a_blocked_response_write() {
         started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         thread::sleep(Duration::from_millis(50));
         server.server.close();
-        done_rx.recv_timeout(Duration::from_secs(3)).expect("shutdown did not interrupt socket I/O");
+        let done = done_rx.recv_timeout(Duration::from_secs(3));
+        assert!(done.is_ok(), "closing did not interrupt a blocked {}", if writing { "write" } else { "read" });
         let read = io::copy(&mut wire.0, &mut io::sink());
         match read {
             Ok(n) => assert!(n < 64 * 1024 * 1024),

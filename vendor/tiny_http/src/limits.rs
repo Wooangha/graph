@@ -61,7 +61,7 @@ impl Connections {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
         for (_, socket) in inner.sockets.drain() {
-            let _ = socket.shutdown(Shutdown::Both);
+            socket.abort();
         }
     }
 
