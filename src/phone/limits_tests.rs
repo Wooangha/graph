@@ -64,13 +64,20 @@ impl Drop for Harness {
     }
 }
 
+/// macOS refuses both for a socket the server has already reset, which ends every call at once anyway.
+fn never_wait_long(socket: &TcpStream) {
+    let limit = Some(Duration::from_secs(5));
+    for set in [socket.set_read_timeout(limit), socket.set_write_timeout(limit)] {
+        assert!(set.as_ref().err().is_none_or(|e| e.kind() == io::ErrorKind::InvalidInput), "{set:?}");
+    }
+}
+
 struct Wire(BufReader<TcpStream>);
 
 impl Wire {
     fn connect(address: SocketAddr) -> Self {
         let socket = TcpStream::connect(address).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        never_wait_long(&socket);
         Self(BufReader::new(socket))
     }
 
@@ -463,7 +470,7 @@ fn closing_while_accept_is_busy_leaves_no_accepted_socket_waiting() {
         let connector = thread::spawn(move || {
             for _ in 0..12 {
                 if let Ok(socket) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
-                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    never_wait_long(&socket);
                     tx.send(socket).unwrap();
                 }
             }
