@@ -243,6 +243,19 @@ mod tests {
         ] {
             assert_eq!(check(&text), checked, "{text}");
         }
+        // Also with something in it that is called Graph.
+        for code in [
+            "classDiagram\n  Graph --> Node",
+            "---\ntitle: 글\n---\nclassDiagram\nGraph --> Node",
+            "sequenceDiagram\nGraph ->> App: 글",
+            "stateDiagram-v2\nGraph --> [*]",
+            "erDiagram\nGRAPH ||--o{ NODE : has",
+            "mindmap\n  root\n    Graph",
+            "gantt\nGraph 만들기 :a1, 2026-01-01, 3d",
+            "journey\nFlowchart 열기: 5: 나",
+        ] {
+            assert_eq!(check(&format!("```mermaid\n{code}\n```")), other(false), "{code}");
+        }
         use Lang::{Chart, Mermaid};
         let wrong = flow.replace("-->", "==>");
         for (text, drawn, lang, said) in [

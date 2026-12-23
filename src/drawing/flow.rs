@@ -154,11 +154,17 @@ pub fn opening(code: &str) -> Opening {
 /// what [`read`] says of it is no help in writing it again. A flowchart under a head it can't have,
 /// between `---` or in a setting of several lines, is still meant as one.
 pub fn is_other_diagram(code: &str) -> bool {
-    let mut words = code.split(['\n', '\r']).flat_map(parts).filter_map(|part| match part {
-        Part::Statement { text, .. } | Part::BrokenSetting(text) => Some(first_word(text)),
+    let mut texts = code.split(['\n', '\r']).flat_map(parts).filter_map(|part| match part {
+        Part::Statement { text, .. } | Part::BrokenSetting(text) => Some(text),
         Part::Setting => None,
     });
-    words.next().is_some_and(|first| !is_head(first)) && !words.any(is_head)
+    // Further down only with its direction: `Graph` is a name as good as any in other diagrams.
+    let starts_one = |text: &str| {
+        let mut words = text.split_whitespace();
+        let is_direction = |word: &str| ["TD", "TB", "LR", "BT", "RL"].iter().any(|d| word.eq_ignore_ascii_case(d));
+        words.next().is_some_and(is_head) && words.next().is_some_and(is_direction)
+    };
+    texts.next().is_some_and(|first| !is_head(first_word(first))) && !texts.any(starts_one)
 }
 
 /// `;` in these goes on with the statement when a style's `name:` follows.
