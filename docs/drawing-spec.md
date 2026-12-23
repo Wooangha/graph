@@ -249,6 +249,12 @@ Claude, Codex, agy가 토의해 만들고 qa가 검토했다.
 - gpui 0.3에서 확인함: `canvas` 요소, `PathBuilder`(선, 점선 `dash_array`, 곡선), `paint_path`, `paint_quad`, `text_system().shape_line`(앱의 sidebar.rs가 이미 글 폭을 이렇게 잰다), `restrict_scroll_to_axis`, `overflow_x_scroll`. 웹뷰나 SVG 없이 그릴 수 있다. 실제로 그려 보지는 않았다.
 - 휴대폰 웹 화면(`remote/server.rs`)은 글을 `textContent`로만 넣고, `innerHTML`을 쓰지 않는지 시험으로 지킨다. 원문 그대로 보이는 지금 결정과 맞다.
 
+D1 구현에서 정한 것(`src/drawing/chart.rs`, 2026-12-23):
+- 이유 문장에는 블록의 글을 섞지 않는다. 모르는 필드 이름 같은 블록의 글은 따로 두고(`Problem::found`) 화면에만 괄호로 붙인다. 추가 안내(6절 7항)는 `Problem::without_source()`를 쓴다.
+- 줄 번호는 블록 안에서 첫 줄이 1이다. JSON 문법 오류에는 몇 번째 글자인지도 붙인다(차트는 한 줄로 쓰는 일이 많다). 필드가 빠진 것처럼 자리가 없는 이유에는 줄 번호가 없다.
+- 눈금은 정수 × 10^n으로 계산해 반올림 오차가 쌓이지 않는다. 눈금 글자의 0은 간격과 관계없이 "0"이다.
+- 지우는 문자는 8절 목록(`is_hidden`)을 쓰고 `inbox::hidden`과 합치지 않는다. 두 규약의 목록이 다르다.
+
 ## 10. 구현 단위 (dev용)
 
 단위마다 따로 브랜치와 검사(fmt, headless·GUI clippy와 test, CI)를 거친다. 앞 단위가 들어간 뒤 다음을 시작한다. 시험 이름의 C는 차트, M은 순서도, G는 안내다.
@@ -256,7 +262,7 @@ Claude, Codex, agy가 토의해 만들고 qa가 검토했다.
 | 단위 | 내용 | 주로 고치는 곳 | 완료 기준과 시험 |
 |---|---|---|---|
 | D0 코드 블록 읽기 (됨, 2026-12-23) | 1절 2·3·5항: 여는 줄 앞 12칸(탭 4칸), 내용 줄 들여쓰기 떼기, `- ```` 시작, 닫힘 여부(`closed`), 울타리 판정을 공용 함수로 | `editor/markdown.rs`, `inbox/view.rs`(`reply_glance`), 새 `src/drawing/fence.rs` | 표 시험: 3·4·12·13칸, 탭 섞임, 목록 줄의 울타리, 더 긴 바깥 울타리, 인용문, 초안의 닫는 줄 뒤 줄바꿈 있음/없음. 지금 markdown 시험이 모두 통과. 그림은 아직 없음 |
-| D1 차트 읽기 | 2절 전부, 4절 한도, 8절 지우는 문자, 축과 눈금, 숫자 쓰기. headless | 새 `src/drawing/chart.rs`, Cargo.toml(`unicode-segmentation` 필수, `serde_json` `raw_value`) | C1 표 시험(필드별 오류와 이유 문장, 줄 번호). C2 축·눈금 성질 시험(모든 값이 축 안, 눈금 3~7개, 글자 서로 다름). C3 고정 시드 무작위 입력 1만 개 패닉 0(CI). 10만 개와 시간 기준(8절)은 `#[ignore]` 시험으로 출시 전에 돌린다 |
+| D1 차트 읽기 (됨, 2026-12-23) | 2절 전부, 4절 한도, 8절 지우는 문자, 축과 눈금, 숫자 쓰기. headless | 새 `src/drawing/chart.rs`, Cargo.toml(`unicode-segmentation` 필수, `serde_json` `raw_value`) | C1 표 시험(필드별 오류와 이유 문장, 줄 번호). C2 축·눈금 성질 시험(모든 값이 축 안, 눈금 3~7개, 글자 서로 다름). C3 고정 시드 무작위 입력 1만 개 패닉 0(CI). 10만 개와 시간 기준(8절)은 `#[ignore]` 시험으로 출시 전에 돌린다 |
 | D2 차트 그리기 (묶음 1-1) | 1절 4항 표의 곳에 차트를 그린다. 원문 보기·복사, 이유 표시, 초안 상태, 메시지당 10개, 가로 스크롤, 검색 표시, 선택 복사(`Piece::Figure`), 접힌 요약의 `(차트: 제목)` | 새 `editor/figure.rs`, `markdown.rs`의 CodeBlock 분기, `activity.rs`(`row_key`, 생각·중간 글은 그리지 않음 표시), `text_input/select.rs`, `inbox/view.rs`(`reply_glance`), 대기 구역 접힘 | C4 "무엇을 보일지" 순수 함수 표 시험(언어, 닫힘, 초안, 순번, 오류 → 그림/코드+이유/작성 중). C5 배치 기하 시험(글자 폭을 넣으면 막대·눈금·값 글자가 겹치지 않음, null의 "–", 외톨이 점). C6 sig: 원문 보기를 누르면 카드 sig가 바뀜. 손 확인: 380px, 4계열 bar, hbar 긴 이름, line null, 초안 중 그림, 수신함 펼침, 검색 |
 | D3 안내 1 | 7절 [공통]+[차트]를 `system_text`에, 6절의 버전·오류 안내와 저장(받은 버전, 연속 오류 횟수). 힌트는 넣지 않는다(11절 3번) | `runtime/state.rs`, `runtime/scheduler.rs`, `runtime/saving.rs`, `runtime/types.rs` | G1 Codex·ACP·배치 Claude는 버전이 다를 때 한 번만 받고, 일반 Claude는 받지 않음. G2 오류 안내는 그 턴 첫 이유 하나, 연속 3번까지, 성공 턴에 0으로. G3 실패한 턴은 되돌림. G4 다시 켜도 받은 버전과 오류 횟수 유지. G5 받은 글·생각·도구 출력은 검사하지 않음. `setup_notice_tests.rs`처럼 headless 시험 |
 | D4 순서도 읽기 | 3절 1~18항, 4절 한도. headless | 새 `src/drawing/flow.rs` | M1 표 시험(3절 각 항의 받음/거부/무시와 이유, 줄 번호). M2 무작위 입력 1만 개 패닉 0 |
