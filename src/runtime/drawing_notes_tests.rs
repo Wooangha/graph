@@ -325,7 +325,7 @@ fn saves_open_in_the_version_before_and_the_one_after() {
 #[test]
 fn only_what_the_agent_wrote_for_others_is_looked_at() {
     let sent = |peer: &str| (format!("→ {peer} (req 7): {BAD}"), Some(peer.to_string()));
-    let cases: Vec<(&str, LogKind, (String, Option<String>), bool)> = vec![
+    let cases = [
         ("a request", LogKind::SendOut, sent("qa"), true),
         ("a notice", LogKind::SendOut, (format!("→ qa (알림): {BAD}"), Some("qa".into())), true),
         ("an answer", LogKind::ReplyOut, sent(USER_NAME), true),
