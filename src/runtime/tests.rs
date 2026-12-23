@@ -430,6 +430,36 @@ fn image_test_job(prompt: String) -> TurnJob {
     }
 }
 
+/// F5 (attachments spec 3.6): files get the `[Attached local files]` block after the pictures'
+/// one; only pictures get Codex's `-i`; a message with pictures only has the old block only.
+#[test]
+fn f5_files_are_listed_for_the_agent_and_only_pictures_go_as_images() {
+    let month = crate::attachments::month_dir().unwrap();
+    let doc = month.join(format!("{}-0-보고서 (최종).pdf", crate::runtime::new_token()));
+    std::fs::write(&doc, b"%PDF-1.4").unwrap();
+    let mut files = RuntimeAttachmentFiles::new();
+    let image = files.write("pic.png");
+    let mine = files.write("notes.txt");
+    let message =
+        crate::attachments::compose_message("Look.", std::slice::from_ref(&image), &[doc.clone(), mine.clone()]);
+    let job = image_test_job(message.clone());
+    let prompt = job.prompt_with_image_guidance();
+    let images_at = prompt.find("[Attached local images]").unwrap();
+    let files_at = prompt.find("[Attached local files]").unwrap();
+    assert!(images_at < files_at);
+    assert!(prompt.contains(&format!("- {} (PDF, 8 B)", doc.display())), "{prompt}");
+    assert!(!prompt[files_at..].contains("notes.txt"), "a link outside the attachments folder is the user's own");
+    assert!(prompt.contains("or a read-only command"));
+    let (command, _) = build_codex_command(&job, std::path::Path::new("codex"));
+    let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let given: Vec<&String> = args.windows(2).filter(|w| w[0] == "-i").map(|w| &w[1]).collect();
+    assert_eq!(given, vec![&image.display().to_string()]);
+    let pictures_only = image_test_job(crate::attachments::compose_message_with_images("Look.", &[image]));
+    let prompt = pictures_only.prompt_with_image_guidance();
+    assert!(prompt.contains("[Attached local images]") && !prompt.contains("[Attached local files]"));
+    std::fs::remove_file(&doc).ok();
+}
+
 #[test]
 fn codex_command_attaches_each_image_in_fresh_and_resumed_turns() {
     let mut files = RuntimeAttachmentFiles::new();
@@ -2413,6 +2443,46 @@ fn claude_denies_what_the_node_may_not_do() {
     );
     // Nobody could answer Claude's own question tool: `ask` asks (ask-user spec 1.6).
     assert_eq!(super::cli::claude_denied_tools(&AgentNode::default(), root), vec!["AskUserQuestion".to_string()]);
+}
+
+/// F11 (attachments spec 6): the attachments folder, the store's sibling, is under none of the
+/// read-only guards, and the store still is. In the spelling each OS uses.
+#[test]
+fn the_attachments_folder_is_outside_every_store_guard() {
+    let root = std::path::Path::new(if cfg!(windows) {
+        r"C:\Users\me\AppData\Roaming\ai-graph"
+    } else {
+        "/home/me/.ai-graph"
+    });
+    let att = crate::attachments::attachments_dir_for(root);
+    assert_eq!(
+        att,
+        std::path::Path::new(if cfg!(windows) {
+            r"C:\Users\me\AppData\Roaming\ai-graph-attachments"
+        } else {
+            "/home/me/.ai-graph-attachments"
+        })
+    );
+    let as_rule = |p: &std::path::Path| {
+        let s = p.display().to_string().replace('\\', "/");
+        if s.starts_with('/') { format!("/{s}") } else { format!("//{s}") }
+    };
+    let ro = AgentNode { allow_shell: false, ..AgentNode::default() };
+    let rules: Vec<String> = super::cli::claude_denied_tools(&ro, root)
+        .into_iter()
+        .filter_map(|d| d.strip_prefix("Read(").and_then(|r| r.strip_suffix("**)")).map(String::from))
+        .collect();
+    assert!(!rules.is_empty());
+    let file = as_rule(&att.join("2026-12").join("1-0-report.pdf"));
+    let secret = as_rule(&root.join("daemon.json"));
+    // Claude's drive rules come in both letter cases; compare as Claude would on Windows.
+    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    assert!(rules.iter().all(|r| !fold(&file).starts_with(&fold(r))), "{rules:?} {file}");
+    assert!(rules.iter().any(|r| fold(&secret).starts_with(&fold(r))), "{rules:?} {secret}");
+    // Codex: only the store is `none`; everything else is readable (`:root` = read).
+    let codex = super::codex_guard::bundle_args(super::codex_guard::Bundle::Store, &[root.to_path_buf()]).join(" ");
+    assert!(codex.contains(r#"ai-graph"="none""#), "{codex}");
+    assert!(!codex.contains("attachments"), "{codex}");
 }
 
 /// Nobody can be named "user", in any case or way of creating it; old graphs get renamed.

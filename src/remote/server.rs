@@ -143,6 +143,14 @@ pub(super) fn handle_http(mut req: tiny_http::Request, ctx: &Ctx) {
         }
         return;
     }
+    // A file's bytes as they are, up to 20 MB: before the 5 MiB JSON body limit.
+    if method == tiny_http::Method::Post && path == "/api/attachments/file" {
+        match receive_attachment_file(&mut req, &query) {
+            Ok(v) => respond_json(req, 200, &v),
+            Err((code, msg)) => respond_json(req, code, &json!({ "error": msg })),
+        }
+        return;
+    }
     let body = match method {
         tiny_http::Method::Post | tiny_http::Method::Delete | tiny_http::Method::Put => read_body(&mut req),
         _ => Ok(Value::Null),
@@ -202,6 +210,26 @@ pub(crate) fn random_token() -> String {
         out.push_str(&format!("{:016x}", h.finish()));
     }
     out
+}
+
+/// `POST /api/attachments/file?name=…` (attachments spec 4): keeps the body under the name rules
+/// and answers `{ "path": … }`. Over 20 MB is 413.
+pub(super) fn receive_attachment_file(req: &mut tiny_http::Request, query: &[(String, String)]) -> ApiResult {
+    let limit = crate::attachments::MAX_FILE_BYTES;
+    if req.body_length().is_some_and(|n| n as u64 > limit) {
+        return Err(api_err(413, "the file is over 20 MB"));
+    }
+    let mut buf = Vec::new();
+    if req.as_reader().take(limit + 1).read_to_end(&mut buf).is_err() {
+        return Err(api_err(400, "could not read the request body"));
+    }
+    if buf.len() as u64 > limit {
+        return Err(api_err(413, "the file is over 20 MB"));
+    }
+    let name = query_get(query, "name").unwrap_or_default();
+    let path = crate::attachments::save_named_bytes(name, &buf)
+        .map_err(|e| api_err(500, format!("saving attachment: {e:#}")))?;
+    Ok(json!({ "path": path.display().to_string() }))
 }
 
 pub(super) fn read_body(req: &mut tiny_http::Request) -> Result<Value, (u16, String)> {

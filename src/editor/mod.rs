@@ -54,7 +54,7 @@ mod viewport;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -340,6 +340,14 @@ pub struct GraphEditor {
     _chat_other_sub: Subscription,
     _chat_image_sub: Subscription,
     pub(super) pending_images: Vec<PathBuf>,
+    /// Files (not pictures) to send with the composer's message (attachments spec).
+    pub(super) pending_files: Vec<activity::PendingFile>,
+    /// The chip whose file could not be copied or uploaded (drawn with a red border).
+    pub(super) attach_failed: Option<PathBuf>,
+    /// While a message's attachments go to a remote backend: which one of how many.
+    pub(super) upload_progress: Option<(usize, usize)>,
+    /// When this PC's attachments folder was last measured, and its bytes then.
+    pub(super) attach_usage: std::cell::Cell<Option<(std::time::Instant, u64)>>,
     /// The message in the composer was sent before: where it goes, and the draft it replaced.
     rewrite: Option<Box<message_menu::Rewrite>>,
     /// Unsent text + images of the nodes/groups that aren't open right now, per (machine, graph id, id).
@@ -670,6 +678,10 @@ impl GraphEditor {
             _chat_other_sub: chat_other_sub,
             _chat_image_sub: chat_image_sub,
             pending_images: Vec::new(),
+            pending_files: Vec::new(),
+            attach_failed: None,
+            upload_progress: None,
+            attach_usage: std::cell::Cell::new(None),
             chat_drafts: HashMap::new(),
             last_log_len: 0,
             log_follow: activity::LogFollow::default(),
@@ -1887,10 +1899,17 @@ impl GraphEditor {
         let id = self.graph.recipient(sel).unwrap_or(sel);
         let raw = self.chat.read(cx).text().to_string();
         let text = raw.trim().to_string();
-        if text.is_empty() && self.pending_images.is_empty() {
+        if text.is_empty() && self.pending_images.is_empty() && self.pending_files.is_empty() {
             return;
         }
         if self.sending_chat || !self.guard_edit(cx) {
+            return;
+        }
+        let upload_to = self.backend().filter(|_| self.active_machine != MachineId::Local).cloned();
+        // An older remote backend takes pictures only (attachments spec 4).
+        if !self.pending_files.is_empty() && upload_to.as_ref().is_some_and(|b| !b.can_attach_files()) {
+            self.notice("원격 PC의 Wovi가 오래돼서 사진만 보낼 수 있어요");
+            cx.notify();
             return;
         }
         let key = (self.active_graph_id.clone(), sel);
@@ -1901,23 +1920,54 @@ impl GraphEditor {
         self.sending_chat = true;
         let runtime = self.runtime.clone();
         let sent_images = self.pending_images.clone();
+        let sent_files = self.pending_files.clone();
+        self.attach_failed = None;
         let edits = self.rewrite.as_ref().filter(|r| r.in_place).and_then(|r| r.request);
-        let upload_to = self.backend().filter(|_| self.active_machine != MachineId::Local).cloned();
         // The app always says whether this answers the agent's questions (the strip above the
         // box shows which) or is a new request (ask-user spec 4.6).
         let intent = self.chat_intent_for(id);
         let sent_intent = intent.clone();
         let strip_key = (self.active_machine.clone(), self.active_graph_id.clone(), id);
         cx.spawn(async move |this, cx| {
-            let images = sent_images.clone();
+            let files: Vec<PathBuf> = sent_files.iter().map(|f| f.path.clone()).collect();
+            // Copies (this PC) or uploads (a remote one) first; nothing is sent if one fails.
+            let attached = match upload_to {
+                Some(b) => upload_attachments(b, sent_images.clone(), files, this.clone(), cx).await,
+                None => {
+                    let copied = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::attachments::copy_for_send(&files).map_err(|e| {
+                                let path = files[e.index.min(files.len().saturating_sub(1))].clone();
+                                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                                AttachError {
+                                    path: Some(path),
+                                    message: format!("{name}을(를) 읽지 못해 보내지 않았어요: {}", e.reason),
+                                }
+                            })
+                        })
+                        .await;
+                    copied.map(|files| (sent_images.clone(), files))
+                }
+            };
+            let (images, files) = match attached {
+                Ok(both) => both,
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        this.sending_chat = false;
+                        this.upload_progress = None;
+                        this.attach_failed = e.path;
+                        this.notice(e.message);
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
             let got = cx
                 .background_executor()
                 .spawn(async move {
-                    let images = match upload_to {
-                        Some(b) => upload_images(&b, &images)?,
-                        None => images,
-                    };
-                    let message = crate::attachments::compose_message_with_images(&text, &images);
+                    let message = crate::attachments::compose_message(&text, &images, &files);
                     match (edits, how) {
                         (Some(rid), _) => runtime.edit_queued(rid, message).map(|()| Sent::Edited),
                         (None, ChatSend::Message) => runtime.chat_message(id, message, intent).map(Sent::Message),
@@ -1927,6 +1977,7 @@ impl GraphEditor {
                 .await;
             this.update(cx, |this, cx| {
                 this.sending_chat = false;
+                this.upload_progress = None;
                 // The user moved to another graph meanwhile: the message went (or not) there.
                 let here = this.active_graph_id == key.0;
                 let conflict =
@@ -1944,6 +1995,7 @@ impl GraphEditor {
                         if here && this.selected == Some(key.1) && this.chat.read(cx).text() == raw {
                             this.chat.update(cx, |c, cx| c.set_text("", cx));
                             this.pending_images.retain(|p| !sent_images.contains(p));
+                            this.pending_files.retain(|f| !sent_files.contains(f));
                             this.end_rewrite(cx);
                         } else if let Some(d) = this.chat_drafts.get_mut(&draft_key)
                             && d.text == raw
@@ -1996,33 +2048,20 @@ impl GraphEditor {
         cx.notify();
     }
 
-    pub(super) fn pick_chat_images(&mut self, cx: &mut Context<Self>) {
+    /// `📎 첨부`: any files, several at once (attachments spec 5). Pictures become picture chips.
+    pub(super) fn pick_chat_attachments(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("이미지 첨부".into()),
+            prompt: Some("파일 첨부".into()),
         });
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(Ok(Some(paths))) => {
-                        let mut rejected = 0;
-                        for path in paths {
-                            if crate::attachments::is_image_path(&path) && path.is_file() {
-                                if !this.pending_images.contains(&path) {
-                                    this.pending_images.push(path);
-                                }
-                            } else {
-                                rejected += 1;
-                            }
-                        }
-                        if rejected > 0 {
-                            this.notice(format!("선택한 파일 {rejected}개를 첨부하지 못했어요. PNG, JPG, WebP, GIF, BMP 이미지 파일을 선택해 주세요."));
-                        }
-                    }
-                    Ok(Err(error)) => this.notice(format!("이미지 파일을 선택하지 못했어요: {error:#}")),
+                    Ok(Ok(Some(paths))) => this.add_attachments(paths),
+                    Ok(Err(error)) => this.notice(format!("파일을 고르지 못했어요: {error:#}")),
                     _ => return,
                 }
                 cx.notify();
@@ -2030,6 +2069,23 @@ impl GraphEditor {
             .ok();
         })
         .detach();
+    }
+
+    /// Adds picked paths under the attachment rules (attachments spec 2); one notice for the
+    /// refused.
+    pub(super) fn add_attachments(&mut self, paths: Vec<PathBuf>) {
+        let have: Vec<(PathBuf, u64)> = self
+            .pending_images
+            .iter()
+            .map(|p| (p.clone(), std::fs::metadata(p).map(|m| m.len()).unwrap_or_default()))
+            .chain(self.pending_files.iter().map(|f| (f.path.clone(), f.size)))
+            .collect();
+        let got = crate::attachments::admit(&have, paths, crate::attachments::probe);
+        if let Some(notice) = got.notice() {
+            self.notice(notice);
+        }
+        self.pending_images.extend(got.images);
+        self.pending_files.extend(got.files.into_iter().map(|(path, size)| activity::PendingFile { path, size }));
     }
 
     pub(super) fn set_default_model(&mut self, rt: Runtime, model: String, cx: &mut Context<Self>) {
@@ -2365,19 +2421,59 @@ fn backend_key_of(b: &Backend) -> String {
     format!("{}:{}", b.remote_label.as_deref().unwrap_or("local"), b.client.port())
 }
 
-/// Copies this PC's images to a remote backend; returns where they are there.
-fn upload_images(backend: &Backend, images: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
-    images
-        .iter()
-        .map(|p| {
-            let bytes =
-                std::fs::read(p).map_err(|e| anyhow::anyhow!("이미지를 읽지 못했어요 ({}): {e}", p.display()))?;
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png");
-            backend
-                .upload_attachment(ext, &bytes)
-                .map_err(|e| anyhow::anyhow!("원격 PC로 이미지를 올리지 못했어요: {e:#}"))
+/// Why a message's attachments did not go: the chip to mark (if one) and the notice.
+struct AttachError {
+    path: Option<PathBuf>,
+    message: String,
+}
+
+/// Uploads this PC's pictures, then files, one at a time to a remote backend (attachments spec 4),
+/// showing `올리는 중 n/N`. Returns where they are there.
+async fn upload_attachments(
+    backend: Backend,
+    images: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    this: gpui::WeakEntity<GraphEditor>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), AttachError> {
+    let all = images.len() + files.len();
+    let mut done: (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    for (index, (image, path)) in images.iter().map(|p| (true, p)).chain(files.iter().map(|p| (false, p))).enumerate() {
+        this.update(cx, |this, cx| {
+            this.upload_progress = Some((index + 1, all));
+            cx.notify();
         })
-        .collect()
+        .ok();
+        let (b, p) = (backend.clone(), path.clone());
+        let uploaded = cx.background_executor().spawn(async move { upload_one(&b, &p, image) }).await;
+        match uploaded {
+            Ok(remote) if image => done.0.push(remote),
+            Ok(remote) => done.1.push(remote),
+            Err(e) => {
+                return Err(AttachError {
+                    path: Some(path.clone()),
+                    message: format!("원격 PC로 파일을 올리지 못했어요: {e:#}"),
+                });
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// One file to a remote backend: any file through `POST /api/attachments/file`; a picture to an
+/// older backend through the old picture route.
+fn upload_one(backend: &Backend, path: &Path, image: bool) -> anyhow::Result<PathBuf> {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let meta = std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{name}을(를) 읽지 못했어요: {e}"))?;
+    if meta.len() > crate::attachments::MAX_FILE_BYTES {
+        anyhow::bail!("{name}이(가) 20MB를 넘어요");
+    }
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("{name}을(를) 읽지 못했어요: {e}"))?;
+    if image && !backend.can_attach_files() {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        return backend.upload_attachment(ext, &bytes);
+    }
+    backend.upload_file(&name, &bytes)
 }
 
 /// A whole number within `min..=max`, or the reason it is not.

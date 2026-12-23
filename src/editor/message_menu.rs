@@ -356,6 +356,7 @@ impl GraphEditor {
         let prior = ChatDraft {
             text: self.chat.read(cx).text().to_string(),
             images: std::mem::take(&mut self.pending_images),
+            files: std::mem::take(&mut self.pending_files),
             rewrite: None,
         };
         self.rewrite = Some(Box::new(Rewrite { request, in_place, prior }));
@@ -368,9 +369,11 @@ impl GraphEditor {
     /// Back to the message that was being written before. Pictures added meanwhile stay.
     pub(super) fn end_rewrite(&mut self, cx: &mut Context<Self>) {
         let Some(rewrite) = self.rewrite.take() else { return };
-        let ChatDraft { text, images, .. } = rewrite.prior;
+        let ChatDraft { text, images, files, .. } = rewrite.prior;
         let added = std::mem::replace(&mut self.pending_images, images);
         self.pending_images.extend(added);
+        let added = std::mem::replace(&mut self.pending_files, files);
+        self.pending_files.extend(added);
         self.chat.update(cx, |c, cx| c.set_text(text, cx));
         cx.notify();
     }

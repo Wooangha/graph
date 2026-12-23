@@ -1030,8 +1030,13 @@ pub(super) fn read_daemon_log(hub: &Hub, query: &[(String, String)]) -> ApiResul
 
 pub(super) fn allowed_attachment_roots(hub: &Hub) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(att) = crate::attachments::attachments_dir().canonicalize() {
-        roots.push(att);
+    // The attachments folder, the fallback (and old) one, and the old Windows one.
+    for dir in crate::attachments::attachment_roots().into_iter().chain(crate::attachments::legacy_windows_dir()) {
+        if let Ok(att) = dir.canonicalize()
+            && !roots.contains(&att)
+        {
+            roots.push(att);
+        }
     }
     let index = hub.index();
     for ws in &index.workspaces {

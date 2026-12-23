@@ -71,7 +71,21 @@ impl TurnJob {
     }
 
     /// Text-based runtimes can inspect attachments with their native file-reading tools.
+    /// Files (not pictures) come after the pictures' block (attachments spec 3.6).
     pub(super) fn prompt_with_image_guidance(&self) -> String {
+        let mut prompt = self.prompt_with_images();
+        let files: Vec<PathBuf> = crate::attachments::extract_attachment_paths(&self.prompt)
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .collect();
+        if let Some(block) = crate::attachments::files_block(&files) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&block);
+        }
+        prompt
+    }
+
+    fn prompt_with_images(&self) -> String {
         let images = self.image_paths();
         if images.is_empty() {
             return self.prompt.clone();

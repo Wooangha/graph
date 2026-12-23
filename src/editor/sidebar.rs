@@ -825,6 +825,7 @@ impl GraphEditor {
                         div().flex().flex_col().gap_2().child(section_label("정리")).child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
                                     ghost("reset-all")
@@ -845,9 +846,32 @@ impl GraphEditor {
                                             this.runtime.clear_completed_requests();
                                             cx.notify();
                                         })),
+                                )
+                                .child(
+                                    ghost("clear-attachments")
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(format!(
+                                            "첨부 폴더 비우기 ({})",
+                                            crate::attachments::format_size(self.attachments_usage())
+                                        ))
+                                        .tooltip(tip(format!(
+                                            "이 PC의 {}에 있는 보낸 첨부의 복사본",
+                                            crate::attachments::attachments_dir().display()
+                                        )))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.attach_usage.set(None);
+                                            if this.attachments_usage() == 0 {
+                                                this.notice("첨부 폴더가 비어 있어요.");
+                                            } else {
+                                                this.confirm = Some(Confirm::ClearAttachments);
+                                            }
+                                            cx.notify();
+                                        })),
                                 ),
                         ),
                     )
+                    .children(self.render_confirm(Confirm::ClearAttachments, cx))
             }
             _ => {
                 let empty = self.graph.nodes.is_empty();
@@ -2294,6 +2318,8 @@ pub(crate) enum Confirm {
     ChangeRuntime(u64, Runtime),
     /// Stopping the backend stops every agent of every graph on that machine.
     ShutdownBackend,
+    /// Removes the copies in this PC's attachments folder (attachments spec 5a ①).
+    ClearAttachments,
 }
 
 impl GraphEditor {
@@ -2350,6 +2376,17 @@ impl GraphEditor {
                         ));
                     }
                     (t, "종료")
+                }
+                Confirm::ClearAttachments => {
+                    let size = crate::attachments::format_size(self.attachments_usage());
+                    let mut t = format!(
+                        "이 PC의 첨부 폴더({})를 비울까요? 보낸 첨부의 복사본 {size}가 지워지고, 지난 로그의 사진과 파일은 찾을 수 없게 돼요. 되돌릴 수 없어요.",
+                        crate::attachments::attachments_dir().display()
+                    );
+                    if self.active_machine != crate::machines::MachineId::Local {
+                        t.push_str(" 원격 PC의 첨부 폴더는 그대로예요.");
+                    }
+                    (t, "비우기")
                 }
             }
         };
@@ -2412,8 +2449,41 @@ impl GraphEditor {
                 self.expanded_tool_groups.clear();
             }
             Confirm::ShutdownBackend => self.shutdown_backend(cx),
+            Confirm::ClearAttachments => self.clear_attachments(cx),
         }
         cx.notify();
+    }
+
+    /// Bytes in this PC's attachments folder, counted at most every 10 seconds.
+    pub(super) fn attachments_usage(&self) -> u64 {
+        let now = std::time::Instant::now();
+        match self.attach_usage.get() {
+            Some((at, bytes)) if now.duration_since(at) < std::time::Duration::from_secs(10) => bytes,
+            _ => {
+                let bytes = crate::attachments::folder_size(&crate::attachments::attachments_dir());
+                self.attach_usage.set(Some((now, bytes)));
+                bytes
+            }
+        }
+    }
+
+    /// Empties this PC's attachments folder only: not a remote one, not the old places (`/tmp`,
+    /// the old Windows folder), nothing a link inside points at.
+    fn clear_attachments(&mut self, cx: &mut Context<Self>) {
+        let dir = crate::attachments::attachments_dir();
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { crate::attachments::empty_folder(&dir) }).await;
+            this.update(cx, |this, cx| {
+                this.attach_usage.set(None);
+                match done {
+                    Ok(()) => this.notice("첨부 폴더를 비웠어요."),
+                    Err(e) => this.notice(format!("첨부 폴더를 다 비우지 못했어요: {e}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 

@@ -32,7 +32,7 @@ pub struct DirListing {
 }
 
 /// What this backend can do beyond its protocol version, by name (`/api/ping`'s `features`).
-pub const FEATURES: &[&str] = &["steer"];
+pub const FEATURES: &[&str] = &["steer", "attach_files"];
 
 /// A connection to a backend.
 #[derive(Clone, Debug)]
@@ -57,6 +57,11 @@ impl Backend {
     /// Whether the backend passes the user's words on to a running turn (`지금 전하기`).
     pub fn can_steer(&self) -> bool {
         self.features.iter().any(|f| f == "steer")
+    }
+
+    /// Whether the backend takes any file (`POST /api/attachments/file`), not only pictures.
+    pub fn can_attach_files(&self) -> bool {
+        self.features.iter().any(|f| f == "attach_files")
     }
 
     pub fn store(&self) -> StoreClient {
@@ -184,6 +189,30 @@ impl Backend {
             "/api/attachments",
             Some(&json!({ "ext": ext, "data_base64": encoded })),
         )?;
+        let path = v["path"].as_str().ok_or_else(|| anyhow!("no attachment path returned"))?;
+        Ok(PathBuf::from(path))
+    }
+
+    /// Copies a file to the backend's attachments folder (`POST /api/attachments/file`); returns
+    /// where it is there. Time: 15 s and 2 s more per MB.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn upload_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        if bytes.len() as u64 > crate::attachments::MAX_FILE_BYTES {
+            bail!("20MB를 넘어요");
+        }
+        let secs = 15 + 2 * (bytes.len() as u64).div_ceil(1024 * 1024);
+        let endpoint = format!("/api/attachments/file?name={}", encode_query_component(name));
+        let (code, body) = self.client.clone().with_timeout(Duration::from_secs(secs)).request_bytes(
+            "POST",
+            &endpoint,
+            "application/octet-stream",
+            bytes,
+        )?;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if !(200..300).contains(&code) {
+            let msg = v["error"].as_str().map(String::from).unwrap_or_else(|| format!("HTTP {code}"));
+            bail!("{msg}");
+        }
         let path = v["path"].as_str().ok_or_else(|| anyhow!("no attachment path returned"))?;
         Ok(PathBuf::from(path))
     }
@@ -563,6 +592,11 @@ mod tests {
         assert!(!backend(json!({ "features": ["other"] })).can_steer());
         assert!(!backend(json!({ "features": "steer" })).can_steer(), "not a list");
         assert!(backend(json!({ "features": ["other", "steer"] })).can_steer());
+        // F6: an older backend takes pictures only.
+        assert!(!backend(json!({ "features": ["steer"] })).can_attach_files());
+        assert!(!backend(json!({})).can_attach_files());
+        assert!(backend(json!({ "features": ["steer", "attach_files"] })).can_attach_files());
+        assert!(FEATURES.contains(&"attach_files"));
         assert!(FEATURES.contains(&"steer"));
     }
 

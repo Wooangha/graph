@@ -355,9 +355,31 @@ pub fn idle_state(idle_ms: u64, timeout_min: u32) -> (String, bool) {
 pub struct ChatDraft {
     pub text: String,
     pub images: Vec<std::path::PathBuf>,
+    /// Files (not pictures) to copy and attach when it is sent.
+    pub files: Vec<PendingFile>,
     /// Set while `text` rewrites a message that was sent before.
     pub(super) rewrite: Option<Box<Rewrite>>,
 }
+
+/// A file waiting in the composer (attachments spec 5): where it is now and its size then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingFile {
+    pub path: std::path::PathBuf,
+    pub size: u64,
+}
+
+/// The chip's kind letters: `PDF`, `TXT`, `ZIP`, else the extension's first 4 in capitals, else
+/// `FILE`.
+pub fn chip_kind(path: &std::path::Path) -> String {
+    let ext: String = path.extension().and_then(|e| e.to_str()).unwrap_or_default().chars().take(4).collect();
+    if ext.is_empty() { "FILE".into() } else { ext.to_uppercase() }
+}
+
+/// The tooltip of a chip whose name looks like it may hold secrets (attachments spec 2).
+pub const SECRET_TIP: &str = "비밀 정보가 든 파일일 수 있어요. 에이전트가 이 내용을 읽어요";
+
+/// Two rows of chips (64 px each) and the gap between them.
+const CHIP_ROWS_MAX_H: f32 = 64. * 2. + 8.;
 
 /// Extra filter on top of 대화만 / 전체 로그.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1394,6 +1416,7 @@ impl GraphEditor {
         let draft = ChatDraft {
             text: self.chat.read(cx).text().to_string(),
             images: std::mem::take(&mut self.pending_images),
+            files: std::mem::take(&mut self.pending_files),
             rewrite: self.rewrite.take(),
         };
         let graph = &self.graph;
@@ -1401,7 +1424,8 @@ impl GraphEditor {
         self.chat_drafts
             .retain(|(m, g, id), _| *m != mid || *g != gid || graph.node(*id).is_some() || graph.group(*id).is_some());
         let exists = graph.node(sel).is_some() || graph.group(sel).is_some();
-        if exists && (!draft.text.trim().is_empty() || !draft.images.is_empty() || draft.rewrite.is_some()) {
+        let attached = !draft.images.is_empty() || !draft.files.is_empty();
+        if exists && (!draft.text.trim().is_empty() || attached || draft.rewrite.is_some()) {
             self.chat_drafts.insert((mid, gid, sel), draft);
         } else {
             self.chat_drafts.remove(&(mid, gid, sel));
@@ -1415,6 +1439,8 @@ impl GraphEditor {
             .and_then(|sel| self.chat_drafts.remove(&(self.active_machine.clone(), self.active_graph_id.clone(), sel)))
             .unwrap_or_default();
         self.pending_images = draft.images;
+        self.pending_files = draft.files;
+        self.attach_failed = None;
         self.rewrite = draft.rewrite;
         self.chat.update(cx, |c, cx| c.set_text(draft.text, cx));
     }
@@ -1846,7 +1872,7 @@ impl GraphEditor {
 
     /// One waiting message of the user (spec 3, "내 메시지"): where its bubble would be, dashed and
     /// unfilled, `대기 중` with when it was sent, `수정` and `취소`. Folded to `lines` lines, or
-    /// `open` in full as the log shows it; pictures are `📎 이미지 N` until it opens.
+    /// `open` in full as the log shows it; attachments are `📎 첨부 N` until it opens.
     fn render_wait_mine(
         &self,
         node: u64,
@@ -1927,7 +1953,7 @@ impl GraphEditor {
                         .child(text),
                 )
                 .when(images > 0, |d| {
-                    d.child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child(format!("📎 이미지 {images}")))
+                    d.child(div().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child(format!("📎 첨부 {images}")))
                 })
                 .into_any_element()
         };
@@ -2653,7 +2679,7 @@ impl GraphEditor {
         // button reads what it shows.
         let answer_strip = self.render_answer_strip(cx);
         let steer = self.selected.map(|sel| self.steer_view(self.graph.recipient(sel).unwrap_or(sel), None));
-        let empty = chat_text.trim().is_empty() && self.pending_images.is_empty();
+        let empty = chat_text.trim().is_empty() && self.pending_images.is_empty() && self.pending_files.is_empty();
         let steer_button = steer.as_ref().and_then(|view| self.render_steer_button(view, empty, cx));
         div()
             .flex_none()
@@ -2683,7 +2709,9 @@ impl GraphEditor {
                     .children(self.render_rewrite_row(cx))
                     .children(answer_strip)
                     .children(steer.as_ref().and_then(|view| self.render_joins_line(view)))
-                    .when(!self.pending_images.is_empty(), |d| d.child(self.render_pending_images(cx)))
+                    .when(!self.pending_images.is_empty() || !self.pending_files.is_empty(), |d| {
+                        d.child(self.render_pending_attachments(cx))
+                    })
                     // A definite width all the way down lets the composer wrap (even URLs
                     // without spaces) instead of growing past the panel.
                     .child(
@@ -2706,34 +2734,46 @@ impl GraphEditor {
                             .text_size(px(FS_BODY_SM))
                             .text_color(rgb(FAINT))
                             .child(
-                                ghost("attach-chat-image")
+                                ghost("attach-chat-file")
                                     .flex_none()
                                     .px_2()
                                     .text_size(px(FS_BODY_SM))
-                                    .child("📎 이미지")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_chat_images(cx))),
+                                    .child("📎 첨부")
+                                    .tooltip(tip("파일 첨부"))
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.pick_chat_attachments(cx)),
+                                    ),
                             )
                             .child(div().flex_1())
                             .children(steer_button)
-                            .child(
+                            .children(self.upload_progress.map(|(done, all)| {
                                 div()
-                                    .id("send")
                                     .flex_none()
-                                    .size(px(28.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(BG))
-                                    .font_weight(FontWeight::BOLD)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0xec9578)))
-                                    .child("↑")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.chat_key(ChatKey::Enter, cx);
-                                    })),
-                            ),
+                                    .text_size(px(FS_BODY_SM))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("올리는 중 {done}/{all}"))
+                            }))
+                            .when(self.upload_progress.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .id("send")
+                                        .flex_none()
+                                        .size(px(28.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgb(ACCENT))
+                                        .text_color(rgb(BG))
+                                        .font_weight(FontWeight::BOLD)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0xec9578)))
+                                        .child("↑")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.chat_key(ChatKey::Enter, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -2826,29 +2866,52 @@ impl GraphEditor {
         cx.notify();
     }
 
-    fn render_pending_images(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("pending-chat-images")
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .overflow_x_scroll()
-            .pb_1()
-            .flex()
-            .gap_2()
-            .children(self.pending_images.iter().enumerate().map(|(idx, path)| {
-                let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                let remove_path = path.clone();
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_1p5()
-                    .rounded_lg()
-                    .bg(rgb(CODE_BG))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+    /// The composer's attachments as chips (attachments spec 5): pictures as they were, files
+    /// with their kind letters, name and size. Rows wrap; two rows at most, then they scroll.
+    fn render_pending_attachments(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sending = self.sending_chat;
+        let remove = |id: (&'static str, usize), path: std::path::PathBuf, cx: &mut Context<Self>| {
+            ghost(id)
+                .flex_none()
+                .px_1()
+                .py_0p5()
+                .child("×")
+                .when(sending, |d| d.opacity(0.4).cursor_default())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.sending_chat {
+                        return;
+                    }
+                    this.pending_images.retain(|p| p != &path);
+                    this.pending_files.retain(|f| f.path != path);
+                    if this.attach_failed.as_ref() == Some(&path) {
+                        this.attach_failed = None;
+                    }
+                    cx.notify();
+                }))
+        };
+        let frame = |id: (&'static str, usize), path: &std::path::Path| {
+            let failed = self.attach_failed.as_deref() == Some(path);
+            div()
+                .id(id)
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .p_1p5()
+                .rounded_lg()
+                .bg(rgb(CODE_BG))
+                .border_1()
+                .border_color(rgb(if failed { RED } else { BORDER }))
+                .tooltip(tip(path.display().to_string()))
+        };
+        let name_of =
+            |path: &std::path::Path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let images: Vec<AnyElement> = self
+            .pending_images
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                frame(("pending-chat-image", idx), path)
                     .child(div().flex_none().size(px(50.)).flex().items_center().justify_center().child(
                         match super::image_view::message_image(format!("pending-chat-image-{idx}"), path, 48., cx) {
                             Some(picture) => picture.into_any_element(),
@@ -2860,17 +2923,94 @@ impl GraphEditor {
                             .w(px(112.))
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_size(px(FS_BODY_SM))
                             .text_color(rgb(MUTED))
-                            .child(filename),
+                            .child(name_of(path)),
                     )
-                    .child(ghost(("remove-chat-image", idx)).flex_none().px_1().py_0p5().child("×").on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.pending_images.retain(|image| image != &remove_path);
-                            cx.notify();
-                        }),
-                    ))
-            }))
+                    .child(remove(("remove-chat-image", idx), path.clone(), cx))
+                    .into_any_element()
+            })
+            .collect();
+        let files: Vec<AnyElement> = self
+            .pending_files
+            .iter()
+            .enumerate()
+            .map(|(idx, file)| {
+                let name = name_of(&file.path);
+                let secret = crate::attachments::looks_secret(&name);
+                frame(("pending-chat-file", idx), &file.path)
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(50.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(FS_META))
+                            .text_color(rgb(MUTED))
+                            .child(chip_kind(&file.path)),
+                    )
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(secret, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("secret-chat-file", idx))
+                                                .flex_none()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_size(px(FS_BODY_SM))
+                                                .text_color(rgb(ACCENT))
+                                                .child("!")
+                                                .tooltip(tip(SECRET_TIP)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(FS_BODY_SM))
+                                            .text_color(rgb(MUTED))
+                                            .child(name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FS_META))
+                                    .text_color(rgb(FAINT))
+                                    .child(crate::attachments::format_size(file.size)),
+                            ),
+                    )
+                    .child(remove(("remove-chat-file", idx), file.path.clone(), cx))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("pending-chat-attachments")
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .max_h(px(CHIP_ROWS_MAX_H))
+            .overflow_y_scroll()
+            .pb_1()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(images)
+            .children(files)
             .into_any_element()
     }
 

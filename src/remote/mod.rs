@@ -1674,6 +1674,43 @@ mod tests {
         assert_eq!(code, 401);
     }
 
+    /// F6 (attachments spec 4): any file up to 20 MB as it is, kept under the name rules; more is
+    /// 413; `/api/ping` says the backend takes files.
+    #[test]
+    fn f6_files_are_uploaded_as_bytes_up_to_20_mb() {
+        let f = fixture();
+        let backend = connect(&f, "files");
+        assert!(backend.can_attach_files());
+        let ping = client(&f).call("GET", "/api/ping", None).unwrap();
+        assert!(ping["features"].as_array().unwrap().iter().any(|v| v == "attach_files"), "{ping}");
+        let saved = backend.upload_file("a/b.txt", b"hello").unwrap();
+        let name = saved.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("-a_b.txt"), "{name}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"hello");
+        assert!(saved.starts_with(crate::attachments::attachments_dir()), "{}", saved.display());
+        let empty = backend.upload_file("", b"").unwrap();
+        assert!(empty.file_name().unwrap().to_string_lossy().ends_with("-file"));
+        let max = vec![7u8; crate::attachments::MAX_FILE_BYTES as usize];
+        let big = backend.upload_file("보고서 (최종).pdf", &max).unwrap();
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), crate::attachments::MAX_FILE_BYTES);
+        assert!(big.to_string_lossy().ends_with("-보고서 (최종).pdf"));
+        // The raw route hands an uploaded file back.
+        assert_eq!(backend.fetch_file(&saved.to_string_lossy()).unwrap(), b"hello");
+        let over = vec![0u8; crate::attachments::MAX_FILE_BYTES as usize + 1];
+        let (code, _) = client(&f)
+            .request_bytes("POST", "/api/attachments/file?name=x.bin", "application/octet-stream", &over)
+            .unwrap();
+        assert_eq!(code, 413);
+        assert!(backend.upload_file("x.bin", &over).is_err(), "the app refuses before sending too");
+        let (code, _) = test_client(f.server.port(), "wrong".into())
+            .request_bytes("POST", "/api/attachments/file?name=x", "application/octet-stream", b"x")
+            .unwrap();
+        assert_eq!(code, 401);
+        for p in [saved, empty, big] {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
     /// `docs/model-version-spec.md` V9: `/api/graphs` has the backend's table, empty at first, and
     /// a graph's turns note in it. V4: a restarted backend reads it again.
     #[test]

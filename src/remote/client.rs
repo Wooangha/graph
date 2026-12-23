@@ -157,6 +157,23 @@ impl RemoteClient {
 
     /// Sends one request with a single overall deadline and 16 MiB response cap, returning raw bytes.
     pub fn request_raw_bytes(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, Vec<u8>)> {
+        let payload = body.map(Value::to_string);
+        self.send(method, path, payload.as_deref().map(|p| ("application/json", p.as_bytes())))
+    }
+
+    /// Sends `bytes` as the body as they are (`content_type`), returning the status and body.
+    #[allow(dead_code)] // The app's file uploads and the API tests.
+    pub fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<(u16, Vec<u8>)> {
+        self.send(method, path, Some((content_type, bytes)))
+    }
+
+    fn send(&self, method: &str, path: &str, body: Option<(&str, &[u8])>) -> anyhow::Result<(u16, Vec<u8>)> {
         let deadline = Instant::now() + self.timeout;
         let remaining = || -> anyhow::Result<Duration> {
             deadline
@@ -168,7 +185,7 @@ impl RemoteClient {
         let mut stream =
             TcpStream::connect_timeout(&addr, remaining()?).with_context(|| format!("connecting to {addr}"))?;
         stream.set_write_timeout(Some(remaining()?))?;
-        let payload = body.map(Value::to_string).unwrap_or_default();
+        let payload: &[u8] = body.map(|(_, b)| b).unwrap_or_default();
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",
             self.host, self.port
@@ -176,12 +193,12 @@ impl RemoteClient {
         if !self.token.is_empty() {
             head.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
         }
-        if body.is_some() {
-            head.push_str("Content-Type: application/json\r\n");
+        if let Some((content_type, _)) = body {
+            head.push_str(&format!("Content-Type: {content_type}\r\n"));
         }
         head.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
         stream.write_all(head.as_bytes())?;
-        stream.write_all(payload.as_bytes())?;
+        stream.write_all(payload)?;
         stream.flush()?;
 
         let mut raw = Vec::new();

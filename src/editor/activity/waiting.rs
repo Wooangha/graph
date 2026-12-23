@@ -346,23 +346,37 @@ pub fn mine_hash(mine: &[MyWaiting]) -> u64 {
     h.finish()
 }
 
-/// A waiting message's text without its image links, and how many images it has (they show as
-/// `📎 이미지 N` until the area is opened).
+/// A waiting message's text without its attachment links, and how many it has: pictures
+/// (`![…](<…>)`) and files (`[…](<file:…>)`). They show as `📎 첨부 N` until the area is opened.
 pub fn text_and_images(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
-    let mut images = 0;
+    let mut count = 0;
     let mut rest = text;
-    while let Some(start) = rest.find("![") {
+    let mut from = 0;
+    while let Some(found) = rest[from..].find('[') {
+        let open = from + found;
+        let image = rest[..open].ends_with('!');
+        let start = if image { open - 1 } else { open };
         let after = &rest[start..];
-        let Some(end) = after.find("](<").and_then(|mid| after[mid..].find(">)").map(|close| mid + close + 2)) else {
-            break;
+        let link = after.find("](<").and_then(|mid| {
+            let target = &after[mid + 3..];
+            let file = target.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"));
+            (image || file).then_some(mid)
+        });
+        let Some(end) = link.and_then(|mid| after[mid..].find(">)").map(|close| mid + close + 2)) else {
+            if image {
+                break;
+            }
+            from = open + 1;
+            continue;
         };
         out.push_str(&rest[..start]);
-        images += 1;
+        count += 1;
         rest = &after[end..];
+        from = 0;
     }
     out.push_str(rest);
-    (out.trim().to_string(), images)
+    (out.trim().to_string(), count)
 }
 
 #[cfg(test)]
@@ -651,5 +665,15 @@ mod tests {
         );
         assert_eq!(text_and_images(&text), ("고쳐 줘".to_string(), 2));
         assert_eq!(text_and_images("그냥 글 ![x](y)"), ("그냥 글 ![x](y)".to_string(), 0));
+    }
+
+    #[test]
+    fn file_links_count_with_pictures_and_other_links_stay() {
+        let text = crate::attachments::compose_message(
+            "봐 줘 [문서](<https://a.b>)",
+            &[std::path::PathBuf::from("/tmp/a.png")],
+            &[std::path::PathBuf::from("/tmp/보고서 (최종).pdf"), std::path::PathBuf::from("/tmp/b.zip")],
+        );
+        assert_eq!(text_and_images(&text), ("봐 줘 [문서](<https://a.b>)".to_string(), 3));
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,19 +59,501 @@ pub fn is_network_or_device_path(raw: &str) -> bool {
     path.starts_with("//") || path.starts_with("/??/")
 }
 
-/// Persistent clipboard storage, with a temporary-directory fallback.
+/// The attachments folder of this process's store: the store folder's sibling
+/// `<store folder>-attachments` (attachments spec 3.2). Outside the store, so the agents' store
+/// guards do not stop them reading it. It may not exist yet.
 pub fn attachments_dir() -> PathBuf {
     #[cfg(test)]
     {
-        crate::store::test_store_root().join("attachments")
+        attachments_dir_for(&crate::store::test_store_root())
     }
     #[cfg(not(test))]
     {
-        std::env::var_os("APPDATA")
-            .filter(|value| !value.is_empty())
-            .map(|root| PathBuf::from(root).join("ai-graph").join("attachments"))
-            .unwrap_or_else(|| std::env::temp_dir().join("ai-graph-attachments"))
+        attachments_dir_for(crate::store::Store::open_default().root())
     }
+}
+
+/// `<store>-attachments` next to `store`.
+pub fn attachments_dir_for(store: &Path) -> PathBuf {
+    let store = std::path::absolute(store).unwrap_or_else(|_| store.to_path_buf());
+    // `a/b/` and `a/b/.` name `b`; components drop both.
+    let store: PathBuf = store.components().collect();
+    match (store.parent(), store.file_name()) {
+        (Some(parent), Some(name)) => {
+            let mut sibling = name.to_os_string();
+            sibling.push("-attachments");
+            parent.join(sibling)
+        }
+        _ => fallback_dir(),
+    }
+}
+
+/// Where attachments go when the sibling folder can't be made; also the old place on every OS
+/// but Windows.
+pub fn fallback_dir() -> PathBuf {
+    std::env::temp_dir().join("ai-graph-attachments")
+}
+
+/// Where Windows kept pasted pictures before (inside the store, `%APPDATA%\\ai-graph\\attachments`).
+/// Still read, never moved or emptied.
+pub fn legacy_windows_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|root| PathBuf::from(root).join("ai-graph").join("attachments"))
+}
+
+/// Folders whose files count as attachments: the sibling folder and the fallback one.
+pub fn attachment_roots() -> Vec<PathBuf> {
+    vec![attachments_dir(), fallback_dir()]
+}
+
+/// This month's folder for new attachments, made if needed. The sibling folder, else the
+/// fallback one (with one warning in the backend's log).
+pub fn month_dir() -> anyhow::Result<PathBuf> {
+    month_dir_in(&attachments_dir(), &fallback_dir())
+}
+
+fn month_dir_in(primary: &Path, fallback: &Path) -> anyhow::Result<PathBuf> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let month = chrono::Local::now().format("%Y-%m").to_string();
+    match make_private_dir(primary).and_then(|()| fs::create_dir_all(primary.join(&month))) {
+        Ok(()) => Ok(primary.join(month)),
+        Err(error) => {
+            WARNED.call_once(|| {
+                eprintln!(
+                    "[attachments] {}을(를) 만들지 못해 {}에 둬요: {error}",
+                    primary.display(),
+                    fallback.display()
+                );
+            });
+            let dir = fallback.join(month);
+            fs::create_dir_all(&dir)
+                .with_context(|| format!("failed to create attachment directory {}", dir.display()))?;
+            Ok(dir)
+        }
+    }
+}
+
+/// `dir`, readable by this user only where the OS has modes (copies may hold secrets).
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// The largest file one may attach (20 MiB).
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// How many attachments one message may have.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub const MAX_FILES: usize = 10;
+/// All attachments of one message together (50 MiB).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// A file name made safe to keep (attachments spec 3.3): no hidden characters, separators,
+/// colons or control characters (and none Windows can't store), no spaces or dots at either end,
+/// at most 80 characters with the extension kept. Empty becomes `file`.
+pub fn sanitize_name(raw: &str) -> String {
+    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+    let cleaned: String =
+        raw.chars()
+            .filter(|c| !hidden(*c))
+            .map(|c| {
+                if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        return "file".into();
+    }
+    const MAX: usize = 80;
+    if trimmed.chars().count() <= MAX {
+        return trimmed.to_string();
+    }
+    let ext = Path::new(trimmed).extension().and_then(|e| e.to_str()).filter(|e| e.chars().count() < 20);
+    match ext {
+        Some(ext) => {
+            let keep = MAX - ext.chars().count() - 1;
+            let stem: String = trimmed.chars().take(keep).collect();
+            format!("{}.{ext}", stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.'))
+        }
+        None => trimmed.chars().take(MAX).collect::<String>().trim_end().to_string(),
+    }
+}
+
+/// The kind the agent is told (attachments spec 3.6): by extension, else `text` when the first
+/// 8 KB are UTF-8 (without NUL), else `binary`.
+pub fn kind_label(path: &Path) -> &'static str {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "PDF",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "tif" | "tiff" | "heic" | "ico" => "image",
+        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" => "archive",
+        "docx" | "xlsx" | "pptx" | "hwp" | "hwpx" => "office document",
+        _ => {
+            let mut head = Vec::with_capacity(8192);
+            let read = fs::File::open(path).and_then(|f| f.take(8192).read_to_end(&mut head));
+            if read.is_ok() && looks_like_text(&head) { "text" } else { "binary" }
+        }
+    }
+}
+
+fn looks_like_text(head: &[u8]) -> bool {
+    if head.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(head) {
+        Ok(_) => true,
+        // Only a character cut at the 8 KB end.
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// `512 B`, `14.0 KB`, `1.2 MB` (1024-based, one decimal).
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < KB * KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (KB * KB))
+    }
+}
+
+/// Names that may hold secrets (attachments spec 2): the chip warns, nothing is stopped.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn looks_secret(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let ext = |e: &str| n.ends_with(e) && n.len() > e.len();
+    n == ".env"
+        || n.starts_with(".env.")
+        || n == "id_rsa"
+        || n == "id_ed25519"
+        || [".pem", ".key", ".p12", ".pfx", ".kdbx"].iter().any(|e| ext(e))
+        || (n.starts_with("credentials") && n.ends_with(".json"))
+}
+
+/// Why a file was not taken (attachments spec 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub enum Refusal {
+    Folder,
+    NotAllowed,
+    Unreadable,
+    TooBig,
+    TooMany,
+    TotalTooBig,
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+impl Refusal {
+    fn short(self) -> &'static str {
+        match self {
+            Refusal::Folder => "폴더",
+            Refusal::NotAllowed => "첨부할 수 없는 파일",
+            Refusal::Unreadable => "읽지 못함",
+            Refusal::TooBig => "20MB 초과",
+            Refusal::TooMany => "10개 초과",
+            Refusal::TotalTooBig => "합계 50MB 초과",
+        }
+    }
+}
+
+/// What a path is, as `admit` needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub enum Probe {
+    File(u64),
+    Folder,
+    /// A device, socket, pipe, or anything else that is not a plain file.
+    Other,
+    Missing,
+}
+
+/// `path` with links followed.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn probe(path: &Path) -> Probe {
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => Probe::File(m.len()),
+        Ok(m) if m.is_dir() => Probe::Folder,
+        Ok(_) => Probe::Other,
+        Err(_) => Probe::Missing,
+    }
+}
+
+/// The outcome of adding picked paths to a message's attachments.
+#[derive(Debug, Default, PartialEq)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub struct Admitted {
+    /// Pictures (shown and passed as images).
+    pub images: Vec<PathBuf>,
+    /// Other files, with the size seen now.
+    pub files: Vec<(PathBuf, u64)>,
+    /// The refused, with the reason.
+    pub refused: Vec<(PathBuf, Refusal)>,
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+impl Admitted {
+    /// One notice for everything refused (attachments spec 2), or none.
+    pub fn notice(&self) -> Option<String> {
+        let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
+        match self.refused.as_slice() {
+            [] => None,
+            [(path, why)] => Some(match why {
+                Refusal::Folder => "폴더는 첨부할 수 없어요. 안의 파일을 골라 주세요".into(),
+                Refusal::NotAllowed => "이 파일은 첨부할 수 없어요".into(),
+                Refusal::Unreadable => format!("{}을(를) 읽지 못했어요", name(path)),
+                Refusal::TooBig => format!("{}은(는) 20MB보다 커서 첨부할 수 없어요", name(path)),
+                Refusal::TooMany => "한 번에 10개까지 첨부할 수 있어요".into(),
+                Refusal::TotalTooBig => "첨부한 파일이 모두 50MB를 넘어요".into(),
+            }),
+            many => {
+                let mut counts: Vec<(Refusal, usize)> = Vec::new();
+                for (_, why) in many {
+                    match counts.iter_mut().find(|(r, _)| r == why) {
+                        Some((_, n)) => *n += 1,
+                        None => counts.push((*why, 1)),
+                    }
+                }
+                counts.sort();
+                let parts: Vec<String> = counts.iter().map(|(r, n)| format!("{} {n}", r.short())).collect();
+                Some(format!("파일 {}개를 첨부하지 못했어요: {}", many.len(), parts.join(", ")))
+            }
+        }
+    }
+}
+
+/// Adds `picked` to a message that already has `have` (paths and sizes, pictures and files):
+/// folders, devices, network paths, files over 20 MB, the 11th, and what would pass 50 MB in all
+/// are refused; a path already there is skipped; empty files are taken.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn admit(have: &[(PathBuf, u64)], picked: Vec<PathBuf>, probe: impl Fn(&Path) -> Probe) -> Admitted {
+    let key = |p: &Path| {
+        let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if cfg!(windows) { PathBuf::from(canonical.to_string_lossy().to_lowercase()) } else { canonical }
+    };
+    let mut seen: HashSet<PathBuf> = have.iter().map(|(p, _)| key(p)).collect();
+    let mut count = have.len();
+    let mut total: u64 = have.iter().map(|(_, n)| n).sum();
+    let mut out = Admitted::default();
+    for path in picked {
+        if is_network_or_device_path(&path.to_string_lossy()) {
+            out.refused.push((path, Refusal::NotAllowed));
+            continue;
+        }
+        let size = match probe(&path) {
+            Probe::File(n) => n,
+            Probe::Folder => {
+                out.refused.push((path, Refusal::Folder));
+                continue;
+            }
+            Probe::Other => {
+                out.refused.push((path, Refusal::NotAllowed));
+                continue;
+            }
+            Probe::Missing => {
+                out.refused.push((path, Refusal::Unreadable));
+                continue;
+            }
+        };
+        if !seen.insert(key(&path)) {
+            continue;
+        }
+        let why = if size > MAX_FILE_BYTES {
+            Some(Refusal::TooBig)
+        } else if count >= MAX_FILES {
+            Some(Refusal::TooMany)
+        } else if total + size > MAX_TOTAL_BYTES {
+            Some(Refusal::TotalTooBig)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            out.refused.push((path, why));
+            continue;
+        }
+        count += 1;
+        total += size;
+        if is_image_path(&path) {
+            out.images.push(path);
+        } else {
+            out.files.push((path, size));
+        }
+    }
+    out
+}
+
+/// A copy that could not be made: which file and why (in Korean, for the notice).
+#[derive(Debug)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub struct CopyFailure {
+    pub index: usize,
+    pub reason: String,
+}
+
+/// Copies `sources` into `dir` as `{ms}-{n}-{name}` (attachments spec 3.1, 3.3). All or nothing:
+/// on a failure the copies already made are removed.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn copy_all_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, CopyFailure> {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    let mut made: Vec<PathBuf> = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let name = sanitize_name(&source.file_name().unwrap_or_default().to_string_lossy());
+        match copy_one(dir, source, ms, index, &name) {
+            Ok(path) => made.push(path),
+            Err(reason) => {
+                for path in &made {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(CopyFailure { index, reason });
+            }
+        }
+    }
+    Ok(made)
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn copy_one(dir: &Path, source: &Path, ms: u128, index: usize, name: &str) -> Result<PathBuf, String> {
+    let reason = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => "파일이 없어요(지워졌거나 옮겨졌어요)".to_string(),
+        std::io::ErrorKind::PermissionDenied => "권한이 없어요".to_string(),
+        std::io::ErrorKind::StorageFull => "디스크가 가득 찼어요".to_string(),
+        _ => e.to_string(),
+    };
+    let file = fs::File::open(source).map_err(reason)?;
+    let meta = file.metadata().map_err(reason)?;
+    if !meta.is_file() {
+        return Err("파일이 아니에요".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("20MB를 넘어요".into());
+    }
+    let (path, mut out) = (0..1000)
+        .find_map(|bump| {
+            let path = dir.join(format!("{}-{index}-{name}", ms + bump));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(out) => Some(Ok((path, out))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .unwrap_or_else(|| Err(std::io::Error::other("이름이 모두 쓰였어요")))
+        .map_err(reason)?;
+    let copied = std::io::copy(&mut file.take(MAX_FILE_BYTES + 1), &mut out);
+    let result = match copied {
+        Ok(n) if n > MAX_FILE_BYTES => Err("20MB를 넘어요".to_string()),
+        Ok(_) => out.sync_all().map_err(reason),
+        Err(e) => Err(reason(e)),
+    };
+    drop(out);
+    match result {
+        Ok(()) => Ok(path),
+        Err(e) => {
+            let _ = fs::remove_file(&path);
+            Err(e)
+        }
+    }
+}
+
+/// Copies `sources` into this month's attachments folder (see `copy_all_into`).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn copy_for_send(sources: &[PathBuf]) -> Result<Vec<PathBuf>, CopyFailure> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = month_dir().map_err(|e| CopyFailure { index: 0, reason: format!("{e:#}") })?;
+    copy_all_into(&dir, sources)
+}
+
+/// Keeps bytes another PC uploaded (`POST /api/attachments/file`) under the name rules.
+pub fn save_named_bytes(name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        bail!("file exceeds 20 MB");
+    }
+    let dir = month_dir()?;
+    save_named_bytes_in(&dir, name, bytes)
+}
+
+fn save_named_bytes_in(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let name = sanitize_name(name);
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).context("system clock is before the Unix epoch")?.as_millis();
+    loop {
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{ms}-{n}-{name}"));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).with_context(|| format!("failed to create {}", path.display())),
+        };
+        if let Err(error) = file.write_all(bytes) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error).with_context(|| format!("failed to save {}", path.display()));
+        }
+        return Ok(path);
+    }
+}
+
+/// Bytes under `dir`, links not followed (a link counts as itself, not what it points at).
+/// A `dir` that is itself a link counts 0.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn folder_size(dir: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
+        let Ok(entries) = fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|e| match e.path().symlink_metadata() {
+                Ok(m) if m.is_dir() => walk(&e.path()),
+                Ok(m) if m.is_file() => m.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => walk(dir),
+        _ => 0,
+    }
+}
+
+/// Removes what is in `dir` (attachments spec 5a ①), keeping `dir`. Links are removed
+/// themselves; what they point at stays. A `dir` that is itself a link is left alone.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn empty_folder(dir: &Path) -> std::io::Result<()> {
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(std::io::Error::other("첨부 폴더가 폴더가 아니에요")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let mut first_error = None;
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        // `remove_dir_all` does not follow links inside (std's symlink-race fix).
+        let removed = match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path).or_else(|e| {
+                // A Windows directory link is removed as a directory.
+                if path.is_dir() { fs::remove_dir(&path) } else { Err(e) }
+            }),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Save image bytes under a fresh name without replacing any existing file.
@@ -107,20 +589,28 @@ pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Path
 
 /// Store an image copied or pasted into chat (also used by the remote daemon's `/api/attachments`).
 pub fn save_clipboard_image(ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    save_bytes_in(&attachments_dir(), ext, bytes)
+    save_bytes_in(&month_dir()?, ext, bytes)
 }
 
 /// Append Markdown images using escaped labels and percent-encoded file URLs.
-#[cfg(any(feature = "gui", test))]
+#[cfg(test)]
 pub fn compose_message_with_images(text: &str, images: &[PathBuf]) -> String {
-    if images.is_empty() {
+    compose_message(text, images, &[])
+}
+
+/// Appends pictures as `![name](<file URL>)` and then files as `[name](<file URL>)`
+/// (attachments spec 3.4).
+#[cfg(any(feature = "gui", test))]
+pub fn compose_message(text: &str, images: &[PathBuf], files: &[PathBuf]) -> String {
+    if images.is_empty() && files.is_empty() {
         return text.to_owned();
     }
     let mut message = text.trim_end().to_owned();
     if !message.is_empty() {
         message.push_str("\n\n");
     }
-    for (index, path) in images.iter().enumerate() {
+    let links = images.iter().map(|p| (true, p)).chain(files.iter().map(|p| (false, p)));
+    for (index, (image, path)) in links.enumerate() {
         if index > 0 {
             message.push('\n');
         }
@@ -148,9 +638,65 @@ pub fn compose_message_with_images(text: &str, images: &[PathBuf]) -> String {
                 let _ = write!(url, "%{byte:02X}");
             }
         }
-        message.push_str(&format!("![{label}](<{url}>)"));
+        message.push_str(&format!("{}[{label}](<{url}>)", if image { "!" } else { "" }));
     }
     message
+}
+
+/// Files the user attached: `[…](file URL)` links (not pictures) to existing files inside an
+/// attachments folder, in order, each once (attachments spec 3.5). Other links are the user's.
+pub fn extract_attachment_paths(text: &str) -> Vec<PathBuf> {
+    let roots: Vec<PathBuf> = attachment_roots().iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
+    extract_attachment_paths_in(text, &roots)
+}
+
+fn extract_attachment_paths_in(text: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find('[') {
+        let start = offset + relative;
+        offset = start + 1;
+        let escaped = bytes[..start].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1;
+        if escaped || (start > 0 && bytes[start - 1] == b'!') {
+            continue;
+        }
+        let Some((target, end)) = image_target(text, offset) else {
+            continue;
+        };
+        if !target.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
+            continue;
+        }
+        offset = end;
+        let Some(path) = local_path(target) else { continue };
+        let Ok(canonical) = fs::canonicalize(&path) else { continue };
+        if !canonical.is_file() || !roots.iter().any(|root| canonical.starts_with(root) && canonical != *root) {
+            continue;
+        }
+        if seen.insert(canonical) {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// The `[Attached local files]` block for the agent (attachments spec 3.6), or none.
+pub fn files_block(files: &[PathBuf]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "[Attached local files]\n\
+         The user attached these files. They are copies made when the message was sent.\n\
+         Read them with your file-reading tool or a read-only command when the task needs them. Do not unpack\n\
+         archives or run attached programs unless the user asks. Absolute paths:\n",
+    );
+    for path in files {
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or_default();
+        block.push_str(&format!("- {} ({}, {})\n", path.display(), kind_label(path), format_size(size)));
+    }
+    Some(block)
 }
 
 /// Find existing local images referenced by Markdown images, preserving order.
@@ -604,5 +1150,340 @@ mod tests {
         let second = directory.file("second.bmp");
         let message = format!("![first](<{}> \"caption\") ![second]({} 'caption')", first.display(), second.display());
         assert_eq!(extract_image_paths(&message), vec![first, second]);
+    }
+
+    // ── Files (attachments spec 6, F1–F5, F7, F12, 5a) ──
+
+    #[test]
+    fn f1_kinds_by_extension_then_by_the_first_8_kb() {
+        let d = TempDir::new();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = d.0.join(name);
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+        assert_eq!(kind_label(&write("a.PDF", b"x")), "PDF");
+        assert_eq!(kind_label(&write("a.png", b"x")), "image");
+        for ext in ["zip", "tar", "gz", "tgz", "7z", "rar"] {
+            assert_eq!(kind_label(&write(&format!("a.{ext}"), b"x")), "archive", "{ext}");
+        }
+        for ext in ["docx", "xlsx", "pptx", "hwp", "hwpx"] {
+            assert_eq!(kind_label(&write(&format!("a.{ext}"), b"x")), "office document", "{ext}");
+        }
+        assert_eq!(kind_label(&write("main.rs", "fn main() {} // 한글".as_bytes())), "text");
+        assert_eq!(kind_label(&write("noext", b"plain")), "text");
+        assert_eq!(kind_label(&write("empty.bin", b"")), "text");
+        assert_eq!(kind_label(&write("a.dat", &[0xff, 0xfe, 0x00, 0x01])), "binary");
+        assert_eq!(kind_label(&write("nul.txt", b"a\0b")), "binary");
+        // A character cut at 8 KB is still text; bad bytes later than 8 KB are not looked at.
+        let mut cut = vec![b'a'; 8191];
+        cut.extend_from_slice("가".as_bytes());
+        assert_eq!(kind_label(&write("cut.log", &cut)), "text");
+        let mut late = vec![b'a'; 9000];
+        late.push(0xff);
+        assert_eq!(kind_label(&write("late.log", &late)), "text");
+        assert_eq!(kind_label(&d.0.join("missing.xyz")), "binary");
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(14 * 1024), "14.0 KB");
+        assert_eq!(format_size(1_258_291), "1.2 MB");
+        assert_eq!(format_size(8 * 1024 * 1024), "8.0 MB");
+    }
+
+    fn fake_probe(path: &Path) -> Probe {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        match name.as_str() {
+            "dir" => Probe::Folder,
+            "fifo" => Probe::Other,
+            "gone" => Probe::Missing,
+            _ => {
+                let mb: u64 = name.split('-').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                Probe::File(mb * 1024 * 1024)
+            }
+        }
+    }
+
+    #[test]
+    fn f2_admit_refuses_by_the_rules_and_groups_the_notice() {
+        let p = |s: &str| PathBuf::from(format!("/x/{s}"));
+        let got = admit(&[], vec![p("dir"), p("fifo"), p("21-big.pdf"), p("0-empty.txt"), p("1-a.png")], fake_probe);
+        assert_eq!(got.files, vec![(p("0-empty.txt"), 0)]);
+        assert_eq!(got.images, vec![p("1-a.png")]);
+        assert_eq!(
+            got.refused,
+            vec![(p("dir"), Refusal::Folder), (p("fifo"), Refusal::NotAllowed), (p("21-big.pdf"), Refusal::TooBig)]
+        );
+        assert_eq!(got.notice().unwrap(), "파일 3개를 첨부하지 못했어요: 폴더 1, 첨부할 수 없는 파일 1, 20MB 초과 1");
+        // Network and device paths never reach the probe.
+        let got = admit(&[], vec![PathBuf::from(r"\\server\share\a.txt"), PathBuf::from("//server/a.txt")], |_| {
+            panic!("probed")
+        });
+        assert_eq!(got.refused.len(), 2);
+        // The 11th, and what passes 50 MB in all.
+        let have: Vec<(PathBuf, u64)> = (0..9).map(|i| (p(&format!("0-h{i}")), 0)).collect();
+        let got = admit(&have, vec![p("0-ten"), p("0-eleven")], fake_probe);
+        assert_eq!(got.files.len(), 1);
+        assert_eq!(got.refused, vec![(p("0-eleven"), Refusal::TooMany)]);
+        assert_eq!(got.notice().unwrap(), "한 번에 10개까지 첨부할 수 있어요");
+        let got = admit(&[], vec![p("20-a"), p("20-b"), p("20-c")], fake_probe);
+        assert_eq!(got.files.len(), 2);
+        assert_eq!(got.notice().unwrap(), "첨부한 파일이 모두 50MB를 넘어요");
+        // The same path twice is one, without a notice; single refusals say what it was.
+        let got = admit(&[(p("1-a.txt"), 1)], vec![p("1-a.txt"), p("1-a.txt")], fake_probe);
+        assert!(got.files.is_empty() && got.notice().is_none());
+        assert_eq!(
+            admit(&[], vec![p("dir")], fake_probe).notice().unwrap(),
+            "폴더는 첨부할 수 없어요. 안의 파일을 골라 주세요"
+        );
+        assert_eq!(admit(&[], vec![p("fifo")], fake_probe).notice().unwrap(), "이 파일은 첨부할 수 없어요");
+        assert_eq!(
+            admit(&[], vec![p("21-big.pdf")], fake_probe).notice().unwrap(),
+            "21-big.pdf은(는) 20MB보다 커서 첨부할 수 없어요"
+        );
+        assert_eq!(admit(&[], vec![p("gone")], fake_probe).notice().unwrap(), "gone을(를) 읽지 못했어요");
+        // The real probe: a folder and an empty file.
+        let d = TempDir::new();
+        let empty = d.0.join("empty");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(probe(&d.0), Probe::Folder);
+        assert_eq!(probe(&empty), Probe::File(0));
+        assert_eq!(probe(&d.0.join("missing")), Probe::Missing);
+    }
+
+    #[test]
+    fn f3_names_are_cleaned() {
+        assert_eq!(sanitize_name(r"..\..\보고서 (최종).pdf"), "_.._보고서 (최종).pdf");
+        assert_eq!(sanitize_name("   "), "file");
+        assert_eq!(sanitize_name(""), "file");
+        assert_eq!(sanitize_name("..."), "file");
+        assert_eq!(sanitize_name("a/b.txt"), "a_b.txt");
+        assert_eq!(sanitize_name("C:evil\u{202E}gpj.exe"), "C_evilgpj.exe");
+        assert_eq!(sanitize_name("a\u{200B}b\tc.txt"), "ab_c.txt");
+        assert_eq!(sanitize_name("what?<is>|this*\".md"), "what__is__this__.md");
+        let long = format!("{}.pdf", "가".repeat(100));
+        let cleaned = sanitize_name(&long);
+        assert_eq!(cleaned.chars().count(), 80);
+        assert!(cleaned.ends_with("가.pdf"));
+        assert_eq!(sanitize_name(&"x".repeat(100)).chars().count(), 80);
+    }
+
+    #[test]
+    fn f3_copies_are_made_at_send_and_all_or_nothing() {
+        let d = TempDir::new();
+        let src = d.0.join("src");
+        let dest = d.0.join("dest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let a = src.join("보고서 (최종).pdf");
+        let b = src.join(".env");
+        fs::write(&a, b"v1").unwrap();
+        fs::write(&b, b"SECRET=1").unwrap();
+        let copies = copy_all_into(&dest, &[a.clone(), b.clone()]).unwrap();
+        let names: Vec<String> = copies.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(names[0].ends_with("-0-보고서 (최종).pdf"), "{names:?}");
+        assert!(names[1].ends_with("-1-env"), "{names:?}");
+        // The copy keeps what was sent.
+        fs::write(&a, b"v2 changed").unwrap();
+        assert_eq!(fs::read(&copies[0]).unwrap(), b"v1");
+        // A file gone meanwhile: nothing stays from this send, and the failing one is named.
+        let before = fs::read_dir(&dest).unwrap().count();
+        let gone = src.join("gone.txt");
+        let err = copy_all_into(&dest, &[a.clone(), gone]).unwrap_err();
+        assert_eq!(err.index, 1);
+        assert!(err.reason.contains("파일이 없어요"), "{}", err.reason);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), before);
+        // Grown past 20 MB since it was picked.
+        let big = src.join("big.bin");
+        fs::File::create(&big).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        let err = copy_all_into(&dest, &[a, big]).unwrap_err();
+        assert_eq!((err.index, err.reason.as_str()), (1, "20MB를 넘어요"));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), before);
+        // An empty file is copied too.
+        let empty = src.join("empty");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(fs::read(&copy_all_into(&dest, &[empty]).unwrap()[0]).unwrap(), b"");
+    }
+
+    #[test]
+    fn f3_the_month_folder_falls_back_when_the_sibling_cannot_be_made() {
+        let d = TempDir::new();
+        let month = chrono::Local::now().format("%Y-%m").to_string();
+        let got = month_dir_in(&d.0.join("store-attachments"), &d.0.join("fallback")).unwrap();
+        assert_eq!(got, d.0.join("store-attachments").join(&month));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(d.0.join("store-attachments")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // A file where the sibling folder would be: it can't be made.
+        fs::write(d.0.join("blocked"), b"").unwrap();
+        let got = month_dir_in(&d.0.join("blocked"), &d.0.join("fallback")).unwrap();
+        assert_eq!(got, d.0.join("fallback").join(&month));
+        assert!(got.is_dir());
+    }
+
+    #[test]
+    fn f4_only_links_into_an_attachments_folder_are_attachments() {
+        let d = TempDir::new();
+        let root = d.0.join("store-attachments");
+        fs::create_dir_all(root.join("2026-12")).unwrap();
+        let inside = root.join("2026-12").join("1-0-보고서 (최종).pdf");
+        fs::write(&inside, b"x").unwrap();
+        let outside = d.0.join("mine.txt");
+        fs::write(&outside, b"x").unwrap();
+        let picture = root.join("2026-12").join("a.png");
+        fs::write(&picture, b"x").unwrap();
+        let roots = vec![fs::canonicalize(&root).unwrap()];
+        let message = compose_message("봐 줘", std::slice::from_ref(&picture), &[inside.clone(), outside.clone()]);
+        // The picture is an image link, the outside file is the user's own link.
+        assert_eq!(extract_attachment_paths_in(&message, &roots), vec![inside.clone()]);
+        assert_eq!(extract_image_paths(&message), vec![picture]);
+        // Written by hand: plain paths, network shares, `..` out of the folder, the folder itself,
+        // escaped links and missing files are not attachments; the same file twice is one.
+        let up = root.join("2026-12").join("..").join("..").join("mine.txt");
+        let text = format!(
+            "[a]({}) [b](file://server/share/x.txt) [c](<file:///%5C%5Cserver/x.txt>) [d](<file://{}>) [e](<file://{}>) \\[f](<file://{}>) [g](<file://{}/gone.txt>) [h](<file://{}>) [i](<FILE://localhost{}>)",
+            inside.display(),
+            up.display(),
+            root.display(),
+            inside.display(),
+            root.display(),
+            inside.display(),
+            inside.display(),
+        );
+        assert_eq!(extract_attachment_paths_in(&text, &roots), vec![inside]);
+        assert!(extract_attachment_paths_in("[x](<file:///etc/passwd>)", &roots).is_empty());
+    }
+
+    #[test]
+    fn f5_the_files_block_says_kind_and_size() {
+        let d = TempDir::new();
+        let pdf = d.0.join("1-0-report.pdf");
+        fs::write(&pdf, vec![0u8; 1_258_291]).unwrap();
+        let rs = d.0.join("1-1-main.rs");
+        fs::write(&rs, vec![b'a'; 14 * 1024]).unwrap();
+        assert!(files_block(&[]).is_none());
+        let block = files_block(&[pdf.clone(), rs.clone()]).unwrap();
+        assert_eq!(
+            block,
+            format!(
+                "[Attached local files]\n\
+                 The user attached these files. They are copies made when the message was sent.\n\
+                 Read them with your file-reading tool or a read-only command when the task needs them. Do not unpack\n\
+                 archives or run attached programs unless the user asks. Absolute paths:\n\
+                 - {} (PDF, 1.2 MB)\n\
+                 - {} (text, 14.0 KB)\n",
+                pdf.display(),
+                rs.display()
+            )
+        );
+    }
+
+    #[test]
+    fn f7_names_that_may_hold_secrets() {
+        for name in [
+            ".env",
+            ".ENV",
+            ".env.local",
+            "id_rsa",
+            "id_ed25519",
+            "a.pem",
+            "b.KEY",
+            "c.p12",
+            "d.pfx",
+            "credentials.json",
+            "credentials-prod.json",
+            "pw.kdbx",
+        ] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in
+            ["env", "my.env.txt", "id_rsa.pub", ".pem", "keys.txt", "credentials.yaml", "notes.json", "보고서.pdf"]
+        {
+            assert!(!looks_secret(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn f12_spaces_and_parentheses_survive_the_link() {
+        let d = TempDir::new();
+        let root = d.0.join("att");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("1-0-보고서 (최종) [1].pdf");
+        fs::write(&file, b"x").unwrap();
+        let message = compose_message("", &[], std::slice::from_ref(&file));
+        assert!(message.starts_with("[1-0-보고서 (최종) \\[1\\].pdf](<file:///"), "{message}");
+        assert!(message.ends_with(">)"), "{message}");
+        assert_eq!(extract_attachment_paths_in(&message, &[fs::canonicalize(&root).unwrap()]), vec![file]);
+    }
+
+    #[test]
+    fn the_folder_is_the_stores_sibling() {
+        #[cfg(windows)]
+        assert_eq!(
+            attachments_dir_for(Path::new(r"C:\Users\u\AppData\Roaming\ai-graph")),
+            PathBuf::from(r"C:\Users\u\AppData\Roaming\ai-graph-attachments")
+        );
+        #[cfg(unix)]
+        the_folder_is_the_stores_sibling_on_unix();
+        let store = crate::store::test_store_root();
+        assert!(!attachments_dir().starts_with(&store), "outside the store");
+        assert_eq!(attachments_dir().parent(), store.parent());
+    }
+
+    #[cfg(unix)]
+    fn the_folder_is_the_stores_sibling_on_unix() {
+        assert_eq!(attachments_dir_for(Path::new("/home/u/.ai-graph")), PathBuf::from("/home/u/.ai-graph-attachments"));
+        assert_eq!(
+            attachments_dir_for(Path::new("/home/u/.ai-graph/")),
+            PathBuf::from("/home/u/.ai-graph-attachments")
+        );
+        assert_eq!(attachments_dir_for(Path::new("/tmp/s/./store")), PathBuf::from("/tmp/s/store-attachments"));
+        assert_eq!(attachments_dir_for(Path::new("/")), fallback_dir());
+    }
+
+    #[test]
+    fn emptying_keeps_the_folder_and_whatever_links_point_at() {
+        let d = TempDir::new();
+        let att = d.0.join("att");
+        let outside = d.0.join("outside");
+        fs::create_dir_all(att.join("2026-12").join("deep")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(att.join("2026-12").join("a.txt"), vec![0u8; 1000]).unwrap();
+        fs::write(att.join("2026-12").join("deep").join("b.txt"), vec![0u8; 24]).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, att.join("dir-link")).unwrap();
+            std::os::unix::fs::symlink(outside.join("keep.txt"), att.join("2026-12").join("file-link")).unwrap();
+        }
+        assert!(folder_size(&att) >= 1024);
+        assert!(folder_size(&att) < 1024 + 200, "links count as themselves: {}", folder_size(&att));
+        empty_folder(&att).unwrap();
+        assert!(att.is_dir());
+        assert_eq!(fs::read_dir(&att).unwrap().count(), 0);
+        assert_eq!(folder_size(&att), 0);
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        // A missing folder is already empty; the folder itself being a link is left alone.
+        empty_folder(&d.0.join("missing")).unwrap();
+        #[cfg(unix)]
+        {
+            let linked = d.0.join("linked-att");
+            std::os::unix::fs::symlink(&outside, &linked).unwrap();
+            assert_eq!(folder_size(&linked), 0);
+            assert!(empty_folder(&linked).is_err());
+            assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn uploaded_bytes_keep_the_name_rules() {
+        let d = TempDir::new();
+        let path = save_named_bytes_in(&d.0, "a/b.txt", b"hi").unwrap();
+        assert!(path.file_name().unwrap().to_string_lossy().ends_with("-a_b.txt"));
+        let path = save_named_bytes_in(&d.0, "", b"").unwrap();
+        assert!(path.file_name().unwrap().to_string_lossy().ends_with("-file"));
+        assert!(save_named_bytes("x", &vec![0u8; MAX_FILE_BYTES as usize + 1]).is_err());
     }
 }

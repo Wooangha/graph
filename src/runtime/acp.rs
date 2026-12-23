@@ -952,6 +952,27 @@ mod tests {
         }
     }
 
+    /// F11 (attachments spec 6): a read-only node reads the attachments folder next to the
+    /// store, and still not the store.
+    #[test]
+    fn the_attachments_folder_next_to_the_store_is_readable() {
+        let base = std::env::temp_dir().join(format!("aig-store-att-{}", crate::runtime::new_token()));
+        let store = base.join("store");
+        let att = crate::attachments::attachments_dir_for(&store);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(att.join("2026-12")).unwrap();
+        let ro = acp_for(false, true, &store);
+        let read = |p: &std::path::Path| json!({ "kind": "read", "locations": [{ "path": p.display().to_string() }] });
+        assert!(ro.allows(&read(&att.join("2026-12").join("1-0-a.pdf"))));
+        assert_eq!(ro.approve(&read(&store.join("daemon.json"))), Err(Deny::Store));
+        std::fs::remove_dir_all(&base).ok();
+        // As written, in the Windows spelling and case.
+        let win_store = std::path::Path::new(r"C:\Users\Me\AppData\Roaming\ai-graph");
+        let win_att = std::path::Path::new(r"c:\users\me\appdata\roaming\AI-GRAPH-attachments\2026-12\x.pdf");
+        assert!(!crate::runtime::acp::is_under_as_written(win_att, win_store));
+        assert!(crate::runtime::acp::is_under_as_written(&win_store.join("daemon.json"), win_store));
+    }
+
     /// The store reached through a link is still the store (`docs/security-gaps-spec.md` 7).
     #[cfg(unix)]
     #[test]
