@@ -128,20 +128,27 @@ pub(super) struct Stop {
     hold: Hold,
     /// Readings in a row that said "private".
     private: u32,
+    /// A reading has ended since the hold began, however it ended.
+    looked: bool,
 }
 
 impl Stop {
     pub(super) fn starting() -> Self {
-        Self { hold: Hold::FirstReading, private: 0 }
+        Self { hold: Hold::FirstReading, ..Self::default() }
     }
 
     /// One "private" is enough now: turning it off and on is the user's way out of a stop.
     pub(super) fn turned_on() -> Self {
-        Self { hold: Hold::Verdict, private: 0 }
+        Self { hold: Hold::Verdict, ..Self::default() }
     }
 
     pub(super) fn holds(&self) -> bool {
         self.hold != Hold::None
+    }
+
+    /// Still held only because the first reading takes a moment: it's soon over, one way or another.
+    pub(super) fn first_look(&self) -> bool {
+        self.holds() && !self.looked
     }
 
     pub(super) fn awaits_verdict(&self) -> bool {
@@ -150,6 +157,7 @@ impl Stop {
 
     /// Whether requests are to be refused from here on, given that they were (`stopped`).
     pub(super) fn after(&mut self, stopped: bool, seen: Seen) -> bool {
+        self.looked = true;
         match seen {
             Seen::Public => {
                 *self = Self::default();

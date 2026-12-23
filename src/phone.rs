@@ -13,8 +13,10 @@ mod timing;
 
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)] // the HTTP side takes them
-pub use link::{CodeError, NotSaved, PairError, Paired, PhoneLink, STOPPED_TEXT, new_token};
+#[allow(unused_imports)] // the HTTP side takes these three
+pub use limits::limits;
+#[allow(unused_imports)]
+pub use link::{CodeError, HelloError, NotSaved, PairError, Paired, PhoneLink, Refusal, new_token};
 #[allow(unused_imports)]
 pub use timing::PortStep;
 

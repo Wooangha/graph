@@ -54,6 +54,12 @@ fn public(https: u16, to: u16) -> Value {
     serve
 }
 
+impl PhoneLink {
+    fn accepting(&self) -> bool {
+        self.check().is_ok()
+    }
+}
+
 impl Rig {
     /// Nothing saved yet, and no Tailscale.
     fn new() -> Self {
@@ -290,16 +296,16 @@ fn the_token_and_the_server_check_match_values_made_elsewhere() {
     std::fs::write(rig.file(), file.to_string()).unwrap();
     rig.restart();
     let id = rig.link.authorize(&token).unwrap();
-    assert_eq!(rig.link.hello(&id, "abcdefghijklmnop").as_deref(), Some(answer));
+    assert_eq!(rig.link.hello(&id, "abcdefghijklmnop").as_deref(), Ok(answer));
 
-    assert_ne!(rig.link.hello(&id, "abcdefghijklmnoq").as_deref(), Some(answer));
-    assert_eq!(rig.link.hello("0000000000000000", "abcdefghijklmnop"), None);
+    assert_ne!(rig.link.hello(&id, "abcdefghijklmnoq").as_deref(), Ok(answer));
+    assert_eq!(rig.link.hello("0000000000000000", "abcdefghijklmnop"), Err(HelloError::Unknown));
     for nonce in ["", "abcdefghijklmno", &"a".repeat(129), "abcdefghijklmno ", "abcdefghijklmn한"] {
-        assert_eq!(rig.link.hello(&id, nonce), None, "{nonce:?}");
+        assert_eq!(rig.link.hello(&id, nonce), Err(HelloError::BadNonce), "{nonce:?}");
     }
     // It isn't a use: anybody can ask.
     rig.pass(DAY * 30);
-    assert_eq!(rig.link.hello(&id, "abcdefghijklmnop"), None);
+    assert_eq!(rig.link.hello(&id, "abcdefghijklmnop"), Err(HelloError::Unknown));
 }
 
 // ---- The list and the file ----
@@ -403,7 +409,7 @@ fn a_device_not_used_for_thirty_days_is_gone() {
     assert!(rig.link.authorize(&a.token).is_some(), "using it makes it last");
     assert!(rig.link.is_connected(&a.device));
     rig.pass(DAY * 30);
-    assert_eq!(rig.link.while_connected(&a.device, || panic!("run")), None);
+    assert_eq!(rig.link.while_connected(&a.device, || panic!("run")), Err(Refusal::Disconnected));
     assert!(!rig.link.is_connected(&a.device));
     assert_eq!(rig.link.authorize(&a.token), None);
     assert!(rig.link.status().devices.is_empty());
@@ -625,10 +631,66 @@ fn nothing_of_a_device_runs_once_disconnecting_has_returned() {
     let early = has_returned.recv_timeout(Duration::from_millis(100));
     assert!(early.is_err(), "it waits for what is running");
     go_on.send(()).unwrap();
-    assert_eq!(request.join().unwrap(), Some(()));
+    assert_eq!(request.join().unwrap(), Ok(()));
     disconnect.join().unwrap();
-    assert_eq!(rig.link.while_connected(&a.device, || panic!("run")), None);
+    assert_eq!(rig.link.while_connected(&a.device, || panic!("run")), Err(Refusal::Disconnected));
     assert!(!rig.link.is_connected(&a.device));
+}
+
+/// 2a.5: a phone that was lost can be stopped with [끄기] too. Stopped isn't disconnected: a 401
+/// would have it forget its token.
+#[test]
+fn nothing_runs_once_it_was_turned_off_or_stopped() {
+    let rig = Rig::ready();
+    let a = rig.connect("a");
+    assert_eq!(rig.link.authorize(&a.token), Some(a.device.clone()), "the request got this far");
+    let run = || rig.link.while_connected(&a.device, || panic!("run"));
+    rig.link.funnel_request();
+    assert_eq!(run(), Err(Refusal::Stopped));
+    rig.link.set_enabled(false).unwrap();
+    assert_eq!(run(), Err(Refusal::Stopped));
+    assert!(rig.link.is_connected(&a.device), "what ran before is still answered");
+
+    rig.link.set_enabled(true).unwrap();
+    assert!(rig.link.port_opened(7879));
+    assert_eq!(run(), Err(Refusal::Stopped), "public before it was turned off");
+    rig.read();
+    assert_eq!(rig.link.while_connected(&a.device, || 5), Ok(5));
+    rig.link.set_enabled(false).unwrap();
+    rig.link.set_enabled(true).unwrap();
+    assert!(rig.link.port_opened(7879));
+    assert_eq!(run(), Err(Refusal::Preparing));
+    rig.link.disconnect(&a.device).unwrap();
+    rig.read();
+    assert_eq!(run(), Err(Refusal::Disconnected));
+}
+
+/// Like [끊기], [끄기] waits for what is running and lets nothing in after it.
+#[test]
+fn turning_off_waits_for_what_is_running() {
+    let rig = Rig::ready();
+    let a = rig.connect("a");
+    let (in_f, f_began) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let (link, id) = (rig.link.clone(), a.device.clone());
+    let request = std::thread::spawn(move || {
+        link.while_connected(&id, || {
+            in_f.send(()).unwrap();
+            wait.recv().unwrap();
+        })
+    });
+    f_began.recv().unwrap();
+    let link = rig.link.clone();
+    let (returned, has_returned) = mpsc::channel();
+    let off = std::thread::spawn(move || {
+        link.set_enabled(false).unwrap();
+        returned.send(()).unwrap();
+    });
+    assert!(has_returned.recv_timeout(Duration::from_millis(100)).is_err());
+    go_on.send(()).unwrap();
+    assert_eq!(request.join().unwrap(), Ok(()));
+    off.join().unwrap();
+    assert_eq!(rig.link.while_connected(&a.device, || panic!("run")), Err(Refusal::Stopped));
 }
 
 #[test]
@@ -639,7 +701,7 @@ fn a_panic_in_a_request_leaves_the_link_working() {
     let id = a.device.clone();
     let panicked = std::thread::spawn(move || link.while_connected(&id, || panic!("on purpose"))).join();
     assert!(panicked.is_err());
-    assert_eq!(rig.link.while_connected(&a.device, || 5), Some(5));
+    assert_eq!(rig.link.while_connected(&a.device, || 5), Ok(5));
     rig.link.disconnect(&a.device).unwrap();
     assert_eq!(rig.link.authorize(&a.token), None);
 }
@@ -845,6 +907,13 @@ fn a_new_address_is_told_until_a_phone_uses_it() {
     assert!(rig.link.status().address_changed);
     rig.link.authorize(&a.token).unwrap();
     assert!(!rig.link.status().address_changed);
+
+    rig.serve(ways(&[(443, 7879)]));
+    assert!(rig.link.port_opened(7879));
+    rig.read();
+    assert!(rig.link.status().address_changed);
+    rig.pass(DAY * 30);
+    assert!(!rig.link.status().address_changed, "nobody is left who would have to connect again");
 }
 
 #[test]
@@ -904,6 +973,22 @@ fn the_next_reading_is_due_as_spec_5_says() {
     rig.link.refresh();
     rig.link.funnel_request();
     assert_eq!(due(&rig, false), Some(60), "the next ones don't have it read at once");
+
+    // Never read since the start: a way that is public wouldn't be known.
+    let mut rig = Rig::ready();
+    rig.runs(|_| Ran::Failed);
+    rig.read();
+    assert_eq!(due(&rig, false), Some(600), "it was read before");
+    rig.restart();
+    assert!(rig.link.port_opened(7879));
+    for _ in 0..2 {
+        rig.link.refresh();
+        assert!(rig.link.accepting());
+        assert_eq!(due(&rig, false), Some(60));
+    }
+    rig.serve(ways(&[(443, 7879)]));
+    rig.read();
+    assert_eq!(due(&rig, false), Some(600));
 }
 
 // ---- Public ----
@@ -989,6 +1074,7 @@ fn turning_it_off_and_on_ends_a_stop_after_one_look() {
     rig.serve(public(443, 7879));
     assert_eq!(rig.read(), Link::Public);
     again(&rig);
+    assert_eq!(rig.link.check(), Err(Refusal::Stopped));
     // Ended before the look: still stopped.
     rig.restart();
     assert!(rig.link.port_opened(7879));
@@ -1014,6 +1100,22 @@ fn nothing_is_answered_before_the_first_look_has_ended() {
         rig.link.refresh();
         assert_eq!(rig.link.accepting(), open);
     }
+    // Soon over, so it is said to be: but only until that first look has ended.
+    let mut rig = Rig::ready();
+    rig.restart();
+    assert_eq!(rig.link.check(), Err(Refusal::Preparing));
+    assert!(rig.link.port_opened(7879));
+    assert_eq!(rig.link.check(), Err(Refusal::Preparing));
+    rig.runs(|_| Ran::Failed);
+    rig.read();
+    assert_eq!(rig.link.check(), Ok(()), "not read is not public");
+    rig.link.set_enabled(false).unwrap();
+    assert_eq!(rig.link.check(), Err(Refusal::Stopped));
+    rig.link.set_enabled(true).unwrap();
+    assert!(rig.link.port_opened(7879));
+    assert_eq!(rig.link.check(), Err(Refusal::Preparing));
+    rig.read();
+    assert_eq!(rig.link.check(), Err(Refusal::Stopped), "it could go on like this for days");
     // Known from before the port was opened.
     let mut rig = Rig::ready();
     rig.restart();
@@ -1103,5 +1205,8 @@ fn it_opens_in_the_real_world() {
     assert!(a.len() == 64 && a != b && store::token_hash(&a).is_some());
     let mut bytes = [0; 32];
     assert!((link.world.random)(&mut bytes) && bytes != [0; 32]);
-    assert_eq!(STOPPED_TEXT, "PC에서 휴대폰 연결을 멈췄어요. PC의 Wovi를 확인해 주세요");
+    let said = [Refusal::Stopped, Refusal::Preparing, Refusal::Disconnected].map(|r| (r.status(), r.text()));
+    assert_eq!(said[0], (403, "PC에서 휴대폰 연결을 멈췄어요. PC의 Wovi를 확인해 주세요"));
+    assert_eq!(said[1], (503, "PC의 Wovi가 준비하는 중이에요"));
+    assert_eq!(said[2].0, 401);
 }

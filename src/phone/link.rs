@@ -101,8 +101,44 @@ pub struct Paired {
     pub token: String,
 }
 
-/// What every request is answered with while [`PhoneLink::accepting`] says no (403).
-pub const STOPPED_TEXT: &str = "PC에서 휴대폰 연결을 멈췄어요. PC의 Wovi를 확인해 주세요";
+/// Why a request isn't carried out, whatever it asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Off, or it is or may be open to the internet (403). Never a 401: that would have the phone
+    /// forget its token.
+    Stopped,
+    /// Just started or turned on, and the first look at Tailscale isn't over yet (503).
+    Preparing,
+    /// The device isn't connected any more (401).
+    Disconnected,
+}
+
+impl Refusal {
+    pub fn status(self) -> u16 {
+        match self {
+            Self::Stopped => 403,
+            Self::Preparing => 503,
+            Self::Disconnected => 401,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Stopped => "PC에서 휴대폰 연결을 멈췄어요. PC의 Wovi를 확인해 주세요",
+            Self::Preparing => "PC의 Wovi가 준비하는 중이에요",
+            Self::Disconnected => "이 기기의 연결이 끊겼어요. PC의 Wovi에서 새 코드를 만들어 다시 연결해 주세요",
+        }
+    }
+}
+
+/// Why [`PhoneLink::hello`] has no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelloError {
+    /// The nonce isn't one (400): not a 401, which says that the device was disconnected.
+    BadNonce,
+    /// No such device (401).
+    Unknown,
+}
 
 pub struct PhoneLink {
     path: PathBuf,
@@ -136,6 +172,9 @@ struct State {
     applied: u64,
     read_at: Option<Instant>,
     read_now: bool,
+    /// Tailscale couldn't be read since the start or since it was turned on: whether the way is
+    /// public isn't known.
+    never_read: bool,
     host_read_at: Option<Instant>,
 }
 
@@ -176,6 +215,7 @@ impl PhoneLink {
             applied: 0,
             read_at: None,
             read_now: true,
+            never_read: true,
             host_read_at: None,
         };
         Self { path, world, reading: Mutex::new(()), state: Mutex::new(state) }
@@ -222,6 +262,7 @@ impl PhoneLink {
                 return Err(NotSaved);
             }
             s.stop = Stop::turned_on();
+            s.never_read = true;
             s.just_off = false;
         } else {
             // Without our port open, a way to it is as likely that of the program that has it.
@@ -270,10 +311,10 @@ impl PhoneLink {
 
     // ---- Requests from phones ----
 
-    /// Whether the phone port answers requests at all. If not, everything gets a 403 with
-    /// [`STOPPED_TEXT`]: it is or may be open to the internet.
-    pub fn accepting(&self) -> bool {
-        self.lock().accepting()
+    /// Whether the phone port answers requests at all: asked first, before `Host` and the token.
+    /// Never [`Refusal::Disconnected`].
+    pub fn check(&self) -> Result<(), Refusal> {
+        self.lock().check()
     }
 
     /// A request came with `Tailscale-Funnel-Request`: from the internet, so everything stops.
@@ -315,7 +356,7 @@ impl PhoneLink {
 
     /// The number of the device this token belongs to, and counts as its use. `None`: 401.
     ///
-    /// It doesn't look at [`Self::accepting`]: a 401 has the phone forget its token, so what is
+    /// It doesn't look at [`Self::check`]: a 401 has the phone forget its token, so what is
     /// only stopped must not get one.
     pub fn authorize(&self, token: &str) -> Option<String> {
         let hash = store::token_hash(token)?;
@@ -346,41 +387,43 @@ impl PhoneLink {
     }
 
     /// Whether the device is still connected: asked again right before an answer is sent (401 if
-    /// not).
+    /// not). What was carried out before it all stopped is still answered.
     pub fn is_connected(&self, id: &str) -> bool {
         let now = self.now().wall_ms;
         self.lock().device(id, now).is_some()
     }
 
-    /// Runs `f` if the device is still connected, and keeps it connected meanwhile: once
-    /// [`Self::disconnect`] has returned, no `f` of that device runs any more. `None`: 401.
+    /// Runs `f` if the device is still connected and requests are still answered, and keeps both so
+    /// meanwhile: once [`Self::disconnect`] has returned no `f` of that device runs any more, and
+    /// once [`Self::set_enabled`] has turned it all off, none at all.
     ///
     /// `f` runs with the device list locked, so it only does something short, like putting a
     /// message in the queue, and never calls this `PhoneLink`. Opening a graph takes long: check
     /// with [`Self::is_connected`], then open it without the lock. The order of locks is the one
     /// of a `client_id` (spec 3.4) first, then this; waiting for another request with the same
     /// `client_id` is done before this, never inside `f`.
-    pub fn while_connected<T>(&self, id: &str, f: impl FnOnce() -> T) -> Option<T> {
+    pub fn while_connected<T>(&self, id: &str, f: impl FnOnce() -> T) -> Result<T, Refusal> {
         let now = self.now().wall_ms;
         let s = self.lock();
-        s.device(id, now)?;
+        s.check()?;
+        s.device(id, now).ok_or(Refusal::Disconnected)?;
         let done = f();
         drop(s);
-        Some(done)
+        Ok(done)
     }
 
     /// Proves to a page that this is the server its token came from: `HMAC-SHA256` of
     /// `wovi-hello:<nonce>` in hex, with the 32 bytes of the SHA-256 of the token's 64 characters
-    /// as the key. `None` (401) for a device that isn't connected, or a nonce that isn't 16 to 128
-    /// of `A-Z a-z 0-9 - _`. Asked without a token, so it doesn't count as a use.
-    pub fn hello(&self, device: &str, nonce: &str) -> Option<String> {
+    /// as the key. A nonce is 16 to 128 of `A-Z a-z 0-9 - _`. Asked without a token, so it doesn't
+    /// count as a use.
+    pub fn hello(&self, device: &str, nonce: &str) -> Result<String, HelloError> {
         let sound = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
         if !(16..=128).contains(&nonce.len()) || !nonce.bytes().all(sound) {
-            return None;
+            return Err(HelloError::BadNonce);
         }
         let now = self.now().wall_ms;
-        let key = self.lock().device(device, now)?.hash;
-        Some(hmac_hex(&key, format!("wovi-hello:{nonce}").as_bytes()))
+        let key = self.lock().device(device, now).ok_or(HelloError::Unknown)?.hash;
+        Ok(hmac_hex(&key, format!("wovi-hello:{nonce}").as_bytes()))
     }
 
     // ---- Connecting and disconnecting ----
@@ -404,7 +447,7 @@ impl PhoneLink {
         if s.saved.full(now.wall_ms) {
             return Err(CodeError::Full);
         }
-        let ready = s.accepting() && s.verdict().link == Link::Ready;
+        let ready = s.check().is_ok() && s.verdict().link == Link::Ready;
         let Some(url) = s.saved.url.clone().filter(|_| ready) else { return Err(CodeError::NotReady) };
         if !filled {
             return Err(CodeError::Failed);
@@ -487,8 +530,9 @@ impl PhoneLink {
         let now = self.now().steady;
         let s = self.lock();
         let way_left = s.saved.served_port.is_some() || s.just_off;
-        // Requests that wait for a reading are as good as stopped.
-        let link = if s.stop.holds() { Link::Public } else { s.link() };
+        // Requests that wait for a reading are as good as stopped, and one that never worked says
+        // nothing about a way that may be public.
+        let link = if s.stop.holds() || s.never_read { Link::Public } else { s.link() };
         let every = timing::read_every(s.saved.enabled, way_left, link, card)?;
         match s.read_at {
             Some(at) if !s.read_now => Some(every.saturating_sub(now.saturating_duration_since(at))),
@@ -550,7 +594,8 @@ impl PhoneLink {
             return status;
         }
         status.url = saved.url.clone();
-        status.address_changed = saved.address_changed;
+        // Nobody has to connect again if all have expired.
+        status.address_changed = saved.address_changed && !status.devices.is_empty();
         status.other_paths = verdict.other_paths;
         status.command = match status.link {
             // It can look private already, and wait for the second reading that says so.
@@ -614,8 +659,16 @@ impl State {
         self.saved.devices.iter().find(|d| d.id == id && d.alive(now_ms))
     }
 
-    fn accepting(&self) -> bool {
-        self.saved.enabled && self.open_port.is_some() && !self.saved.public_stop && !self.stop.holds()
+    fn check(&self) -> Result<(), Refusal> {
+        if !self.saved.enabled || self.saved.public_stop {
+            Err(Refusal::Stopped)
+        } else if self.open_port.is_none() || self.stop.first_look() {
+            Err(Refusal::Preparing)
+        } else if self.stop.holds() {
+            Err(Refusal::Stopped)
+        } else {
+            Ok(())
+        }
     }
 
     fn host_known(&self, host: &str) -> bool {
@@ -676,6 +729,9 @@ impl State {
         }
         if !verdict.read {
             return;
+        }
+        if fresh {
+            self.never_read = false;
         }
         match verdict.way {
             // Seen to be gone: whatever leads to that port from now on is somebody else's.
