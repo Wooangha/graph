@@ -1342,15 +1342,20 @@ mod tests {
         // Written by hand: plain paths, network shares, `..` out of the folder, the folder itself,
         // escaped links and missing files are not attachments; the same file twice is one.
         let up = root.join("2026-12").join("..").join("..").join("mine.txt");
+        // A file URL as written by hand: `file:///C:/…` on Windows, `file:///home/…` elsewhere.
+        let url = |p: &Path| {
+            let s = p.display().to_string().replace('\\', "/");
+            if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+        };
         let text = format!(
-            "[a]({}) [b](file://server/share/x.txt) [c](<file:///%5C%5Cserver/x.txt>) [d](<file://{}>) [e](<file://{}>) \\[f](<file://{}>) [g](<file://{}/gone.txt>) [h](<file://{}>) [i](<FILE://localhost{}>)",
+            "[a]({}) [b](file://server/share/x.txt) [c](<file:///%5C%5Cserver/x.txt>) [d](<{}>) [e](<{}>) \\[f](<{}>) [g](<{}/gone.txt>) [h](<{}>) [i](<{}>)",
             inside.display(),
-            up.display(),
-            root.display(),
-            inside.display(),
-            root.display(),
-            inside.display(),
-            inside.display(),
+            url(&up),
+            url(&root),
+            url(&inside),
+            url(&root),
+            url(&inside),
+            url(&inside).replacen("file://", "FILE://localhost", 1),
         );
         assert_eq!(extract_attachment_paths_in(&text, &roots), vec![inside]);
         assert!(extract_attachment_paths_in("[x](<file:///etc/passwd>)", &roots).is_empty());
