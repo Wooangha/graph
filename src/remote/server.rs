@@ -226,6 +226,10 @@ pub(super) fn receive_attachment_file(req: &mut tiny_http::Request, query: &[(St
     if buf.len() as u64 > limit {
         return Err(api_err(413, "the file is over 20 MB"));
     }
+    // A cut upload (the connection closed early) is not kept as a shorter file.
+    if req.body_length().is_some_and(|n| n != buf.len()) {
+        return Err(api_err(400, "the file did not arrive whole"));
+    }
     let name = query_get(query, "name").unwrap_or_default();
     let path = crate::attachments::save_named_bytes(name, &buf)
         .map_err(|e| api_err(500, format!("saving attachment: {e:#}")))?;

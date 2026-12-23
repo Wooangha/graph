@@ -1706,6 +1706,29 @@ mod tests {
             .request_bytes("POST", "/api/attachments/file?name=x", "application/octet-stream", b"x")
             .unwrap();
         assert_eq!(code, 401);
+        // Review 460, 8: a cut upload (fewer bytes than its Content-Length) is not kept.
+        let month = crate::attachments::month_dir().unwrap();
+        let cut = || {
+            std::fs::read_dir(&month)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with("-cut.bin"))
+                .count()
+        };
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", f.server.port())).unwrap();
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let head = format!(
+            "POST /api/attachments/file?name=cut.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789",
+            f.server.token()
+        );
+        std::io::Write::write_all(&mut stream, head.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut answer).ok();
+        // The connection ends when the backend is done with it; tiny_http may not answer a body
+        // cut short, but if it does, it is a 400.
+        assert!(answer.is_empty() || answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert_eq!(cut(), 0);
         for p in [saved, empty, big] {
             std::fs::remove_file(p).ok();
         }

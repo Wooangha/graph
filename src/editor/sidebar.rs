@@ -861,7 +861,9 @@ impl GraphEditor {
                                         )))
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.attach_usage.set(None);
-                                            if this.attachments_usage() == 0 {
+                                            if let Err(why) = this.attachments_clear_target() {
+                                                this.notice(why);
+                                            } else if this.attachments_usage() == 0 {
                                                 this.notice("첨부 폴더가 비어 있어요.");
                                             } else {
                                                 this.confirm = Some(Confirm::ClearAttachments);
@@ -2380,7 +2382,7 @@ impl GraphEditor {
                 Confirm::ClearAttachments => {
                     let size = crate::attachments::format_size(self.attachments_usage());
                     let mut t = format!(
-                        "이 PC의 첨부 폴더({})를 비울까요? 보낸 첨부의 복사본 {size}가 지워지고, 지난 로그의 사진과 파일은 찾을 수 없게 돼요. 되돌릴 수 없어요.",
+                        "이 PC의 첨부 폴더({})를 비울까요? 보낸 첨부의 복사본 {size}가 지워지고, 지난 로그의 사진과 파일은 찾을 수 없게 돼요. 아직 대기 중이거나 에이전트가 작업 중인 메시지의 첨부도 지워져 에이전트가 읽지 못해요. 입력창에 붙여넣고 아직 보내지 않은 사진은 남아요. 되돌릴 수 없어요.",
                         crate::attachments::attachments_dir().display()
                     );
                     if self.active_machine != crate::machines::MachineId::Local {
@@ -2454,13 +2456,39 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// The folder `첨부 폴더 비우기` may empty now, or why not: not while a message is being sent
+    /// (its copies may be in it), nor when the folder is the shared temp one.
+    fn attachments_clear_target(&self) -> Result<std::path::PathBuf, &'static str> {
+        if self.sending_chat {
+            return Err("메시지를 보내는 중이라 첨부 폴더를 비우지 않았어요. 보낸 뒤 다시 해 주세요.");
+        }
+        crate::attachments::emptiable_dir().ok_or("저장소가 있는 곳 때문에 첨부 폴더가 임시 폴더라서 비우지 않아요.")
+    }
+
+    /// Pictures pasted into a message not sent yet: the composer's and every draft's (also the
+    /// ones put aside while rewriting a sent message). They live in the attachments folder.
+    fn unsent_pictures(&self) -> Vec<std::path::PathBuf> {
+        let mut out = self.pending_images.clone();
+        let mut add = |d: &super::activity::ChatDraft| {
+            out.extend(d.images.iter().cloned());
+            if let Some(r) = &d.rewrite {
+                out.extend(r.prior.images.iter().cloned());
+            }
+        };
+        self.chat_drafts.values().for_each(&mut add);
+        if let Some(r) = &self.rewrite {
+            add(&r.prior);
+        }
+        out
+    }
+
     /// Bytes in this PC's attachments folder, counted at most every 10 seconds.
     pub(super) fn attachments_usage(&self) -> u64 {
         let now = std::time::Instant::now();
         match self.attach_usage.get() {
             Some((at, bytes)) if now.duration_since(at) < std::time::Duration::from_secs(10) => bytes,
             _ => {
-                let bytes = crate::attachments::folder_size(&crate::attachments::attachments_dir());
+                let bytes = crate::attachments::emptiable_dir().map_or(0, |d| crate::attachments::folder_size(&d));
                 self.attach_usage.set(Some((now, bytes)));
                 bytes
             }
@@ -2470,9 +2498,17 @@ impl GraphEditor {
     /// Empties this PC's attachments folder only: not a remote one, not the old places (`/tmp`,
     /// the old Windows folder), nothing a link inside points at.
     fn clear_attachments(&mut self, cx: &mut Context<Self>) {
-        let dir = crate::attachments::attachments_dir();
+        let dir = match self.attachments_clear_target() {
+            Ok(dir) => dir,
+            Err(why) => {
+                self.notice(why);
+                return;
+            }
+        };
+        let keep = self.unsent_pictures();
         cx.spawn(async move |this, cx| {
-            let done = cx.background_executor().spawn(async move { crate::attachments::empty_folder(&dir) }).await;
+            let done =
+                cx.background_executor().spawn(async move { crate::attachments::empty_folder(&dir, &keep) }).await;
             this.update(cx, |this, cx| {
                 this.attach_usage.set(None);
                 match done {

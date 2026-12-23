@@ -361,6 +361,26 @@ pub struct ChatDraft {
     pub(super) rewrite: Option<Box<Rewrite>>,
 }
 
+impl ChatDraft {
+    /// The draft of a message that was sent while another agent was open: the text and the
+    /// attachments that went are taken out (a rewrite gives back the message it put aside).
+    /// Only when the text is still what was sent. Returns whether nothing is left.
+    pub fn sent(&mut self, raw: &str, images: &[std::path::PathBuf], files: &[PendingFile]) -> bool {
+        if self.text != raw {
+            return false;
+        }
+        match self.rewrite.take() {
+            Some(rewrite) => *self = rewrite.prior,
+            None => {
+                self.text.clear();
+                self.images.retain(|p| !images.contains(p));
+                self.files.retain(|f| !files.contains(f));
+            }
+        }
+        self.text.trim().is_empty() && self.images.is_empty() && self.files.is_empty() && self.rewrite.is_none()
+    }
+}
+
 /// A file waiting in the composer (attachments spec 5): where it is now and its size then.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingFile {
@@ -3944,6 +3964,30 @@ mod tests {
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq, ..Default::default() }
+    }
+
+    /// Review 460, 9: a message sent while another agent was opened leaves no draft behind;
+    /// what was added after sending stays.
+    #[test]
+    fn a_sent_message_leaves_its_draft() {
+        let pic = std::path::PathBuf::from("/tmp/p.png");
+        let doc = PendingFile { path: "/tmp/a.pdf".into(), size: 3 };
+        let later = PendingFile { path: "/tmp/b.txt".into(), size: 1 };
+        let mut d =
+            ChatDraft { text: "봐 줘".into(), images: vec![pic.clone()], files: vec![doc.clone()], rewrite: None };
+        assert!(d.sent("봐 줘", std::slice::from_ref(&pic), std::slice::from_ref(&doc)));
+        let mut d = ChatDraft {
+            text: "봐 줘".into(),
+            images: vec![pic.clone()],
+            files: vec![doc.clone(), later.clone()],
+            rewrite: None,
+        };
+        assert!(!d.sent("봐 줘", std::slice::from_ref(&pic), std::slice::from_ref(&doc)));
+        assert_eq!((d.text.as_str(), d.images.len(), d.files.as_slice()), ("", 0, std::slice::from_ref(&later)));
+        // Changed since: left alone.
+        let mut d = ChatDraft { text: "다른 글".into(), images: vec![pic.clone()], ..Default::default() };
+        assert!(!d.sent("봐 줘", std::slice::from_ref(&pic), &[]));
+        assert_eq!(d.images.len(), 1);
     }
 
     #[test]

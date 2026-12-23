@@ -1998,10 +1998,9 @@ impl GraphEditor {
                             this.pending_files.retain(|f| !sent_files.contains(f));
                             this.end_rewrite(cx);
                         } else if let Some(d) = this.chat_drafts.get_mut(&draft_key)
-                            && d.text == raw
-                            && let Some(rewrite) = d.rewrite.take()
+                            && d.sent(&raw, &sent_images, &sent_files)
                         {
-                            *d = rewrite.prior;
+                            this.chat_drafts.remove(&draft_key);
                         }
                         if let Some(rid) = edits {
                             this.notice(format!("대기 중인 요청 #{rid}을(를) 고쳤어요."));

@@ -116,34 +116,72 @@ pub fn month_dir() -> anyhow::Result<PathBuf> {
 fn month_dir_in(primary: &Path, fallback: &Path) -> anyhow::Result<PathBuf> {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let month = chrono::Local::now().format("%Y-%m").to_string();
-    match make_private_dir(primary).and_then(|()| fs::create_dir_all(primary.join(&month))) {
-        Ok(()) => Ok(primary.join(month)),
+    let made =
+        |root: &Path| private_dir(root).and_then(|()| private_dir(&root.join(&month))).map(|()| root.join(&month));
+    match made(primary) {
+        Ok(dir) => Ok(dir),
         Err(error) => {
             WARNED.call_once(|| {
-                eprintln!(
-                    "[attachments] {}을(를) 만들지 못해 {}에 둬요: {error}",
-                    primary.display(),
-                    fallback.display()
-                );
+                eprintln!("[attachments] {}을(를) 쓰지 못해 {}에 둬요: {error}", primary.display(), fallback.display());
             });
-            let dir = fallback.join(month);
-            fs::create_dir_all(&dir)
-                .with_context(|| format!("failed to create attachment directory {}", dir.display()))?;
-            Ok(dir)
+            made(fallback).with_context(|| format!("failed to use the attachment directory {}", fallback.display()))
         }
     }
 }
 
-/// `dir`, readable by this user only where the OS has modes (copies may hold secrets).
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
+/// Makes `dir` (and missing parents) readable by this user only, or checks the one there: it
+/// must be a real folder, not a link, and on Unix this user's; a looser mode is narrowed to
+/// `0700`. Copies may hold secrets, and the fallback lives in the shared temp folder.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    match dir.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::other(format!("{} is a link", dir.display())));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::other(format!("{} is not a folder", dir.display())));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // SAFETY: `geteuid` has no preconditions and cannot fail.
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(std::io::Error::other(format!("{} belongs to another user", dir.display())));
+                }
+                if meta.mode() & 0o077 != 0 {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(dir)?;
+            // Made by someone else in between (a shared temp folder): check it as above.
+            private_dir_made(dir)
+        }
+        Err(e) => Err(e),
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+}
+
+fn private_dir_made(dir: &Path) -> std::io::Result<()> {
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => private_dir(dir),
+        Ok(_) => Err(std::io::Error::other(format!("{} is not a folder", dir.display()))),
+        Err(e) => Err(e),
+    }
+}
+
+/// A new file readable by this user only (`0600` on Unix); fails if the name is taken.
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// The largest file one may attach (20 MiB).
@@ -155,14 +193,28 @@ pub const MAX_FILES: usize = 10;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Characters a name loses: the drawings' hidden ones (direction marks and isolates, line and
+/// paragraph separators, zero-width space, BOM), and more that show as nothing (soft hyphen,
+/// Mongolian vowel separator, zero-width non-joiner, invisible operators, tag characters).
+/// Control characters are not here: they become `_`.
+fn hidden_in_name(c: char) -> bool {
+    !c.is_control()
+        && (crate::drawing::chart::is_hidden(c)
+            || matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200C}' | '\u{2061}'..='\u{2064}' | '\u{E0000}'..='\u{E007F}'))
+}
+
+/// The longest kept name: 80 characters, and with the `{ms}-{n}-` before it (40 bytes at most)
+/// within the 255 bytes file systems allow.
+const NAME_CHARS: usize = 80;
+const NAME_BYTES: usize = 255 - 40;
+
 /// A file name made safe to keep (attachments spec 3.3): no hidden characters, separators,
 /// colons or control characters (and none Windows can't store), no spaces or dots at either end,
-/// at most 80 characters with the extension kept. Empty becomes `file`.
+/// at most 80 characters and 215 bytes with the extension kept. Empty becomes `file`.
 pub fn sanitize_name(raw: &str) -> String {
-    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
     let cleaned: String =
         raw.chars()
-            .filter(|c| !hidden(*c))
+            .filter(|c| !hidden_in_name(*c))
             .map(|c| {
                 if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                     '_'
@@ -175,19 +227,25 @@ pub fn sanitize_name(raw: &str) -> String {
     if trimmed.is_empty() {
         return "file".into();
     }
-    const MAX: usize = 80;
-    if trimmed.chars().count() <= MAX {
+    if trimmed.chars().count() <= NAME_CHARS && trimmed.len() <= NAME_BYTES {
         return trimmed.to_string();
     }
     let ext = Path::new(trimmed).extension().and_then(|e| e.to_str()).filter(|e| e.chars().count() < 20);
-    match ext {
-        Some(ext) => {
-            let keep = MAX - ext.chars().count() - 1;
-            let stem: String = trimmed.chars().take(keep).collect();
-            format!("{}.{ext}", stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.'))
+    let (stem, tail) = match ext {
+        Some(ext) => (&trimmed[..trimmed.len() - ext.len() - 1], format!(".{ext}")),
+        None => (trimmed, String::new()),
+    };
+    let mut kept = String::new();
+    for c in stem.chars() {
+        if kept.chars().count() + 1 + tail.chars().count() > NAME_CHARS
+            || kept.len() + c.len_utf8() + tail.len() > NAME_BYTES
+        {
+            break;
         }
-        None => trimmed.chars().take(MAX).collect::<String>().trim_end().to_string(),
+        kept.push(c);
     }
+    let kept = kept.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if kept.is_empty() { format!("file{tail}") } else { format!("{kept}{tail}") }
 }
 
 /// The kind the agent is told (attachments spec 3.6): by extension, else `text` when the first
@@ -442,7 +500,7 @@ fn copy_one(dir: &Path, source: &Path, ms: u128, index: usize, name: &str) -> Re
     let (path, mut out) = (0..1000)
         .find_map(|bump| {
             let path = dir.join(format!("{}-{index}-{name}", ms + bump));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match create_private(&path) {
                 Ok(out) => Some(Ok((path, out))),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
                 Err(e) => Some(Err(e)),
@@ -492,7 +550,7 @@ fn save_named_bytes_in(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<P
     loop {
         let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{ms}-{n}-{name}"));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut file = match create_private(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error).with_context(|| format!("failed to create {}", path.display())),
@@ -506,8 +564,38 @@ fn save_named_bytes_in(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<P
     }
 }
 
-/// Bytes under `dir`, links not followed (a link counts as itself, not what it points at).
-/// A `dir` that is itself a link counts 0.
+/// The folders the app made in `dir`: real (not linked) folders named `YYYY-MM`.
+fn month_folders(dir: &Path) -> Vec<PathBuf> {
+    let is_month = |name: &str| {
+        let b = name.as_bytes();
+        b.len() == 7 && b[4] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit())
+    };
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => {}
+        _ => return Vec::new(),
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_month))
+        .filter(|e| e.path().symlink_metadata().is_ok_and(|m| m.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// The folder `첨부 폴더 비우기` counts and empties: this PC's attachments folder, unless it is
+/// the shared fallback one (a store at `/` or `..` has no sibling).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn emptiable_dir() -> Option<PathBuf> {
+    emptiable(attachments_dir())
+}
+
+fn emptiable(dir: PathBuf) -> Option<PathBuf> {
+    (dir != fallback_dir()).then_some(dir)
+}
+
+/// Bytes in the app's `YYYY-MM` folders in `dir`, links not followed (a link counts as itself,
+/// not what it points at). A `dir` that is itself a link counts 0.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn folder_size(dir: &Path) -> u64 {
     fn walk(dir: &Path) -> u64 {
@@ -521,37 +609,45 @@ pub fn folder_size(dir: &Path) -> u64 {
             })
             .sum()
     }
-    match dir.symlink_metadata() {
-        Ok(m) if m.is_dir() => walk(dir),
-        _ => 0,
-    }
+    month_folders(dir).iter().map(|m| walk(m)).sum()
 }
 
-/// Removes what is in `dir` (attachments spec 5a ①), keeping `dir`. Links are removed
-/// themselves; what they point at stays. A `dir` that is itself a link is left alone.
+/// Removes what is in the app's `YYYY-MM` folders in `dir` (attachments spec 5a ①), but the
+/// files in `keep` (pictures pasted into a message not sent yet). `dir` and anything else in it
+/// stay. Links are removed themselves; what they point at stays. A `dir` that is itself a link
+/// is left alone.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-pub fn empty_folder(dir: &Path) -> std::io::Result<()> {
+pub fn empty_folder(dir: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
     match dir.symlink_metadata() {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return Err(std::io::Error::other("첨부 폴더가 폴더가 아니에요")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     }
+    let same = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let keep: HashSet<PathBuf> = keep.iter().map(|p| same(p)).collect();
     let mut first_error = None;
-    for entry in fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        // `remove_dir_all` does not follow links inside (std's symlink-race fix).
-        let removed = match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(&path),
-            Ok(_) => fs::remove_file(&path).or_else(|e| {
-                // A Windows directory link is removed as a directory.
-                if path.is_dir() { fs::remove_dir(&path) } else { Err(e) }
-            }),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = removed {
-            first_error.get_or_insert(e);
+    for month in month_folders(dir) {
+        for entry in fs::read_dir(&month)?.flatten() {
+            let path = entry.path();
+            if keep.contains(&same(&path)) {
+                continue;
+            }
+            // `remove_dir_all` does not follow links inside (std's symlink-race fix).
+            let removed = match path.symlink_metadata() {
+                Ok(m) if m.is_dir() => fs::remove_dir_all(&path),
+                Ok(_) => fs::remove_file(&path).or_else(|e| {
+                    // A Windows directory link is removed as a directory.
+                    if path.is_dir() { fs::remove_dir(&path) } else { Err(e) }
+                }),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = removed {
+                first_error.get_or_insert(e);
+            }
         }
+        // Empty now unless something was kept.
+        let _ = fs::remove_dir(&month);
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -564,14 +660,13 @@ pub fn save_bytes_in(dir: &Path, ext: &str, bytes: &[u8]) -> anyhow::Result<Path
     if !["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(&ext.as_str()) {
         bail!("unsupported image extension: {ext}");
     }
-    fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create image attachment directory {}", dir.display()))?;
+    private_dir(dir).with_context(|| format!("failed to create image attachment directory {}", dir.display()))?;
     let timestamp =
         SystemTime::now().duration_since(UNIX_EPOCH).context("system clock is before the Unix epoch")?.as_millis();
     loop {
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("paste-{timestamp}-{sequence}.{ext}"));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut file = match create_private(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -653,23 +748,8 @@ pub fn extract_attachment_paths(text: &str) -> Vec<PathBuf> {
 fn extract_attachment_paths_in(text: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
-    let bytes = text.as_bytes();
-    let mut offset = 0;
-    while let Some(relative) = text[offset..].find('[') {
-        let start = offset + relative;
-        offset = start + 1;
-        let escaped = bytes[..start].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1;
-        if escaped || (start > 0 && bytes[start - 1] == b'!') {
-            continue;
-        }
-        let Some((target, end)) = image_target(text, offset) else {
-            continue;
-        };
-        if !target.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
-            continue;
-        }
-        offset = end;
-        let Some(path) = local_path(target) else { continue };
+    for link in attachment_links(text).into_iter().filter(|l| !l.image) {
+        let Some(path) = local_path(&text[link.target]) else { continue };
         let Ok(canonical) = fs::canonicalize(&path) else { continue };
         if !canonical.is_file() || !roots.iter().any(|root| canonical.starts_with(root) && canonical != *root) {
             continue;
@@ -681,6 +761,70 @@ fn extract_attachment_paths_in(text: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
+/// An attachment link in a message, as the app writes them: `![name](<URL>)` for a picture,
+/// `[name](<file:…>)` for a file. Byte ranges into the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentLink {
+    /// The whole link, `!` included.
+    pub span: std::ops::Range<usize>,
+    pub image: bool,
+    /// Between `<` and `>`.
+    pub target: std::ops::Range<usize>,
+}
+
+/// The attachment links of `text`, in order, in one pass over it (and two over arrays of its
+/// length): a `[` counts only with its matching `]` right before `(<`, and `>)` closing the
+/// address. `\` escapes the next character. Links do not nest; text inside a link is not looked
+/// at again.
+pub fn attachment_links(text: &str) -> Vec<AttachmentLink> {
+    const NONE: usize = usize::MAX;
+    let b = text.as_bytes();
+    let n = b.len();
+    // The matching `]` of each `[`.
+    let mut close = vec![NONE; n];
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < n {
+        match b[i] {
+            b'\\' => i += 1,
+            b'[' => open.push(i),
+            b']' => {
+                if let Some(o) = open.pop() {
+                    close[o] = i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // The first `>` at or after each place.
+    let mut next_gt = vec![NONE; n + 1];
+    for i in (0..n).rev() {
+        next_gt[i] = if b[i] == b'>' { i } else { next_gt[i + 1] };
+    }
+    let mut links = Vec::new();
+    let mut done = 0;
+    for i in 0..n {
+        let j = close[i];
+        if i < done || j == NONE || b.get(j + 1..j + 3) != Some(b"(<") {
+            continue;
+        }
+        let t0 = j + 3;
+        let gt = next_gt[t0.min(n)];
+        if gt == NONE || b.get(gt + 1) != Some(&b')') {
+            continue;
+        }
+        let image = i > 0 && b[i - 1] == b'!';
+        let target = &text[t0..gt];
+        if !image && !target.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
+            continue;
+        }
+        links.push(AttachmentLink { span: if image { i - 1 } else { i }..gt + 2, image, target: t0..gt });
+        done = gt + 2;
+    }
+    links
+}
+
 /// The `[Attached local files]` block for the agent (attachments spec 3.6), or none.
 pub fn files_block(files: &[PathBuf]) -> Option<String> {
     if files.is_empty() {
@@ -688,7 +832,7 @@ pub fn files_block(files: &[PathBuf]) -> Option<String> {
     }
     let mut block = String::from(
         "[Attached local files]\n\
-         The user attached these files. They are copies made when the message was sent.\n\
+         Files attached to the message above. They are copies made when it was sent.\n\
          Read them with your file-reading tool or a read-only command when the task needs them. Do not unpack\n\
          archives or run attached programs unless the user asks. Absolute paths:\n",
     );
@@ -1262,7 +1406,7 @@ mod tests {
         assert_eq!(sanitize_name("what?<is>|this*\".md"), "what__is__this__.md");
         let long = format!("{}.pdf", "가".repeat(100));
         let cleaned = sanitize_name(&long);
-        assert_eq!(cleaned.chars().count(), 80);
+        assert!(cleaned.chars().count() <= 80);
         assert!(cleaned.ends_with("가.pdf"));
         assert_eq!(sanitize_name(&"x".repeat(100)).chars().count(), 80);
     }
@@ -1374,7 +1518,7 @@ mod tests {
             block,
             format!(
                 "[Attached local files]\n\
-                 The user attached these files. They are copies made when the message was sent.\n\
+                 Files attached to the message above. They are copies made when it was sent.\n\
                  Read them with your file-reading tool or a read-only command when the task needs them. Do not unpack\n\
                  archives or run attached programs unless the user asks. Absolute paths:\n\
                  - {} (PDF, 1.2 MB)\n\
@@ -1453,33 +1597,142 @@ mod tests {
         let d = TempDir::new();
         let att = d.0.join("att");
         let outside = d.0.join("outside");
-        fs::create_dir_all(att.join("2026-12").join("deep")).unwrap();
+        let month = att.join("2026-12");
+        fs::create_dir_all(month.join("deep")).unwrap();
         fs::create_dir_all(&outside).unwrap();
-        fs::write(att.join("2026-12").join("a.txt"), vec![0u8; 1000]).unwrap();
-        fs::write(att.join("2026-12").join("deep").join("b.txt"), vec![0u8; 24]).unwrap();
+        fs::write(month.join("a.txt"), vec![0u8; 1000]).unwrap();
+        fs::write(month.join("deep").join("b.txt"), vec![0u8; 24]).unwrap();
         fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        // Not the app's: a file and a folder not named `YYYY-MM` stay, and are not counted.
+        fs::write(att.join("notes.txt"), vec![0u8; 5000]).unwrap();
+        fs::create_dir_all(att.join("2026-1x")).unwrap();
+        fs::write(att.join("2026-1x").join("c.txt"), b"c").unwrap();
+        // A picture pasted into a message not sent yet.
+        let pasted = month.join("paste-1-0.png");
+        fs::write(&pasted, b"png").unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&outside, att.join("dir-link")).unwrap();
-            std::os::unix::fs::symlink(outside.join("keep.txt"), att.join("2026-12").join("file-link")).unwrap();
+            std::os::unix::fs::symlink(&outside, month.join("dir-link")).unwrap();
+            std::os::unix::fs::symlink(outside.join("keep.txt"), month.join("file-link")).unwrap();
+            // A link named like a month folder is not one.
+            std::os::unix::fs::symlink(&outside, att.join("2026-11")).unwrap();
         }
-        assert!(folder_size(&att) >= 1024);
-        assert!(folder_size(&att) < 1024 + 200, "links count as themselves: {}", folder_size(&att));
-        empty_folder(&att).unwrap();
+        let size = folder_size(&att);
+        assert!((1027..1027 + 200).contains(&size), "only the month folders, links as themselves: {size}");
+        empty_folder(&att, std::slice::from_ref(&pasted)).unwrap();
         assert!(att.is_dir());
-        assert_eq!(fs::read_dir(&att).unwrap().count(), 0);
-        assert_eq!(folder_size(&att), 0);
+        assert_eq!(fs::read_dir(&month).unwrap().count(), 1, "only the unsent picture is left");
+        assert!(pasted.is_file());
+        assert_eq!(folder_size(&att), 3);
+        assert!(att.join("notes.txt").is_file() && att.join("2026-1x").join("c.txt").is_file());
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        // Nothing kept: the month folder goes too.
+        empty_folder(&att, &[]).unwrap();
+        assert!(!month.exists());
         // A missing folder is already empty; the folder itself being a link is left alone.
-        empty_folder(&d.0.join("missing")).unwrap();
+        empty_folder(&d.0.join("missing"), &[]).unwrap();
         #[cfg(unix)]
         {
             let linked = d.0.join("linked-att");
             std::os::unix::fs::symlink(&outside, &linked).unwrap();
             assert_eq!(folder_size(&linked), 0);
-            assert!(empty_folder(&linked).is_err());
+            assert!(empty_folder(&linked, &[]).is_err());
             assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
         }
+        // A store at `/` or `..` has the shared temp folder as its "sibling": never emptied.
+        assert_eq!(emptiable(attachments_dir_for(Path::new("/"))), None);
+        #[cfg(unix)]
+        assert_eq!(emptiable(attachments_dir_for(Path::new("/a/.."))), None);
+        assert!(emptiable_dir().is_some());
+    }
+
+    /// Review 460, 1: a `[` that is not an attachment link keeps its text, and long texts with
+    /// many `[` take one pass.
+    #[test]
+    fn only_whole_links_are_links_and_finding_them_is_linear() {
+        let file = |text: &str| compose_message(text, &[], &[PathBuf::from("/tmp/a.pdf")]);
+        let links = attachment_links(&file("[중요] 이 파일 봐 줘"));
+        assert_eq!(links.len(), 1);
+        let text = file("arr[0] 이 왜 0이야? [x](<https://a.b>) \\[y](<file:///z>)");
+        let links = attachment_links(&text);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(&text[links[0].span.clone()], "[a.pdf](<file:///tmp/a.pdf>)");
+        let pic = compose_message("", &[PathBuf::from("/tmp/p q.png")], &[]);
+        let links = attachment_links(&pic);
+        assert!(links.len() == 1 && links[0].image && links[0].span == (0..pic.len()));
+        assert!(attachment_links("[a](<file:///x>").is_empty(), "no `>)`");
+        assert!(attachment_links("[a] (<file:///x>)").is_empty(), "not right after `]`");
+        // 4 MB of `[`, of `[x](<` without an end, and of `]`: a quadratic scan would take minutes.
+        for unit in ["[", "[x](<", "]", "[a](<file:"] {
+            let big = unit.repeat(4 * 1024 * 1024 / unit.len());
+            let started = std::time::Instant::now();
+            assert!(attachment_links(&big).is_empty());
+            assert!(extract_attachment_paths_in(&big, &[]).is_empty());
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "{unit}: {:?}", started.elapsed());
+        }
+    }
+
+    /// Review 460, 2: copies, uploads and pastes are `0600`, folders `0700`; a looser app folder
+    /// is narrowed; a fallback that is a link is not used.
+    #[cfg(unix)]
+    #[test]
+    fn copies_are_private_and_a_linked_fallback_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let d = TempDir::new();
+        let primary = d.0.join("store-attachments");
+        fs::create_dir_all(&primary).unwrap();
+        fs::set_permissions(&primary, fs::Permissions::from_mode(0o755)).unwrap();
+        let month = month_dir_in(&primary, &d.0.join("fallback")).unwrap();
+        assert_eq!((mode(&primary), mode(&month)), (0o700, 0o700));
+        let src = d.0.join("src.txt");
+        fs::write(&src, b"x").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode(&copy_all_into(&month, &[src]).unwrap()[0]), 0o600);
+        assert_eq!(mode(&save_named_bytes_in(&month, "up.txt", b"x").unwrap()), 0o600);
+        assert_eq!(mode(&save_bytes_in(&month, "png", b"x").unwrap()), 0o600);
+        // The sibling can't be used and the fallback is a link (someone else's planted one).
+        fs::write(d.0.join("blocked"), b"").unwrap();
+        let elsewhere = d.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, d.0.join("linked-fallback")).unwrap();
+        assert!(month_dir_in(&d.0.join("blocked"), &d.0.join("linked-fallback")).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        // A fallback made fresh is private too.
+        let fresh = month_dir_in(&d.0.join("blocked"), &d.0.join("fallback")).unwrap();
+        assert_eq!((mode(&d.0.join("fallback")), mode(&fresh)), (0o700, 0o700));
+    }
+
+    /// Review 460, 5 and 7: characters that show as nothing go; long names stay within 80
+    /// characters and 215 bytes, extension kept.
+    #[test]
+    fn names_lose_every_hidden_character_and_fit_255_bytes() {
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{E0041}',
+            '\u{200B}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{2063}',
+        ] {
+            assert_eq!(sanitize_name(&format!("a{c}b.txt")), "ab.txt", "U+{:04X}", c as u32);
+        }
+        let korean = format!("{}.pdf", "가".repeat(79));
+        let cleaned = sanitize_name(&korean);
+        assert!(cleaned.len() <= NAME_BYTES && cleaned.chars().count() <= NAME_CHARS, "{}", cleaned.len());
+        assert!(cleaned.ends_with("가.pdf"));
+        assert_eq!(cleaned.chars().count(), 70 + 4, "215 bytes: 70 three-byte characters and `.pdf`");
+        let emoji = format!("{}.txt", "😀".repeat(70));
+        assert!(sanitize_name(&emoji).len() <= NAME_BYTES);
+        // Whole: `{ms}-{n}-` and the name within 255 bytes.
+        let d = TempDir::new();
+        let path = save_named_bytes_in(&d.0, &korean, b"x").unwrap();
+        assert!(path.file_name().unwrap().len() <= 255);
     }
 
     #[test]

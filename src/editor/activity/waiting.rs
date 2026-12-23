@@ -349,34 +349,15 @@ pub fn mine_hash(mine: &[MyWaiting]) -> u64 {
 /// A waiting message's text without its attachment links, and how many it has: pictures
 /// (`![…](<…>)`) and files (`[…](<file:…>)`). They show as `📎 첨부 N` until the area is opened.
 pub fn text_and_images(text: &str) -> (String, usize) {
+    let links = crate::attachments::attachment_links(text);
     let mut out = String::with_capacity(text.len());
-    let mut count = 0;
-    let mut rest = text;
     let mut from = 0;
-    while let Some(found) = rest[from..].find('[') {
-        let open = from + found;
-        let image = rest[..open].ends_with('!');
-        let start = if image { open - 1 } else { open };
-        let after = &rest[start..];
-        let link = after.find("](<").and_then(|mid| {
-            let target = &after[mid + 3..];
-            let file = target.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"));
-            (image || file).then_some(mid)
-        });
-        let Some(end) = link.and_then(|mid| after[mid..].find(">)").map(|close| mid + close + 2)) else {
-            if image {
-                break;
-            }
-            from = open + 1;
-            continue;
-        };
-        out.push_str(&rest[..start]);
-        count += 1;
-        rest = &after[end..];
-        from = 0;
+    for link in &links {
+        out.push_str(&text[from..link.span.start]);
+        from = link.span.end;
     }
-    out.push_str(rest);
-    (out.trim().to_string(), count)
+    out.push_str(&text[from..]);
+    (out.trim().to_string(), links.len())
 }
 
 #[cfg(test)]
@@ -655,6 +636,17 @@ mod tests {
         );
         assert!(view.counts_only && view.mine.is_empty() && view.head.is_none());
         assert_eq!(view.count, 2);
+    }
+
+    /// Review 460, 1: text in `[ ]` that is not a link stays.
+    #[test]
+    fn brackets_that_are_not_links_keep_their_text() {
+        let file = std::path::PathBuf::from("/tmp/a.pdf");
+        let with = |text: &str| crate::attachments::compose_message(text, &[], std::slice::from_ref(&file));
+        assert_eq!(text_and_images(&with("[중요] 이 파일 봐 줘")), ("[중요] 이 파일 봐 줘".to_string(), 1));
+        assert_eq!(text_and_images(&with("arr[0] 이 왜 0이야?")), ("arr[0] 이 왜 0이야?".to_string(), 1));
+        let big = "[".repeat(500 * 1024);
+        assert_eq!(text_and_images(&big).1, 0);
     }
 
     #[test]
