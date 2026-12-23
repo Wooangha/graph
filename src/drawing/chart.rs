@@ -99,7 +99,7 @@ impl Chart {
     }
 
     pub fn has_legend(&self) -> bool {
-        self.series.len() > 1
+        self.series.len() > 1 && self.measured().next().is_some()
     }
 
     /// Few enough values to write each one.
@@ -125,7 +125,10 @@ impl Chart {
             }
             Kind::Line => (lo, hi),
         };
-        Axis::over(lo, hi)
+        // Less than a few of the smallest steps `f64` has: no 3 ticks fit, so it gets some room,
+        // on the side away from 0.
+        const ROOM: f64 = 1e-322;
+        Axis::over(lo, hi).or_else(|| if hi <= 0. { Axis::over(lo - ROOM, hi) } else { Axis::over(lo, hi + ROOM) })
     }
 }
 
@@ -191,9 +194,10 @@ pub fn clean(text: &str) -> String {
 }
 
 /// Reads a closed block. `code`: what is between its fences. `source_bytes`: how long that was
-/// before its indentation was taken off.
+/// before its indentation was taken off (`code` can be the longer one: a tab taken off in part
+/// leaves spaces).
 pub fn read(code: &str, source_bytes: usize) -> Result<Chart, Problem> {
-    if source_bytes.max(code.len()) > MAX_SOURCE_BYTES {
+    if source_bytes > MAX_SOURCE_BYTES {
         return Err(Problem::new(format!("그림 원문은 {}바이트까지예요", number_text(MAX_SOURCE_BYTES as f64))));
     }
     // Checks all of the JSON. What is taken out of it below are pieces of `code`, so each one
@@ -204,22 +208,27 @@ pub fn read(code: &str, source_bytes: usize) -> Result<Chart, Problem> {
 
 fn syntax_problem(code: &str, e: &serde_json::Error) -> Problem {
     use serde_json::error::Category;
-    // The parser counts bytes, and 0 is the line break before the line.
+    // The parser counts bytes, and 0 is the line break before the line: what is wrong ends there.
     let start: usize = code.split_inclusive('\n').take(e.line().saturating_sub(1)).map(str::len).sum();
     let end = code.floor_char_boundary(start + e.column());
-    let column = code[start.min(end)..end].chars().count();
     let said = e.to_string();
+    // It stops before a control character, and after anything else that is wrong.
+    let control = said.starts_with("control character");
+    let column = code[start.min(end)..end].chars().count() + usize::from(control);
     let reason = match e.classify() {
         Category::Eof if code.trim().is_empty() => return Problem::new("차트 내용이 비어 있어요"),
         Category::Eof => "JSON이 끝나지 않았어요. 닫는 괄호나 따옴표가 빠졌는지 봐 주세요",
-        _ if said.starts_with("trailing characters") => "JSON 객체 뒤에 다른 내용이 있어요",
-        _ if said.starts_with("control character") => "글 안에 줄바꿈이나 탭을 그대로 쓸 수 없어요",
+        _ if said.starts_with("trailing characters") => "JSON이 끝난 뒤에 다른 내용이 있어요",
+        _ if control => "글 안에 줄바꿈, 탭 같은 제어 문자를 그대로 쓸 수 없어요",
         _ if code[..end].strip_suffix(['}', ']']).is_some_and(|c| c.trim_end().ends_with(',')) => {
             "마지막 항목 뒤에 쉼표가 있어요"
         }
         _ => "JSON 문법이 맞지 않아요",
     };
-    Problem { line: Some(e.line()), column: Some(column).filter(|c| *c > 0), ..Problem::new(reason) }
+    match column {
+        0 => Problem { line: Some(e.line().saturating_sub(1).max(1)), ..Problem::new(reason) },
+        _ => Problem { line: Some(e.line()), column: Some(column), ..Problem::new(reason) },
+    }
 }
 
 /// An object's fields in their order, each as it is written. The derived readers would also take

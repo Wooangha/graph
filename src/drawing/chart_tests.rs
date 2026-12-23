@@ -57,7 +57,7 @@ fn refusals_say_why_and_where() {
         // JSON
         ("// 주석", "4번째 줄 1번째 글자: JSON 문법이 맞지 않아요"),
         ("\"unit\": '개',", "4번째 줄 9번째 글자: JSON 문법이 맞지 않아요"),
-        ("\"unit\": \"가\n\",", "4번째 줄 10번째 글자: 글 안에 줄바꿈이나 탭을 그대로 쓸 수 없어요"),
+        ("\"unit\": \"가\n\",", "4번째 줄 11번째 글자: 글 안에 줄바꿈, 탭 같은 제어 문자를 그대로 쓸 수 없어요"),
         ("\"unit\": \"\\ud800\",", "4번째 줄: 읽을 수 없는 글자가 있어요"),
         ("\"\\ud800\": 1,", "4번째 줄: 읽을 수 없는 글자가 있어요"),
         // Fields
@@ -90,11 +90,18 @@ fn refusals_say_why_and_where() {
         ("[1]".into(), "1번째 줄: 차트는 JSON 객체({ })여야 해요"),
         (r#"["bar","t",["a"],[]]"#.into(), "1번째 줄: 차트는 JSON 객체({ })여야 해요"),
         ("\n null".into(), "2번째 줄: 차트는 JSON 객체({ })여야 해요"),
-        ("{} {}".into(), "1번째 줄 4번째 글자: JSON 객체 뒤에 다른 내용이 있어요"),
+        ("{} {}".into(), "1번째 줄 4번째 글자: JSON이 끝난 뒤에 다른 내용이 있어요"),
         ("{\"type\":\"bar\",\n}".into(), "2번째 줄 1번째 글자: 마지막 항목 뒤에 쉼표가 있어요"),
         ("{\"x\":[1, ]}".into(), "1번째 줄 10번째 글자: 마지막 항목 뒤에 쉼표가 있어요"),
         ("{\"x\":[1]".into(), "1번째 줄 8번째 글자: JSON이 끝나지 않았어요. 닫는 괄호나 따옴표가 빠졌는지 봐 주세요"),
         ("{\"제목\":\"가\" x}".into(), "1번째 줄 11번째 글자: JSON 문법이 맞지 않아요"),
+        ("[1] x".into(), "1번째 줄 5번째 글자: JSON이 끝난 뒤에 다른 내용이 있어요"),
+        ("{\"a\":\"\u{7}\"}".into(), "1번째 줄 7번째 글자: 글 안에 줄바꿈, 탭 같은 제어 문자를 그대로 쓸 수 없어요"),
+        // What the end of a line breaks is on that line.
+        ("{\"a\":tru\n}".into(), "1번째 줄: JSON 문법이 맞지 않아요"),
+        ("{\n\"a\":1.\n}".into(), "2번째 줄: JSON 문법이 맞지 않아요"),
+        ("{\n\"a\":-\n}".into(), "2번째 줄: JSON 문법이 맞지 않아요"),
+        ("{\"a\":1\n\"b\":2}".into(), "2번째 줄 1번째 글자: JSON 문법이 맞지 않아요"),
         ("{}".into(), "type 필드가 없어요"),
         (r#"{"type":"bar"}"#.into(), "title 필드가 없어요"),
         (r#"{"type":"bar","title":"t"}"#.into(), "x 필드가 없어요"),
@@ -187,6 +194,7 @@ fn the_size_counts_the_indentation_that_was_taken_off() {
     assert!(read_all(&filled).is_ok());
     assert_eq!(refused(&format!("{filled} ")), "그림 원문은 16,384바이트까지예요");
     assert!(read(&code, MAX_SOURCE_BYTES).is_ok());
+    assert!(read(&format!("{filled}  "), MAX_SOURCE_BYTES).is_ok(), "half a tab left as spaces");
     assert!(read(&code, MAX_SOURCE_BYTES + 1).is_err());
 }
 
@@ -264,11 +272,31 @@ fn axes_and_their_labels() {
         assert_eq!(axis(kind, values).as_deref(), Some(want), "{kind} {values}");
     }
     assert_eq!(axis("bar", "null,null"), None);
+    let c = chart(
+        r#"{"type":"bar","title":"t","x":["a"],"series":[{"name":"s","values":[null]},{"name":"u","values":[null]}]}"#,
+    );
+    assert!(!c.has_legend(), "nothing but the title and that nothing was measured");
     let c = chart(&one("line", "null,1,2,null,3,4,5,null"));
     assert_eq!(c.series[0].runs(), [1..3, 4..7]);
     let a = chart(&one("bar", "-10,30")).axis().unwrap();
     assert_eq!((a.start(), a.end()), (-10., 30.));
     assert_eq!((a.place(-10.), a.place(0.), a.place(30.)), (0., 0.25, 1.));
+}
+
+/// Where `f64` has hardly any numbers left, there is an axis all the same.
+#[test]
+fn the_smallest_values_have_an_axis_too() {
+    let least = |n: u64| f64::from_bits(n);
+    for kind in [Kind::Bar, Kind::Line] {
+        for (a, b) in (0..60).flat_map(|a| (0..60).map(move |b| (least(a), least(b)))) {
+            for values in [vec![Some(a), Some(b)], vec![Some(-a), Some(-b)], vec![Some(-a), Some(b)]] {
+                let series = vec![Series { name: "s".into(), values }];
+                let c = Chart { kind, title: "t".into(), unit: None, x: vec!["x".into(); 2], series };
+                assert!(c.axis().is_some(), "{c:?}");
+                check_axis(&c);
+            }
+        }
+    }
 }
 
 /// splitmix64: the same inputs every time.
@@ -483,7 +511,7 @@ fn the_fullest_block_is_read_in_time() {
         let mut times: Vec<_> = (0..200)
             .map(|_| {
                 let start = std::time::Instant::now();
-                let axis = read(code, 0).ok().and_then(|c| c.axis());
+                let axis = read(code, code.len()).ok().and_then(|c| c.axis());
                 (start.elapsed(), std::hint::black_box(axis).is_some())
             })
             .collect();
