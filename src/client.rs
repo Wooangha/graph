@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::{DaemonInfo, read_info};
 use crate::model::Project;
-use crate::remote::RemoteClient;
+use crate::remote::{RemoteApiError, RemoteClient};
 use crate::store::{GraphMeta, Store, StoreIndex};
 
 /// A child directory returned by the backend's filesystem browser.
@@ -34,6 +34,9 @@ pub struct DirListing {
 /// What this backend can do beyond its protocol version, by name (`/api/ping`'s `features`).
 pub const FEATURES: &[&str] = &["steer", "attach_files"];
 
+/// Said for a backend without the phone link.
+pub const PHONE_TOO_OLD: &str = "백엔드를 업데이트하면 쓸 수 있어요";
+
 /// A connection to a backend.
 #[derive(Clone, Debug)]
 pub struct Backend {
@@ -54,6 +57,41 @@ fn features(ping: &Value) -> Vec<String> {
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))] // Desktop operations; CLI bootstrap uses the connection fields.
 impl Backend {
+    /// This PC's phone link (docs/mobile-spec.md 4.7). `card`: the card is on screen, so Tailscale is
+    /// worth reading often. `again`: read it first, which can take ten seconds.
+    pub fn phone_status(&self, card: bool, again: bool) -> Result<crate::phone::PhoneStatus> {
+        self.phone_call("GET", &format!("/api/phone?card={}&again={}", u8::from(card), u8::from(again)), None)
+    }
+
+    pub fn phone_enable(&self, on: bool) -> Result<crate::phone::PhoneStatus> {
+        self.phone_call("PUT", "/api/phone", Some(&json!({ "enabled": on })))
+    }
+
+    /// A new code, in place of the one before. Can take ten seconds.
+    pub fn phone_code(&self) -> Result<crate::phone::NewCode> {
+        self.phone_call("POST", "/api/phone/code", None)
+    }
+
+    pub fn phone_drop_code(&self) -> Result<crate::phone::PhoneStatus> {
+        self.phone_call("DELETE", "/api/phone/code", None)
+    }
+
+    pub fn phone_disconnect(&self, device: &str) -> Result<crate::phone::PhoneStatus> {
+        self.phone_call("DELETE", &format!("/api/phone/device/{}", encode_query_component(device)), None)
+    }
+
+    /// Its errors are what the card shows: the backend's own words where it refused, and never what
+    /// was answered, as that can have a code in it.
+    fn phone_call<T: serde::de::DeserializeOwned>(&self, method: &str, path: &str, body: Option<&Value>) -> Result<T> {
+        let client = self.client.clone().with_timeout(Duration::from_secs(25));
+        let answer = client.call(method, path, body).map_err(|e| match e.downcast_ref::<RemoteApiError>() {
+            Some(e) if e.status == 404 => anyhow!(PHONE_TOO_OLD),
+            Some(e) if matches!(e.status, 409 | 500) => anyhow!(e.message.clone()),
+            _ => anyhow!("백엔드에 닿지 못했어요. 다시 시도해 주세요"),
+        })?;
+        serde_json::from_value(answer).map_err(|_| anyhow!("백엔드의 답을 읽지 못했어요. 다시 시도해 주세요"))
+    }
+
     /// Whether the backend passes the user's words on to a running turn (`지금 전하기`).
     pub fn can_steer(&self) -> bool {
         self.features.iter().any(|f| f == "steer")
@@ -766,5 +804,49 @@ mod tests {
             "C%3A%5CUsers%5CA%20B%5Cwork%26draft%231%3F%2B100%25"
         );
         assert_eq!(encode_query_component(""), "");
+    }
+
+    /// The answers of `/api/phone` that aren't a status, as the phone card says them.
+    #[test]
+    fn the_phone_calls_give_refusals_in_the_backends_words() {
+        use std::io::{Read, Write};
+        let serve = |status: &str, body: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let served = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && socket.read(&mut byte).unwrap() > 0 {
+                    head.push(byte[0]);
+                }
+                socket.write_all(answer.as_bytes()).unwrap();
+                String::from_utf8(head).unwrap().lines().next().unwrap().to_string()
+            });
+            let info = DaemonInfo {
+                pid: 1,
+                addr: format!("127.0.0.1:{port}"),
+                port,
+                token: "t".into(),
+                started_ms: 0,
+                version: String::new(),
+                app_version: String::new(),
+                proto: 0,
+            };
+            (local_backend(info, vec![]), served)
+        };
+        let (backend, served) = serve("409 Conflict", r#"{"error":"아직 휴대폰을 연결할 준비가 되지 않았어요"}"#);
+        let refused = backend.phone_code().map(|_| ()).unwrap_err();
+        assert_eq!(refused.to_string(), "아직 휴대폰을 연결할 준비가 되지 않았어요");
+        assert_eq!(served.join().unwrap(), "POST /api/phone/code HTTP/1.1");
+        let (backend, served) = serve("404 Not Found", r#"{"error":"not found"}"#);
+        assert_eq!(backend.phone_status(true, false).unwrap_err().to_string(), PHONE_TOO_OLD);
+        assert_eq!(served.join().unwrap(), "GET /api/phone?card=1&again=0 HTTP/1.1");
+        let (backend, served) = serve("200 OK", r#"{"code":"K7QM-3XWD"}"#);
+        let unread = backend.phone_disconnect("00ff").map(|_| ());
+        assert_eq!(served.join().unwrap(), "DELETE /api/phone/device/00ff HTTP/1.1");
+        assert!(!format!("{unread:?}").contains("K7QM"), "never what was answered");
     }
 }

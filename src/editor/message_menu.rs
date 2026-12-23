@@ -193,7 +193,8 @@ impl GraphEditor {
                 || self.act.close_older_menu()
                 // A dropdown with the focus (the canvas's own Esc closes it otherwise); the
                 // focus goes back where it was.
-                || self.close_dropdown(window, cx))
+                || self.close_dropdown(window, cx)
+                || self.close_phone_code(cx))
         {
             cx.stop_propagation();
             cx.notify();

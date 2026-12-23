@@ -1071,7 +1071,7 @@ fn backend_text() -> Div {
 }
 
 /// How a card button looks: its label whole on one line, never shrunk.
-fn card_button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
+pub(super) fn card_button(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<Div> {
     ghost(id)
         .flex_none()
         .whitespace_nowrap()
