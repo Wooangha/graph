@@ -1030,11 +1030,8 @@ fn tracks_of(links: &[(f32, f32)]) -> (Vec<usize>, usize) {
     // What it costs more to have each one over all that are left than under them.
     let mut price: Vec<i32> = left.iter().map(|a| left.iter().map(|b| extra(*a, *b)).sum()).collect();
     // How many of those left have to be over each one, or the two run on top of each other. That
-    // counts more than any crossings. Of two that change places either may be over the other.
-    let under = |a: usize, b: usize| {
-        let (a, b) = (links[a], links[b]);
-        usize::from((a.1 - b.0).abs() < NEAR && !is_swap(a, b))
-    };
+    // counts more than any crossings.
+    let under = |a: usize, b: usize| usize::from((links[a].1 - links[b].0).abs() < NEAR);
     let mut waits: Vec<usize> =
         left.iter().map(|a| left.iter().filter(|b| *b != a).map(|b| under(*a, *b)).sum()).collect();
     let mut order = Vec::new();
