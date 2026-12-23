@@ -112,6 +112,9 @@ pub struct RequestText {
     pub content: String,
     pub reply: Option<String>,
     pub ask: Option<Ask>,
+    /// The user's words that joined it while its agent worked on it (steer spec 3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
 }
 
 /// Whether `c` is left out of text an agent wrote: control characters but the line break,

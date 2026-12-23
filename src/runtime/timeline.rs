@@ -61,6 +61,16 @@ impl JoinedMessages {
     }
 }
 
+/// The newest failed or interrupted request sent to `node` that nothing newer has followed, i.e.
+/// the one a "다시 보내기" button should retry.
+pub fn retryable_request<'a>(node: u64, requests: impl Iterator<Item = &'a Request>) -> Option<(u64, RequestStatus)> {
+    let mine: Vec<&Request> = requests.filter(|r| r.to == node).collect();
+    let last = mine.iter().map(|r| r.id).max()?;
+    mine.iter()
+        .find(|r| r.id == last && matches!(r.status, RequestStatus::Error | RequestStatus::Interrupted))
+        .map(|r| (r.id, r.status))
+}
+
 /// Orders requests as a parent→child tree for the timeline view: newest root requests first,
 /// and children chronologically under their parent. Returns `(request_id, depth)`.
 pub fn build_request_tree(requests: &[Request]) -> Vec<(ReqId, usize)> {

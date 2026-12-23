@@ -19,8 +19,8 @@ use gpui::{
 
 use crate::drawing::figure::Place;
 use crate::runtime::{
-    FoldKind, JoinedMessages, LogEntry, LogKind, NodeState, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED,
-    fold_marks, fold_marks_in, log_pieces, pair_steps, reply_body,
+    FoldKind, JoinedMessages, LogEntry, LogKind, NodeState, Piece, RequestStatus, Status, Step, TOOL_FAILED,
+    fold_marks, fold_marks_in, log_pieces, pair_steps, reply_body, retryable_request,
 };
 use crate::text_input::select::selection_layer;
 use crate::text_input::{Changed, Submit, TextInput};
@@ -891,16 +891,6 @@ pub struct QueueRow {
     pub who: String,
     pub preview: String,
     pub time: String,
-}
-
-/// The newest failed or interrupted request sent to `node` that nothing newer has followed, i.e.
-/// the one a "다시 보내기" button should retry.
-pub fn retryable_request<'a>(node: u64, requests: impl Iterator<Item = &'a Request>) -> Option<(u64, RequestStatus)> {
-    let mine: Vec<&Request> = requests.filter(|r| r.to == node).collect();
-    let last = mine.iter().map(|r| r.id).max()?;
-    mine.iter()
-        .find(|r| r.id == last && matches!(r.status, RequestStatus::Error | RequestStatus::Interrupted))
-        .map(|r| (r.id, r.status))
 }
 
 /// What the newest tool call is: what a running node is doing right now.
@@ -4004,7 +3994,7 @@ impl GraphEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{FoldMark, Party};
+    use crate::runtime::FoldMark;
 
     fn mk(seq: u64, kind: LogKind, text: &str) -> LogEntry {
         LogEntry { time: "12:00:00".into(), ms: 0, kind, text: text.into(), seq, ..Default::default() }
@@ -4615,31 +4605,6 @@ mod tests {
         let ends = |until| SendFeedback { until: Some(until), ..queued.clone() };
         assert!(ends(Instant::now() + std::time::Duration::from_secs(60)).visible(&key, ""));
         assert!(!ends(Instant::now()).visible(&key, ""));
-    }
-
-    fn req(id: u64, from: Party, to: u64, status: RequestStatus, open: bool, content: &str) -> Request {
-        Request {
-            id,
-            from,
-            to,
-            status,
-            open,
-            content: content.into(),
-            created_at: "12:00:00".into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn retry_applies_only_to_the_last_request_when_it_failed() {
-        let failed = req(4, Party::User, 5, RequestStatus::Error, false, "x");
-        let older_ok = req(3, Party::User, 5, RequestStatus::Answered, false, "x");
-        assert_eq!(retryable_request(5, [&failed, &older_ok].into_iter()), Some((4, RequestStatus::Error)));
-        let newer = req(6, Party::User, 5, RequestStatus::Open, true, "y");
-        assert_eq!(retryable_request(5, [&failed, &newer].into_iter()), None); // already retried
-        assert_eq!(retryable_request(8, [&failed].into_iter()), None); // another node
-        let interrupted = req(7, Party::User, 5, RequestStatus::Interrupted, false, "z");
-        assert_eq!(retryable_request(5, [&failed, &interrupted].into_iter()), Some((7, RequestStatus::Interrupted)));
     }
 
     #[test]

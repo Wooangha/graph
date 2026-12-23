@@ -125,7 +125,7 @@ pub use log_fold::{Piece, Step, fold_marks_in, log_pieces, pair_steps, reply_bod
 pub use mirror::OlderPage;
 pub use saving::{LogFileInfo, SaveBatch, SaveState, number_legacy_log};
 pub use state::State;
-pub use timeline::JoinedMessages;
+pub use timeline::{JoinedMessages, retryable_request};
 #[cfg(any(feature = "gui", test))]
 pub use timeline::{build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage};
 #[cfg_attr(not(feature = "gui"), allow(unused_imports))]

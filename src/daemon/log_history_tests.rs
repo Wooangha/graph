@@ -19,6 +19,7 @@ impl Fixture {
                 rt,
                 saved: AtomicU64::new(0),
                 files: Mutex::new(GraphFiles::new(GraphLogs::new(dir.clone()))),
+                once: Default::default(),
             },
             node,
             dir,

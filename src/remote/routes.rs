@@ -1,8 +1,10 @@
 //! The API's routes and handlers: graphs, nodes, the store, files, logs and attachments.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::runtime::cli_jobs::JobKind;
-use crate::runtime::{AnswerError, AskOutcome, MessageIntent, QuestionClosed, UserAnswer};
+use crate::runtime::{AnswerError, AskOutcome, LogEntry, LogKind, MessageIntent, QuestionClosed, UserAnswer};
 
 pub(super) type ApiResult = Result<Value, (u16, String)>;
 
@@ -111,6 +113,16 @@ pub(super) fn route<'a>(
             let text = hub.request_text(gid, id).ok_or_else(|| api_err(404, "no such request; it may be pruned"))?;
             return serde_json::to_value(text).map_err(|e| api_err(500, e.to_string()));
         }
+        // What the console asks for every few seconds. Here too: it must not load the graph.
+        (Get, ["api", "g", gid, "brief"]) => return brief(hub, gid, query),
+        // The only way for a screen to open a graph: that may start its agents (mobile spec 3.1).
+        (Post, ["api", "g", gid, "open"]) => {
+            if hub.index().graph(gid).is_none() {
+                return Err(api_err(404, format!("unknown graph {gid:?}")));
+            }
+            hub.graph(gid).map_err(|e| api_err(500, format!("{e:#}")))?;
+            return Ok(json!({ "ok": true }));
+        }
         // `[기다리기]`: the user waits this usage limit out, on every screen.
         (Post, ["api", "blocks", runtime, scope, "wait"]) => {
             let key = block_key(runtime, scope)?;
@@ -201,19 +213,28 @@ pub(super) fn route<'a>(
         (Post, ["api", "mirror"]) => Ok(mirror_json(rt, body)),
         (Put, ["api", "graph"]) => put_graph(rt, body),
         (Post, ["api", "reserve_ids"]) => reserve_ids(hub, &loaded),
-        (Get, ["api", "node", id, "log"]) => {
-            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
-            node_log(rt, parse_id(id)?, since)
-        }
+        (Get, ["api", "node", id, "log"]) => node_log(rt, parse_id(id)?, &LogQuery::parse(query)?),
+        (Get, ["api", "requests"]) => requests_page(rt, query),
         // The whole log, also what memory no longer holds, in pieces: ask again from `next_seq`
         // while there is `more`.
         (Get, ["api", "node", id, "full_log"]) => full_log_response(&loaded, parse_id(id)?, query),
-        (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
-        (Post, ["api", "question", id, "answer"]) => answer_question(rt, parse_id(id)?, body),
-        (Post, ["api", "request", id, "retry"]) => {
-            let receipt = rt.retry_request(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
-            Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+        // These three may be sent again when their answer got lost (mobile spec 3.4).
+        (Post, ["api", "node", id, "message"]) => {
+            let id = parse_id(id)?;
+            loaded.once.run(&rest.join("/"), body, |body| node_action(rt, id, "message", body))
         }
+        (Post, ["api", "question", id, "answer"]) => {
+            let id = parse_id(id)?;
+            loaded.once.run(&rest.join("/"), body, |body| answer_question(rt, id, body))
+        }
+        (Post, ["api", "request", id, "retry"]) => {
+            let id = parse_id(id)?;
+            loaded.once.run(&rest.join("/"), body, |_| {
+                let receipt = rt.retry_request(id).map_err(|e| api_err(409, e.to_string()))?;
+                Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+            })
+        }
+        (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
         (Post, ["api", "request", id, "cancel"]) => {
             rt.cancel_queued(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
             Ok(json!({ "ok": true }))
@@ -628,13 +649,17 @@ fn flat_current(st: &crate::runtime::NodeState) -> (Option<InboxItem>, Vec<Inbox
     (items.next(), items.collect())
 }
 
+/// Who sent a request, by the name lists show.
+pub(super) fn party_name(s: &crate::runtime::State, p: Party) -> String {
+    match p {
+        Party::User => "user".to_string(),
+        Party::Node(id) => s.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}")),
+    }
+}
+
 pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id: &str) -> Value {
     let version = rt.version();
     let s = rt.lock();
-    let name_of = |p: Party| match p {
-        Party::User => "user".to_string(),
-        Party::Node(id) => s.graph.node(id).map(|n| n.name.clone()).unwrap_or_else(|| format!("#{id}")),
-    };
     let nodes: Vec<Value> = s
         .graph
         .nodes
@@ -695,7 +720,7 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
         .iter()
         .map(|r| {
             let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({ "id": r.id }));
-            v["from_name"] = json!(name_of(r.from));
+            v["from_name"] = json!(party_name(&s, r.from));
             v["from_id"] = json!(match r.from {
                 Party::User => None,
                 Party::Node(id) => Some(id),
@@ -745,45 +770,135 @@ pub(super) fn state_json(rt: &AgentRuntime, terminal: &TerminalRunner, graph_id:
 #[derive(serde::Serialize)]
 struct ShownEntry<'a> {
     #[serde(flatten)]
-    entry: &'a crate::runtime::LogEntry,
+    entry: Cow<'a, LogEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     folded_into: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fold_kind: Option<crate::runtime::FoldKind>,
+    /// Some of it is left out: `only` gets it whole.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cut: bool,
 }
 
-pub(super) fn node_log(rt: &AgentRuntime, id: u64, since: u64) -> ApiResult {
+/// Which lines of an agent's log are asked for.
+pub(super) enum LogPart {
+    Since(u64),
+    Last(usize),
+    Before(u64, usize),
+    Only(u64),
+}
+
+/// What a client asks of `GET /api/node/{id}/log` (mobile spec 3.2).
+pub(super) struct LogQuery {
+    part: LogPart,
+    /// Cuts long lines that are neither the user's words nor an answer to so many characters.
+    max_text: Option<usize>,
+    /// Something but `since` was asked for; else the answer is what it was before there was more.
+    paged: bool,
+}
+
+impl LogQuery {
+    /// Lines in front of `before` when `limit` doesn't say how many.
+    const LIMIT: usize = 100;
+
+    pub(super) fn parse(query: &[(String, String)]) -> Result<Self, (u16, String)> {
+        let has = |key: &str| query_get(query, key).is_some();
+        if !["last", "before", "limit", "only", "max_text"].into_iter().any(has) {
+            let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            return Ok(Self { part: LogPart::Since(since), max_text: None, paged: false });
+        }
+        if ["since", "last", "before", "only"].into_iter().filter(|key| has(key)).count() > 1 {
+            return Err(api_err(400, "only one of `since`, `last`, `before` and `only` can be asked for"));
+        }
+        let limit = query_count(query, "limit")?;
+        if limit.is_some() && !has("before") {
+            return Err(api_err(400, "`limit` goes with `before`"));
+        }
+        let part = if let Some(before) = query_number(query, "before")? {
+            LogPart::Before(before, limit.unwrap_or(Self::LIMIT))
+        } else if let Some(last) = query_count(query, "last")? {
+            LogPart::Last(last)
+        } else if let Some(seq) = query_number(query, "only")? {
+            LogPart::Only(seq)
+        } else {
+            LogPart::Since(query_number(query, "since")?.unwrap_or(0))
+        };
+        let max_text = query_number(query, "max_text")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        Ok(Self { part, max_text, paged: true })
+    }
+}
+
+/// `e` with its text within `max` characters and without `details`, and whether that left
+/// something out. The user's words and answers stay whole.
+fn cut_entry(e: &LogEntry, max: usize) -> (Cow<'_, LogEntry>, bool) {
+    let from_user = || e.peer.as_deref() == Some(crate::runtime::USER_NAME);
+    let cuts = match e.kind {
+        LogKind::ToolResult | LogKind::Thinking | LogKind::SendOut | LogKind::RequestIn => true,
+        LogKind::ReplyIn => !from_user(),
+        // Another agent's failure comes with its words; an error of the turn itself has no peer.
+        LogKind::Error => e.peer.is_some(),
+        _ => false,
+    };
+    let (text, text_cut) = if cuts { cut(&e.text, max) } else { (e.text.as_str(), false) };
+    if !text_cut && e.details.is_none() {
+        return (Cow::Borrowed(e), false);
+    }
+    (Cow::Owned(LogEntry { text: text.to_string(), details: None, ..e.clone() }), true)
+}
+
+/// The first line of the turn running now.
+pub(super) fn running_from(st: &crate::runtime::NodeState) -> Option<u64> {
+    let turn = st.running_turn()?;
+    st.log.iter().find(|e| e.turn_id == Some(turn)).map(|e| e.seq)
+}
+
+pub(super) fn node_log(rt: &AgentRuntime, id: u64, asked: &LogQuery) -> ApiResult {
     let s = rt.lock();
     let st = s.nodes.get(&id).ok_or_else(|| api_err(404, format!("unknown node {id}")))?;
-    let running = st.running_turn();
-    // Judged on the whole log: a line here can fold into one the console got before.
-    let marks: std::collections::HashMap<u64, crate::runtime::FoldMark> = if st.log.iter().any(|e| e.seq >= since) {
-        crate::runtime::fold_marks(&st.log, running).into_iter().map(|m| (m.seq, m)).collect()
-    } else {
-        Default::default()
+    let picked: Vec<&LogEntry> = match asked.part {
+        LogPart::Since(since) => st.log.iter().filter(|e| e.seq >= since).collect(),
+        LogPart::Last(n) => st.log[st.log.len().saturating_sub(n)..].iter().collect(),
+        LogPart::Before(seq, n) => {
+            let end = st.log.partition_point(|e| e.seq < seq);
+            st.log[end.saturating_sub(n)..end].iter().collect()
+        }
+        LogPart::Only(seq) => st.log.iter().filter(|e| e.seq == seq).collect(),
     };
-    let entries: Vec<ShownEntry> = st
-        .log
+    // Judged on the whole log: a line here can fold into one the console got before.
+    let marks: std::collections::HashMap<u64, crate::runtime::FoldMark> = if picked.is_empty() {
+        Default::default()
+    } else {
+        crate::runtime::fold_marks(&st.log, st.running_turn()).into_iter().map(|m| (m.seq, m)).collect()
+    };
+    let entries: Vec<ShownEntry> = picked
         .iter()
-        .filter(|e| e.seq >= since)
-        .map(|entry| {
-            let mark = marks.get(&entry.seq);
-            ShownEntry { entry, folded_into: mark.map(|m| m.into), fold_kind: mark.map(|m| m.kind) }
+        .map(|e| {
+            let mark = marks.get(&e.seq);
+            let (entry, cut) = asked.max_text.map_or((Cow::Borrowed(*e), false), |max| cut_entry(e, max));
+            ShownEntry { entry, folded_into: mark.map(|m| m.into), fold_kind: mark.map(|m| m.kind), cut }
         })
         .collect();
+    let first_seq = st.log.first().map_or(st.log_next_seq(), |l| l.seq);
     let mut out = json!({
         "node": id,
         "entries": entries,
-        "first_seq": st.log.first().map_or(st.log_next_seq(), |l| l.seq),
+        "first_seq": first_seq,
         "next_seq": st.log_next_seq(),
-        "reset": since < st.log.first().map_or(st.log_next_seq(), |l| l.seq) || since > st.log_next_seq(),
+        "reset": matches!(asked.part, LogPart::Since(since) if since < first_seq || since > st.log_next_seq()),
         "log_len": st.log.len(),
         "dropped_entries": st.dropped_entries,
     });
+    if asked.paged {
+        // Of the lines in memory, as everything here.
+        let from = picked.first().map(|e| e.seq).or(match asked.part {
+            LogPart::Since(seq) | LogPart::Before(seq, _) | LogPart::Only(seq) => Some(seq),
+            LogPart::Last(_) => None,
+        });
+        out["older"] = from.is_some_and(|seq| st.log.first().is_some_and(|e| e.seq < seq)).into();
+    }
     // The first line of the turn running now: its lines aren't judged yet, so the console gets
     // them again from here once the turn is over.
-    let running_from = running.and_then(|turn| st.log.iter().find(|e| e.turn_id == Some(turn)).map(|e| e.seq));
-    if let Some(seq) = running_from {
+    if let Some(seq) = running_from(st) {
         out["running_from"] = seq.into();
     }
     Ok(out)

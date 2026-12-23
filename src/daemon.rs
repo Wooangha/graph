@@ -104,6 +104,8 @@ pub struct Loaded {
     /// Held while the graph's files are written, moved or deleted. Taken before the index and the
     /// runtime's state, which are never held during that.
     files: Mutex<GraphFiles>,
+    /// Changes a client may send twice, by its `client_id` (mobile spec 3.4).
+    pub once: crate::remote::Once,
 }
 
 /// What a graph's files hold, so a save only writes what changed.
@@ -191,7 +193,7 @@ impl Loaded {
     }
 }
 
-fn hash(bytes: &[u8]) -> u64 {
+pub(crate) fn hash(bytes: &[u8]) -> u64 {
     use std::hash::{DefaultHasher, Hasher};
     let mut h = DefaultHasher::new();
     h.write(bytes);
@@ -401,6 +403,11 @@ impl Hub {
         Ok(())
     }
 
+    /// Graph `id` if it is loaded; it is not loaded for this.
+    pub fn loaded(&self, id: &str) -> Option<Arc<Loaded>> {
+        self.graphs.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+
     /// The loaded graph `id`, loading (and restoring) it first if needed.
     pub fn graph(&self, id: &str) -> Result<Arc<Loaded>> {
         // Before locking `graphs`: store operations lock the index first.
@@ -434,6 +441,7 @@ impl Hub {
             saved: AtomicU64::new(u64::MAX), /* first save also writes the workspace copy */
             rt,
             files: Mutex::new(GraphFiles::new(GraphLogs::new(log_dir))),
+            once: Default::default(),
         });
         graphs.insert(id.to_string(), loaded.clone());
         Ok(loaded)
@@ -1020,6 +1028,7 @@ mod tests {
             rt: rt.clone(),
             saved: AtomicU64::new(0),
             files: Mutex::new(GraphFiles::new(logs)),
+            once: Default::default(),
         };
         let (mut all, more, _) = loaded.full_log(node, 0, 1).unwrap();
         assert!(more);

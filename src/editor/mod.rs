@@ -1500,7 +1500,7 @@ impl GraphEditor {
         if retry {
             let rid = {
                 let s = self.runtime.lock();
-                activity::retryable_request(node_id, s.requests.values()).map(|(id, _)| id)
+                crate::runtime::retryable_request(node_id, s.requests.values()).map(|(id, _)| id)
             };
             match rid {
                 Some(rid) => self.retry_request(rid, cx),
