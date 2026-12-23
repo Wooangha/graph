@@ -48,6 +48,14 @@ fn on_border(flow: &Flow, layout: &Layout, i: usize, p: Point) -> bool {
     (off - 1.).abs() < 0.01
 }
 
+/// Whether a level or upright piece gets inside of the diamond in `r`.
+fn is_in_diamond(r: &Rect, piece: &Rect) -> bool {
+    let (cx, cy) = (r.x + r.w / 2., r.y + r.h / 2.);
+    // The piece's point nearest to the middle is the farthest inside.
+    let (x, y) = (cx.clamp(piece.x, piece.x + piece.w), cy.clamp(piece.y, piece.y + piece.h));
+    (x - cx).abs() / (r.w / 2.) + (y - cy).abs() / (r.h / 2.) < 0.99
+}
+
 /// M4: what holds for every picture. Returns how many pairs of edges run on top of each other for
 /// a stretch.
 fn check(flow: &Flow, layout: &Layout) -> usize {
@@ -76,9 +84,14 @@ fn check(flow: &Flow, layout: &Layout) -> usize {
         for piece in p.windows(2).map(piece) {
             assert!(inside(&piece) && (piece.w == 0.) != (piece.h == 0.), "{name}");
             for (n, node) in layout.nodes.iter().enumerate() {
-                // Its own diamonds it reaches inside of their rectangle.
-                let own = (n == e.from || n == e.to) && flow.nodes[n].shape == Shape::Diamond;
-                assert!(own || !overlap(&piece, &node.rect), "{name} runs over {}", flow.nodes[n].id);
+                let over = if flow.nodes[n].shape == Shape::Diamond {
+                    is_in_diamond(&node.rect, &piece)
+                } else {
+                    overlap(&piece, &node.rect)
+                };
+                assert!(!over, "{name} runs over {}", flow.nodes[n].id);
+                // Others' diamonds also have the room around them to themselves.
+                assert!(n == e.from || n == e.to || !overlap(&piece, &node.rect), "{name} is at {}", flow.nodes[n].id);
             }
             for (of, text) in &texts {
                 assert!(*of == i || !overlap(&piece, &text.rect), "{name} runs over {:?}", text.lines);
@@ -103,21 +116,23 @@ fn check(flow: &Flow, layout: &Layout) -> usize {
             .map(|(_, p)| p)
             .collect()
     };
-    for n in 0..flow.nodes.len() {
+    for (n, node) in flow.nodes.iter().enumerate() {
         let ends = ends(n);
         for (i, a) in ends.iter().enumerate() {
             let near = ends[i + 1..].iter().find(|b| (a.x - b.x).abs() + (a.y - b.y).abs() < 8.);
-            assert!(near.is_none(), "{}: {a:?} and {near:?}", flow.nodes[n].id);
+            assert!(near.is_none(), "{}: {a:?} and {near:?}", node.id);
         }
     }
     let mut on_top = 0;
     for (i, a) in layout.edges.iter().enumerate() {
         for b in &layout.edges[i + 1..] {
             assert!(a.points != b.points && !a.points.iter().rev().eq(b.points.iter()), "two edges are one");
+            // Side by side and nearer than two lines can be told apart.
             let shared = |a: Rect, b: Rect| {
                 let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
                 let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
-                (w == 0. && h > 0. && a.w == 0. && b.w == 0.) || (h == 0. && w > 0. && a.h == 0. && b.h == 0.)
+                let upright = a.w == 0. && b.w == 0. && w > -NEAR && h > 4.;
+                upright || (a.h == 0. && b.h == 0. && h > -NEAR && w > 4.)
             };
             let any = a.points.windows(2).any(|a| b.points.windows(2).any(|b| shared(piece(a), piece(b))));
             on_top += usize::from(any);
@@ -312,6 +327,20 @@ fn random_chart(rng: &mut Rng) -> String {
     code
 }
 
+/// Two or three rows of nodes with many edges from row to row: here edges are the closest.
+fn random_rows(rng: &mut Rng) -> String {
+    let rows: Vec<usize> = (0..rng.below(2) + 2).map(|_| rng.below(4) + 1).collect();
+    let mut code = String::from("flowchart TD\n");
+    for l in 1..rows.len() {
+        for a in 0..rows[l - 1] {
+            for b in (0..rows[l]).filter(|_| rng.below(3) > 0) {
+                code += &format!("r{}n{a} --> r{l}n{b}\n", l - 1);
+            }
+        }
+    }
+    code + "r0n0\n"
+}
+
 /// M3, M4 for one chart, as it is written and in the other direction.
 fn holds(code: &str) -> (usize, usize) {
     let mut f = flow(code);
@@ -353,6 +382,8 @@ fn nothing_overlaps_and_nothing_is_missing() {
         // Two that change places: both straight down would look like edges that aren't there.
         "a --> c\na --> d\nb --> d\nb --> d\nb --> d\nb --> c\na <--> c",
         "a --> b\nc --> d\nc -->|\"글\"| c\ne",
+        // One edge ends above where another one starts, and has to turn below it (review 462).
+        "a0 --> b0\na0 --> b1\na0 --> b2\na1 --> b0\na1 --> b1\na2 --> b1\na3 --> b0\na3 --> b1\na3 --> b2\na3 --> b3",
     ] {
         assert_eq!(holds(&format!("flowchart TD\n{code}")).0, 0, "{code}");
     }
@@ -418,8 +449,12 @@ fn random_charts_hold(seed: u64, times: usize) {
     let mut rng = Rng(seed);
     let (mut drawn, mut bad) = (0, (0, 0));
     for i in 0..times {
-        // Half of them are those of the reader's own test.
-        let code = if i % 2 == 0 { random_source(&mut rng) } else { random_chart(&mut rng) };
+        // One third are those of the reader's own test.
+        let code = match i % 3 {
+            0 => random_source(&mut rng),
+            1 => random_chart(&mut rng),
+            _ => random_rows(&mut rng),
+        };
         if read(&code, code.len()).is_ok() {
             drawn += 1;
             let found = holds(&code);
