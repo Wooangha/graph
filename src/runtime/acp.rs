@@ -287,12 +287,22 @@ impl Acp {
             .find(|o| want.contains(&o["kind"].as_str().unwrap_or("")))
             .and_then(|o| o["optionId"].as_str())
             .map(String::from);
+        // A request without the option we need gets `cancelled`. In ACP that is the answer for a
+        // cancelled turn, so agy may stop the whole turn, but the tool never runs; there is no
+        // way to refuse only this call then (`docs/attachments-spec.md` 3.7).
+        let title = params["toolCall"]["title"].as_str().unwrap_or("tool");
         let outcome = match pick {
             Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
-            None => json!({ "outcome": "cancelled" }),
+            None => {
+                let what = if allow { "허용" } else { "거절" };
+                ev.push(Ev::Log(
+                    LogKind::System,
+                    format!("권한 요청에 {what} 선택지가 없어서 취소로 답해요: {}", short(title, 120)),
+                ));
+                json!({ "outcome": "cancelled" })
+            }
         };
         if let Err(why) = decision {
-            let title = params["toolCall"]["title"].as_str().unwrap_or("tool");
             ev.push(Ev::Log(LogKind::System, format!("권한 거부: {} ({})", short(title, 120), why.reason())));
         }
         send.push(json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": outcome } }));
@@ -950,6 +960,98 @@ mod tests {
                 events.len()
             );
         }
+    }
+
+    /// Three reads in one batch, one into the store: only that one is refused, with agy's own
+    /// `reject_once` option, and the turn goes on to an answer. The messages have the shape agy
+    /// 1.6.3 sends (string request ids, options `allow` / `deny`). agy itself stops the turn
+    /// after a refusal (attachments spec 3.7); this pins down that our side does not.
+    #[test]
+    fn one_refused_read_in_a_batch_refuses_only_that_call() {
+        let root = std::env::temp_dir().join(format!("aig-store-batch-{}", crate::runtime::new_token()));
+        let mut acp = acp_for(false, false, &root);
+        let outside = |name: &str| std::env::temp_dir().join("aig-outside").join(name).display().to_string();
+        let paths = [outside("a.txt"), root.join("note.txt").display().to_string(), outside("b.txt")];
+        let call = |i: usize| {
+            json!({ "sessionUpdate": "tool_call", "toolCallId": format!("call_{i}"), "kind": "read",
+                "title": format!("File {i}"), "locations": [{ "path": paths[i] }], "rawInput": { "Path": paths[i] } })
+        };
+        let update = |u: serde_json::Value| json!({ "method": "session/update", "params": { "update": u } });
+        let mut answers = Vec::new();
+        for i in 0..3 {
+            let (_, sent, done) = acp.on_message(&update(call(i)));
+            assert!(sent.is_empty() && !done);
+        }
+        for i in [1, 2, 0] {
+            let request = json!({ "jsonrpc": "2.0", "id": format!("{i}"), "method": "session/request_permission",
+                "params": { "toolCall": call(i), "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ] } });
+            let (events, sent, done) = acp.on_message(&request);
+            assert!(!done, "a refusal does not end the turn on our side");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["id"], format!("{i}"), "the answer goes to the same request");
+            let outcome = &sent[0]["result"]["outcome"];
+            assert_eq!(outcome["outcome"], "selected", "never `cancelled`, which would cancel the turn");
+            answers.push((i, outcome["optionId"].as_str().unwrap().to_string()));
+            let refused = events
+                .iter()
+                .any(|e| matches!(e, super::Ev::Log(super::LogKind::System, l) if l.starts_with("권한 거부")));
+            assert_eq!(refused, i == 1);
+        }
+        assert_eq!(answers, [(1, "deny".into()), (2, "allow".into()), (0, "allow".into())]);
+
+        // A well-behaved agent then reports the reads and answers.
+        let (events, _, _) = acp.on_message(&update(
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call_1", "status": "failed", "rawOutput": "denied" }),
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, super::Ev::LogWith(super::LogKind::ToolResult, t, _) if t.starts_with("실패")))
+        );
+        for i in [0, 2] {
+            let (events, _, done) = acp.on_message(&update(json!({ "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("call_{i}"), "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": format!("text {i}") } }] })));
+            assert!(!done);
+            assert!(events.iter().any(
+                |e| matches!(e, super::Ev::LogWith(super::LogKind::ToolResult, t, _) if t == &format!("text {i}"))
+            ));
+        }
+        acp.on_message(&update(
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "text": "a and b read; the note was refused" } }),
+        ));
+        let (events, _, done) =
+            acp.on_message(&json!({ "id": super::ACP_PROMPT, "result": { "stopReason": "end_turn" } }));
+        assert!(done);
+        assert!(events.iter().any(|e| matches!(e, super::Ev::Text(t) if t == "a and b read; the note was refused")));
+        assert!(!events.iter().any(|e| matches!(e, super::Ev::Failed(_))));
+    }
+
+    /// Without a reject option there is nothing but `cancelled`: the tool doesn't run, and the
+    /// log says why agy may then stop the whole turn.
+    #[test]
+    fn a_refusal_without_a_reject_option_cancels_and_says_so() {
+        let root = std::env::temp_dir().join("aig-store-no-reject");
+        let mut acp = acp_for(true, true, &root);
+        let request = json!({ "jsonrpc": "2.0", "id": 4, "method": "session/request_permission",
+            "params": { "toolCall": { "kind": "read", "title": "note",
+                "locations": [{ "path": root.join("daemon-token").display().to_string() }] },
+                "options": [{ "optionId": "allow", "kind": "allow_once" }] } });
+        let (events, sent, done) = acp.on_message(&request);
+        assert!(!done);
+        assert_eq!(sent[0]["result"]["outcome"], json!({ "outcome": "cancelled" }));
+        let logs: Vec<_> =
+            events.iter().filter_map(|e| if let super::Ev::Log(_, l) = e { Some(l.as_str()) } else { None }).collect();
+        assert_eq!(
+            logs,
+            [
+                "권한 요청에 거절 선택지가 없어서 취소로 답해요: note",
+                "권한 거부: note (앱 저장소 폴더는 읽을 수 없어요)"
+            ]
+        );
     }
 
     /// F11 (attachments spec 6): a read-only node reads the attachments folder next to the
