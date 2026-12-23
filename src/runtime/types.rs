@@ -150,6 +150,9 @@ pub enum LogKind {
 /// Starts the text of a `ToolResult` whose call failed.
 pub const TOOL_FAILED: &str = "실패: ";
 
+/// The text of a failed `ToolResult` that came without output.
+pub(crate) const NO_OUTPUT: &str = "(출력 없음)";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LogEntry {
     pub time: String,

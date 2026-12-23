@@ -2697,7 +2697,7 @@ fn a_tool_result_carries_its_calls_id_and_whether_it_failed() {
     // Codex reports a failed command by its exit code, even when it printed nothing.
     let item = |item: serde_json::Value| parse_codex(&json!({"type": "item.completed", "item": item}));
     let failed = item(json!({"type": "command_execution", "id": "i1", "command": "false", "exit_code": 1}));
-    assert_eq!(find(failed, LogKind::ToolResult), Some(("실패: ".into(), Some("i1".into()))));
+    assert_eq!(find(failed, LogKind::ToolResult), Some(("실패: (출력 없음)".into(), Some("i1".into()))));
     let quiet = item(json!({"type": "command_execution", "id": "i2", "command": "true", "exit_code": 0}));
     assert_eq!(find(quiet, LogKind::ToolResult), Some((String::new(), Some("i2".into()))), "it is done");
 }

@@ -12,7 +12,7 @@ use crate::model::{AgentNode, Runtime as Rt};
 use super::cli::spawn_cli;
 use super::health::FailureKind;
 use super::proc::ProcessTree;
-use super::types::{LogMeta, Notice, ReplyItem, TOOL_FAILED};
+use super::types::{LogMeta, NO_OUTPUT, Notice, ReplyItem, TOOL_FAILED};
 use super::{
     AgentRuntime, AskOutcome, InboxItem, KillReason, LogKind, NodeState, Party, ReqId, RequestStatus, State, Status,
     Usage, retained,
@@ -162,6 +162,8 @@ impl Ev {
     /// entry: agents recover from those, so they belong to the step and not next to failed turns.
     pub(super) fn tool_result(text: &str, failed: bool, call: Option<&str>) -> Self {
         let mark = if failed { TOOL_FAILED } else { "" };
+        // A failure without output says so rather than end in a bare mark.
+        let text = if failed && text.trim().is_empty() { NO_OUTPUT } else { text };
         let meta = LogMeta { call_id: call.map(String::from), ..LogMeta::default() };
         Self::LogWith(LogKind::ToolResult, format!("{mark}{}", retained(text, 6144)), Box::new(meta))
     }

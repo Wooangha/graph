@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::cli::{OUR_TOOLS, tool_brief};
 use super::scheduler::{Ev, StderrTail, TurnJob, TurnOutcome, configure_no_window};
+use super::types::NO_OUTPUT;
 use super::{AgentRuntime, LogKind, retained, short};
 
 pub(super) const ACP_INIT: u64 = 1;
@@ -110,6 +111,11 @@ pub(super) struct Acp {
     text: String,
     thought: String,
     last_draft: Option<Instant>,
+    /// Why the app refused tool calls this turn, each reason once. agy ends the turn after a
+    /// refusal, without an answer (attachments spec 3.7).
+    refused: Vec<&'static str>,
+    /// The agent said something this turn.
+    answered: bool,
 }
 
 impl Acp {
@@ -138,6 +144,8 @@ impl Acp {
             text: String::new(),
             thought: String::new(),
             last_draft: None,
+            refused: Vec::new(),
+            answered: false,
         }
     }
 
@@ -173,6 +181,7 @@ impl Acp {
         let text = std::mem::take(&mut self.text);
         self.last_draft = None;
         if !text.trim().is_empty() {
+            self.answered = true;
             events.push(Ev::Text(text.trim().to_string()));
         }
     }
@@ -265,7 +274,7 @@ impl Acp {
         (ev, send, done)
     }
 
-    fn handle_agent_request(&self, method: &str, rid: &Value, v: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
+    fn handle_agent_request(&mut self, method: &str, rid: &Value, v: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
         if method == "session/request_permission" {
             self.handle_permission_request(rid, &v["params"], ev, send);
         } else {
@@ -277,7 +286,7 @@ impl Acp {
         }
     }
 
-    fn handle_permission_request(&self, rid: &Value, params: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
+    fn handle_permission_request(&mut self, rid: &Value, params: &Value, ev: &mut Vec<Ev>, send: &mut Vec<Value>) {
         let decision = self.approve(&params["toolCall"]);
         let allow = decision.is_ok();
         let want: &[&str] = if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
@@ -303,6 +312,9 @@ impl Acp {
             }
         };
         if let Err(why) = decision {
+            if !self.refused.contains(&why.reason()) {
+                self.refused.push(why.reason());
+            }
             ev.push(Ev::Log(LogKind::System, format!("권한 거부: {} ({})", short(title, 120), why.reason())));
         }
         send.push(json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": outcome } }));
@@ -344,8 +356,12 @@ impl Acp {
                 ev.push(Ev::tool(tool, line, update["toolCallId"].as_str()));
             }
             Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
-                let detail = tool_result_text(&update["content"]);
+                let mut detail = tool_result_text(&update["content"]);
                 let failed = update["status"] == "failed";
+                if failed && detail.trim().is_empty() && !self.refused.is_empty() {
+                    detail =
+                        format!("{NO_OUTPUT} 같은 턴에 앱이 막은 호출이 있어서 Antigravity가 이 호출도 함께 멈췄어요");
+                }
                 // Also without output: it says that the call is done.
                 ev.push(Ev::tool_result(&detail, failed, update["toolCallId"].as_str()));
             }
@@ -442,7 +458,21 @@ impl Acp {
         if v["result"]["stopReason"] == "refusal" {
             ev.push(Ev::Failed("에이전트가 요청을 거절했어요".into()));
         }
-        ev.push(Ev::Final(String::new()));
+        ev.push(Ev::Final(self.refused_reply()));
+    }
+
+    /// The answer of a turn that agy ended without one after the app refused a call. It also
+    /// goes to whoever sent the request, so it says why there is no answer and what to do; the
+    /// reasons name no path. Empty otherwise, and then the turn's answer stands.
+    fn refused_reply(&self) -> String {
+        if self.answered || self.refused.is_empty() {
+            return String::new();
+        }
+        format!(
+            "(답 없음) 앱이 이 에이전트의 도구 호출을 막아서, Antigravity가 답하지 않고 턴을 끝냈어요. \
+             막은 까닭: {}. 막힌 일을 빼고 다시 요청해 주세요.",
+            self.refused.join(" · ")
+        )
     }
 }
 
@@ -1028,6 +1058,115 @@ mod tests {
         assert!(done);
         assert!(events.iter().any(|e| matches!(e, super::Ev::Text(t) if t == "a and b read; the note was refused")));
         assert!(!events.iter().any(|e| matches!(e, super::Ev::Failed(_))));
+    }
+
+    /// agy 1.6.3 after a refusal: the other calls of the batch fail without output and the turn
+    /// ends without an answer. Each part says why, and the answer that goes to the sender names
+    /// the reason but no path.
+    fn refused_batch(acp: &mut Acp, root: &std::path::Path, answer: Option<&str>) -> Vec<super::Ev> {
+        let update = |u: serde_json::Value| json!({ "method": "session/update", "params": { "update": u } });
+        let note = root.join("note.txt").display().to_string();
+        let outside = std::env::temp_dir().join("aig-outside").join("a.txt").display().to_string();
+        let mut events = Vec::new();
+        for (id, path, title) in [("1", &note, "File ../store/note.txt"), ("2", &outside, "File ../outside/a.txt")] {
+            let call = json!({ "sessionUpdate": "tool_call", "toolCallId": id, "kind": "read", "title": title,
+                "locations": [{ "path": path }] });
+            events.extend(acp.on_message(&update(call.clone())).0);
+            events.extend(
+                acp.on_message(&json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+                "params": { "toolCall": call, "options": [
+                    { "optionId": "allow", "kind": "allow_once" }, { "optionId": "deny", "kind": "reject_once" }
+                ] } }))
+                .0,
+            );
+        }
+        events.extend(
+            acp.on_message(&update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "1",
+            "status": "failed", "content": [{ "type": "content", "content": { "type": "text",
+            "text": format!("user denied permission for read_file({note})") } }] })))
+                .0,
+        );
+        events.extend(
+            acp.on_message(&update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "2",
+            "status": "failed" })))
+                .0,
+        );
+        if let Some(answer) = answer {
+            events.extend(
+                acp.on_message(&update(json!({ "sessionUpdate": "agent_message_chunk",
+                "content": { "text": answer } })))
+                    .0,
+            );
+        }
+        events.extend(acp.on_message(&json!({ "id": super::ACP_PROMPT, "result": { "stopReason": "end_turn" } })).0);
+        events
+    }
+
+    fn results(events: &[super::Ev]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                super::Ev::LogWith(super::LogKind::ToolResult, t, _) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn final_text(events: &[super::Ev]) -> &str {
+        events.iter().rev().find_map(|e| if let super::Ev::Final(t) = e { Some(t.as_str()) } else { None }).unwrap()
+    }
+
+    #[test]
+    fn a_turn_agy_ends_after_a_refusal_says_why_instead_of_an_empty_answer() {
+        let root = std::env::temp_dir().join(format!("aig-store-empty-{}", crate::runtime::new_token()));
+        let events = refused_batch(&mut acp_for(false, false, &root), &root, None);
+        assert_eq!(
+            results(&events)[1],
+            "실패: (출력 없음) 같은 턴에 앱이 막은 호출이 있어서 Antigravity가 이 호출도 함께 멈췄어요"
+        );
+        let reply = final_text(&events);
+        assert_eq!(
+            reply,
+            "(답 없음) 앱이 이 에이전트의 도구 호출을 막아서, Antigravity가 답하지 않고 턴을 끝냈어요. \
+             막은 까닭: 앱 저장소 폴더는 읽을 수 없어요. 막힌 일을 빼고 다시 요청해 주세요."
+        );
+        assert!(!reply.contains(&root.display().to_string()) && !reply.contains("note.txt"), "no path: {reply}");
+        assert!(!events.iter().any(|e| matches!(e, super::Ev::Text(_))), "it is not the agent's own words");
+    }
+
+    #[test]
+    fn a_turn_with_a_refusal_and_an_answer_keeps_the_answer() {
+        let root = std::env::temp_dir().join(format!("aig-store-answer-{}", crate::runtime::new_token()));
+        let events = refused_batch(&mut acp_for(false, false, &root), &root, Some("a.txt was cut short"));
+        assert_eq!(final_text(&events), "", "the answer is the agent's text");
+        assert!(events.iter().any(|e| matches!(e, super::Ev::Text(t) if t == "a.txt was cut short")));
+
+        // Words before the refused call are an answer too.
+        let mut acp = acp_for(false, false, &root);
+        acp.on_message(&json!({ "method": "session/update", "params": { "update": {
+            "sessionUpdate": "agent_message_chunk", "content": { "text": "reading now" } } } }));
+        assert_eq!(final_text(&refused_batch(&mut acp, &root, None)), "");
+    }
+
+    #[test]
+    fn without_a_refusal_an_empty_failure_only_says_there_was_no_output() {
+        let root = std::env::temp_dir().join("aig-store-no-refusal");
+        let mut acp = acp_for(true, true, &root);
+        let (events, _, _) = acp.on_message(&json!({ "method": "session/update", "params": { "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "x", "status": "failed" } } }));
+        assert_eq!(results(&events), ["실패: (출력 없음)"]);
+        let (events, _, done) =
+            acp.on_message(&json!({ "id": super::ACP_PROMPT, "result": { "stopReason": "end_turn" } }));
+        assert!(done);
+        assert_eq!(final_text(&events), "", "the turn's end gives the usual empty answer");
+        // The same for any runtime's empty failure; output and successes are as they were.
+        let line = |text: &str, failed| match super::Ev::tool_result(text, failed, None) {
+            super::Ev::LogWith(_, t, _) => t,
+            _ => unreachable!(),
+        };
+        assert_eq!(line(" \n", true), "실패: (출력 없음)");
+        assert_eq!(line("Exit code 2", true), "실패: Exit code 2");
+        assert_eq!(line("", false), "");
     }
 
     /// Without a reject option there is nothing but `cancelled`: the tool doesn't run, and the
