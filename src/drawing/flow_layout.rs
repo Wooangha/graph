@@ -323,7 +323,8 @@ impl Part {
                 let reach = right + EDGE_GAP + even(of.w / 2.);
                 loops.push(Loop { edge: *edge, node: i, leg, reach, text });
                 (right, text_before) = (reach + even(of.w / 2.), of.h / 2.);
-                along = along.max(leg + CORNER);
+                // On a diamond, off the part of its sides that the other edges reach.
+                along = along.max(leg / port_share(shape) + CORNER);
             }
             items.push(Item { layer: layer[i], what: What::Node(shape), left: half, right, along: even(along), half });
         }

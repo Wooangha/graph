@@ -95,6 +95,21 @@ fn check(flow: &Flow, layout: &Layout) -> usize {
             assert!(end.w + end.h >= ARROW_ROOM, "{name}");
         }
     }
+    // Where edges reach a node, each has its own place.
+    let ends = |n: usize| -> Vec<Point> {
+        let of = flow.edges.iter().zip(&layout.edges);
+        of.flat_map(|(e, r)| [(e.from, r.points[0]), (e.to, r.points[r.points.len() - 1])])
+            .filter(|(node, _)| *node == n)
+            .map(|(_, p)| p)
+            .collect()
+    };
+    for n in 0..flow.nodes.len() {
+        let ends = ends(n);
+        for (i, a) in ends.iter().enumerate() {
+            let near = ends[i + 1..].iter().find(|b| (a.x - b.x).abs() + (a.y - b.y).abs() < 8.);
+            assert!(near.is_none(), "{}: {a:?} and {near:?}", flow.nodes[n].id);
+        }
+    }
     let mut on_top = 0;
     for (i, a) in layout.edges.iter().enumerate() {
         for b in &layout.edges[i + 1..] {
