@@ -166,6 +166,10 @@ fn statements_are_read() {
         ("a-->|\"x|y\"|b --- | z | c", "a[a] b[b] c[c] a-->b|x|y b---c|z"),
         ("a -.-> |/x/|b<-->|\"<br>#quot;\"|c", "a[a] b[b] c[c] a-.->b|/x/ b<-->c|\""),
         ("a---b\na--- o\na---|x|x\na-->o", "a[a] b[b] o[o] x[x] a---b a---o a---x|x a-->o"),
+        ("o --> x --- 2x <--> o<-->b", "o[o] x[x] 2x[2x] b[b] o-->x x---2x 2x<-->o o<-->b"),
+        ("xo-->a-2x-->1ax-->ox", "xo[xo] a-2x[a-2x] 1ax[1ax] ox[ox] xo-->a-2x a-2x-->1ax 1ax-->ox"),
+        ("a( -x-) --> b(\"-x-\")", "a(-x-) b(-x-) a-->b"),
+        ("a[\"the direction LR is\"] --> b", "a[the direction LR is] b[b] a-->b"),
         ("a---Order", "a[a] Order[Order] a---Order"),
         ("a-->a\na-->b\na-->b\nb-->a", "a[a] b[b] a-->a a-->b a-->b b-->a"),
         // 3.17
@@ -191,7 +195,7 @@ fn statements_are_read() {
 /// M1: what is refused, why and on which line.
 #[test]
 fn refusals_say_why_and_where() {
-    let next = "노드 뒤에는 선이 와야 해요. 문장은 한 줄에 하나씩 써 주세요";
+    let next = "노드 뒤에는 선(-->, -.->, ---, <-->)이 와야 해요. 문장은 한 줄에 하나씩 써 주세요";
     let after = "선 뒤에 이어질 노드가 없어요. 문장은 한 줄에 끝나야 해요";
     let quote = "큰따옴표가 이 줄에서 닫히지 않았어요";
     let open = "괄호가 닫히지 않았어요. 글에 ;가 있으면 큰따옴표로 감싸 주세요";
@@ -201,6 +205,8 @@ fn refusals_say_why_and_where() {
     let again = "같은 id의 노드를 다른 글이나 모양으로 다시 썼어요";
     let long_edge = "길게 늘인 선은 그릴 수 없어요. -->나 ---로 써 주세요";
     let apart = "---와 o, x가 붙으면 다른 선이 돼요. 선 양옆을 띄워 주세요";
+    let joined = "o나 x로 끝나는 id와 선이 붙으면 다른 선이 돼요. 선 양옆을 띄워 주세요";
+    let ellipse = "(-로 시작하면 다른 모양이 돼요. 글을 큰따옴표로 감싸 주세요";
     let inner = "닫는 큰따옴표 뒤에 다른 글이 있어요. 글 안의 큰따옴표는 #quot;로 써 주세요";
     let empty = "글이 비어 있으면 안 돼요";
     let tick = "백틱(`)으로 시작하는 글은 그릴 수 없어요";
@@ -238,6 +244,8 @@ fn refusals_say_why_and_where() {
         ("a[( x )]", SHAPES, "[( x )]"),
         ("a>\"x\"]", SHAPES, ">\"x\"]"),
         ("a@{ shape: rect }", SHAPES, "@{ shape: rect }"),
+        ("a(-x-)", ellipse, "(-x-)"),
+        ("a (-5)", ellipse, "(-5)"),
         ("a[\"x\"", open, "\"x\""),
         ("a[x", open, "x"),
         ("a[", open, ""),
@@ -284,6 +292,16 @@ fn refusals_say_why_and_where() {
         ("a == 글 ==> b", "==>는 아직 그릴 수 없어요", "=="),
         ("a -- 글 --> b", EDGE_TEXT, "-- 글 --> b"),
         ("a -. 글 .-> b", EDGE_TEXT, "-. 글 .-> b"),
+        ("a --ok--> b", EDGE_TEXT, "--ok--> b"),
+        ("a --x--> b", EDGE_TEXT, "--x--> b"),
+        ("a -.ok.-> b", EDGE_TEXT, "-.ok.-> b"),
+        ("a --x b --> c", EDGES, "--x"),
+        ("a → b", next, "→ b"),
+        // Mermaid draws other edges for these.
+        ("o-->b", joined, "o-->b"),
+        ("a --> x---c", joined, "x---c"),
+        ("2x-.->b", joined, "2x-.->b"),
+        ("10o --> 10o---b", joined, "10o---b"),
         ("a & b --> c", "&로 묶은 노드는 그릴 수 없어요. 선을 하나씩 써 주세요", "& b --> c"),
         ("a --> b & c", "&로 묶은 노드는 그릴 수 없어요. 선을 하나씩 써 주세요", "& c"),
         ("a---order", apart, "---order"),
@@ -461,8 +479,10 @@ fn nothing_panics(seed: u64, times: usize) {
                     assert!(!t.trim().is_empty() && !t.contains(|c| c != '\n' && is_hidden(c)), "{code}");
                 }
                 // Nothing got lost or changed places: written out, it reads the same. Not so with
-                // a hidden character inside of `#quot;`, which is a quote only without it.
-                if !code.contains('\u{202e}') {
+                // a hidden character inside of `#quot;`, which is a quote only without it, or with a
+                // backtick that comes first once the line break before it is gone.
+                let texts = f.nodes.iter().map(|n| &n.text).chain(f.edges.iter().filter_map(|e| e.text.as_ref()));
+                if !code.contains('\u{202e}') && !texts.into_iter().any(|t| t.starts_with('`')) {
                     let again = Flow { ignored: false, ..f };
                     assert_eq!(read_all(&written(&again)), Ok(again), "{code}");
                 }

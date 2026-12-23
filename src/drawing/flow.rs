@@ -130,7 +130,7 @@ const COMMENT: &str = "주석은 따로 한 줄에 써 주세요";
 const EDGES: &str = "그릴 수 있는 선은 -->, -.->, ---, <--> 네 가지예요";
 const EDGE_TEXT: &str = "선의 글은 -->|\"글\"|처럼 선 뒤에 써 주세요";
 const SHAPES: &str = "그릴 수 있는 모양은 a[\"글\"], a(\"글\"), a{\"글\"} 세 가지예요";
-const ID: &str = "id에는 영문, 숫자, _와 그 사이의 -만 쓸 수 있어요";
+const ID: &str = "id에는 영문, 숫자, _와 그 사이의 -만 쓸 수 있어요. 한글 같은 글은 a[\"글\"]처럼 써 주세요";
 
 fn problem(reason: &str, found: &str) -> Problem {
     Problem::new(reason).with_found(found)
@@ -283,6 +283,14 @@ impl Reader {
         {
             return Err(problem(ID, first_word(start)));
         }
+        // Mermaid takes the letter for the edge's start, a circle or a cross, and any number before
+        // it for the id.
+        if rest.starts_with('-') && matches!(id.trim_start_matches(|c: char| c.is_ascii_digit()), "o" | "x") {
+            return Err(problem(
+                "o나 x로 끝나는 id와 선이 붙으면 다른 선이 돼요. 선 양옆을 띄워 주세요",
+                first_word(start),
+            ));
+        }
         if RESERVED.contains(&id) {
             return Err(problem("id로 쓸 수 없는 이름이에요. 다른 이름을 써 주세요", id));
         }
@@ -420,12 +428,18 @@ fn edge(rest: &mut &str) -> Result<EdgeKind, Problem> {
         _ if text.starts_with("@{") || text.starts_with('>') => problem(SHAPES, text),
         _ if text.starts_with("==") => problem("==>는 아직 그릴 수 없어요", edge_mark(text)),
         // `-- 글 -->`, `-. 글 .->`
-        _ if edge_mark(text) == "--" && text[2..].contains("--") => problem(EDGE_TEXT, text),
-        _ if edge_mark(text) == "-." && text[2..].contains(".-") => problem(EDGE_TEXT, text),
+        // and `--ok-->`, which only starts like the edge `--o`.
+        _ if [("--", "--"), ("-.", ".-")].iter().any(|(start, end)| {
+            let apart = edge_mark(text) == *start && text[2..].contains(end);
+            apart || (text.starts_with(start) && first_word(text)[2..].trim_start_matches(['.', '-']).contains(end))
+        }) =>
+        {
+            problem(EDGE_TEXT, text)
+        }
         _ if starts_edge(text) || ["o--", "x--", "o-.", "x-."].iter().any(|e| text.starts_with(e)) => {
             problem(EDGES, edge_mark(text))
         }
-        _ => problem("노드 뒤에는 선이 와야 해요. 문장은 한 줄에 하나씩 써 주세요", text),
+        _ => problem("노드 뒤에는 선(-->, -.->, ---, <-->)이 와야 해요. 문장은 한 줄에 하나씩 써 주세요", text),
     })
 }
 
@@ -446,6 +460,9 @@ fn shape(rest: &mut &str) -> Result<Option<(String, Shape)>, Problem> {
     let mut inside = &text[1..];
     if inside.trim_start().starts_with(['[', '(', '{']) {
         return Err(problem(SHAPES, text));
+    }
+    if shape == Shape::Round && inside.starts_with('-') {
+        return Err(problem(&format!("(-로 시작하면 다른 모양이 돼요. {QUOTE_IT}"), text));
     }
     let label = label(&mut inside, close)?;
     *rest = inside;
