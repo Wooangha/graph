@@ -547,6 +547,7 @@ impl GraphEditor {
                 Ok(path) => this.pending_images.push(path),
                 Err(error) => this.notice(format!("붙여넣은 이미지를 저장하지 못했어요: {error:#}")),
             }
+            this.tell_attachments_fallback();
             cx.notify();
         });
 
@@ -1959,6 +1960,7 @@ impl GraphEditor {
                         this.upload_progress = None;
                         this.attach_failed = e.path;
                         this.notice(e.message);
+                        this.tell_attachments_fallback();
                         cx.notify();
                     })
                     .ok();
@@ -1979,6 +1981,7 @@ impl GraphEditor {
             this.update(cx, |this, cx| {
                 this.sending_chat = false;
                 this.upload_progress = None;
+                this.tell_attachments_fallback();
                 // The user moved to another graph meanwhile: the message went (or not) there.
                 let here = this.active_graph_id == key.0;
                 let conflict =
@@ -1993,11 +1996,14 @@ impl GraphEditor {
                     // whether to send it as a new request.
                     Err(_) if answered => {}
                     Ok(sent) => {
-                        if here && this.selected == Some(key.1) && this.chat.read(cx).text() == raw {
-                            this.chat.update(cx, |c, cx| c.set_text("", cx));
+                        if here && this.selected == Some(key.1) {
+                            // What went leaves the composer; text written meanwhile stays.
                             this.pending_images.retain(|p| !sent_images.contains(p));
                             this.pending_files.retain(|f| !sent_files.contains(f));
-                            this.end_rewrite(cx);
+                            if this.chat.read(cx).text() == raw {
+                                this.chat.update(cx, |c, cx| c.set_text("", cx));
+                                this.end_rewrite(cx);
+                            }
                         } else if let Some(d) = this.chat_drafts.get_mut(&draft_key)
                             && d.sent(&raw, &sent_images, &sent_files)
                         {
@@ -2046,6 +2052,13 @@ impl GraphEditor {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Once per app run: attachments went to the temp folder, which a restart may empty.
+    pub(super) fn tell_attachments_fallback(&mut self) {
+        if let Some(notice) = crate::attachments::take_fallback_notice() {
+            self.notice(notice);
+        }
     }
 
     /// `📎 첨부`: any files, several at once (attachments spec 5). Pictures become picture chips.

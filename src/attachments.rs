@@ -113,6 +113,16 @@ pub fn month_dir() -> anyhow::Result<PathBuf> {
     month_dir_in(&attachments_dir(), &fallback_dir())
 }
 
+/// Said once to the user of this process when attachments first went to the fallback folder.
+static FALLBACK_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The notice that attachments went to the temp folder, the first time this is asked after it
+/// happened (once per process).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn take_fallback_notice() -> Option<String> {
+    FALLBACK_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 fn month_dir_in(primary: &Path, fallback: &Path) -> anyhow::Result<PathBuf> {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let month = chrono::Local::now().format("%Y-%m").to_string();
@@ -123,6 +133,11 @@ fn month_dir_in(primary: &Path, fallback: &Path) -> anyhow::Result<PathBuf> {
         Err(error) => {
             WARNED.call_once(|| {
                 eprintln!("[attachments] {}을(를) 쓰지 못해 {}에 둬요: {error}", primary.display(), fallback.display());
+                *FALLBACK_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "첨부 폴더 {}을(를) 쓰지 못해 임시 폴더 {}에 뒀어요. 컴퓨터를 다시 켜면 지워질 수 있어요.",
+                    primary.display(),
+                    fallback.display()
+                ));
             });
             made(fallback).with_context(|| format!("failed to use the attachment directory {}", fallback.display()))
         }
@@ -626,11 +641,20 @@ pub fn empty_folder(dir: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
     }
     let same = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let keep: HashSet<PathBuf> = keep.iter().map(|p| same(p)).collect();
-    let mut first_error = None;
+    // What was there when it began; a file made meanwhile (a message being sent, a paste) stays,
+    // also one listed but written to after the start.
+    let started = SystemTime::now() - std::time::Duration::from_secs(2);
+    let mut listed = Vec::new();
     for month in month_folders(dir) {
-        for entry in fs::read_dir(&month)?.flatten() {
-            let path = entry.path();
-            if keep.contains(&same(&path)) {
+        let entries: Vec<PathBuf> = fs::read_dir(&month)?.flatten().map(|e| e.path()).collect();
+        listed.push((month, entries));
+    }
+    let mut first_error = None;
+    for (month, entries) in listed {
+        for path in entries {
+            // Sending and pasting make plain files; only those can be new.
+            let fresh = path.symlink_metadata().is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t >= started));
+            if fresh || keep.contains(&same(&path)) {
                 continue;
             }
             // `remove_dir_all` does not follow links inside (std's symlink-race fix).
@@ -774,7 +798,7 @@ pub struct AttachmentLink {
 
 /// The attachment links of `text`, in order, in one pass over it (and two over arrays of its
 /// length): a `[` counts only with its matching `]` right before `(<`, and `>)` closing the
-/// address. `\` escapes the next character. Links do not nest; text inside a link is not looked
+/// address, with no line break or `<` in between. `\` escapes the next character. Links do not nest; text inside a link is not looked
 /// at again.
 pub fn attachment_links(text: &str) -> Vec<AttachmentLink> {
     const NONE: usize = usize::MAX;
@@ -797,10 +821,12 @@ pub fn attachment_links(text: &str) -> Vec<AttachmentLink> {
         }
         i += 1;
     }
-    // The first `>` at or after each place.
+    // The first `>`, and the first line break or `<`, at or after each place.
     let mut next_gt = vec![NONE; n + 1];
+    let mut next_bad = vec![NONE; n + 1];
     for i in (0..n).rev() {
         next_gt[i] = if b[i] == b'>' { i } else { next_gt[i + 1] };
+        next_bad[i] = if matches!(b[i], b'\n' | b'\r' | b'<') { i } else { next_bad[i + 1] };
     }
     let mut links = Vec::new();
     let mut done = 0;
@@ -811,7 +837,9 @@ pub fn attachment_links(text: &str) -> Vec<AttachmentLink> {
         }
         let t0 = j + 3;
         let gt = next_gt[t0.min(n)];
-        if gt == NONE || b.get(gt + 1) != Some(&b')') {
+        // An address never holds a line break or `<`: a link left unfinished does not run on
+        // into the next one.
+        if gt == NONE || b.get(gt + 1) != Some(&b')') || next_bad[t0.min(n)] < gt {
             continue;
         }
         let image = i > 0 && b[i - 1] == b'!';
@@ -1617,6 +1645,7 @@ mod tests {
             // A link named like a month folder is not one.
             std::os::unix::fs::symlink(&outside, att.join("2026-11")).unwrap();
         }
+        age(&att);
         let size = folder_size(&att);
         assert!((1027..1027 + 200).contains(&size), "only the month folders, links as themselves: {size}");
         empty_folder(&att, std::slice::from_ref(&pasted)).unwrap();
@@ -1644,6 +1673,74 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(emptiable(attachments_dir_for(Path::new("/a/.."))), None);
         assert!(emptiable_dir().is_some());
+    }
+
+    /// Sets everything under `dir` (links themselves untouched) a minute old, as files sent before.
+    fn age(dir: &Path) {
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                age(&path);
+            }
+            if !meta.file_type().is_symlink() {
+                let file =
+                    if meta.is_dir() { fs::File::open(&path) } else { OpenOptions::new().write(true).open(&path) };
+                if let Ok(file) = file {
+                    let _ = file.set_modified(old);
+                }
+            }
+        }
+    }
+
+    /// Review 465, A1: a link left unfinished does not take the next attachment with it.
+    #[test]
+    fn an_unfinished_link_does_not_swallow_the_next() {
+        let doc = PathBuf::from("/tmp/a.pdf");
+        for start in ["[문서](<file:///home/u/old", "![그림](<", "[x](<file:///a\n"] {
+            let text = compose_message(start, &[], std::slice::from_ref(&doc));
+            let links = attachment_links(&text);
+            assert_eq!(links.len(), 1, "{start:?}: {links:?}");
+            assert_eq!(&text[links[0].span.clone()], "[a.pdf](<file:///tmp/a.pdf>)", "{start:?}");
+        }
+        assert!(attachment_links("[a](<file:///x\ny>)").is_empty(), "a line break in the address");
+        assert!(attachment_links("[a](<file:///x<y>)").is_empty(), "a `<` in the address");
+        let many = "[a](<file:///x<".repeat(200_000);
+        assert!(attachment_links(&many).is_empty());
+    }
+
+    /// Review 465, A2: files made after emptying began stay.
+    #[test]
+    fn emptying_leaves_what_came_meanwhile() {
+        let d = TempDir::new();
+        let att = d.0.join("att");
+        let month = att.join("2026-12");
+        fs::create_dir_all(&month).unwrap();
+        for i in 0..50 {
+            fs::write(month.join(format!("old-{i}.txt")), b"x").unwrap();
+        }
+        age(&att);
+        // Just written: a copy of a message being sent while the folder empties.
+        let fresh = month.join("1-0-new.pdf");
+        fs::write(&fresh, b"new").unwrap();
+        empty_folder(&att, &[]).unwrap();
+        assert!(fresh.is_file());
+        assert_eq!(fs::read_dir(&month).unwrap().count(), 1);
+    }
+
+    /// Review 465, A6: the app hears once that attachments went to the temp folder.
+    #[test]
+    fn falling_back_is_told_once() {
+        let d = TempDir::new();
+        fs::write(d.0.join("blocked"), b"").unwrap();
+        month_dir_in(&d.0.join("blocked"), &d.0.join("fallback")).unwrap();
+        // Another test may have fallen back first in this process; then it was told already.
+        if let Some(notice) = take_fallback_notice() {
+            assert!(notice.contains("임시 폴더") && notice.contains("다시 켜면 지워질 수 있어요"), "{notice}");
+        }
+        month_dir_in(&d.0.join("blocked"), &d.0.join("fallback")).unwrap();
+        assert_eq!(take_fallback_notice(), None);
     }
 
     /// Review 460, 1: a `[` that is not an attachment link keeps its text, and long texts with

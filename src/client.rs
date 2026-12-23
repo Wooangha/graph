@@ -202,12 +202,12 @@ impl Backend {
         }
         let secs = 15 + 2 * (bytes.len() as u64).div_ceil(1024 * 1024);
         let endpoint = format!("/api/attachments/file?name={}", encode_query_component(name));
-        let (code, body) = self.client.clone().with_timeout(Duration::from_secs(secs)).request_bytes(
-            "POST",
-            &endpoint,
-            "application/octet-stream",
-            bytes,
-        )?;
+        let (code, body) = self
+            .client
+            .clone()
+            .with_timeout(Duration::from_secs(secs))
+            .request_bytes("POST", &endpoint, "application/octet-stream", bytes)
+            .map_err(cut_connection)?;
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !(200..300).contains(&code) {
             let msg = v["error"].as_str().map(String::from).unwrap_or_else(|| format!("HTTP {code}"));
@@ -233,6 +233,18 @@ impl Backend {
         }
         Ok(bytes)
     }
+}
+
+/// An upload whose connection broke reads `연결이 끊겼어요`, not the HTTP parser's words.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn cut_connection(e: anyhow::Error) -> anyhow::Error {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let io_cut = e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof))
+    });
+    let parse_cut = e.chain().any(|c| c.to_string().contains("malformed HTTP response"));
+    if io_cut || parse_cut { anyhow!("연결이 끊겼어요") } else { e }
 }
 
 fn decode_model_catalog(response: Result<Value>) -> Result<crate::model::ModelCatalog> {
@@ -597,6 +609,16 @@ mod tests {
         assert!(!backend(json!({})).can_attach_files());
         assert!(backend(json!({ "features": ["steer", "attach_files"] })).can_attach_files());
         assert!(FEATURES.contains(&"attach_files"));
+    }
+
+    /// Review 465, A5: a broken upload says so in plain words; other errors stay.
+    #[test]
+    fn a_cut_upload_says_the_connection_broke() {
+        let said = |e: anyhow::Error| cut_connection(e).to_string();
+        assert_eq!(said(anyhow!("malformed HTTP response (no header end)")), "연결이 끊겼어요");
+        let reset = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).context("POST x");
+        assert_eq!(said(reset), "연결이 끊겼어요");
+        assert_eq!(said(anyhow!("the file is over 20 MB")), "the file is over 20 MB");
         assert!(FEATURES.contains(&"steer"));
     }
 

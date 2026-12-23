@@ -363,21 +363,25 @@ pub struct ChatDraft {
 }
 
 impl ChatDraft {
-    /// The draft of a message that was sent while another agent was open: the text and the
-    /// attachments that went are taken out (a rewrite gives back the message it put aside).
-    /// Only when the text is still what was sent. Returns whether nothing is left.
+    /// The draft of a message that was sent while another agent was open: the attachments that
+    /// went are taken out, and the text when it is still what was sent (a rewrite then gives back
+    /// the message it put aside, with chips added meanwhile). Returns whether nothing is left.
     pub fn sent(&mut self, raw: &str, images: &[std::path::PathBuf], files: &[PendingFile]) -> bool {
+        // What went is out of the draft in any case; what was added meanwhile stays.
+        self.images.retain(|p| !images.contains(p));
+        self.files.retain(|f| !files.contains(f));
         if self.text != raw {
             return false;
         }
+        let added = (std::mem::take(&mut self.images), std::mem::take(&mut self.files));
         match self.rewrite.take() {
             Some(rewrite) => *self = rewrite.prior,
-            None => {
-                self.text.clear();
-                self.images.retain(|p| !images.contains(p));
-                self.files.retain(|f| !files.contains(f));
-            }
+            None => self.text.clear(),
         }
+        // Like `end_rewrite`: chips added while it was being sent join the message put aside.
+        self.images.extend(added.0.into_iter().filter(|p| !self.images.contains(p)).collect::<Vec<_>>());
+        let files: Vec<PendingFile> = added.1.into_iter().filter(|f| !self.files.contains(f)).collect();
+        self.files.extend(files);
         self.text.trim().is_empty() && self.images.is_empty() && self.files.is_empty() && self.rewrite.is_none()
     }
 }
@@ -4008,10 +4012,29 @@ mod tests {
         };
         assert!(!d.sent("봐 줘", std::slice::from_ref(&pic), std::slice::from_ref(&doc)));
         assert_eq!((d.text.as_str(), d.images.len(), d.files.as_slice()), ("", 0, std::slice::from_ref(&later)));
-        // Changed since: left alone.
-        let mut d = ChatDraft { text: "다른 글".into(), images: vec![pic.clone()], ..Default::default() };
+        // Review 465, A4: the text changed since; it stays, the chips that went do not.
+        let mut d = ChatDraft {
+            text: "다른 글".into(),
+            images: vec![pic.clone()],
+            files: vec![later.clone()],
+            ..Default::default()
+        };
         assert!(!d.sent("봐 줘", std::slice::from_ref(&pic), &[]));
-        assert_eq!(d.images.len(), 1);
+        assert_eq!((d.text.as_str(), d.images.len(), d.files.len()), ("다른 글", 0, 1));
+        // Review 465, A3: a rewrite gives back the message it put aside, with the chip added
+        // while it was being sent.
+        let prior = ChatDraft { text: "쓰던 글".into(), files: vec![doc.clone()], ..Default::default() };
+        let rewrite = Box::new(Rewrite { request: None, in_place: true, prior });
+        let mut d = ChatDraft {
+            text: "고친 글".into(),
+            files: vec![later.clone()],
+            rewrite: Some(rewrite),
+            ..Default::default()
+        };
+        assert!(!d.sent("고친 글", &[], &[]));
+        assert_eq!(d.text, "쓰던 글");
+        assert_eq!(d.files, vec![doc, later]);
+        assert!(d.rewrite.is_none());
     }
 
     #[test]
