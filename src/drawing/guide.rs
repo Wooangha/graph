@@ -1,8 +1,11 @@
 //! What agents are told about drawings (docs/drawing-spec.md 6, 7), and which of the blocks they
 //! wrote the chat could not draw. Nothing here has a word of a block: it goes into a prompt.
 
+use std::rc::Rc;
+
 use super::chart;
 use super::fence;
+use super::figure::{Figures, Place, Shown};
 
 /// Which guide [`guide`] is. A session that was given another one is given this one, once.
 pub const VERSION: u32 = 1;
@@ -43,34 +46,31 @@ pub struct Checked {
     pub problem: Option<String>,
 }
 
-/// The most drawings in a message.
-const MAX_FIGURES: usize = 10;
-
-/// Goes through a whole message as the chat does (spec 1.1 to 1.6). Those over the limit are no
-/// problem of theirs (6.2).
+/// What the chat shows of a whole message ([`Figures`]). Those over the limit are no problem to
+/// tell of (6.2).
 pub fn check(text: &str) -> Checked {
     let mut found = Checked::default();
     let lines: Vec<&str> = text.lines().collect();
-    let (mut at, mut seen) = (0, 0);
+    let mut figures = Figures::new(Place::Finished);
+    let mut at = 0;
     while at < lines.len() {
         let Some(block) = fence::block(&lines, at, false) else {
             at += 1;
             continue;
         };
         at = block.next;
-        if block.item.is_some() || !block.lang.eq_ignore_ascii_case("chart") {
-            continue;
+        let mut problem = None;
+        let shown = figures.next(block.lang, block.closed, block.item.is_some(), || {
+            let read = chart::read(&block.code.join("\n"), block.source_bytes);
+            // The words on the screen may have some of the block's.
+            problem = read.as_ref().err().map(|p| p.without_source());
+            read.map(Rc::new)
+        });
+        match shown {
+            Shown::Figure(_) => found.drawn = true,
+            Shown::Code(_) if !block.closed => problem = Some("닫는 줄이 없어서 그림이 완성되지 않았어요".into()),
+            _ => {}
         }
-        let problem = if !block.closed {
-            Some("닫는 줄이 없어서 그림이 완성되지 않았어요".into())
-        } else {
-            seen += 1;
-            if seen > MAX_FIGURES {
-                continue;
-            }
-            chart::read(&block.code.join("\n"), block.source_bytes).err().map(|p| p.without_source())
-        };
-        found.drawn |= problem.is_none();
         found.problem = found.problem.or(problem);
     }
     found
@@ -78,6 +78,7 @@ pub fn check(text: &str) -> Checked {
 
 #[cfg(test)]
 mod tests {
+    use super::super::figure::MAX_FIGURES;
     use super::*;
 
     const GOOD: &str = "```chart\n{\"type\":\"bar\",\"title\":\"제목\",\"x\":[\"a\"],\"series\":[{\"name\":\"s\",\"values\":[1]}]}\n```";

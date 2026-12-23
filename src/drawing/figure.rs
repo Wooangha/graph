@@ -16,7 +16,7 @@ use super::chart::{self, Chart, Problem};
 use super::fence::{self, Block};
 
 /// The most drawings in a message; the blocks that fail count too.
-const MAX_FIGURES: usize = 10;
+pub(super) const MAX_FIGURES: usize = 10;
 
 /// Where a message is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
