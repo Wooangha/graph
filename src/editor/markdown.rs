@@ -222,6 +222,7 @@ impl MarkdownTextCache {
             // `visible` still holds what the last frame drew.
             state.prune();
         }
+        state.plots.values().for_each(|plot| plot.begin_frame());
         state.visible.clear();
         state.highlight.clear();
         state.blocks.begin_frame(new_scope);

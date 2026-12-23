@@ -104,6 +104,8 @@ pub struct Plot {
     offset: Cell<f32>,
     /// While the scrollbar is dragged: where on its thumb the mouse holds it.
     grab: Cell<Option<f32>>,
+    /// Whether the last frame painted its scrollbar, and so follows the mouse.
+    painted: Cell<bool>,
     laid: RefCell<Option<Laid>>,
 }
 
@@ -337,6 +339,14 @@ fn shape(text: &str, color: Hsla, window: &Window) -> ShapedLine {
 }
 
 impl Plot {
+    /// Before each frame. A scrollbar that the last one did not paint (scrolled out of view) could
+    /// miss the mouse up: still held, it would take a later drag, as of a text selection.
+    pub fn begin_frame(&self) {
+        if !self.painted.replace(false) {
+            self.grab.set(None);
+        }
+    }
+
     /// The layout for a place `width` wide, made anew only when something it depends on changed.
     fn lay_out(&self, chart: &Rc<Chart>, width: f32, window: &Window) -> Rc<Layout> {
         let font = window.text_style().font();
@@ -365,6 +375,7 @@ impl Plot {
         track: Hitbox,
         window: &mut Window,
     ) {
+        self.painted.set(true);
         let view = f32::from(bounds.size.width);
         let (start, len) = thumb(view, content, self.offset.get());
         let top = bounds.bottom() - px((SCROLL_ROOM + SCROLLBAR) / 2.);
@@ -593,6 +604,23 @@ mod tests {
         for (x, y, moves) in [(0., 30., false), (30., 0., true), (-30., 4., true), (4., -30., false), (0., 0., false)] {
             assert_eq!(sideways(point(px(x), px(y))), moves, "{x} {y}");
         }
+    }
+
+    #[test]
+    fn a_plot_out_of_view_is_not_held_any_more() {
+        let plot = Plot::default();
+        plot.painted.set(true);
+        plot.grab.set(Some(3.));
+        // Each move of a drag paints it again.
+        for _ in 0..3 {
+            plot.begin_frame();
+            assert_eq!(plot.grab.get(), Some(3.));
+            plot.painted.set(true);
+        }
+        // This frame does not paint it, so the next one starts without the hold.
+        plot.begin_frame();
+        plot.begin_frame();
+        assert_eq!(plot.grab.get(), None);
     }
 
     #[test]
