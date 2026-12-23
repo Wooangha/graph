@@ -151,7 +151,7 @@ use std::time::{Duration, Instant};
 use crate::model::{Graph, Project};
 
 /// Graph MCP tool names exposed to agents.
-const OUR_TOOLS: [&str; 10] = [
+const OUR_TOOLS: [&str; 11] = [
     "list_peers",
     "send_message",
     "notify",
@@ -162,6 +162,7 @@ const OUR_TOOLS: [&str; 10] = [
     "spawn_node",
     "archive_node",
     "ask",
+    "drawing_guide",
 ];
 
 #[derive(Clone)]

@@ -1,5 +1,5 @@
-//! What each session was told about drawings (docs/drawing-spec.md 6): the guide, once, where the
-//! system prompt is read only when the session begins; and why a block of the turn before wasn't
+//! What each session was told about drawings (docs/drawing-spec.md 6): that the app draws, once,
+//! where the system prompt is read only when the session begins; and why a block of the turn before wasn't
 //! drawn. Both go in front of the turn's message, and neither shows in the chat.
 
 use std::collections::HashSet;
@@ -17,7 +17,7 @@ const MAX_PROBLEMS: u32 = 3;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DrawingTold {
-    /// Which guide it has ([`guide::VERSION`]); 0 for one that began before there was any.
+    /// Which guide it was given ([`guide::VERSION`]); 0 for one that began before there was any.
     pub version: u32,
     /// How many problems it was told of since it last drew without one.
     pub problems: u32,
@@ -51,11 +51,11 @@ impl DrawingTold {
     }
 
     /// What the session's next turn is told, and takes it as told. `first`: the session begins, so
-    /// its system prompt has the guide.
+    /// its system prompt has the hint.
     fn next_note(&mut self, first: bool, nonce: &str) -> Option<DrawingNote> {
-        if first || self.version != guide::VERSION {
+        if first || !guide::is_enough(self.version) {
             *self = Self { version: guide::VERSION, ..Self::default() };
-            return (!first).then(|| DrawingNote::Guide(guide::guide_note(nonce)));
+            return (!first).then(|| DrawingNote::Guide(guide::hint_note(nonce)));
         }
         Some(DrawingNote::LastTurn(match self.next.take()? {
             Next::Problem(problem) => {

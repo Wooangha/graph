@@ -4,26 +4,36 @@
 use super::figure::{Figures, Lang, Place, Shown};
 use super::{fence, flow};
 
-/// Which guide [`guide`] is. A session that was given another one is given this one, once.
-pub const VERSION: u32 = 2;
+/// Which [`HINT`] this is: that of the first apps, 1 and 2, was the whole [`guide`].
+pub const VERSION: u32 = 3;
+
+/// Whether a session that was given `version` can do without [`hint_note`]: 2 told it all the
+/// tool does now. 1 had no flowcharts, and a later app's may have what this one doesn't draw.
+pub fn is_enough(version: u32) -> bool {
+    (2..=VERSION).contains(&version)
+}
+
+/// What every agent's system prompt has (spec 7, [지시문]). How to write one is in the tool, so
+/// that a turn without a drawing doesn't pay for it.
+pub const HINT: &str = "- The app draws charts (bar, horizontal bar, line) and flowcharts in the chat. Use one only when it is clearer than text or a table. Before you write one, call the tool `drawing_guide` for the format.";
 
 /// Spec 7, [공통].
 const COMMON: &str = "Drawing: the app shows the code blocks below as pictures in the chat. Use one only when it is clearer than text or a table, and also state the main point in words. Always close the fence. At most 10 per message. To show such code without drawing it, put the whole block inside a ````text fence.";
 
 /// Spec 7, [순서도].
-const FLOW: &str = r#"- Flowchart: ```mermaid with `flowchart TD` (or LR). Shapes a["글"], a("글"), a{"글"}; edges -->, -.->, ---, <--> with a space on both sides, and text as -->|"글"|. Ids: letters, digits, _ or - only, never "end". Put every label in double quotes; inside one write #quot; for a quote (not \") and <br/> for a line break. One statement per line; comments on their own line. No subgraph, ==>, &, styles, links or other HTML. Aim for 20 nodes or fewer (limit 40)."#;
+const FLOW: &str = r#"- Flowchart: ```mermaid with `flowchart TD` (or LR). Shapes a["글"], a("글"), a{"글"}; edges -->, -.->, ---, <--> with a space on both sides, and text as -->|"글"|. Ids: letters, digits, _ or - only, and none of these words: end, graph, flowchart, subgraph, direction, class, classDef, style, linkStyle, click. Put every label in double quotes; inside one write #quot; for a quote (not \") and <br/> for a line break. One statement per line; comments on their own line. No subgraph, ==>, &, styles, links or other HTML. Aim for 20 nodes or fewer (limit 40)."#;
 
 /// Spec 7, [차트].
 const CHART: &str = r#"- Chart: ```chart with one JSON object: {"type":"bar","title":"월별 처리","unit":"건","x":["1월","2월"],"series":[{"name":"완료","values":[42,null]}]}. type is bar, hbar (horizontal, good for long names) or line. Only unit is optional; no other fields. One plain number per x item, or null if not measured (never 0 for missing). At most 4 series, and 60 bars (x items × series)."#;
 
-/// What an agent has to know to draw, as its system prompt has it.
+/// What an agent has to know to draw: the answer of the tool `drawing_guide`.
 pub fn guide() -> String {
     format!("{COMMON}\n{FLOW}\n{CHART}")
 }
 
-/// The guide for a session that read its system prompt before this version (spec 6.1).
-pub fn guide_note(nonce: &str) -> String {
-    format!("[drawing guide] what the app draws in the chat now · #{nonce}\n{}\n--- end #{nonce}", guide())
+/// The hint for a session that read its system prompt before there was one (spec 6.1).
+pub fn hint_note(nonce: &str) -> String {
+    format!("[drawing guide] what the app draws in the chat now · #{nonce}\n{HINT}\n--- end #{nonce}")
 }
 
 /// Tells an agent that a block of its last turn wasn't drawn (spec 6.2), with how to write
@@ -125,6 +135,7 @@ mod tests {
             rest.split_once(&format!("\n{fence}\n")).unwrap().0.to_string()
         };
         assert_eq!(guide(), format!("{}\n{}\n{}", words("공통"), words("순서도"), words("차트")));
+        assert_eq!(HINT, words("지시문"));
     }
 
     fn read_flow(code: &str) -> Result<flow::Flow, flow::Problem> {
@@ -167,7 +178,6 @@ mod tests {
             "subgraph 묶음\na --> b\nend",
             "a ==> b",
             "a & b --> c",
-            "end --> a",
             "가 --> 나",
             r#"a["말 \"글\""]"#,
             "a --> b c --> d",
@@ -175,6 +185,13 @@ mod tests {
             "direction LR",
         ] {
             assert!(read_flow(&format!("flowchart TD\n{refused}")).is_err(), "{refused}");
+        }
+        let words: Vec<&str> = between("none of these words: ", ". Put").split(", ").collect();
+        assert!(words.len() == flow::RESERVED.len() && flow::RESERVED.iter().all(|word| words.contains(word)));
+        for word in words {
+            // Refused, or taken for a setting and left out.
+            let flow = read_flow(&format!("flowchart TD\na --> b\n{word} --> c"));
+            assert!(flow.is_err() || flow.is_ok_and(|flow| flow.edges.len() == 1 && flow.ignored), "{word}");
         }
         assert!(FLOW.contains(&format!("(limit {})", flow::MAX_NODES)));
         let nodes = |n: usize| (0..n).fold("flowchart TD".to_string(), |code, i| code + &format!("\nn{i}"));
@@ -203,7 +220,7 @@ mod tests {
         assert!(COMMON.contains(&format!("At most {MAX_FIGURES} per message")));
         // Quoted by an agent, a note or the guide opens no block that is read.
         let failed = |lang| problem_note(&Problem { lang, reason: "이유".into() }, "abc123");
-        for text in [guide(), guide_note("abc123"), failed(Lang::Chart), failed(Lang::Mermaid), other_note("abc123")] {
+        for text in [guide(), hint_note("abc123"), failed(Lang::Chart), failed(Lang::Mermaid), other_note("abc123")] {
             assert_eq!(check(&text), Checked::default(), "{text}");
         }
     }

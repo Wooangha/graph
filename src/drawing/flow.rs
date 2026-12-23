@@ -171,7 +171,7 @@ pub fn is_other_diagram(code: &str) -> bool {
 const STYLES: [&str; 3] = ["style", "classDef", "linkStyle"];
 /// Statements that are left out.
 const LEFT_OUT: [&str; 5] = ["style", "classDef", "class", "linkStyle", "click"];
-const RESERVED: [&str; 10] =
+pub(super) const RESERVED: [&str; 10] =
     ["end", "subgraph", "direction", "style", "classDef", "class", "linkStyle", "click", "graph", "flowchart"];
 
 const QUOTE_IT: &str = "글을 큰따옴표로 감싸 주세요";

@@ -242,6 +242,7 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         None => Err("post_group needs `content`".to_string()),
                     },
                     "ask" => rt.tool_ask(node, args),
+                    "drawing_guide" => Ok(crate::drawing::guide::guide().into()),
                     "add_member" => rt.tool_add_member(node, args),
                     "spawn_node" => rt.tool_spawn_node(node, args),
                     "spawn_group" => rt.tool_spawn_group(node, args),
@@ -269,7 +270,11 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
             };
             let kept = change.is_none_or(|c| c.is_kept());
             match out.and_then(|v| if kept { Ok(v) } else { Err(STOPPING.to_string()) }) {
-                Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }], "isError": false }),
+                Ok(v) => {
+                    // A text goes as it is: quoted, its own quotes would read as escaped.
+                    let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+                    json!({ "content": [{ "type": "text", "text": text }], "isError": false })
+                }
                 Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
             }
         }
@@ -508,6 +513,11 @@ pub(crate) fn tool_defs() -> Value {
                 "required": ["target"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "drawing_guide",
+            "description": "How to write the charts and flowcharts the app draws in the chat.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "get_graph",
@@ -754,6 +764,33 @@ mod tests {
                 .unwrap()
                 .contains(&json!(""))
         );
+    }
+
+    /// For every agent, also one that may only read; as text, not as a quoted string.
+    #[test]
+    fn every_agent_may_read_how_to_draw() {
+        let rt = AgentRuntime::inert();
+        let mut graph = Graph::default();
+        for runtime in Runtime::ALL {
+            let id = graph.add_agent(runtime, 0., 0.);
+            let node = graph.node_mut(id).unwrap();
+            (node.allow_shell, node.allow_web, node.allow_spawn, node.allow_edit_graph) = (false, false, false, false);
+        }
+        rt.sync_graph(&graph);
+        for node in graph.nodes.iter().map(|n| n.id) {
+            let list = handle(&rt, node, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+            let tools = list["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.iter().filter(|t| t["name"] == "drawing_guide").count(), 1);
+            for args in [json!({}), Value::Null] {
+                let out = call(&rt, node, "drawing_guide", args);
+                assert_eq!(out["isError"], false);
+                assert_eq!(out["content"][0]["text"], crate::drawing::guide::guide());
+            }
+        }
+        // What every turn pays for the tool stays small (drawing spec 7).
+        let defs = tool_defs();
+        let def = defs.as_array().unwrap().iter().find(|t| t["name"] == "drawing_guide").unwrap().to_string();
+        assert!(def.len() + crate::drawing::guide::HINT.len() < crate::drawing::guide::guide().len() / 2, "{def}");
     }
 
     #[test]

@@ -521,6 +521,7 @@ fn call_brief(name: &str, input: &Value) -> String {
                 };
             }
         }
+        "drawing_guide" => return "그리는 법 읽기".into(),
         "edit_graph" => {
             if let Some(changes) = input["changes"].as_array() {
                 let one = |c: &Value| {

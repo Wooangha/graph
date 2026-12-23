@@ -322,7 +322,7 @@ impl State {
              Your peers right now:\n{peers}",
             me = self.profile_of(node).one_line(),
             guide = crate::capabilities::DELEGATION_GUIDE,
-            drawing = crate::drawing::guide::guide(),
+            drawing = crate::drawing::guide::HINT,
             ws = self
                 .graph
                 .workdir_for(node)

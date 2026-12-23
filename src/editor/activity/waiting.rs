@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::runtime::{InboxItem, LogEntry, LogKind, NodeState, Party, Request, Status, waiting_inbox};
 
 use super::QueueRow;
-use crate::editor::theme::preview;
+use crate::editor::{figure::fold_figures, theme::preview};
 
 /// How long a message sent to an idle node shows as an ordinary bubble first (spec 3).
 pub const GRACE: Duration = Duration::from_secs(1);
@@ -284,7 +284,11 @@ pub fn waiting_view(
                 };
                 view.others.rows.push(QueueRow {
                     who: format!("{from} · 요청 #{id}"),
-                    preview: format!("{}{}", if asked { "질문 · " } else { "" }, preview(&req.content, 80)),
+                    preview: format!(
+                        "{}{}",
+                        if asked { "질문 · " } else { "" },
+                        preview(&fold_figures(&req.content), 80)
+                    ),
                     time: req.created_at.clone(),
                 });
             }
@@ -297,7 +301,7 @@ pub fn waiting_view(
                 }
                 view.others.rows.push(QueueRow {
                     who: format!("{} {} · 요청 #{child}", name_of(*from), if *error { "오류" } else { "답장" }),
-                    preview: preview(content, 80),
+                    preview: preview(&fold_figures(content), 80),
                     time: String::new(),
                 });
             }
@@ -459,6 +463,21 @@ mod tests {
             created_ms: 1,
             ..Default::default()
         }
+    }
+
+    /// A drawing in another agent's message shows as its name, not its source.
+    #[test]
+    fn a_drawing_in_a_waiting_message_is_named() {
+        let flow = "봐 주세요.\n```mermaid\nflowchart TD\na --> b\n```\n끝";
+        let chart = "```chart\n{\"type\":\"bar\",\"title\":\"처리\",\"x\":[\"a\"],\"series\":[{\"name\":\"s\",\"values\":[1]}]}\n```";
+        let requests = HashMap::from([(2, request(2, Party::Node(5), flow)), (6, request(6, Party::Node(1), "child"))]);
+        let reply = InboxItem::Reply { child: 6, from: 5, content: chart.into(), error: false, notice: false };
+        let mut st = node_with(vec![InboxItem::Request(2), reply]);
+        st.status = Status::Running;
+        let name = |n: u64| format!("agent-{n}");
+        let view = waiting_view(&st, &requests, "g", 1, false, false, &mut Grace::default(), Instant::now(), &name);
+        let shown: Vec<&str> = view.others.rows.iter().map(|r| r.preview.as_str()).collect();
+        assert_eq!(shown, ["봐 주세요. (순서도) 끝", "(차트: 처리)"]);
     }
 
     /// U8, U15: what waits is sorted into the user's messages and one line for the rest; the

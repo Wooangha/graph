@@ -16,7 +16,8 @@ impl AgentRuntime {
     pub fn tools_for(&self, node: u64) -> Vec<&'static str> {
         let s = self.lock();
         let g = &s.graph;
-        let mut out = vec!["list_peers", "send_message", "notify", "reply_message", "cancel_request", "ask"];
+        let mut out =
+            vec!["list_peers", "send_message", "notify", "reply_message", "cancel_request", "ask", "drawing_guide"];
         let Some(n) = g.node(node) else { return out };
         if n.allow_spawn && !n.archived && (n.group.is_none() || g.is_leader(node)) {
             out.extend(["spawn_node", "archive_node", "spawn_group", "archive_group", "peek_log"]);

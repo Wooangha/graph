@@ -6,7 +6,7 @@ use super::drawing_notes::DrawingTold;
 use super::scheduler::{TurnJob, TurnOutcome};
 use super::types::LogMeta;
 use super::{AgentRuntime, KillReason, LogKind, Status, USER_NAME};
-use crate::drawing::guide::{self, VERSION};
+use crate::drawing::guide::{self, HINT, VERSION};
 use crate::model::{Graph, Project, Runtime};
 
 const GOOD: &str =
@@ -131,9 +131,9 @@ fn a_session_from_before_is_given_the_guide_once_and_a_new_one_has_it() {
         let job = g.turn();
         let text = prompt(&job);
         assert_eq!(text.matches(GUIDE).count(), 1, "{runtime:?}: {text}");
-        assert!(text.contains(&guide::guide()) && !text.contains("==="), "{text}");
+        assert!(text.contains(&HINT) && !text.contains("==="), "{text}");
         // Shown nowhere in the chat.
-        assert!(!g.rt.lock().nodes[&g.id].log.iter().any(|e| e.text.contains("Drawing: ")));
+        assert!(!g.rt.lock().nodes[&g.id].log.iter().any(|e| e.text.contains(HINT)));
         g.says(&job, "done");
         assert_eq!(g.told(), (VERSION, 0));
         let job = g.turn();
@@ -146,7 +146,7 @@ fn a_session_from_before_is_given_the_guide_once_and_a_new_one_has_it() {
         let new = agent(runtime);
         let job = new.turn();
         let text = prompt(&job);
-        assert!(text.contains(&guide::guide()) && !text.contains(GUIDE), "in its system prompt");
+        assert!(text.contains(&HINT) && !text.contains(GUIDE), "in its system prompt");
         assert_eq!(new.told(), (VERSION, 0));
         new.says(&job, "done");
         assert!(!prompt(&new.turn()).contains(GUIDE));
@@ -157,13 +157,13 @@ fn a_session_from_before_is_given_the_guide_once_and_a_new_one_has_it() {
 fn claude_has_it_in_every_turn_s_system_prompt_and_claude_cmd_is_given_it() {
     let g = older(Runtime::ClaudeCli);
     let job = g.turn();
-    assert!(!claude(&job, "/usr/bin/claude").contains("Drawing: "));
-    assert!(job.system.contains(&guide::guide()));
+    assert!(!claude(&job, "/usr/bin/claude").contains(HINT));
+    assert!(job.system.contains(&HINT));
     let batch = claude(&job, "C:/npm/claude.cmd");
     assert_eq!(batch.matches(GUIDE).count(), 1, "{batch}");
     // Its first turn has the whole system prompt instead.
     let first = claude(&TurnJob { first_turn: true, ..job }, "C:/npm/claude.cmd");
-    assert!(!first.contains(GUIDE) && first.contains(&guide::guide()));
+    assert!(!first.contains(GUIDE) && first.contains(&HINT));
 }
 
 /// After the setup, the notices and the peers; before the message, whatever comes in front.
@@ -184,7 +184,7 @@ fn the_guide_comes_right_before_the_message() {
     assert!(order.is_sorted(), "{order:?}: {text}");
     // The same marker as the turn's other blocks, and nothing between it and the message.
     let nonce = text.split_once("[request ").unwrap().1.split_once('#').unwrap().1[..6].to_string();
-    assert!(text.contains(&format!("{}\n\n[request ", guide::guide_note(&nonce))), "{text}");
+    assert!(text.contains(&format!("{}\n\n[request ", guide::hint_note(&nonce))), "{text}");
 }
 
 /// What the app adds for a message's files comes after it, and moves the guide nowhere.
@@ -201,7 +201,7 @@ fn the_guide_comes_before_a_message_with_files() {
         g.rt.user_message(g.id, message.clone()).unwrap();
         let job = g.next();
         let text = prompt(&job);
-        assert!(text.len() > job.prompt.len() + guide::guide().len(), "the files are told of: {text}");
+        assert!(text.len() > job.prompt.len() + HINT.len(), "the files are told of: {text}");
         let (before, after) = text.split_once(GUIDE).unwrap();
         assert!(!before.contains("이걸 봐"), "{text}");
         let (_, after) = after.split_once("\n--- end #").unwrap();
@@ -280,22 +280,47 @@ fn another_diagram_is_told_of_once() {
     assert_eq!(g.told(), (VERSION, 0));
 }
 
-/// Of a session that has guide 1, from the app before flowcharts.
+/// What an open session is told, by the guide it was given (spec 6.1). 0 and 1 don't know of all
+/// that is drawn, nor does this app know what a later one told. 2 had the whole format.
 #[test]
-fn a_session_with_guide_1_is_given_this_one_once() {
-    let g = agent(Runtime::CodexCli);
-    g.says(&g.turn(), "done");
-    let g = g.restart(|p| {
-        let told = serde_json::from_str(r#"{"version":1,"problems":2}"#).unwrap();
-        p.drawing_told.insert(g.id, told);
-    });
-    let job = g.turn();
-    let text = prompt(&job);
-    assert_eq!(text.matches(GUIDE).count(), 1);
-    assert!(text.contains("- Flowchart: ") && text.contains("- Chart: "), "{text}");
-    assert_eq!(g.told(), (VERSION, 0));
-    g.says(&job, "done");
-    assert!(!prompt(&g.turn()).contains(GUIDE));
+fn an_open_session_is_given_the_hint_only_if_it_needs_it() {
+    for runtime in [Runtime::CodexCli, Runtime::Agy] {
+        for (version, is_given) in [(0, true), (1, true), (2, false), (VERSION, false), (VERSION + 1, true)] {
+            let g = agent(runtime);
+            g.says(&g.turn(), "done");
+            let g = g.restart(|p| {
+                let told = serde_json::from_str(&format!(r#"{{"version":{version},"problems":2}}"#)).unwrap();
+                p.drawing_told.insert(g.id, told);
+            });
+            let job = g.turn();
+            let text = prompt(&job);
+            assert_eq!(text.matches(GUIDE).count(), usize::from(is_given), "{runtime:?} {version}: {text}");
+            assert_eq!(text.matches(HINT).count(), usize::from(is_given), "{version}");
+            assert!(!text.contains("- Flowchart: ") && !text.contains("- Chart: "), "{text}");
+            // One that keeps its guide keeps its count of failures too.
+            assert_eq!(g.told(), if is_given { (VERSION, 0) } else { (version, 2) });
+            g.says(&job, BAD_FLOW);
+            let text = prompt(&g.turn());
+            assert!(!text.contains(GUIDE) && text.contains(FAILED) && text.contains("- Flowchart: "), "{text}");
+        }
+    }
+}
+
+/// The system prompt says that there is a tool, and leaves how to write one to it.
+#[test]
+fn the_system_prompt_names_the_tool_and_has_no_format() {
+    assert!(HINT.contains("`drawing_guide`") && super::OUR_TOOLS.contains(&"drawing_guide"));
+    for runtime in Runtime::ALL {
+        let g = agent(runtime);
+        let job = g.turn();
+        assert_eq!(job.system.matches(HINT).count(), 1);
+        for format in ["```", "flowchart TD", "\"series\"", "mermaid"] {
+            assert!(!job.system.contains(format), "{format}");
+        }
+        // Written without the tool, it is drawn, or told of, all the same.
+        g.says(&job, &format!("{FLOW}\n{GOOD}"));
+        assert!(!prompt(&g.turn()).contains("[drawing "));
+    }
 }
 
 #[test]

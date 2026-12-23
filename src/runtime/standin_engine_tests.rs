@@ -977,7 +977,10 @@ fn the_run_and_the_own_session_are_told_of_drawings_apart() {
     t.block(Runtime::CodexCli, 3 * DAY);
     t.send(core, "first");
     let job = t.turn(t.now);
-    assert!(job.drawing_guide.is_none() && job.system.contains("Drawing: "), "its system prompt has it");
+    assert!(
+        job.drawing_guide.is_none() && job.system.contains(crate::drawing::guide::HINT),
+        "its system prompt has it"
+    );
     assert_eq!(of_run(&t), (version, 0));
     stream(&t.rt, &job, &claude("```chart\n{\n```"), t.now);
 
