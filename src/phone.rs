@@ -1,7 +1,19 @@
 //! Using Wovi from a phone (docs/mobile-spec.md 4, 5): the connected devices, the codes that
 //! connect them, and the way in through Tailscale Serve. No HTTP here: `remote` calls this.
 
+mod code;
+mod link;
+mod public;
+mod store;
+mod tailscale;
+mod timing;
+
 use serde::{Deserialize, Serialize};
+
+#[allow(unused_imports)] // the HTTP side takes them
+pub use link::{CodeError, NotSaved, PairError, Paired, PhoneLink, STOPPED_TEXT, new_token};
+#[allow(unused_imports)]
+pub use timing::PortStep;
 
 /// What `/api/phone` answers (spec 4.7), and what the app's card shows. Every call that changes
 /// something answers with it too. Never a token, its hash or a code.
