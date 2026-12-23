@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,at:[0,0,0],open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent for as long as the tab lives:
 // {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
@@ -61,7 +61,9 @@ function closeLine(e){log.open.delete(e.seq);renderLog();}
 function atBottom(){const b=$("log");return b.scrollHeight-b.scrollTop-b.clientHeight<60;}
 // `log.follow`: the end was looked at last. It stays in sight as lines come, and as bands and the
 // composer take room from the log.
-function toBottom(){const b=$("log");log.follow=true;b.scrollTop=b.scrollHeight;$("newLines").hidden=true;}
+function toBottom(){const b=$("log");log.follow=true;b.scrollTop=b.scrollHeight;scrolled();$("newLines").hidden=true;}
+// Where the log stands: another place in the same room is somebody's scrolling.
+function scrolled(){const b=$("log"),was=log.at,at=[b.scrollTop,b.scrollHeight,b.clientHeight];log.at=at;return {moved:at[0]!==was[0],resized:at[1]!==was[1]||at[2]!==was[2]};}
 // Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
 // their button (`fitFolds`), so this doesn't guess at the width.
 function foldable(e,cls,text,lines){
@@ -158,7 +160,14 @@ function renderLog(keep){
   else if(follow)toBottom();
   else if(made.length&&box.scrollHeight>height)$("newLines").hidden=false;
 }
-$("log").addEventListener("scroll",()=>{log.follow=atBottom();if(log.follow)$("newLines").hidden=true;},{passive:true});
+// The event comes a moment later: by then lines or a band may have changed the room, which moves
+// the place by itself. That doesn't end the following; only scrolling does.
+$("log").addEventListener("scroll",()=>{
+  const {moved,resized}=scrolled();
+  if(log.follow&&resized){toBottom();return;}
+  if(!moved)return;
+  log.follow=atBottom();if(log.follow)$("newLines").hidden=true;
+},{passive:true});
 if(window.ResizeObserver)new ResizeObserver(()=>{if(log.follow)toBottom();}).observe($("log"));
 $("newLines").onclick=toBottom;
 
