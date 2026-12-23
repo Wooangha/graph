@@ -60,9 +60,9 @@ pub struct RowKey {
 }
 
 impl RowKey {
-    /// `sources`: which of the row's charts show their source (`MarkdownTextCache::sources_sig`).
-    pub fn with_sources(self, sources: u64) -> Self {
-        Self { sig: (self.sig.0 ^ sources, self.sig.1), ..self }
+    /// `figures`: how the row's drawings are shown (`MarkdownTextCache::figures_sig`).
+    pub fn with_figures(self, figures: u64) -> Self {
+        Self { sig: (self.sig.0 ^ figures, self.sig.1), ..self }
     }
 }
 
@@ -156,6 +156,14 @@ impl FeedList {
         }
     }
 
+    /// Before a drawing in `row` gets lower by `by`, above what the reader looks at: that stays where
+    /// it is, or comes down as far as the row goes. The next `sync` has to have the row measured.
+    pub fn shorten(&self, row: u64, by: f32) {
+        if let Some(anchor) = self.anchor().filter(|anchor| anchor.id.num() == row) {
+            self.restore(Anchor { offset: (anchor.offset - by).max(0.), ..anchor });
+        }
+    }
+
     /// Completes an anchor below the viewport after the leading overdraw has been measured.
     /// A reader who scrolled in the meantime keeps their new position.
     pub fn finish_restore(&self, anchor: Anchor) -> bool {
@@ -214,7 +222,7 @@ mod tests {
         let chart = "```chart\n{}\n```";
         let rows = [RowId::Card(1), RowId::Card(2), RowId::Draft, RowId::WaitMine(1), RowId::WaitMine(2)];
         let keys = |sources: &Sources| -> Vec<RowKey> {
-            rows.iter().map(|id| RowKey { id: *id, sig: (7, 1) }.with_sources(sources.sig(id.num()))).collect()
+            rows.iter().map(|id| RowKey { id: *id, sig: (7, 1) }.with_figures(sources.sig(id.num()))).collect()
         };
         let mut sources = Sources::default();
         let drawn = keys(&sources);
@@ -282,6 +290,27 @@ mod tests {
         rows.iter_mut().for_each(|r| r.sig.1 = 7);
         l.sync(rows, true);
         assert_eq!(at(&l), (4, 12.));
+    }
+
+    #[test]
+    fn a_folded_drawing_leaves_what_is_under_it_in_place() {
+        let mut l = FeedList::new();
+        l.sync(cards(&[10, 20, 30]), false);
+        for (offset, row, by, left) in [
+            (2400., 20, 1500., 900.),
+            // Its top is as far as it goes.
+            (300., 20, 1500., 0.),
+            // The drawing is in a row below the first one seen: nothing above that moves.
+            (300., 30, 1500., 300.),
+        ] {
+            l.restore(Anchor { id: RowId::Card(20), offset });
+            l.shorten(row, by);
+            assert_eq!(at(&l), (1, left), "{offset} {row}");
+        }
+        // At the very end the list stays there.
+        l.scroll_to_bottom();
+        l.shorten(30, 100.);
+        assert_eq!(at(&l), (3, 0.));
     }
 
     #[test]

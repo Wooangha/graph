@@ -12,8 +12,8 @@
 //! }
 //! ```
 
-// Nothing calls it yet: the layout (D5) and the screen (D6) come next. Remove this then.
-#![allow(dead_code)]
+// The backend shows no drawing.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use std::collections::HashMap;
 
@@ -118,6 +118,38 @@ pub fn read(code: &str, source_bytes: usize) -> Result<Flow, Problem> {
     reader.finish()
 }
 
+/// What a block's first statement says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// `flowchart` or `graph`, in any case, so also one that [`read`] refuses.
+    Flowchart,
+    /// Something else: another of Mermaid's diagrams, or nothing it knows.
+    Other,
+    /// There is none yet, or its end isn't there: `flowch` can still become either.
+    Unknown,
+}
+
+/// How a block starts, of which only the first part may be there. `code` as for [`read`], which
+/// takes the same statement for the head.
+pub fn opening(code: &str) -> Opening {
+    let mut lines = code.split(['\n', '\r']).peekable();
+    while let Some(line) = lines.next() {
+        let (text, ended) = match parts(line).find(|part| *part != Part::Setting) {
+            Some(Part::Statement { text, ended }) => (text, ended),
+            Some(Part::BrokenSetting(text)) => (text, false),
+            Some(Part::Setting) | None => continue,
+        };
+        return if is_head(first_word(text)) {
+            Opening::Flowchart
+        } else if ended || lines.peek().is_some() {
+            Opening::Other
+        } else {
+            Opening::Unknown
+        };
+    }
+    Opening::Unknown
+}
+
 /// `;` in these goes on with the statement when a style's `name:` follows.
 const STYLES: [&str; 3] = ["style", "classDef", "linkStyle"];
 /// Statements that are left out.
@@ -187,28 +219,15 @@ impl Reader {
         Ok(Flow { direction, nodes: nodes.collect(), edges: self.edges, ignored: self.ignored })
     }
 
-    /// One line: a comment, a setting, or statements (3.1, 3.3).
     fn line(&mut self, line: &str) -> Result<(), Problem> {
-        let line = line.trim();
-        if line.starts_with("%%{") {
-            if line.find("}%%").is_none_or(|end| end + 3 != line.len()) {
-                return Err(problem("%%{ }%% 설정은 한 줄에 하나만 써 주세요", line));
+        for part in parts(line) {
+            match part {
+                Part::Statement { text, .. } => self.statement(text)?,
+                Part::Setting => self.ignored = true,
+                Part::BrokenSetting(text) => {
+                    return Err(problem("%%{ }%% 설정은 한 줄에 하나만 써 주세요", text));
+                }
             }
-            self.ignored = true;
-            return Ok(());
-        }
-        if line.starts_with("%%") {
-            return Ok(());
-        }
-        let mut rest = line;
-        while !rest.is_empty() {
-            let end = statement_end(rest);
-            let statement = rest[..end.unwrap_or(rest.len())].trim();
-            if !statement.is_empty() {
-                self.statement(statement)?;
-            }
-            // Past its `;`.
-            rest = end.map_or("", |end| &rest[end + 1..]);
         }
         Ok(())
     }
@@ -322,6 +341,45 @@ impl Reader {
     }
 }
 
+/// What a line has in it, but for comments and empty statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part<'a> {
+    /// `ended`: by a `;`, not by the line's end.
+    Statement { text: &'a str, ended: bool },
+    /// `%%{…}%%`
+    Setting,
+    /// The whole line, which only starts like one.
+    BrokenSetting(&'a str),
+}
+
+/// One line: a comment, a setting, or statements (3.1, 3.3).
+fn parts(line: &str) -> impl Iterator<Item = Part<'_>> {
+    let line = line.trim();
+    let setting = line.starts_with("%%{").then(|| match line.find("}%%") {
+        Some(end) if end + 3 == line.len() => Part::Setting,
+        _ => Part::BrokenSetting(line),
+    });
+    let mut rest = if line.starts_with("%%") { "" } else { line };
+    let statements = std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let end = statement_end(rest);
+            let text = rest[..end.unwrap_or(rest.len())].trim();
+            // Past its `;`.
+            rest = end.map_or("", |end| &rest[end + 1..]);
+            if !text.is_empty() {
+                return Some(Part::Statement { text, ended: end.is_some() });
+            }
+        }
+        None
+    });
+    setting.into_iter().chain(statements)
+}
+
+/// Whether the word is meant to start a flowchart: `head` takes it only in small letters.
+fn is_head(word: &str) -> bool {
+    ["flowchart", "graph"].iter().any(|head| word.eq_ignore_ascii_case(head))
+}
+
 /// `flowchart TD` (3.2).
 fn head(text: &str) -> Result<Direction, Problem> {
     let mut words = text.split_whitespace();
@@ -330,9 +388,10 @@ fn head(text: &str) -> Result<Direction, Problem> {
         return Err(Problem::new("---로 감싼 머리말은 지원하지 않아요"));
     }
     if !matches!(word, "flowchart" | "graph") {
-        return Err(match word.to_ascii_lowercase().as_str() {
-            "flowchart" | "graph" => problem("flowchart와 graph는 소문자로 써 주세요", word),
-            _ => problem("순서도만 그릴 수 있어요. 첫 줄은 flowchart TD나 flowchart LR이어야 해요", word),
+        return Err(if is_head(word) {
+            problem("flowchart와 graph는 소문자로 써 주세요", word)
+        } else {
+            problem("순서도만 그릴 수 있어요. 첫 줄은 flowchart TD나 flowchart LR이어야 해요", word)
         });
     }
     let direction = match direction {

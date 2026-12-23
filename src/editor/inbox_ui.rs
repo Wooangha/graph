@@ -947,6 +947,7 @@ impl GraphEditor {
     /// The panel, `width` wide (4.2, 4.9).
     pub(super) fn render_inbox_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         self.inbox.md.begin_frame("inbox".into());
+        self.inbox.md.keep_in_view(&self.inbox.scroll);
         let view = &self.inbox.view;
         let cards = self.inbox.shown_cards();
         let limits = self.limit_rows(cx);

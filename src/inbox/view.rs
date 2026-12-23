@@ -281,9 +281,9 @@ pub fn reply_glance(preview: &str, truncated: bool) -> String {
             k += 1;
             continue;
         };
-        if let Some(chart) = figure::summary(&code) {
+        if let Some(drawing) = figure::summary(&code) {
             // Not through `line_piece`: a chart's title is no markdown.
-            pieces.push(Piece { text: plain_text(&chart), list: false, code: true });
+            pieces.push(Piece { text: plain_text(&drawing), list: false, code: true });
         } else {
             // `(코드 N줄)`, after the marker of the item it opened in.
             let line = format!("{}(코드 {}줄)", code.item.unwrap_or_default(), code.code.len());
@@ -1062,9 +1062,9 @@ mod tests {
         assert_eq!(reply_glance("예:\n- ```\n  let a = 1;\n  let b", true), "예: · (코드 2줄)…");
     }
 
-    /// docs/drawing-spec.md 1.4: a chart is its title, as written.
+    /// docs/drawing-spec.md 1.4: a chart is its title, as written, and a flowchart its name.
     #[test]
-    fn a_glance_has_a_charts_title_in_its_place() {
+    fn a_glance_has_a_drawings_name_in_its_place() {
         let chart = |title: &str| {
             format!(
                 "```chart\n{{\"type\":\"bar\",\"title\":\"{title}\",\n\"x\":[\"a\"],\"series\":[{{\"name\":\"s\",\"values\":[1]}}]}}\n```"
@@ -1080,7 +1080,9 @@ mod tests {
             // Not drawn when opened.
             (chart("제목").replace("bar", "pie"), "(차트)"),
             (format!("- {}", chart("제목")), "(코드 2줄)"),
-            ("```mermaid\nflowchart TD\n```".into(), "(코드 1줄)"),
+            ("흐름:\n```mermaid\nflowchart TD\na --> b\n```\n끝".into(), "흐름: (순서도) 끝"),
+            ("```mermaid\nsequenceDiagram\n```".into(), "(코드 1줄)"),
+            ("1. ```mermaid\n   graph LR\n   ```".into(), "1. (코드 1줄)"),
         ] {
             assert_eq!(reply_glance(&preview, false), glance, "{preview:?}");
         }
@@ -1181,6 +1183,8 @@ mod tests {
             ("예: (코드 2줄)", true, "예: (코드…"),
             ("예:\n```chart\n{\"title\":\"응답 시간 비교\",\"x\":[\"a", true, "예: (차트: 응답 시간 비교)…"),
             ("예:\n```chart\n{\"title\":\"응답 시", true, "예: (차트)…"),
+            ("예:\n```mermaid\nflowchart TD\n  a[\"글", true, "예: (순서도)…"),
+            ("예:\n```mermaid\n%% 흐름\nflowch", true, "예: (코드 2줄)…"),
         ] {
             assert_eq!(reply_glance(preview, truncated), glance, "{preview:?} {truncated}");
         }

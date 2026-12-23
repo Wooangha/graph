@@ -121,6 +121,56 @@ fn heads_comments_and_settings() {
     }
 }
 
+/// What the first statement says, wherever a block is cut.
+#[test]
+fn the_opening_is_known_once_its_word_is() {
+    use Opening::*;
+    for (code, says) in [
+        ("flowchart TD\na", Flowchart),
+        ("graph", Flowchart),
+        ("graph TD;a-->b", Flowchart),
+        // Meant as one, though `read` refuses it.
+        ("Flowchart TD\na", Flowchart),
+        ("GRAPH td", Flowchart),
+        ("flowchart BT\na ==> b", Flowchart),
+        // Past all that `read` skips.
+        ("\r\n  \n%% flow; pie\n%%{init: {\"a\": 1}}%%\n ; ;\tflowchart LR", Flowchart),
+        ("%%{x}%%\rgraph TD", Flowchart),
+        ("sequenceDiagram\n", Other),
+        ("sequenceDiagram\ra->>b: c", Other),
+        ("pie;", Other),
+        ("flowchart-elk TD\na", Other),
+        ("graphs\na", Other),
+        ("a --> b\nflowchart TD", Other),
+        ("---\ntitle: a\n---\nflowchart TD", Other),
+        ("; %% a\nflowchart TD", Other),
+        ("%%{init: {\n}}%%\nflowchart TD", Other),
+        // Nothing yet, or not to its end.
+        ("", Unknown),
+        ("\n\n", Unknown),
+        ("%% flowchart TD", Unknown),
+        ("%% a\n%%{init: {}}%%\n", Unknown),
+        ("%%{init: {\"a\"", Unknown),
+        ("flowch", Unknown),
+        ("%% a\n  gra", Unknown),
+        ("sequenceDiagram", Unknown),
+        ("pie title a", Unknown),
+    ] {
+        assert_eq!(opening(code), says, "{code:?}");
+    }
+    // What is read as a flowchart starts as one, and one line in is enough to know what starts so.
+    let mut rng = Rng(5);
+    for _ in 0..2_000 {
+        let code = random_source(&mut rng);
+        let first = opening(&code);
+        assert!(read_all(&code).is_err() || first == Flowchart, "{code:?}");
+        for (end, _) in code.char_indices() {
+            let start = opening(&code[..end]);
+            assert!(start != Other || first == Other, "{end} of {code:?}");
+        }
+    }
+}
+
 /// M1, 3.3 to 3.18: what is read, and as what.
 #[test]
 fn statements_are_read() {

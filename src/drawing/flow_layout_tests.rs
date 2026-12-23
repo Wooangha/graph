@@ -25,7 +25,7 @@ fn flow(code: &str) -> Flow {
     read(code, code.len()).unwrap_or_else(|e| panic!("{code}: {e}"))
 }
 
-fn placed(flow: &Flow) -> Layout {
+pub fn placed(flow: &Flow) -> Layout {
     let texts = measure(flow, &Font { width: &width, line_height: 20. }, &Font { width: &width, line_height: 18. });
     lay_out(flow, texts)
 }
@@ -568,11 +568,8 @@ fn decisions() -> String {
     DECISIONS.replace("db[(\"x\")]", "db[\"저장소에 쓰기\"]") + "cache --> done(\"응답\")\ndb --> done\nwait --> done\n"
 }
 
-/// Pictures to look at: `WOVI_FLOW_SHOTS=<folder> cargo test flow_layout -- --ignored pictures`.
-#[test]
-#[ignore]
-fn pictures() {
-    let Ok(folder) = std::env::var("WOVI_FLOW_SHOTS") else { return };
+/// Charts as agents write them, and some that are full or odd, all going down.
+pub fn samples() -> Vec<(&'static str, String)> {
     let decisions = decisions();
     let services =
         "flowchart TD\napp[\"앱\"] <--> gw[\"게이트웨이\"]\ngw --> auth\ngw --> chat\ngw --> files\nauth --> db[(x)]"
@@ -581,7 +578,7 @@ fn pictures() {
     let alone = "flowchart TD\n".to_string() + &(1..12).map(|i| format!("n{i}[\"할 일 {i}\"]\n")).collect::<String>();
     let code = forty();
     let tangle = chain();
-    for (name, code) in [
+    let samples = [
         ("1-login", LOGIN),
         ("2-taught", TAUGHT),
         ("3-decisions", &decisions),
@@ -595,7 +592,16 @@ fn pictures() {
             "10-swaps",
             "flowchart TD\na --> c\na --> d\nb --> c\nb --> d\ne --> h\ne --> i\ne --> j\nf --> h\nf --> i\nf --> j\ng --> h\ng --> i\ng --> j",
         ),
-    ] {
+    ];
+    samples.map(|(name, code)| (name, code.to_string())).into()
+}
+
+/// Pictures to look at: `WOVI_FLOW_SHOTS=<folder> cargo test flow_layout -- --ignored pictures`.
+#[test]
+#[ignore]
+fn pictures() {
+    let Ok(folder) = std::env::var("WOVI_FLOW_SHOTS") else { return };
+    for (name, code) in samples() {
         for (way, code) in [("td", code.to_string()), ("lr", code.replace("flowchart TD", "flowchart LR"))] {
             let f = flow(&code);
             let l = placed(&f);

@@ -1915,7 +1915,7 @@ impl GraphEditor {
     ) -> AnyElement {
         let req = msg.req;
         let editing = self.rewriting(req);
-        let (text, images) = waiting::text_and_images(&super::figure::fold_charts(&msg.text));
+        let (text, images) = waiting::text_and_images(&super::figure::fold_figures(&msg.text));
         let folds = waiting::folds(&msg.text, lines);
         // Into the running work instead (steer spec 4), only while that can be.
         let steer = (self.steer_view(node, Some(req)).button == SteerButton::Ready).then(|| {
@@ -2389,6 +2389,8 @@ impl GraphEditor {
             for key in keys.iter().filter(|k| k.id.is_waiting() || k.id == RowId::Draft) {
                 (key.id.num(), key.sig).hash(&mut h);
             }
+            // Not what the user opened: that is read from where it was opened.
+            self.log_views.drawn_sig().hash(&mut h);
             h.finish()
         };
         if sig != self.act.last_view_sig {
@@ -2398,6 +2400,10 @@ impl GraphEditor {
             }
         }
         self.log_views.group.set_rows(keys.iter().map(|k| k.id.num()));
+        if let Some(folded) = self.log_views.take_folded() {
+            self.act.list.shorten(folded.row, folded.by);
+        }
+        let keys = keys.into_iter().map(|k| k.with_figures(self.log_views.figures_sig(k.id.num()))).collect();
         self.act.list.sync(keys, same_log);
         match (jump_row, action) {
             (Some(row), _) => self.act.list.scroll_to_row(row),
@@ -2541,7 +2547,8 @@ impl GraphEditor {
             .into_any_element()
     }
 
-    /// A row's identity and what its height depends on (`query`: the search, lowercase).
+    /// A row's identity and what its height depends on, but for its drawings (`query`: the search,
+    /// lowercase).
     fn row_key(&self, row: &FeedRow, live_turn: Option<u64>, query: &str) -> RowKey {
         let (id, sig) = match row {
             FeedRow::Older(row) => (RowId::Older, (row.text.len() as u64, u8::from(row.failed))),
@@ -2574,7 +2581,7 @@ impl GraphEditor {
                 (RowId::WaitMine(msg.req), (text_hash(&msg.text), flags))
             }
         };
-        RowKey { id, sig }.with_sources(self.log_views.sources_sig(id.num()))
+        RowKey { id, sig }
     }
 
     /// Draws row `ix` of the feed. Side padding and the gap below are part of the row, because the

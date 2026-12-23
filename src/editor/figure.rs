@@ -1,10 +1,13 @@
-//! Charts in the chat (docs/drawing-spec.md 2, 5): the box a chart is drawn in, and the painting of
-//! a [`Layout`]. What a code block shows is decided in `crate::drawing::figure`, and `markdown.rs`
-//! puts the result among a message's other blocks.
+//! Drawings in the chat (docs/drawing-spec.md 2, 5): the box a drawing is in, its scrollbar, and the
+//! painting of a chart's [`Layout`]; flowcharts are painted in `flow`. What a code block shows is
+//! decided in `crate::drawing::figure`, and `markdown.rs` puts the result among a message's other
+//! blocks.
 //!
 //! The plot is one canvas. How high it is doesn't depend on its width, so it can ask for its height
 //! before the width is known; it is laid out for real where the canvas gets its bounds, in the same
 //! frame. A chart wider than that is painted moved to the side, with a scrollbar under it.
+
+mod flow;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -20,10 +23,11 @@ use gpui::{
 
 use crate::drawing::chart::{Chart, Kind, NO_DATA, NO_VALUES};
 use crate::drawing::chart_layout::{self, Bar, Layout, LegendEntry, MARKER, Rect, Role};
-use crate::drawing::figure::{self, Cache, Read};
+use crate::drawing::figure::{self, Cache, Lang, Read};
 use crate::text_input::TextInput;
 use crate::text_input::select::TextGroup;
 
+pub use self::flow::{FlowPlot, flow_drawing};
 use super::components::OneLine;
 use super::theme::{
     ACCENT, AMBER, BLUE, BORDER, BORDER_STRONG, CODE_BG, CODE_HEADER_BG, FAINT, FS_BODY_SM, FS_META, GREEN, MUTED,
@@ -43,51 +47,67 @@ const SERIES: [u32; crate::drawing::chart::MAX_SERIES] = [ACCENT, BLUE, GREEN, P
 
 thread_local! {
     /// One for the app: whatever draws messages does it on the main thread.
-    static CHARTS: RefCell<Cache> = RefCell::default();
+    static FIGURES: RefCell<Cache> = RefCell::default();
 }
 
-/// Reads a chart's block, once however often it is shown.
-pub fn read(code: &str, source_bytes: usize) -> Read {
-    CHARTS.with_borrow_mut(|charts| charts.read(code, source_bytes))
+/// Reads a drawing's block, once however often it is shown.
+pub fn read(lang: Lang, code: &str, source_bytes: usize) -> Read {
+    FIGURES.with_borrow_mut(|figures| figures.read(lang, code, source_bytes))
 }
 
-/// `text` with each chart as its title, for a message shown folded.
-pub fn fold_charts(text: &str) -> Cow<'_, str> {
-    CHARTS.with_borrow_mut(|charts| figure::fold_charts(text, charts))
+/// `text` with each drawing as its name and title, for a message shown folded.
+pub fn fold_figures(text: &str) -> Cow<'_, str> {
+    FIGURES.with_borrow_mut(|figures| figure::fold_figures(text, figures))
 }
 
-/// The charts that show their source instead of the drawing, by their block's key in the message
-/// cache. Each belongs to one block of one card: the same chart elsewhere stays drawn.
+/// What the user opened: the drawings that show their source instead, by their block's key in the
+/// message cache, and the long flowcharts that show their whole height, by another key. Each belongs
+/// to one block of one card: the same drawing elsewhere stays as it is.
 #[derive(Default)]
-pub struct Sources(HashMap<String, Source>);
+pub struct Sources {
+    opened: HashMap<String, Source>,
+    folded: Option<Folded>,
+}
+
+/// A flowchart was just folded: its row, and how much lower it is now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Folded {
+    pub row: u64,
+    pub by: f32,
+}
 
 struct Source {
     /// The feed row it is in (`RowId::num`).
     row: u64,
-    /// What was opened. Another chart can come to the same key, as in the next draft: it is drawn.
+    /// What was opened. Another drawing can come to the same key, as in the next draft: it is drawn.
     written: String,
 }
 
 impl Sources {
     pub fn shows(&self, key: &str, written: &str) -> bool {
-        self.0.get(key).is_some_and(|source| source.written == written)
+        self.opened.get(key).is_some_and(|source| source.written == written)
     }
 
     pub fn toggle(&mut self, key: &str, row: u64, written: &str) {
         if self.shows(key, written) {
-            self.0.remove(key);
+            self.opened.remove(key);
         } else {
-            self.0.insert(key.into(), Source { row, written: written.into() });
+            self.opened.insert(key.into(), Source { row, written: written.into() });
         }
     }
 
-    pub fn clear(&mut self) {
-        self.0.clear();
+    /// The next frame scrolls by it, so that the button that was pressed stays in view.
+    pub fn folded(&mut self, row: u64, by: f32) {
+        self.folded = Some(Folded { row, by });
+    }
+
+    pub fn take_folded(&mut self) -> Option<Folded> {
+        self.folded.take()
     }
 
     /// A number for what is open in `row`, which its height depends on; 0 for nothing.
     pub fn sig(&self, row: u64) -> u64 {
-        let open = self.0.iter().filter(|(_, source)| source.row == row);
+        let open = self.opened.iter().filter(|(_, source)| source.row == row);
         // In any order.
         open.fold(0, |sig, (key, source)| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -100,13 +120,30 @@ impl Sources {
 /// What a plot keeps between frames.
 #[derive(Default)]
 pub struct Plot {
-    /// How far it is scrolled to the right.
+    pub scroll: Rc<Scroll>,
+    laid: RefCell<Option<Laid>>,
+}
+
+/// How far a drawing wider than its place is scrolled, and the scrollbar for it.
+#[derive(Default)]
+pub struct Scroll {
+    /// How far to the right the last frame showed it.
     offset: Cell<f32>,
+    /// Where the user moved it. Until then it is where the drawing starts.
+    moved: Cell<Option<f32>>,
     /// While the scrollbar is dragged: where on its thumb the mouse holds it.
     grab: Cell<Option<f32>>,
     /// Whether the last frame painted its scrollbar, and so follows the mouse.
     painted: Cell<bool>,
-    laid: RefCell<Option<Laid>>,
+}
+
+/// A drawing's scrollbar, ready to paint.
+struct Scrollbar {
+    /// How wide the drawing is.
+    content: f32,
+    drawing: Hitbox,
+    /// Where the scrollbar can be pressed, when the drawing is wider than its place.
+    track: Option<Hitbox>,
 }
 
 /// A layout and what it was made for.
@@ -145,8 +182,9 @@ pub fn code_box(title: impl IntoElement, buttons: impl IntoElement) -> Div {
         )
 }
 
-/// "차트" in a box's header, and in its place there whether the search has a hit in the source.
-pub fn chart_title(found: bool) -> Div {
+/// A drawing's name in its box's header, and in its place there whether the search has a hit in the
+/// source.
+pub fn figure_title(lang: Lang, found: bool) -> Div {
     div()
         .flex()
         .items_center()
@@ -154,7 +192,7 @@ pub fn chart_title(found: bool) -> Div {
         .min_w_0()
         .text_size(px(FS_META))
         .text_color(rgb(MUTED))
-        .child(div().flex_none().child("차트"))
+        .child(div().flex_none().child(lang.name()))
         .when(found, |d| {
             d.child(
                 div().flex_none().px_1().rounded_sm().bg(alpha(AMBER, 0x66)).text_color(rgb(TEXT)).child("검색어 포함"),
@@ -186,10 +224,10 @@ pub fn reason(why: String) -> Div {
         .child(why)
 }
 
-/// In place of a chart whose block is still being written.
-pub fn writing() -> Div {
+/// In place of a drawing whose block is still being written.
+pub fn writing(lang: Lang) -> Div {
     let note = div().px_3().py_1p5().text_size(px(FS_BODY_SM)).text_color(rgb(MUTED)).child("그림 작성 중…");
-    code_box(chart_title(false), div()).child(note)
+    code_box(figure_title(lang, false), div()).child(note)
 }
 
 /// Makes the figure in `body` one piece of the messages' selection. `source` holds what is copied;
@@ -289,27 +327,18 @@ fn color(series: usize) -> Hsla {
 struct Ready {
     layout: Rc<Layout>,
     texts: Vec<ShapedLine>,
-    hitbox: Hitbox,
-    /// Where the scrollbar can be pressed, when the plot is wider than its place.
-    track: Option<Hitbox>,
+    bar: Scrollbar,
 }
 
 fn plot_canvas(chart: Rc<Chart>, plot: Rc<Plot>, height: f32) -> impl IntoElement {
     let kind = chart.kind;
-    let painted = plot.clone();
+    let painted = plot.scroll.clone();
     let el = canvas(
         move |bounds, window, _| {
             let layout = plot.lay_out(&chart, f32::from(bounds.size.width), window);
             let texts = layout.texts.iter().map(|text| shape(&text.text, text_color(text.role), window)).collect();
-            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-            let max = layout.width - f32::from(bounds.size.width);
-            plot.offset.set(plot.offset.get().clamp(0., max.max(0.)));
-            let track = (max > 0.5).then(|| {
-                let top = bounds.bottom() - px(SCROLL_ROOM);
-                let track = Bounds::from_corners(point(bounds.left(), top), bounds.bottom_right());
-                window.insert_hitbox(track, HitboxBehavior::Normal)
-            });
-            Ready { layout, texts, hitbox, track }
+            let bar = plot.scroll.prepaint(layout.width, 0., bounds, window);
+            Ready { layout, texts, bar }
         },
         move |bounds, ready, window, cx| {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -319,9 +348,7 @@ fn plot_canvas(chart: Rc<Chart>, plot: Rc<Plot>, height: f32) -> impl IntoElemen
                     let at = origin + point(px(text.area.x), px(text.area.y));
                     line.paint(at, px(LINE_HEIGHT), gpui::TextAlign::Left, None, window, cx).ok();
                 }
-                if let Some(track) = ready.track {
-                    painted.scrollbar(ready.layout.width, bounds, ready.hitbox, track, window);
-                }
+                painted.paint(ready.bar, bounds, window);
             });
         },
     );
@@ -339,14 +366,6 @@ fn shape(text: &str, color: Hsla, window: &Window) -> ShapedLine {
 }
 
 impl Plot {
-    /// Before each frame. A scrollbar that the last one did not paint (scrolled out of view) could
-    /// miss the mouse up: still held, it would take a later drag, as of a text selection.
-    pub fn begin_frame(&self) {
-        if !self.painted.replace(false) {
-            self.grab.set(None);
-        }
-    }
-
     /// The layout for a place `width` wide, made anew only when something it depends on changed.
     fn lay_out(&self, chart: &Rc<Chart>, width: f32, window: &Window) -> Rc<Layout> {
         let font = window.text_style().font();
@@ -364,17 +383,39 @@ impl Plot {
         *laid = Some(Laid { chart: chart.clone(), width, font, layout: layout.clone() });
         layout
     }
+}
+
+impl Scroll {
+    /// Before each frame. A scrollbar that the last one did not paint (scrolled out of view) could
+    /// miss the mouse up: still held, it would take a later drag, as of a text selection.
+    pub fn begin_frame(&self) {
+        if !self.painted.replace(false) {
+            self.grab.set(None);
+        }
+    }
+
+    /// Goes to where the user moved it, or to `first` until then. `content`: how wide the drawing
+    /// is; `bounds`: its place, with [`SCROLL_ROOM`] at the bottom.
+    fn prepaint(&self, content: f32, first: f32, bounds: Bounds<Pixels>, window: &mut Window) -> Scrollbar {
+        let max = content - f32::from(bounds.size.width);
+        self.go_to(first, max);
+        let drawing = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let track = (max > 0.5).then(|| {
+            let top = bounds.bottom() - px(SCROLL_ROOM);
+            let track = Bounds::from_corners(point(bounds.left(), top), bounds.bottom_right());
+            window.insert_hitbox(track, HitboxBehavior::Normal)
+        });
+        Scrollbar { content, drawing, track }
+    }
+
+    fn go_to(&self, first: f32, max: f32) {
+        self.offset.set(self.moved.get().unwrap_or(first).clamp(0., max.max(0.)));
+    }
 
     /// Paints the scrollbar and follows it, Shift+wheel (which comes as a sideways one on every
     /// platform) and the sideways wheel. An up and down wheel is left to the chat.
-    fn scrollbar(
-        self: &Rc<Self>,
-        content: f32,
-        bounds: Bounds<Pixels>,
-        plot: Hitbox,
-        track: Hitbox,
-        window: &mut Window,
-    ) {
+    fn paint(self: &Rc<Self>, bar: Scrollbar, bounds: Bounds<Pixels>, window: &mut Window) {
+        let Scrollbar { content, drawing, track: Some(track) } = bar else { return };
         self.painted.set(true);
         let view = f32::from(bounds.size.width);
         let (start, len) = thumb(view, content, self.offset.get());
@@ -388,13 +429,13 @@ impl Plot {
 
         let this = self.clone();
         window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
-            if !phase.bubble() || !plot.should_handle_scroll(window) {
+            if !phase.bubble() || !drawing.should_handle_scroll(window) {
                 return;
             }
             let delta = e.delta.pixel_delta(window.line_height());
             if sideways(delta) {
                 this.scroll_to(this.offset.get() - f32::from(delta.x), content - view, window);
-                // A list around it would take it for its own, at the end of the plot too.
+                // A list around it would take it for its own, at the end of the drawing too.
                 cx.stop_propagation();
             }
         });
@@ -437,6 +478,7 @@ impl Plot {
 
     fn scroll_to(&self, offset: f32, max: f32, window: &mut Window) {
         let offset = offset.clamp(0., max.max(0.));
+        self.moved.set(Some(offset));
         if self.offset.replace(offset) != offset {
             window.refresh();
         }
@@ -607,8 +649,26 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_is_at_its_start_until_it_is_moved_and_keeps_where_it_was_moved_to() {
+        let scroll = Scroll::default();
+        let at = |first: f32, max: f32| {
+            scroll.go_to(first, max);
+            scroll.offset.get()
+        };
+        // Another width of the panel has another start.
+        assert_eq!([at(120., 400.), at(90., 300.), at(0., 0.), at(120., 400.)], [120., 90., 0., 120.]);
+        scroll.moved.set(Some(250.));
+        assert_eq!([at(120., 400.), at(90., 300.)], [250., 250.]);
+        // Never past the end, also when all of it is there; and back again.
+        assert_eq!([at(120., 200.), at(0., -80.), at(120., 400.)], [200., 0., 250.]);
+        // Moved to the very start is moved too.
+        scroll.moved.set(Some(0.));
+        assert_eq!(at(120., 400.), 0.);
+    }
+
+    #[test]
     fn a_plot_out_of_view_is_not_held_any_more() {
-        let plot = Plot::default();
+        let plot = Scroll::default();
         plot.painted.set(true);
         plot.grab.set(Some(3.));
         // Each move of a drag paints it again.
@@ -706,7 +766,7 @@ mod tests {
             let series = (0..series).map(|s| format!(r#"{{"name":"{s}{name}","values":[{values}]}}"#));
             let series = series.collect::<Vec<_>>().join(",");
             let code = format!(r#"{{"type":"{kind}","title":"{title}","x":[{x_names}],"series":[{series}]}}"#);
-            read(&code, code.len()).unwrap()
+            Rc::new(crate::drawing::chart::read(&code, code.len()).unwrap())
         };
         let charts = [
             ("small", chart("bar", "제목", 2, 2, "3", "")),
@@ -725,7 +785,7 @@ mod tests {
                 let group = TextGroup::default();
                 let framed = |key: &str, chart: &Rc<Chart>, found: bool, cx: &mut Context<Chat>| {
                     let id = |part: &str| SharedString::from(format!("{key}-{part}"));
-                    let title = chart_title(found).relative().child(probe(&seen, format!("{key}/title")));
+                    let title = figure_title(Lang::Chart, found).relative().child(probe(&seen, format!("{key}/title")));
                     let buttons = buttons(
                         header_button(id("source"), "원문 보기", false)
                             .relative()
@@ -752,7 +812,9 @@ mod tests {
                     let el = code_box("chart", copy).child(why).child("{}");
                     rows.push(div().relative().w_full().min_w_0().child(el).child(probe(&seen, format!("{key}/box"))));
                 }
-                rows.push(div().relative().w_full().child(writing()).child(probe(&seen, "writing/box".into())));
+                rows.push(
+                    div().relative().w_full().child(writing(Lang::Chart)).child(probe(&seen, "writing/box".into())),
+                );
                 let chat = div().w(px(WIDTH)).flex().flex_col().gap_2().children(rows);
                 // A bubble as wide as what is in it, in a narrow and in a wide chat.
                 let bubbles = [WIDTH, 760.].map(|w| {

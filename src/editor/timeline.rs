@@ -31,6 +31,7 @@ pub enum TimelineFilter {
 impl GraphEditor {
     pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         self.log_views.begin_frame(format!("timeline:{}", self.active_graph_id));
+        self.log_views.keep_in_view(&self.act.tl_scroll);
         let (all_reqs, names) = {
             let s = self.runtime.lock();
             let reqs: Vec<Request> = s.requests.values().cloned().collect();

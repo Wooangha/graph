@@ -9,17 +9,18 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, div, prelude::*, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, ScrollHandle, SharedString, Subscription, div, point,
+    prelude::*, px, relative, rgb,
 };
 
 use crate::drawing::fence;
-use crate::drawing::figure::{Figures, Place, Shown, is_chart};
+use crate::drawing::figure::{Figure, Figures, Lang, Place, Shown};
 use crate::text_input::select::{Piece, TextGroup};
 use crate::text_input::{LinkClicked, TextInput, TextLink, TextStyleSpan};
 
 use super::GraphEditor;
 use super::components::{copy_button, header_button};
-use super::figure::{self, Plot, Sources};
+use super::figure::{self, FlowPlot, Folded, Plot, Sources};
 use super::links::{self, WebLink};
 use super::theme::{
     ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, FS_TITLE,
@@ -77,8 +78,8 @@ pub enum MdBlock {
         in_item: bool,
         /// `code` as long as it was in the message (`fence::Block::source_bytes`).
         source_bytes: usize,
-        /// The whole block as it stands in the message, with its fences. Only for a chart, which
-        /// is copied like this.
+        /// The whole block as it stands in the message, with its fences. Only for a language that
+        /// is drawn: a drawing is copied like this.
         written: Option<String>,
     },
     Image {
@@ -109,7 +110,7 @@ pub(crate) struct MarkdownTextCache {
     state: RefCell<MarkdownTextCacheState>,
     /// Selecting across the texts drawn from this cache.
     pub group: TextGroup,
-    /// The charts among them that show their source.
+    /// What is opened of the drawings among them.
     sources: Rc<RefCell<Sources>>,
 }
 
@@ -120,6 +121,7 @@ struct MarkdownTextCacheState {
     visible: HashSet<String>,
     blocks: BlockCache,
     plots: HashMap<String, Rc<Plot>>,
+    flows: HashMap<String, Rc<FlowPlot>>,
     /// Lowercased search text whose occurrences get a highlight this frame (empty = none).
     highlight: String,
 }
@@ -135,6 +137,7 @@ impl MarkdownTextCacheState {
         let visible = &self.visible;
         self.views.retain(|key, _| visible.contains(key));
         self.plots.retain(|key, _| visible.contains(key));
+        self.flows.retain(|key, _| visible.contains(key));
         self.blocks.finish_frame();
     }
 }
@@ -215,14 +218,16 @@ impl MarkdownTextCache {
         if new_scope {
             state.views.clear();
             state.plots.clear();
-            self.sources.borrow_mut().clear();
+            state.flows.clear();
+            *self.sources.borrow_mut() = Sources::default();
             self.group.reset();
             state.scope = scope;
         } else if state.views.len() > KEEP_VIEWS {
             // `visible` still holds what the last frame drew.
             state.prune();
         }
-        state.plots.values().for_each(|plot| plot.begin_frame());
+        state.plots.values().for_each(|plot| plot.scroll.begin_frame());
+        state.flows.values().for_each(|plot| plot.scroll.begin_frame());
         state.visible.clear();
         state.highlight.clear();
         state.blocks.begin_frame(new_scope);
@@ -234,10 +239,34 @@ impl MarkdownTextCache {
         self.state.borrow_mut().highlight = query.trim().to_lowercase();
     }
 
-    /// What the height of feed row `row` (`RowId::num`) depends on besides its texts: which of its
-    /// charts show their source.
-    pub fn sources_sig(&self, row: u64) -> u64 {
-        self.sources.borrow().sig(row)
+    /// What the height of feed row `row` (`RowId::num`) depends on besides its texts: what is opened
+    /// of its drawings, and which of them got their layout since it was measured.
+    pub fn figures_sig(&self, row: u64) -> u64 {
+        self.sources.borrow().sig(row) ^ self.layouts_sig(|plot| plot.row() == row)
+    }
+
+    /// Changes when a drawing appears where "그림 준비 중…" was, in any row.
+    pub fn drawn_sig(&self) -> u64 {
+        self.layouts_sig(|_| true)
+    }
+
+    fn layouts_sig(&self, of: impl Fn(&FlowPlot) -> bool) -> u64 {
+        // In any order.
+        self.state.borrow().flows.values().filter(|plot| of(plot)).fold(0, |sig, plot| sig ^ plot.sig())
+    }
+
+    /// The flowchart that was folded since the last frame, for whoever scrolls these texts.
+    pub fn take_folded(&self) -> Option<Folded> {
+        self.sources.borrow_mut().take_folded()
+    }
+
+    /// The same in a plain scrolled place, whose rows are all laid out every frame: what is under the
+    /// folded flowchart stays where it is.
+    pub fn keep_in_view(&self, scroll: &ScrollHandle) {
+        if let Some(folded) = self.take_folded() {
+            let at = scroll.offset();
+            scroll.set_offset(point(at.x, (at.y + px(folded.by)).min(px(0.))));
+        }
     }
 
     /// Whether the search has a hit in `text`.
@@ -247,6 +276,12 @@ impl MarkdownTextCache {
 
     fn plot(&self, key: &str) -> Rc<Plot> {
         self.state.borrow_mut().plots.entry(key.into()).or_default().clone()
+    }
+
+    pub(super) fn flow(&self, key: &str) -> Rc<FlowPlot> {
+        let plot = self.state.borrow_mut().flows.entry(key.into()).or_default().clone();
+        plot.set_row(self.group.row());
+        plot
     }
 
     /// Drops everything this frame did not draw. Only for views built entirely inside `render`;
@@ -1005,7 +1040,7 @@ pub fn parse_markdown_with_options(input: &str, options: InlineOptions) -> Vec<M
                 closed: block.closed,
                 in_item: block.item.is_some(),
                 source_bytes: block.source_bytes,
-                written: is_chart(block.lang, block.item.is_some()).then(|| lines[i..block.next].join("\n")),
+                written: Lang::of(block.lang, block.item.is_some()).map(|_| lines[i..block.next].join("\n")),
             });
             i = block.next;
             continue;
@@ -1181,7 +1216,7 @@ fn rich_text_element(
 }
 
 /// Renders Markdown into structured GPUI elements with copy buttons on code blocks. `place`: whether
-/// charts are drawn there, by the table in docs/drawing-spec.md 1.4.
+/// drawings are drawn there, by the table in docs/drawing-spec.md 1.4.
 pub fn render_markdown(
     id_prefix: &str,
     text: &str,
@@ -1256,7 +1291,7 @@ fn render_markdown_in(
                 .child(rich_text_element(&key, rt, Piece::Block, cache, cx))
                 .into_any_element(),
             MdBlock::CodeBlock { lang, code, closed, in_item, source_bytes, written } => {
-                let shown = figures.next(lang, *closed, *in_item, || figure::read(code, *source_bytes));
+                let shown = figures.next(lang, code, *closed, *in_item, |lang| figure::read(lang, code, *source_bytes));
                 let copy_id = format!("{id_prefix}-code-{idx}");
                 let is_copied = copied_key == Some(copy_id.as_str());
                 let copies = {
@@ -1279,29 +1314,45 @@ fn render_markdown_in(
                         .child(cache.plain(&key, code, cx))
                 };
                 let el = match (shown, written) {
-                    (Shown::Writing, _) => figure::writing().into_any_element(),
-                    (Shown::Figure(chart), Some(written)) => {
-                        let open = cache.sources.borrow().shows(&key, written);
-                        let toggles = {
-                            let (sources, row) = (cache.sources.clone(), cache.group.row());
-                            let (key, written) = (key.clone(), written.clone());
-                            cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    (Shown::Writing(lang), _) => figure::writing(lang).into_any_element(),
+                    (Shown::Figure(drawn), Some(written)) => {
+                        // Opens or folds what is kept under `part`. `folds`: this folds that drawing.
+                        let toggle = |part: String,
+                                      label,
+                                      folds: Option<Rc<FlowPlot>>,
+                                      cx: &mut Context<GraphEditor>| {
+                            let id = SharedString::from(format!("{part}-source"));
+                            let (sources, row, written) = (cache.sources.clone(), cache.group.row(), written.clone());
+                            header_button(id, label, false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                sources.borrow_mut().toggle(&key, row, &written);
+                                let mut sources = sources.borrow_mut();
+                                sources.toggle(&part, row, &written);
+                                folds.iter().for_each(|plot| sources.folded(row, plot.hidden()));
                                 cx.notify();
-                            })
+                            }))
                         };
-                        let label = if open { "그림 보기" } else { "원문 보기" };
-                        let toggle = header_button(SharedString::from(format!("{key}-source")), label, false);
+                        let open = |part: &str| cache.sources.borrow().shows(part, written);
+                        let source_open = open(&key);
+                        let label = if source_open { "그림 보기" } else { "원문 보기" };
                         let copy = header_button(SharedString::from(copy_id), "원문 복사", is_copied);
-                        let buttons = figure::buttons(toggle.on_click(toggles), copy.on_click(copies));
-                        let framed = figure::code_box(figure::chart_title(cache.is_found(written)), buttons);
-                        if open {
+                        let buttons = figure::buttons(toggle(key.clone(), label, None, cx), copy.on_click(copies));
+                        let title = figure::figure_title(drawn.lang(), cache.is_found(written));
+                        let framed = figure::code_box(title, buttons);
+                        if source_open {
                             framed.child(source(cx)).into_any_element()
                         } else {
                             // Under the same key as the code: one of the two is in the group.
                             let piece = cache.styled(&key, written, Vec::new(), Vec::new(), Piece::Figure, cx);
-                            let drawing = figure::drawing(&chart, cache.plot(&key));
+                            let drawing = match drawn {
+                                Figure::Chart(chart) => figure::drawing(&chart, cache.plot(&key)),
+                                Figure::Flow(flow) => {
+                                    let (whole, plot) = (format!("{key}-whole"), cache.flow(&key));
+                                    let open = open(&whole);
+                                    let label = if open { "접기 ▴" } else { "전체 펼치기 ▾" };
+                                    let button = toggle(whole, label, open.then(|| plot.clone()), cx);
+                                    figure::flow_drawing(&flow, plot, open, button)
+                                }
+                            };
                             figure::selectable(framed.child(drawing), piece, &cache.group)
                         }
                     }
@@ -2255,6 +2306,8 @@ const x = 1;
         let kinds = [
             "```",
             "```chart",
+            "```mermaid",
+            "flowchart TD",
             "~~~",
             "````text",
             "    ```",
@@ -2304,7 +2357,7 @@ const x = 1;
             }
             assert_eq!(found, shown, "{text:?}");
             let glance = crate::inbox::view::reply_glance(&text, false);
-            let folded = glance.matches("(코드 ").count() + glance.matches("(차트").count();
+            let folded: usize = ["(코드 ", "(차트", "(순서도)"].iter().map(|name| glance.matches(name).count()).sum();
             assert_eq!(folded, shown.len(), "{text:?}\n{glance}");
         }
     }

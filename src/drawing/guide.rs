@@ -1,11 +1,8 @@
 //! What agents are told about drawings (docs/drawing-spec.md 6, 7), and which of the blocks they
 //! wrote the chat could not draw. Nothing here has a word of a block: it goes into a prompt.
 
-use std::rc::Rc;
-
-use super::chart;
 use super::fence;
-use super::figure::{Figures, Place, Shown};
+use super::figure::{Figures, Lang, Place, Shown};
 
 /// Which guide [`guide`] is. A session that was given another one is given this one, once.
 pub const VERSION: u32 = 1;
@@ -42,7 +39,7 @@ pub fn problem_note(reason: &str, nonce: &str) -> String {
 pub struct Checked {
     pub drawn: bool,
     /// Why the first one that isn't drawn isn't, with its line. Words fixed here and in
-    /// [`chart`], none of the block's.
+    /// [`super::chart`], none of the block's.
     pub problem: Option<String>,
 }
 
@@ -59,13 +56,19 @@ pub fn check(text: &str) -> Checked {
             continue;
         };
         at = block.next;
+        let code = block.code.join("\n");
+        let in_item = block.item.is_some();
         let mut problem = None;
-        let shown = figures.next(block.lang, block.closed, block.item.is_some(), || {
-            let read = chart::read(&block.code.join("\n"), block.source_bytes);
+        let shown = figures.next(block.lang, &code, block.closed, in_item, |lang| {
+            let read = lang.read(&code, block.source_bytes);
             // The words on the screen may have some of the block's.
             problem = read.as_ref().err().map(|p| p.without_source());
-            read.map(Rc::new)
+            read
         });
+        // Guide 1 tells of charts alone: until guide 2, a flowchart only counts for the limit.
+        if Lang::of(block.lang, in_item) != Some(Lang::Chart) {
+            continue;
+        }
         match shown {
             Shown::Figure(_) => found.drawn = true,
             Shown::Code(_) if !block.closed => problem = Some("닫는 줄이 없어서 그림이 완성되지 않았어요".into()),
@@ -78,6 +81,7 @@ pub fn check(text: &str) -> Checked {
 
 #[cfg(test)]
 mod tests {
+    use super::super::chart;
     use super::super::figure::MAX_FIGURES;
     use super::*;
 
@@ -113,6 +117,7 @@ mod tests {
         let bad = "```chart\n{\"type\":\"pie\"}\n```";
         let not_json = "```chart\n{\n  비밀\n}\n```";
         let open = "글\n```chart\n{\"type\":";
+        let flow = "```mermaid\nflowchart TD\na --> b\n```";
         let none = |drawn| Checked { drawn, problem: None };
         for (text, checked) in [
             ("글뿐".to_string(), none(false)),
@@ -124,8 +129,14 @@ mod tests {
             (format!("````text\n{bad}\n````"), none(false)),
             (bad.lines().map(|l| format!("> {l}\n")).collect(), none(false)),
             (bad.replace("chart", "json"), none(false)),
-            ("```mermaid\n그래프?\n```".into(), none(false)),
             (format!("{GOOD}\n").repeat(10) + bad, none(true)),
+            // Flowcharts, which no guide tells of yet: drawn, wrong, another diagram, not closed.
+            (flow.into(), none(false)),
+            (flow.replace("-->", "==>"), none(false)),
+            ("```mermaid\nsequenceDiagram\na->>b: 글\n```".into(), none(false)),
+            (flow.trim_end_matches("\n```").into(), none(false)),
+            // They count for the limit.
+            (format!("{flow}\n").repeat(10) + bad, none(false)),
         ] {
             assert_eq!(check(&text), checked, "{text}");
         }
@@ -133,6 +144,7 @@ mod tests {
             (bad.to_string(), false, "title 필드가 없어요"),
             (format!("{GOOD}\n{bad}\n{not_json}"), true, "title 필드가 없어요"),
             (format!("{not_json}\n{bad}"), false, "2번째 줄"),
+            (format!("{bad}\n{flow}"), false, "title 필드가 없어요"),
             (open.into(), false, "닫는 줄이 없어서"),
             (format!("{open}\n{GOOD}").replacen("```chart", "~~~chart", 1), false, "닫는 줄이 없어서"),
             (format!("```chart\n{}\n```", " ".repeat(20_000)), false, "16,384바이트"),

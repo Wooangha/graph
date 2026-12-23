@@ -7,7 +7,7 @@
 //! // On any thread.
 //! let layout = flow_layout::lay_out(&flow, texts);
 //! // `layout.nodes[i]` is `flow.nodes[i]`, `layout.edges[i]` is `flow.edges[i]`. Draw the edges
-//! // first, then their texts on the background's color, as an edge runs behind its own text.
+//! // first, but leave out what is behind their own texts: an edge runs straight through its text.
 //! ```
 //!
 //! How: the nodes go in layers, so that edges lead from one layer to a later one (one edge of each
@@ -18,9 +18,6 @@
 //!
 //! All of this is thought of as going down. `across` is the way along a layer, `along` the way from
 //! layer to layer; a chart that goes to the right swaps the two at the end.
-
-// Nothing calls it yet: the screen (D6) comes next. Remove this then.
-#![allow(dead_code)]
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1059,4 +1056,4 @@ fn tracks_of(links: &[(f32, f32)]) -> (Vec<usize>, usize) {
 
 #[cfg(test)]
 #[path = "flow_layout_tests.rs"]
-mod tests;
+pub(crate) mod tests;
