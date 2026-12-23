@@ -14,6 +14,7 @@ use crate::runtime::{
 
 use super::GraphEditor;
 use super::components::{PARTIAL_COST_TIP, UsageLabel, chip, copy_button, cost_label, dot, ghost, tip};
+use super::figure::fold_figures;
 use super::markdown::render_markdown;
 use super::message_menu::MessageTarget;
 use super::theme::{
@@ -126,7 +127,7 @@ impl GraphEditor {
                 let to_node = self.graph.node(req.to).map(|n| n.id).filter(|_| !to_user(req));
                 // A question can't be sent again: its request can (ask-user spec 2.1).
                 let can_retry = req.ask.is_none() && !to_user(req);
-                let reply_preview = req.reply.as_deref().map(|r| preview(r, 110));
+                let reply_preview = req.reply.as_deref().map(|r| preview(&fold_figures(r), 110));
                 let full_reply = req.reply.clone();
                 let full_content = req.content.clone();
                 let added = req.added.clone();
@@ -462,14 +463,14 @@ impl GraphEditor {
                                 .text_xs()
                                 .line_height(relative(1.5))
                                 .text_color(rgb(MUTED))
-                                .child(preview(&full_content, 120)),
+                                .child(preview(&fold_figures(&full_content), 120)),
                         )
                         .children(added.iter().map(|text| {
                             div()
                                 .text_xs()
                                 .line_height(relative(1.5))
                                 .text_color(rgb(MUTED))
-                                .child(format!("덧붙임 · {}", preview(text, 110)))
+                                .child(format!("덧붙임 · {}", preview(&fold_figures(text), 110)))
                         }))
                         .when_some(reply_preview, |d, r| {
                             d.child(

@@ -150,6 +150,17 @@ pub fn opening(code: &str) -> Opening {
     Opening::Unknown
 }
 
+/// Whether a whole block is another of Mermaid's diagrams, or nothing that says it is a flowchart:
+/// what [`read`] says of it is no help in writing it again. A flowchart under a head it can't have,
+/// between `---` or in a setting of several lines, is still meant as one.
+pub fn is_other_diagram(code: &str) -> bool {
+    let mut words = code.split(['\n', '\r']).flat_map(parts).filter_map(|part| match part {
+        Part::Statement { text, .. } | Part::BrokenSetting(text) => Some(first_word(text)),
+        Part::Setting => None,
+    });
+    words.next().is_some_and(|first| !is_head(first)) && !words.any(is_head)
+}
+
 /// `;` in these goes on with the statement when a style's `name:` follows.
 const STYLES: [&str; 3] = ["style", "classDef", "linkStyle"];
 /// Statements that are left out.

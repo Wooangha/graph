@@ -14,8 +14,12 @@ const GOOD: &str =
 /// Not drawn, each for its own reason.
 const BAD: &str = "앞\n```chart\n{\n\"비밀\": 1\n}\n```";
 const OPEN: &str = "```chart\n{\"비밀\": 1";
+const FLOW: &str = "```mermaid\nflowchart TD\na --> b\n```";
+const BAD_FLOW: &str = "```mermaid\nflowchart TD\n비밀 --> b\n```";
+const SEQUENCE: &str = "```mermaid\nsequenceDiagram\n비밀->>b: 글\n```";
 const GUIDE: &str = "[drawing guide] ";
 const FAILED: &str = "[drawing failed] ";
+const OTHER: &str = "[drawing note] ";
 
 struct G {
     rt: AgentRuntime,
@@ -221,6 +225,77 @@ fn the_next_turn_is_told_the_first_reason_of_the_last_one() {
         assert!(text.contains("```chart with one JSON object") && text.contains("````text"));
         assert!(text.find(FAILED) < text.find("[request ") && !text.contains(GUIDE));
     }
+}
+
+/// With how to write that kind, and not the other.
+#[test]
+fn a_flowchart_that_failed_is_told_of_as_a_chart_is() {
+    let g = agent(Runtime::CodexCli);
+    let is_told = |answer: &str, job: &TurnJob| {
+        g.says(job, answer);
+        let job = g.turn();
+        let text = prompt(&job);
+        let told = (text.matches(FAILED).count(), text.contains("- Flowchart: "), text.contains("- Chart: "));
+        assert!(!text.contains("비밀"), "{text}");
+        (told, job)
+    };
+    let job = g.turn();
+    let (told, job) = is_told(&format!("{SEQUENCE}\n{BAD_FLOW}\n{BAD}"), &job);
+    assert_eq!((told, g.told().1), ((1, true, false), 1));
+    let (told, job) = is_told(BAD, &job);
+    assert_eq!((told, g.told().1), ((1, false, true), 2), "they count together");
+    let (told, _) = is_told(FLOW, &job);
+    assert_eq!((told, g.told().1), ((0, false, false), 0), "drawn");
+}
+
+/// A sequence diagram is code the user can read: said once in a session, and never as a failure.
+#[test]
+fn another_diagram_is_told_of_once() {
+    let g = agent(Runtime::ClaudeCli);
+    g.says(&g.turn(), SEQUENCE);
+    let job = g.turn();
+    let text = prompt(&job);
+    assert_eq!(text.matches(OTHER).count(), 1, "{text}");
+    assert!(!text.contains(FAILED) && !text.contains("비밀") && !text.contains("- Flowchart: "), "{text}");
+    assert!(text.find(OTHER) < text.find("[request "));
+    assert_eq!(g.told(), (VERSION, 0));
+    // It may never have read it.
+    g.fails(&job);
+    let job = g.turn();
+    assert!(prompt(&job).contains(OTHER));
+    g.says(&job, SEQUENCE);
+    let job = g.turn();
+    assert!(!prompt(&job).contains("[drawing "), "once");
+    g.says(&job, SEQUENCE);
+    let g = g.restart(|_| {});
+    g.says(&g.turn(), SEQUENCE);
+    let job = g.turn();
+    assert!(!prompt(&job).contains("[drawing "), "also after a restart");
+
+    // With it, a turn that drew something still ends the count of the failures.
+    g.says(&job, BAD);
+    let job = g.turn();
+    assert_eq!(g.told(), (VERSION, 1));
+    g.says(&job, &format!("{SEQUENCE}\n{FLOW}"));
+    assert_eq!(g.told(), (VERSION, 0));
+}
+
+/// Of a session that has guide 1, from the app before flowcharts.
+#[test]
+fn a_session_with_guide_1_is_given_this_one_once() {
+    let g = agent(Runtime::CodexCli);
+    g.says(&g.turn(), "done");
+    let g = g.restart(|p| {
+        let told = serde_json::from_str(r#"{"version":1,"problems":2}"#).unwrap();
+        p.drawing_told.insert(g.id, told);
+    });
+    let job = g.turn();
+    let text = prompt(&job);
+    assert_eq!(text.matches(GUIDE).count(), 1);
+    assert!(text.contains("- Flowchart: ") && text.contains("- Chart: "), "{text}");
+    assert_eq!(g.told(), (VERSION, 0));
+    g.says(&job, "done");
+    assert!(!prompt(&g.turn()).contains(GUIDE));
 }
 
 #[test]

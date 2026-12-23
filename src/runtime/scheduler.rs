@@ -1774,7 +1774,7 @@ pub(super) fn prepare_turn_prompt(s: &mut State, id: u64, item: &InboxItem) -> (
     let note = s.nodes.get_mut(&id).and_then(|n| n.drawing_note(&nonce));
     let (active, message) = message_prompt(s, id, item, &nonce);
     match note {
-        Some(DrawingNote::Problem(note)) => prompt.push_str(&format!("{note}\n\n")),
+        Some(DrawingNote::LastTurn(note)) => prompt.push_str(&format!("{note}\n\n")),
         // Only the launcher knows whether the session reads its system prompt every turn.
         Some(DrawingNote::Guide(guide)) => {
             if let Some(n) = s.nodes.get_mut(&id) {

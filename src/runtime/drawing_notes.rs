@@ -21,9 +21,20 @@ pub struct DrawingTold {
     pub version: u32,
     /// How many problems it was told of since it last drew without one.
     pub problems: u32,
-    /// Why a block of its last turn wasn't drawn, for the next one. Dropped by a restart.
+    /// Whether it was told that Mermaid's other diagrams stay code.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other: bool,
+    /// What its next turn is told of its last one. Dropped by a restart.
     #[serde(skip)]
-    problem: Option<String>,
+    next: Option<Next>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Next {
+    /// Why a block wasn't drawn.
+    Problem(guide::Problem),
+    /// It wrote a diagram that is no flowchart.
+    Other,
 }
 
 /// What a turn's message starts with about drawings.
@@ -31,7 +42,7 @@ pub struct DrawingTold {
 pub(super) enum DrawingNote {
     /// Only for a session that doesn't read the system prompt every turn.
     Guide(String),
-    Problem(String),
+    LastTurn(String),
 }
 
 impl DrawingTold {
@@ -46,23 +57,32 @@ impl DrawingTold {
             *self = Self { version: guide::VERSION, ..Self::default() };
             return (!first).then(|| DrawingNote::Guide(guide::guide_note(nonce)));
         }
-        let reason = self.problem.take()?;
-        self.problems += 1;
-        Some(DrawingNote::Problem(guide::problem_note(&reason, nonce)))
+        Some(DrawingNote::LastTurn(match self.next.take()? {
+            Next::Problem(problem) => {
+                self.problems += 1;
+                guide::problem_note(&problem, nonce)
+            }
+            Next::Other => {
+                self.other = true;
+                guide::other_note(nonce)
+            }
+        }))
     }
 
     /// After a turn that ended well, with the texts it wrote.
     fn turn_ended<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
-        let (mut drawn, mut problem) = (false, None);
+        let (mut drawn, mut problem, mut other) = (false, None, false);
         for text in texts {
             let checked = guide::check(text);
             drawn |= checked.drawn;
             problem = problem.or(checked.problem);
+            other |= checked.other;
         }
         if problem.is_none() && drawn {
             self.problems = 0;
         }
-        self.problem = problem.filter(|_| self.problems < MAX_PROBLEMS);
+        let problem = problem.filter(|_| self.problems < MAX_PROBLEMS).map(Next::Problem);
+        self.next = problem.or((other && !self.other).then_some(Next::Other));
     }
 }
 

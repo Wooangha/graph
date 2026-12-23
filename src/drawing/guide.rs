@@ -1,21 +1,24 @@
 //! What agents are told about drawings (docs/drawing-spec.md 6, 7), and which of the blocks they
 //! wrote the chat could not draw. Nothing here has a word of a block: it goes into a prompt.
 
-use super::fence;
 use super::figure::{Figures, Lang, Place, Shown};
+use super::{fence, flow};
 
 /// Which guide [`guide`] is. A session that was given another one is given this one, once.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Spec 7, [공통].
 const COMMON: &str = "Drawing: the app shows the code blocks below as pictures in the chat. Use one only when it is clearer than text or a table, and also state the main point in words. Always close the fence. At most 10 per message. To show such code without drawing it, put the whole block inside a ````text fence.";
+
+/// Spec 7, [순서도].
+const FLOW: &str = r#"- Flowchart: ```mermaid with `flowchart TD` (or LR). Shapes a["글"], a("글"), a{"글"}; edges -->, -.->, ---, <--> with a space on both sides, and text as -->|"글"|. Ids: letters, digits, _ or - only, never "end". Put every label in double quotes; inside one write #quot; for a quote (not \") and <br/> for a line break. One statement per line; comments on their own line. No subgraph, ==>, &, styles, links or other HTML. Aim for 20 nodes or fewer (limit 40)."#;
 
 /// Spec 7, [차트].
 const CHART: &str = r#"- Chart: ```chart with one JSON object: {"type":"bar","title":"월별 처리","unit":"건","x":["1월","2월"],"series":[{"name":"완료","values":[42,null]}]}. type is bar, hbar (horizontal, good for long names) or line. Only unit is optional; no other fields. One plain number per x item, or null if not measured (never 0 for missing). At most 4 series, and 60 bars (x items × series)."#;
 
 /// What an agent has to know to draw, as its system prompt has it.
 pub fn guide() -> String {
-    format!("{COMMON}\n{CHART}")
+    format!("{COMMON}\n{FLOW}\n{CHART}")
 }
 
 /// The guide for a session that read its system prompt before this version (spec 6.1).
@@ -23,24 +26,48 @@ pub fn guide_note(nonce: &str) -> String {
     format!("[drawing guide] what the app draws in the chat now · #{nonce}\n{}\n--- end #{nonce}", guide())
 }
 
-/// Tells an agent that a block of its last turn wasn't drawn (spec 6.2). `reason`: [`Checked`]'s.
-pub fn problem_note(reason: &str, nonce: &str) -> String {
+/// Tells an agent that a block of its last turn wasn't drawn (spec 6.2), with how to write
+/// that kind alone.
+pub fn problem_note(Problem { lang, reason }: &Problem, nonce: &str) -> String {
+    let (fence, how) = match lang {
+        Lang::Chart => ("chart", CHART),
+        Lang::Mermaid => ("mermaid", FLOW),
+    };
     format!(
         "[drawing failed] in your last turn · #{nonce}\n\
-         The app could not draw a ```chart block you wrote, so it shows the code: {reason}\n\
-         {CHART}\n\
+         The app could not draw a ```{fence} block you wrote, so it shows the code: {reason}\n\
+         {how}\n\
          If it was code only to be shown, ignore this, and next time put it inside a ````text fence. This needs no answer.\n\
          --- end #{nonce}"
     )
+}
+
+/// Tells an agent, once, that Mermaid's other diagrams stay code (spec 6.2). It may have meant
+/// that, so it is asked for nothing.
+pub fn other_note(nonce: &str) -> String {
+    format!(
+        "[drawing note] in your last turn · #{nonce}\n\
+         Of mermaid, the app draws only flowcharts, which start with `flowchart TD` (or LR). The other ```mermaid block you wrote is shown as code. That is fine, and this needs no answer. You are told this once.\n\
+         --- end #{nonce}"
+    )
+}
+
+/// Why a block isn't drawn: words fixed here, in [`super::chart`] and in [`flow`], and its line.
+/// None of the block's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub lang: Lang,
+    pub reason: String,
 }
 
 /// How a message's drawings went.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Checked {
     pub drawn: bool,
-    /// Why the first one that isn't drawn isn't, with its line. Words fixed here and in
-    /// [`super::chart`], none of the block's.
-    pub problem: Option<String>,
+    /// Of the first one that isn't drawn.
+    pub problem: Option<Problem>,
+    /// It has a `mermaid` block that is no flowchart, which is no problem.
+    pub other: bool,
 }
 
 /// What the chat shows of a whole message ([`Figures`]). Those over the limit are no problem to
@@ -58,23 +85,24 @@ pub fn check(text: &str) -> Checked {
         at = block.next;
         let code = block.code.join("\n");
         let in_item = block.item.is_some();
-        let mut problem = None;
+        let mut reason = None;
         let shown = figures.next(block.lang, &code, block.closed, in_item, |lang| {
             let read = lang.read(&code, block.source_bytes);
             // The words on the screen may have some of the block's.
-            problem = read.as_ref().err().map(|p| p.without_source());
+            reason = read.as_ref().err().map(|p| p.without_source());
             read
         });
-        // Guide 1 tells of charts alone: until guide 2, a flowchart only counts for the limit.
-        if Lang::of(block.lang, in_item) != Some(Lang::Chart) {
-            continue;
-        }
         match shown {
             Shown::Figure(_) => found.drawn = true,
-            Shown::Code(_) if !block.closed => problem = Some("닫는 줄이 없어서 그림이 완성되지 않았어요".into()),
+            Shown::Code(_) if !block.closed => reason = Some("닫는 줄이 없어서 그림이 완성되지 않았어요".into()),
             _ => {}
         }
-        found.problem = found.problem.or(problem);
+        let (Some(lang), Some(reason)) = (Lang::of(block.lang, in_item), reason) else { continue };
+        if lang == Lang::Mermaid && flow::is_other_diagram(&code) {
+            found.other = true;
+        } else {
+            found.problem.get_or_insert(Problem { lang, reason });
+        }
     }
     found
 }
@@ -96,18 +124,86 @@ mod tests {
             let (fence, rest) = after.split_once("text\n").unwrap();
             rest.split_once(&format!("\n{fence}\n")).unwrap().0.to_string()
         };
-        assert_eq!(guide(), format!("{}\n{}", words("공통"), words("차트")));
+        assert_eq!(guide(), format!("{}\n{}\n{}", words("공통"), words("순서도"), words("차트")));
+    }
+
+    fn read_flow(code: &str) -> Result<flow::Flow, flow::Problem> {
+        flow::read(code, code.len())
+    }
+
+    /// What the guide says of flowcharts holds for the reader: each thing it shows is drawn, and
+    /// each it warns of is not.
+    #[test]
+    fn flowcharts_are_read_as_the_guide_says() {
+        use flow::{EdgeKind, Shape};
+        let between = |from: &str, to: &str| FLOW.split_once(from).unwrap().1.split_once(to).unwrap().0;
+        let heads = [between("with `", "`"), &format!("flowchart {}", between("(or ", ")"))];
+        assert_eq!(heads, ["flowchart TD", "flowchart LR"]);
+        let shapes: Vec<&str> = between("Shapes ", ";").split(", ").collect();
+        let edges: Vec<&str> = between("edges ", " with a space").split(", ").collect();
+        let text = between("text as ", ". Ids");
+        assert_eq!((shapes.len(), edges.len()), (3, 4));
+        for head in heads {
+            for (shape, is) in shapes.iter().zip([Shape::Rect, Shape::Round, Shape::Diamond]) {
+                let flow = read_flow(&format!("{head}\n{shape}")).unwrap();
+                assert_eq!((flow.nodes[0].text.as_str(), flow.nodes[0].shape), ("글", is), "{shape}");
+            }
+            for (edge, is) in edges.iter().zip([EdgeKind::Arrow, EdgeKind::Dotted, EdgeKind::Plain, EdgeKind::Both]) {
+                let flow = read_flow(&format!("{head}\na_1 {edge} b-2")).unwrap();
+                assert_eq!((flow.edges[0].kind, &flow.edges[0].text), (is, &None), "{edge}");
+                let flow = read_flow(&format!("{head}\na_1 {} b-2", text.replace("-->", edge))).unwrap();
+                assert_eq!(flow.edges[0].text.as_deref(), Some("글"), "{edge}");
+            }
+        }
+        let drawn = r#"a["말 #quot;글#quot;<br/>둘째 줄"]"#;
+        assert_eq!(read_flow(&format!("flowchart TD\n%% 주석\n{drawn}")).unwrap().nodes[0].text, "말 \"글\"\n둘째 줄");
+        // Left out with a word to the user, or shown as it is written.
+        assert!(FLOW.contains("No subgraph, ==>, &, styles, links or other HTML."));
+        for line in ["style a fill:#f9f", "click a \"https://example.com\""] {
+            assert!(read_flow(&format!("flowchart TD\na --> b\n{line}")).unwrap().ignored, "{line}");
+        }
+        assert_eq!(read_flow("flowchart TD\na[\"<b>글</b>\"]").unwrap().nodes[0].text, "<b>글</b>");
+        for refused in [
+            "subgraph 묶음\na --> b\nend",
+            "a ==> b",
+            "a & b --> c",
+            "end --> a",
+            "가 --> 나",
+            r#"a["말 \"글\""]"#,
+            "a --> b c --> d",
+            "a --> b %% 주석",
+            "direction LR",
+        ] {
+            assert!(read_flow(&format!("flowchart TD\n{refused}")).is_err(), "{refused}");
+        }
+        assert!(FLOW.contains(&format!("(limit {})", flow::MAX_NODES)));
+        let nodes = |n: usize| (0..n).fold("flowchart TD".to_string(), |code, i| code + &format!("\nn{i}"));
+        assert!(read_flow(&nodes(flow::MAX_NODES)).is_ok() && read_flow(&nodes(flow::MAX_NODES + 1)).is_err());
     }
 
     #[test]
-    fn the_guide_s_own_example_is_drawn() {
+    fn charts_are_read_as_the_guide_says() {
         let from = CHART.find('{').unwrap();
         let example = &CHART[from..CHART.find(". type is").unwrap()];
-        assert!(chart::read(example, example.len()).is_ok(), "{example}");
+        let is_read = |code: &str| chart::read(code, code.len()).is_ok();
+        for kind in ["bar", "hbar", "line"] {
+            assert!(CHART.contains(kind) && is_read(&example.replace("bar", kind)), "{kind}");
+        }
+        assert!(is_read(&example.replace("\"unit\":\"건\",", "")), "only unit is optional");
+        for (from, to) in [
+            ("\"title\":\"월별 처리\",", ""),
+            ("\"unit\"", "\"color\""),
+            ("42,null", "42"),
+            ("42", "\"42\""),
+            ("\"bar\"", "\"pie\""),
+        ] {
+            assert!(example.contains(from) && !is_read(&example.replace(from, to)), "{from} {to}");
+        }
         assert!(CHART.contains(&format!("At most {} series, and {} bars", chart::MAX_SERIES, chart::MAX_BARS)));
         assert!(COMMON.contains(&format!("At most {MAX_FIGURES} per message")));
         // Quoted by an agent, a note or the guide opens no block that is read.
-        for text in [guide(), guide_note("abc123"), problem_note("이유", "abc123")] {
+        let failed = |lang| problem_note(&Problem { lang, reason: "이유".into() }, "abc123");
+        for text in [guide(), guide_note("abc123"), failed(Lang::Chart), failed(Lang::Mermaid), other_note("abc123")] {
             assert_eq!(check(&text), Checked::default(), "{text}");
         }
     }
@@ -118,7 +214,9 @@ mod tests {
         let not_json = "```chart\n{\n  비밀\n}\n```";
         let open = "글\n```chart\n{\"type\":";
         let flow = "```mermaid\nflowchart TD\na --> b\n```";
-        let none = |drawn| Checked { drawn, problem: None };
+        let sequence = "```mermaid\nsequenceDiagram\na->>b: 글\n```";
+        let none = |drawn| Checked { drawn, ..Checked::default() };
+        let other = |drawn| Checked { other: true, ..none(drawn) };
         for (text, checked) in [
             ("글뿐".to_string(), none(false)),
             (GOOD.into(), none(true)),
@@ -130,28 +228,43 @@ mod tests {
             (bad.lines().map(|l| format!("> {l}\n")).collect(), none(false)),
             (bad.replace("chart", "json"), none(false)),
             (format!("{GOOD}\n").repeat(10) + bad, none(true)),
-            // Flowcharts, which no guide tells of yet: drawn, wrong, another diagram, not closed.
-            (flow.into(), none(false)),
-            (flow.replace("-->", "==>"), none(false)),
-            ("```mermaid\nsequenceDiagram\na->>b: 글\n```".into(), none(false)),
-            (flow.trim_end_matches("\n```").into(), none(false)),
-            // They count for the limit.
-            (format!("{flow}\n").repeat(10) + bad, none(false)),
+            (flow.into(), none(true)),
+            (format!("- {}", flow.replace("-->", "==>")), none(false)),
+            // Both kinds count for the limit.
+            (format!("{flow}\n").repeat(10) + bad, none(true)),
+            (format!("{GOOD}\n").repeat(10) + sequence, none(true)),
+            // Another diagram: no problem, however it ends or starts.
+            (sequence.into(), other(false)),
+            (format!("{sequence}\n{GOOD}\n{sequence}"), other(true)),
+            (sequence.trim_end_matches("\n```").into(), other(false)),
+            (sequence.replace("sequence", "---\ntitle: 글\n---\nsequence"), other(false)),
+            ("```mermaid\na --> b\n```".into(), other(false)),
+            (sequence.replace("sequence", "%%{init: {\n}}%%\nsequence"), other(false)),
         ] {
             assert_eq!(check(&text), checked, "{text}");
         }
-        for (text, drawn, said) in [
-            (bad.to_string(), false, "title 필드가 없어요"),
-            (format!("{GOOD}\n{bad}\n{not_json}"), true, "title 필드가 없어요"),
-            (format!("{not_json}\n{bad}"), false, "2번째 줄"),
-            (format!("{bad}\n{flow}"), false, "title 필드가 없어요"),
-            (open.into(), false, "닫는 줄이 없어서"),
-            (format!("{open}\n{GOOD}").replacen("```chart", "~~~chart", 1), false, "닫는 줄이 없어서"),
-            (format!("```chart\n{}\n```", " ".repeat(20_000)), false, "16,384바이트"),
+        use Lang::{Chart, Mermaid};
+        let wrong = flow.replace("-->", "==>");
+        for (text, drawn, lang, said) in [
+            (bad.to_string(), false, Chart, "title 필드가 없어요"),
+            (format!("{GOOD}\n{bad}\n{not_json}"), true, Chart, "title 필드가 없어요"),
+            (format!("{not_json}\n{bad}"), false, Chart, "2번째 줄"),
+            (format!("{bad}\n{flow}"), true, Chart, "title 필드가 없어요"),
+            (open.into(), false, Chart, "닫는 줄이 없어서"),
+            (wrong.clone(), false, Mermaid, "2번째 줄: ==>는"),
+            (format!("{sequence}\n{wrong}\n{bad}"), false, Mermaid, "2번째 줄: ==>는"),
+            (flow.replace("TD", "RL"), false, Mermaid, "BT와 RL"),
+            (flow.replace("flowchart", "Graph"), false, Mermaid, "소문자로"),
+            (flow.replace("flowchart", "---\ntitle: 글\n---\nflowchart"), false, Mermaid, "머리말은"),
+            (flow.replace("flowchart", "%%{init: {\n}}%%\nflowchart"), false, Mermaid, "한 줄에 하나만"),
+            ("```mermaid\n```".into(), false, Mermaid, "비어 있어요"),
+            (flow.trim_end_matches("\n```").into(), false, Mermaid, "닫는 줄이 없어서"),
+            (format!("{open}\n{GOOD}").replacen("```chart", "~~~chart", 1), false, Chart, "닫는 줄이 없어서"),
+            (format!("```chart\n{}\n```", " ".repeat(20_000)), false, Chart, "16,384바이트"),
         ] {
             let checked = check(&text);
-            let problem = checked.problem.unwrap_or_else(|| panic!("no problem: {text}"));
-            assert!(checked.drawn == drawn && problem.contains(said), "{problem}: {text}");
+            let Problem { lang: of, reason: problem } = checked.problem.unwrap_or_else(|| panic!("no problem: {text}"));
+            assert!((checked.drawn, of) == (drawn, lang) && problem.contains(said), "{problem}: {text}");
             assert!(!problem.contains("pie") && !problem.contains("비밀"), "{problem}");
         }
     }
@@ -173,8 +286,47 @@ mod tests {
             ("[\"a\"]", "\"MARK\""),
         ] {
             let text = format!("```chart\n{}\n```", marked.replacen(from, to, 1));
-            let problem = check(&text).problem.unwrap_or_else(|| panic!("drawn: {text}"));
+            let problem = check(&text).problem.unwrap_or_else(|| panic!("drawn: {text}")).reason;
             assert!(!problem.contains("MARK") && !problem.contains("999"), "{problem}");
+        }
+        // Each of the ways the flowchart's reader refuses a line, with something of the line's own.
+        for code in [
+            "flowchart MARK\na",
+            "flowchart TD MARK\na",
+            "flowchart BT %%MARK\na",
+            "GRAPH TD %%MARK",
+            "%%{MARK\nflowchart TD\na",
+            "flowchart TD\nsubgraph MARK",
+            "flowchart TD\ndirection MARK",
+            "flowchart TD\ngraph MARK",
+            "flowchart TD\nMARK[\"MARK",
+            "flowchart TD\nMARK[\"MARK\"MARK]",
+            "flowchart TD\nMARK[MARK(MARK]",
+            "flowchart TD\nMARK[/MARK/]",
+            "flowchart TD\nMARK[[MARK]]",
+            "flowchart TD\nMARK(-MARK-)",
+            "flowchart TD\nMARK[`MARK`]",
+            "flowchart TD\nMARK[MARK]\nMARK(MARK)",
+            "flowchart TD\nMARK가",
+            "flowchart TD\nMARK MARK",
+            "flowchart TD\nMARK ==> MARK",
+            "flowchart TD\nMARK & MARK",
+            "flowchart TD\nMARK -- MARK --> MARK",
+            "flowchart TD\nMARK ----> MARK",
+            "flowchart TD\nMARK ---oMARK",
+            "flowchart TD\nMARK -->|MARK MARK",
+            "flowchart TD\nMARK -->",
+            "flowchart TD\nMARK --> MARK %%MARK",
+            "flowchart TD\nMARK:::가MARK",
+            "flowchart TD\nMARK@{MARK}",
+            "flowchart TD\nend[MARK]",
+        ] {
+            let problem = check(&format!("```mermaid\n{code}\n```")).problem.unwrap_or_else(|| panic!("drawn: {code}"));
+            assert!(problem.lang == Lang::Mermaid && !problem.reason.contains("MARK"), "{problem:?}");
+        }
+        for long in [format!("a{}", "9".repeat(60)), format!("a[\"{}\"]", "9".repeat(300))] {
+            let problem = check(&format!("```mermaid\nflowchart TD\n{long}\n```")).problem.unwrap();
+            assert!(!problem.reason.contains("999"), "{problem:?}");
         }
     }
 }
