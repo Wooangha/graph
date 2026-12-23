@@ -183,6 +183,29 @@ fn the_guide_comes_right_before_the_message() {
     assert!(text.contains(&format!("{}\n\n[request ", guide::guide_note(&nonce))), "{text}");
 }
 
+/// What the app adds for a message's files comes after it, and moves the guide nowhere.
+#[test]
+fn the_guide_comes_before_a_message_with_files() {
+    let dir = std::env::temp_dir().join(format!("wovi-drawing-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (image, file) = (dir.join("그림 하나.png"), dir.join("메모 📝.txt"));
+    std::fs::write(&image, b"image").unwrap();
+    std::fs::write(&file, b"text").unwrap();
+    let message = crate::attachments::compose_message_with_images("이걸 봐 주세요 📎", &[image, file]);
+    for runtime in [Runtime::CodexCli, Runtime::Agy] {
+        let g = older(runtime);
+        g.rt.user_message(g.id, message.clone()).unwrap();
+        let job = g.next();
+        let text = prompt(&job);
+        assert!(text.len() > job.prompt.len() + guide::guide().len(), "the files are told of: {text}");
+        let (before, after) = text.split_once(GUIDE).unwrap();
+        assert!(!before.contains("이걸 봐"), "{text}");
+        let (_, after) = after.split_once("\n--- end #").unwrap();
+        assert!(after[6..].starts_with("\n\n[request "), "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---- G2: what wasn't drawn ----
 
 #[test]
@@ -244,6 +267,27 @@ fn a_failed_turn_is_told_it_again_and_does_not_count() {
     g.says(&job, "done");
     assert_eq!(g.told(), (VERSION, 1));
     assert!(!prompt(&g.turn()).contains(FAILED));
+}
+
+/// Cut off to go on with the user's added words: its request goes on in a turn that is told again.
+#[test]
+fn a_turn_cut_off_for_more_words_is_told_it_again() {
+    let g = older(Runtime::CodexCli);
+    let cut = |job: &TurnJob| {
+        g.rt.lock().nodes.get_mut(&g.id).unwrap().kill_reason = Some(KillReason::Steer);
+        g.says(job, OPEN);
+    };
+    cut(&g.turn());
+    assert_eq!(g.told(), (0, 0));
+    let job = g.next();
+    assert_eq!(prompt(&job).matches(GUIDE).count(), 1);
+    g.says(&job, BAD);
+    let job = g.turn();
+    assert!(prompt(&job).contains("2번째 줄"));
+    cut(&job);
+    assert_eq!(g.told(), (VERSION, 0));
+    assert!(prompt(&g.next()).contains("2번째 줄"), "not what the cut turn wrote");
+    assert_eq!(g.told(), (VERSION, 1));
 }
 
 #[test]

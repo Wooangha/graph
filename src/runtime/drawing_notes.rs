@@ -77,7 +77,7 @@ fn written(log: &[LogEntry], turn: u64) -> Vec<&str> {
             Piece::Texts(all) => texts.extend(all.iter().map(|i| (&log[*i], log[*i].text.as_str()))),
             Piece::Line(i) => {
                 let e = &log[i];
-                // A question to the user is shown as it is written.
+                // A question to the user is shown in the chat as it is written.
                 let sent = e.kind == LogKind::SendOut && e.peer.as_deref() != Some(USER_NAME);
                 if sent || e.kind == LogKind::ReplyOut {
                     texts.push((e, reply_body(e)));
