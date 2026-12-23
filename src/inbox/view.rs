@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::drawing::fence;
+
 use super::{InboxQuestion, InboxReply, InboxResponse, ReplyKind, display_name, plain_text};
 
 /// What the app last read from one machine.
@@ -266,37 +268,29 @@ pub fn keep_order<K: Clone + Eq + std::hash::Hash>(shown: &[K], now: &[K]) -> Ve
 /// last word is likely cut too; it goes, and `…` says there is more. The marks the cut left
 /// unclosed on its last line go too. The row clamps it to two lines by its real width.
 pub fn reply_glance(preview: &str, truncated: bool) -> String {
-    let text = plain_text(preview);
     let mut pieces: Vec<Piece> = Vec::new();
+    // As the reply was written: the opened one finds its code blocks in this, tabs and all.
+    let lines: Vec<&str> = preview.lines().collect();
     // The line the cut is in: the last one with something on it. Marks pair within a line here,
     // so the cut can leave one unclosed only there.
-    let cut_line = if truncated {
-        text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).last().map(|(k, _)| k)
-    } else {
-        None
-    };
-    let mut lines = text.lines().enumerate();
+    let cut_line = if truncated { lines.iter().rposition(|l| !plain_text(l).trim().is_empty()) } else { None };
     // The preview ends inside a code block: the cut is in the code, not in a word that shows.
     let mut ends_in_code = false;
-    while let Some((k, line)) = lines.next() {
-        if let Some((mark, len)) = fence(line) {
-            let mut count = 0;
-            let mut closed = false;
-            for (_, inner) in lines.by_ref() {
-                if fence(inner).is_some_and(|(m, l)| m == mark && l >= len && inner.trim().chars().all(|c| c == mark)) {
-                    closed = true;
-                    break;
-                }
-                count += 1;
+    let mut k = 0;
+    while k < lines.len() {
+        // A code block stands in its line as `(코드 N줄)`, after the marker of the item it opened in.
+        let (line, next) = match fence::block(&lines, k, false) {
+            Some(code) => {
+                ends_in_code = !code.closed;
+                (format!("{}(코드 {}줄)", code.item.unwrap_or_default(), code.code.len()), code.next)
             }
-            ends_in_code = !closed;
-            pieces.push(Piece { text: format!("(코드 {count}줄)"), list: false });
-            continue;
-        }
-        ends_in_code = false;
-        if let Some(piece) = line_piece(line, cut_line == Some(k)) {
-            pieces.push(piece);
-        }
+            None => {
+                ends_in_code = false;
+                (lines[k].to_string(), k + 1)
+            }
+        };
+        pieces.extend(line_piece(&plain_text(&line), cut_line == Some(k)));
+        k = next;
     }
     let mut out = String::new();
     for piece in pieces {
@@ -336,14 +330,6 @@ const GLANCE_WORD: usize = 20;
 struct Piece {
     text: String,
     list: bool,
-}
-
-/// A code fence (```` ``` ```` or `~~~`, three or more): its mark and length.
-fn fence(line: &str) -> Option<(char, usize)> {
-    let t = line.trim_start();
-    let mark = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
-    let len = t.chars().take_while(|c| *c == mark).count();
-    (len >= 3).then_some((mark, len))
 }
 
 /// A line as the glance has it (spec 4.5 step 2); `None` for a line that is left out. `cut`: the
@@ -1047,6 +1033,29 @@ mod tests {
         ] {
             assert_eq!(reply_glance(preview, false), glance, "{preview:?}");
         }
+    }
+
+    /// docs/drawing-spec.md 1: what is a code block here is one in the opened reply too, and one on
+    /// an item's line stands as that item's text.
+    #[test]
+    fn a_glance_finds_the_code_blocks_the_opened_reply_has() {
+        for (preview, glance) in [
+            ("예:\n    ```\n    a\n    ```\n끝", "예: (코드 1줄) 끝"),
+            ("끝났어요.\n- ```rust\n  a\n  b\n  ```\n- 다음", "끝났어요. · (코드 2줄) · 다음"),
+            ("할 일:\n- [ ] ```\n  a\n  ```", "할 일: · (코드 1줄)"),
+            // A numbered item keeps its number, and joins as one does.
+            ("순서:\n1. ```\n   a\n   ```\n2) ~~~\n~~~", "순서: 1. (코드 1줄) 2) (코드 0줄)"),
+            ("- ```\na", "(코드 1줄)"),
+            // Only like a block's opening line.
+            ("```a``` 뒤\n다음", "a 뒤 · 다음"),
+            ("- ```a```\n- 둘", "a · 둘"),
+            // 13 columns, with spaces and with tabs, which are gone from the text itself.
+            ("             ```\n끝", "``` · 끝"),
+            ("\t\t\t ```\n끝", "``` · 끝"),
+        ] {
+            assert_eq!(reply_glance(preview, false), glance, "{preview:?}");
+        }
+        assert_eq!(reply_glance("예:\n- ```\n  let a = 1;\n  let b", true), "예: · (코드 2줄)…");
     }
 
     /// Stage 2 addition test 1 (spec 4.5 step 3): marks inside a line go; what only looks like

@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, div, prelude::*, px, relative, rgb,
 };
 
+use crate::drawing::fence;
 use crate::text_input::select::{Piece, TextGroup};
 use crate::text_input::{LinkClicked, TextInput, TextLink, TextStyleSpan};
 
@@ -58,11 +59,13 @@ pub struct InlineOptions {
     pub draft: bool,
 }
 
+/// A code block is `closed` when it has its closing line, in a draft with the line break after it.
+/// One `in_item` opened on a list item's line, so it is never drawn (docs/drawing-spec.md 1.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MdBlock {
     Heading { level: u8, text: RichText },
     Paragraph(RichText),
-    CodeBlock { lang: String, code: String },
+    CodeBlock { lang: String, code: String, closed: bool, in_item: bool },
     Image { alt: String, target: String },
     BulletItem { indent: usize, marker: &'static str, text: RichText },
     NumberedItem { indent: usize, number: String, text: RichText },
@@ -836,33 +839,6 @@ fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
     Some((hashes as u8, title))
 }
 
-fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
-    let trimmed = line.trim_start();
-    let leading = line.len() - trimmed.len();
-    if leading > 3 {
-        return None;
-    }
-    let ch = trimmed.chars().next()?;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == ch).count();
-    if count < 3 {
-        return None;
-    }
-    let info = trimmed[count..].trim();
-    if ch == '`' && info.contains('`') {
-        return None;
-    }
-    let lang = info.split_whitespace().next().unwrap_or("").to_string();
-    Some((ch, count, lang))
-}
-
-fn is_fence_close(line: &str, ch: char, min_count: usize) -> bool {
-    let trimmed = line.trim();
-    trimmed.len() >= min_count && trimmed.chars().all(|c| c == ch)
-}
-
 fn parse_bullet(line: &str) -> Option<(usize, &'static str, &str)> {
     let spaces = line
         .bytes()
@@ -922,7 +898,7 @@ fn is_block_starter(lines: &[&str], idx: usize) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    parse_fence_open(line).is_some()
+    fence::opens(line)
         || is_horizontal_rule(trimmed)
         || parse_heading(trimmed).is_some()
         || trimmed.starts_with('>')
@@ -942,6 +918,8 @@ pub fn parse_markdown_with_options(input: &str, options: InlineOptions) -> Vec<M
     let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
     let mut budget = links::MAX_LINKS;
+    // The last line of a draft may go on until its line break comes.
+    let growing = options.draft && !normalized.ends_with('\n');
     let trailing_space = normalized.chars().next_back().is_some_and(char::is_whitespace);
     let mut inline = |text: &str, at_end: bool| {
         let options = InlineOptions { draft: options.draft && at_end && !trailing_space };
@@ -959,17 +937,22 @@ pub fn parse_markdown_with_options(input: &str, options: InlineOptions) -> Vec<M
         }
 
         // Fenced code block
-        if let Some((ch, count, lang)) = parse_fence_open(line) {
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() && !is_fence_close(lines[i], ch, count) {
-                code_lines.push(lines[i]);
-                i += 1;
+        if let Some(block) = fence::block(&lines, i, growing) {
+            // One on a list item's line: the item keeps its marker, above the block.
+            if let Some(item) = block.item {
+                if let Some((indent, marker, body)) = parse_bullet(item) {
+                    blocks.push(MdBlock::BulletItem { indent, marker, text: inline(body.trim(), false) });
+                } else if let Some((indent, number, body)) = parse_numbered(item) {
+                    blocks.push(MdBlock::NumberedItem { indent, number, text: inline(body.trim(), false) });
+                }
             }
-            if i < lines.len() {
-                i += 1; // skip closing fence
-            }
-            blocks.push(MdBlock::CodeBlock { lang, code: code_lines.join("\n") });
+            blocks.push(MdBlock::CodeBlock {
+                lang: block.lang.to_string(),
+                code: block.code.join("\n"),
+                closed: block.closed,
+                in_item: block.item.is_some(),
+            });
+            i = block.next;
             continue;
         }
 
@@ -1005,7 +988,7 @@ pub fn parse_markdown_with_options(input: &str, options: InlineOptions) -> Vec<M
             let mut rows = Vec::new();
             while i < lines.len() {
                 let row_trim = lines[i].trim();
-                if row_trim.is_empty() || !row_trim.contains('|') {
+                if row_trim.is_empty() || !row_trim.contains('|') || fence::opens(lines[i]) {
                     break;
                 }
                 let row_cells = split_table_cells(row_trim);
@@ -1225,7 +1208,7 @@ fn render_markdown_in(
                 .text_color(rgb(body))
                 .child(rich_text_element(&key, rt, Piece::Block, cache, cx))
                 .into_any_element(),
-            MdBlock::CodeBlock { lang, code } => {
+            MdBlock::CodeBlock { lang, code, .. } => {
                 let copy_id = format!("{id_prefix}-code-{idx}");
                 let is_copied = copied_key == Some(copy_id.as_str());
                 let code_for_copy = code.clone();
@@ -1737,7 +1720,7 @@ fn hello() {
         assert!(matches!(blocks[5], MdBlock::NumberedItem { indent: 0, ref number, .. } if number == "1."));
         assert!(matches!(blocks[6], MdBlock::Quote(_)));
         assert!(
-            matches!(blocks[7], MdBlock::CodeBlock { ref lang, ref code } if lang == "rust" && code.contains("fn hello"))
+            matches!(blocks[7], MdBlock::CodeBlock { ref lang, ref code, .. } if lang == "rust" && code.contains("fn hello"))
         );
         assert_eq!(blocks[8], MdBlock::Rule);
     }
@@ -2066,7 +2049,177 @@ const x = 1;
             }
             other => panic!("expected table, got {:?}", other),
         }
-        assert!(matches!(&blocks[1], MdBlock::CodeBlock { lang, code } if lang == "ts" && code == "const x = 1;"));
+        assert!(matches!(&blocks[1], MdBlock::CodeBlock { lang, code, .. } if lang == "ts" && code == "const x = 1;"));
+    }
+
+    /// The blocks of `text` in short: `code rust "a\nb"`, with `open` when it isn't closed and
+    /// `in item` when it opened on an item's line.
+    fn shapes(text: &str, draft: bool) -> Vec<String> {
+        parse_markdown_with_options(text, InlineOptions { draft })
+            .iter()
+            .map(|block| match block {
+                MdBlock::CodeBlock { lang, code, closed, in_item } => {
+                    let open = if *closed { "" } else { " open" };
+                    let item = if *in_item { " in item" } else { "" };
+                    format!("code {lang} {code:?}{open}{item}")
+                }
+                MdBlock::BulletItem { indent, marker, text } => format!("{indent} {marker} {}", text.plain),
+                MdBlock::NumberedItem { indent, number, text } => format!("{indent} {number} {}", text.plain),
+                MdBlock::Paragraph(text) => format!("p {}", text.plain),
+                MdBlock::Quote(text) => format!("> {}", text.plain),
+                MdBlock::Heading { text, .. } => format!("# {}", text.plain),
+                MdBlock::Table { headers, rows } => format!("table {}x{}", headers.len(), rows.len()),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_indented_code_block_is_code_without_its_indentation() {
+        for (text, blocks) in [
+            ("   ```rust\n   a\n     b\n   ```\n뒤", &["code rust \"a\\n  b\"", "p 뒤"][..]),
+            ("- 하나\n    ```rust\n    a\n      b\n    ```\n- 둘", &["0 • 하나", "code rust \"a\\n  b\"", "0 • 둘"]),
+            ("1. 하나\n\n\t```\n\ta\n\t\tb\n\t```\n2. 둘", &["0 1. 하나", "code  \"a\\n\\tb\"", "0 2. 둘"]),
+            ("            ```\n            a\n            ```", &["code  \"a\""]),
+            // 13 columns: text, and so is its closing line, unless that is indented less.
+            (
+                "             ```\n             a\n             ```",
+                &["p              ```\n             a\n             ```"],
+            ),
+            ("             ```\na\n```\nb", &["p              ```\na", "code  \"b\" open"]),
+            // It ends the text before it, as one at the line's start does.
+            ("앞 글\n      ~~~\n      a\n      ~~~\n뒤 글", &["p 앞 글", "code  \"a\"", "p 뒤 글"]),
+            ("  ```\r\n  a\r\n  ```\r\n뒤", &["code  \"a\"", "p 뒤"]),
+        ] {
+            assert_eq!(shapes(text, false), blocks, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_on_an_items_line_keeps_the_items_marker() {
+        for (item, shown) in [
+            ("- ", "0 • "),
+            ("* ", "0 • "),
+            ("+ ", "0 • "),
+            ("  - ", "1 ◦ "),
+            ("- [ ] ", "0 ☐ "),
+            ("- [x] ", "0 ☑ "),
+            ("1. ", "0 1. "),
+            ("1) ", "0 1. "),
+            ("-   ", "0 • "),
+            // Only bullets have task marks here; a numbered item shows its own as written.
+            ("1. [ ] ", "0 1. [ ]"),
+        ] {
+            let text = format!("{item}```chart\n{{}}\n```\n- 다음\n3. 셋");
+            assert_eq!(shapes(&text, false), [shown, "code chart \"{}\" in item", "0 • 다음", "0 3. 셋"], "{text:?}");
+        }
+        // The item's columns go from the lines too.
+        assert_eq!(
+            shapes("1. ```rust\n   a\n     b\n   ```\n2. ~~~\n   c\n   ~~~", false),
+            ["0 1. ", "code rust \"a\\n  b\" in item", "0 2. ", "code  \"c\" in item"]
+        );
+        // Lines indented less than the opening one's mark keep their places to each other.
+        for (text, marker, item) in [
+            ("- [ ] ```py\n  def f():\n      return 1\n  ```", Some("0 ☐ "), " in item"),
+            ("- ```py\ndef f():\n    return 1\n```", Some("0 • "), " in item"),
+            ("    ```py\ndef f():\n    return 1\n```", None, ""),
+        ] {
+            let code = format!("code py \"def f():\\n    return 1\"{item}");
+            let blocks: Vec<&str> = marker.into_iter().chain([code.as_str()]).collect();
+            assert_eq!(shapes(text, false), blocks, "{text:?}");
+        }
+        // Inline code that only looks like an opening line, in an item and indented.
+        assert_eq!(shapes("- ```a``` 뒤\n- 둘", false), [&format!("0 • {}", parse_inline("`a` 뒤").plain), "0 • 둘"]);
+        assert_eq!(shapes("    ```a``` 뒤", false), [format!("p {}", parse_inline("    `a` 뒤").plain)]);
+    }
+
+    #[test]
+    fn a_block_inside_a_longer_fence_or_a_quote_is_not_a_block() {
+        assert_eq!(
+            shapes("````text\n```chart\n{}\n```\n````\n뒤", false),
+            ["code text \"```chart\\n{}\\n```\"", "p 뒤"]
+        );
+        let quote = shapes("> ```chart\n> {}\n> ```\n뒤", false);
+        assert_eq!(quote.len(), 2, "{quote:?}");
+        assert!(quote[0].starts_with("> ") && quote[1] == "p 뒤", "{quote:?}");
+    }
+
+    #[test]
+    fn a_drafts_code_block_closes_with_the_line_break_and_looks_the_same() {
+        for (text, finished, draft) in [
+            ("```chart\n{}", false, false),
+            ("```chart\n{}\n```", true, false),
+            ("```chart\n{}\n```\n", true, true),
+            ("```chart\r\n{}\r\n```\r", true, false),
+            ("```chart\r\n{}\r\n```\r\n", true, true),
+            // A space is not a line break.
+            ("```chart\n{}\n``` ", true, false),
+        ] {
+            let block = |closed: bool| [format!("code chart \"{{}}\"{}", if closed { "" } else { " open" })];
+            assert_eq!(shapes(text, false), block(finished), "{text:?}");
+            assert_eq!(shapes(text, true), block(draft), "{text:?}");
+        }
+        assert_eq!(shapes("```\na\n```\n뒤", true), ["code  \"a\"", "p 뒤"]);
+    }
+
+    /// The backend goes through a message's lines with `fence::block` alone, the inbox folds the
+    /// reply, and here is what the user sees opened: all three have the same code blocks.
+    #[test]
+    fn every_reader_of_a_message_finds_the_same_code_blocks() {
+        let kinds = [
+            "```",
+            "```chart",
+            "~~~",
+            "````text",
+            "    ```",
+            "\t\t\t\t```",
+            "- ```",
+            "  1. ~~~",
+            "- [ ] ```a|b",
+            "```a```",
+            "~~~ a | b",
+            "> ```",
+            "| a | b |",
+            "|---|---|",
+            "- 목록",
+            "글",
+            "# 제목",
+            "",
+            "    글",
+            "-\t```",
+            "---",
+            "\u{200B}```",
+            "![그림](a.png)",
+        ];
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            let count = 1 + next(8);
+            let text = (0..count).map(|_| kinds[next(kinds.len())]).collect::<Vec<_>>().join("\n");
+            let shown: Vec<_> = parse_markdown(&text)
+                .into_iter()
+                .filter_map(|block| match block {
+                    MdBlock::CodeBlock { lang, code, closed, in_item } => Some((lang, code, closed, in_item)),
+                    _ => None,
+                })
+                .collect();
+            let lines: Vec<&str> = text.lines().collect();
+            let (mut found, mut at) = (Vec::new(), 0);
+            while at < lines.len() {
+                let Some(b) = fence::block(&lines, at, false) else {
+                    at += 1;
+                    continue;
+                };
+                found.push((b.lang.to_string(), b.code.join("\n"), b.closed, b.item.is_some()));
+                at = b.next;
+            }
+            assert_eq!(found, shown, "{text:?}");
+            let glance = crate::inbox::view::reply_glance(&text, false);
+            assert_eq!(glance.matches("(코드 ").count(), shown.len(), "{text:?}\n{glance}");
+        }
     }
 
     #[test]

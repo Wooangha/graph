@@ -7,6 +7,7 @@ mod capabilities;
 mod client;
 mod daemon;
 mod daemon_log;
+mod drawing;
 #[cfg(feature = "gui")]
 mod editor;
 mod graph_diff;
