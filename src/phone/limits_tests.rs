@@ -330,7 +330,9 @@ fn close_shuts_idle_partial_body_and_writing_sockets_and_allows_rebinding() {
     partial.closed();
     active.closed();
     let mut bytes = Vec::new();
-    assert!(request.as_reader().read_to_end(&mut bytes).is_ok_and(|_| bytes.is_empty()));
+    // At its end or an error (macOS lets nothing be set on a socket that was shut down), but no body.
+    request.as_reader().read_to_end(&mut bytes).ok();
+    assert!(bytes.is_empty());
     drop(request);
     let deadline = Instant::now() + Duration::from_secs(3);
     let listener = loop {
