@@ -61,3 +61,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
+
+# Bound cleanup of unread HTTP bodies and retire incomplete connections.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }

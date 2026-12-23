@@ -60,6 +60,7 @@ pub use tunnel::*;
 
 #[cfg(test)]
 mod tests {
+    mod body_cleanup;
     mod stopping;
 
     use super::*;

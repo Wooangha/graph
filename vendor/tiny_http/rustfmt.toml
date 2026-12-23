@@ -1,0 +1,4 @@
+# Keep the vendored crate's upstream formatting separate from Wovi's house style.
+max_width = 100
+use_small_heuristics = "Default"
+edition = "2018"
