@@ -13,13 +13,15 @@ const MAX_INDENT: usize = 12;
 #[derive(Debug)]
 pub struct Block<'a> {
     /// The first word after the opening mark, as written; empty when there is none.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub lang: &'a str,
     /// For a block that opens on a list item's line, what stands before its mark: `- `, `  1. `,
     /// `- [ ] `. Such a block is never drawn (spec 1.2).
     pub item: Option<&'a str>,
     /// Its lines, without the indentation they share, up to the opening line's.
     pub code: Vec<Cow<'a, str>>,
+    /// How long those lines are as written, in bytes: with their indentation and the line breaks
+    /// between them. What the size limit counts (spec 4).
+    pub source_bytes: usize,
     /// Whether it has its closing line.
     pub closed: bool,
     /// The line after the block.
@@ -43,6 +45,7 @@ pub fn block<'a>(lines: &[&'a str], at: usize, growing: bool) -> Option<Block<'a
         lang: open.lang,
         item: open.item,
         code: code.iter().map(|line| unindent(line, shared)).collect(),
+        source_bytes: code.iter().map(|line| line.len()).sum::<usize>() + code.len().saturating_sub(1),
         closed: end.is_some() && !(growing && next == lines.len()),
         next,
     })
@@ -235,6 +238,27 @@ mod tests {
             ("  ```\na  b\n  ```", &["a  b"]),
         ] {
             assert_eq!(code(text), lines, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_size_is_that_of_the_lines_as_written() {
+        for (text, bytes) in [
+            ("```\n```", 0),
+            ("```", 0),
+            ("```\n\n```", 0),
+            ("```\n\n\n```", 1),
+            ("```\na\nb\n```\n뒤", 3),
+            ("```\na\nb", 3),
+            ("```\n가나\n🙂\n```", 11),
+            // The indentation counts, though it isn't in the code.
+            ("    ```\n    a\n      b\n    ```", 13),
+            // A tab is one byte, also where part of it is left as spaces.
+            ("  ```\n\ta\n\t\tb\n  ```", 6),
+            ("- ```\n  a\n  ```", 3),
+        ] {
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(block(&lines, 0, false).unwrap().source_bytes, bytes, "{text:?}");
         }
     }
 

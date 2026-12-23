@@ -13,11 +13,13 @@ use gpui::{
 };
 
 use crate::drawing::fence;
+use crate::drawing::figure::{Figures, Place, Shown, is_chart};
 use crate::text_input::select::{Piece, TextGroup};
 use crate::text_input::{LinkClicked, TextInput, TextLink, TextStyleSpan};
 
 use super::GraphEditor;
-use super::components::copy_button;
+use super::components::{copy_button, header_button};
+use super::figure::{self, Plot, Sources};
 use super::links::{self, WebLink};
 use super::theme::{
     ACCENT, ACCENT_SOFT, AMBER, BLUE, BORDER, CODE_BG, CODE_HEADER_BG, FAINT, FS_BODY, FS_BODY_SM, FS_META, FS_TITLE,
@@ -63,15 +65,42 @@ pub struct InlineOptions {
 /// One `in_item` opened on a list item's line, so it is never drawn (docs/drawing-spec.md 1.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MdBlock {
-    Heading { level: u8, text: RichText },
+    Heading {
+        level: u8,
+        text: RichText,
+    },
     Paragraph(RichText),
-    CodeBlock { lang: String, code: String, closed: bool, in_item: bool },
-    Image { alt: String, target: String },
-    BulletItem { indent: usize, marker: &'static str, text: RichText },
-    NumberedItem { indent: usize, number: String, text: RichText },
+    CodeBlock {
+        lang: String,
+        code: String,
+        closed: bool,
+        in_item: bool,
+        /// `code` as long as it was in the message (`fence::Block::source_bytes`).
+        source_bytes: usize,
+        /// The whole block as it stands in the message, with its fences. Only for a chart, which
+        /// is copied like this.
+        written: Option<String>,
+    },
+    Image {
+        alt: String,
+        target: String,
+    },
+    BulletItem {
+        indent: usize,
+        marker: &'static str,
+        text: RichText,
+    },
+    NumberedItem {
+        indent: usize,
+        number: String,
+        text: RichText,
+    },
     Quote(RichText),
     Rule,
-    Table { headers: Vec<RichText>, rows: Vec<Vec<RichText>> },
+    Table {
+        headers: Vec<RichText>,
+        rows: Vec<Vec<RichText>>,
+    },
 }
 
 /// Retains focus and drag selection across editor refreshes, pruning hidden blocks each frame.
@@ -80,6 +109,8 @@ pub(crate) struct MarkdownTextCache {
     state: RefCell<MarkdownTextCacheState>,
     /// Selecting across the texts drawn from this cache.
     pub group: TextGroup,
+    /// The charts among them that show their source.
+    sources: Rc<RefCell<Sources>>,
 }
 
 #[derive(Default)]
@@ -88,6 +119,7 @@ struct MarkdownTextCacheState {
     views: HashMap<String, CachedText>,
     visible: HashSet<String>,
     blocks: BlockCache,
+    plots: HashMap<String, Rc<Plot>>,
     /// Lowercased search text whose occurrences get a highlight this frame (empty = none).
     highlight: String,
 }
@@ -102,6 +134,7 @@ impl MarkdownTextCacheState {
     fn prune(&mut self) {
         let visible = &self.visible;
         self.views.retain(|key, _| visible.contains(key));
+        self.plots.retain(|key, _| visible.contains(key));
         self.blocks.finish_frame();
     }
 }
@@ -181,6 +214,8 @@ impl MarkdownTextCache {
         let new_scope = state.scope != scope;
         if new_scope {
             state.views.clear();
+            state.plots.clear();
+            self.sources.borrow_mut().clear();
             self.group.reset();
             state.scope = scope;
         } else if state.views.len() > KEEP_VIEWS {
@@ -196,6 +231,21 @@ impl MarkdownTextCache {
     /// Highlights `query` in everything rendered until the next `begin_frame`.
     pub fn set_highlight(&self, query: &str) {
         self.state.borrow_mut().highlight = query.trim().to_lowercase();
+    }
+
+    /// What the height of feed row `row` (`RowId::num`) depends on besides its texts: which of its
+    /// charts show their source.
+    pub fn sources_sig(&self, row: u64) -> u64 {
+        self.sources.borrow().sig(row)
+    }
+
+    /// Whether the search has a hit in `text`.
+    fn is_found(&self, text: &str) -> bool {
+        !find_ranges(text, &self.state.borrow().highlight).is_empty()
+    }
+
+    fn plot(&self, key: &str) -> Rc<Plot> {
+        self.state.borrow_mut().plots.entry(key.into()).or_default().clone()
     }
 
     /// Drops everything this frame did not draw. Only for views built entirely inside `render`;
@@ -951,6 +1001,8 @@ pub fn parse_markdown_with_options(input: &str, options: InlineOptions) -> Vec<M
                 code: block.code.join("\n"),
                 closed: block.closed,
                 in_item: block.item.is_some(),
+                source_bytes: block.source_bytes,
+                written: is_chart(block.lang, block.item.is_some()).then(|| lines[i..block.next].join("\n")),
             });
             i = block.next;
             continue;
@@ -1125,30 +1177,21 @@ fn rich_text_element(
     cache.styled(key, &rt.plain, spans, links, piece, cx)
 }
 
-/// Renders Markdown into structured GPUI elements with copy buttons on code blocks.
+/// Renders Markdown into structured GPUI elements with copy buttons on code blocks. `place`: whether
+/// charts are drawn there, by the table in docs/drawing-spec.md 1.4.
 pub fn render_markdown(
     id_prefix: &str,
     text: &str,
+    place: Place,
     copied_key: Option<&str>,
     cache: &MarkdownTextCache,
     cx: &mut Context<GraphEditor>,
 ) -> AnyElement {
-    render_markdown_with_options(id_prefix, text, copied_key, cache, InlineOptions::default(), cx)
+    render_markdown_in(id_prefix, text, place, copied_key, cache, TEXT, cx)
 }
 
-pub fn render_markdown_with_options(
-    id_prefix: &str,
-    text: &str,
-    copied_key: Option<&str>,
-    cache: &MarkdownTextCache,
-    options: InlineOptions,
-    cx: &mut Context<GraphEditor>,
-) -> AnyElement {
-    render_markdown_in(id_prefix, text, copied_key, cache, options, TEXT, cx)
-}
-
-/// The same, with the text in the muted color instead of full contrast (a closing text, 5.2 of
-/// `docs/reply-rules-spec.md`).
+/// The same for a closing text (5.2 of `docs/reply-rules-spec.md`), which is always whole: with the
+/// text in the muted color instead of full contrast.
 pub fn render_markdown_muted(
     id_prefix: &str,
     text: &str,
@@ -1156,20 +1199,20 @@ pub fn render_markdown_muted(
     cache: &MarkdownTextCache,
     cx: &mut Context<GraphEditor>,
 ) -> AnyElement {
-    render_markdown_in(id_prefix, text, copied_key, cache, InlineOptions::default(), MUTED, cx)
+    render_markdown_in(id_prefix, text, Place::Finished, copied_key, cache, MUTED, cx)
 }
 
 /// Draws `text`'s blocks; `body`: the color of their text.
 fn render_markdown_in(
     id_prefix: &str,
     text: &str,
+    place: Place,
     copied_key: Option<&str>,
     cache: &MarkdownTextCache,
-    options: InlineOptions,
     body: u32,
     cx: &mut Context<GraphEditor>,
 ) -> AnyElement {
-    let blocks = cache.blocks(id_prefix, text, options);
+    let blocks = cache.blocks(id_prefix, text, InlineOptions { draft: place == Place::Draft });
     if blocks.is_empty() {
         return div()
             .text_size(px(FS_BODY))
@@ -1178,6 +1221,7 @@ fn render_markdown_in(
             .into_any_element();
     }
 
+    let mut figures = Figures::new(place);
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
 
     for (idx, block) in blocks.iter().enumerate() {
@@ -1208,60 +1252,67 @@ fn render_markdown_in(
                 .text_color(rgb(body))
                 .child(rich_text_element(&key, rt, Piece::Block, cache, cx))
                 .into_any_element(),
-            MdBlock::CodeBlock { lang, code, .. } => {
+            MdBlock::CodeBlock { lang, code, closed, in_item, source_bytes, written } => {
+                let shown = figures.next(lang, *closed, *in_item, || figure::read(code, *source_bytes));
                 let copy_id = format!("{id_prefix}-code-{idx}");
                 let is_copied = copied_key == Some(copy_id.as_str());
-                let code_for_copy = code.clone();
-                let key_for_copy = copy_id.clone();
-                let header_label = if lang.is_empty() { "code".to_string() } else { lang.clone() };
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .my_0p5()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .bg(rgb(CODE_BG))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .bg(rgb(CODE_HEADER_BG))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FS_META))
-                                    .font_family(MONO)
-                                    .text_color(rgb(MUTED))
-                                    .child(header_label),
-                            )
-                            .child(copy_button(SharedString::from(copy_id), is_copied).on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(key_for_copy.clone(), code_for_copy.clone(), cx);
-                                },
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .px_3()
-                            .py_2p5()
-                            .font_family(MONO)
-                            .text_size(px(FS_BODY_SM))
-                            .line_height(relative(1.5))
-                            .text_color(rgb(body))
-                            .child(cache.plain(&key, code, cx)),
-                    )
-                    .into_any_element()
+                let copies = {
+                    let (key, code) = (copy_id.clone(), code.clone());
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_text(key.clone(), code.clone(), cx);
+                    })
+                };
+                let source = |cx: &mut Context<GraphEditor>| {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2p5()
+                        .font_family(MONO)
+                        .text_size(px(FS_BODY_SM))
+                        .line_height(relative(1.5))
+                        .text_color(rgb(body))
+                        .child(cache.plain(&key, code, cx))
+                };
+                let el = match (shown, written) {
+                    (Shown::Writing, _) => figure::writing().into_any_element(),
+                    (Shown::Figure(chart), Some(written)) => {
+                        let open = cache.sources.borrow().shows(&key, written);
+                        let toggles = {
+                            let (sources, row) = (cache.sources.clone(), cache.group.row());
+                            let (key, written) = (key.clone(), written.clone());
+                            cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                sources.borrow_mut().toggle(&key, row, &written);
+                                cx.notify();
+                            })
+                        };
+                        let label = if open { "그림 보기" } else { "원문 보기" };
+                        let toggle = header_button(SharedString::from(format!("{key}-source")), label, false);
+                        let copy = header_button(SharedString::from(copy_id), "원문 복사", is_copied);
+                        let buttons = figure::buttons(toggle.on_click(toggles), copy.on_click(copies));
+                        let framed = figure::code_box(figure::chart_title(cache.is_found(written)), buttons);
+                        if open {
+                            framed.child(source(cx)).into_any_element()
+                        } else {
+                            // Under the same key as the code: one of the two is in the group.
+                            let piece = cache.styled(&key, written, Vec::new(), Vec::new(), Piece::Figure, cx);
+                            let drawing = figure::drawing(&chart, cache.plot(&key));
+                            figure::selectable(framed.child(drawing), piece, &cache.group)
+                        }
+                    }
+                    (shown, _) => {
+                        let label = if lang.is_empty() { "code".to_string() } else { lang.clone() };
+                        let title = div().text_size(px(FS_META)).font_family(MONO).text_color(rgb(MUTED)).child(label);
+                        let why = if let Shown::Code(why) = shown { Some(figure::reason(why)) } else { None };
+                        figure::code_box(title, copy_button(SharedString::from(copy_id), is_copied).on_click(copies))
+                            .children(why)
+                            .child(source(cx))
+                            .into_any_element()
+                    }
+                };
+                div().w_full().min_w_0().my_0p5().child(el).into_any_element()
             }
             MdBlock::Image { alt, target } => {
                 let filename = decode_path(target)
@@ -2058,7 +2109,7 @@ const x = 1;
         parse_markdown_with_options(text, InlineOptions { draft })
             .iter()
             .map(|block| match block {
-                MdBlock::CodeBlock { lang, code, closed, in_item } => {
+                MdBlock::CodeBlock { lang, code, closed, in_item, .. } => {
                     let open = if *closed { "" } else { " open" };
                     let item = if *in_item { " in item" } else { "" };
                     format!("code {lang} {code:?}{open}{item}")
@@ -2072,6 +2123,24 @@ const x = 1;
                 other => format!("{other:?}"),
             })
             .collect()
+    }
+
+    /// What a selected drawing is copied as.
+    #[test]
+    fn a_chart_keeps_its_block_as_written() {
+        let kept = |text: &str| -> Vec<(usize, Option<String>)> {
+            let blocks = parse_markdown(text).into_iter();
+            let kept = blocks.filter_map(|block| match block {
+                MdBlock::CodeBlock { source_bytes, written, .. } => Some((source_bytes, written)),
+                _ => None,
+            });
+            kept.collect()
+        };
+        let block = "  ~~~~Chart  x\n\t{}\n\n    []\n ~~~~~ ";
+        let text = format!("앞\n{block}\n뒤\n\n```rust\na\n```\n- ```chart\n  {{}}\n  ```\n```chart\n{{}}\n```");
+        let all = [(11, Some(block.to_string())), (1, None), (4, None), (2, Some("```chart\n{}\n```".to_string()))];
+        assert_eq!(kept(&text), all);
+        assert_eq!(kept(&text.replace('\n', "\r\n")), all);
     }
 
     #[test]
@@ -2202,7 +2271,7 @@ const x = 1;
             let shown: Vec<_> = parse_markdown(&text)
                 .into_iter()
                 .filter_map(|block| match block {
-                    MdBlock::CodeBlock { lang, code, closed, in_item } => Some((lang, code, closed, in_item)),
+                    MdBlock::CodeBlock { lang, code, closed, in_item, .. } => Some((lang, code, closed, in_item)),
                     _ => None,
                 })
                 .collect();
@@ -2218,7 +2287,8 @@ const x = 1;
             }
             assert_eq!(found, shown, "{text:?}");
             let glance = crate::inbox::view::reply_glance(&text, false);
-            assert_eq!(glance.matches("(코드 ").count(), shown.len(), "{text:?}\n{glance}");
+            let folded = glance.matches("(코드 ").count() + glance.matches("(차트").count();
+            assert_eq!(folded, shown.len(), "{text:?}\n{glance}");
         }
     }
 

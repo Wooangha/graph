@@ -17,8 +17,8 @@
 //! }
 //! ```
 
-// Nothing calls it yet: the screen (D2) and the notes to agents (D3) come next. Remove this then.
-#![allow(dead_code)]
+// The backend reads charts, but has no axis to draw.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use std::fmt;
 use std::ops::Range;

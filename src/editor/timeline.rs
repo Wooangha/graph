@@ -7,6 +7,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, relative, rgb,
 };
 
+use crate::drawing::figure::Place;
 use crate::runtime::{
     Party, Request, RequestStatus, Usage, build_request_tree, format_duration_ms, subtree_cost_gaps, subtree_usage,
 };
@@ -141,6 +142,7 @@ impl GraphEditor {
                     let req_md = render_markdown(
                         &format!("tl-req-{rid}"),
                         &full_content,
+                        Place::Finished,
                         self.copied_key.as_deref(),
                         &self.log_views,
                         cx,
@@ -152,6 +154,7 @@ impl GraphEditor {
                         let rep_md = render_markdown(
                             &format!("tl-rep-{rid}"),
                             &r,
+                            Place::Finished,
                             self.copied_key.as_deref(),
                             &self.log_views,
                             cx,
@@ -197,6 +200,7 @@ impl GraphEditor {
                             let words = render_markdown(
                                 &format!("tl-add-{rid}-{i}"),
                                 text,
+                                Place::Finished,
                                 self.copied_key.as_deref(),
                                 &self.log_views,
                                 cx,

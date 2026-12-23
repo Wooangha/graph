@@ -17,6 +17,7 @@ use gpui::{
     point, prelude::*, px, relative, rgb,
 };
 
+use crate::drawing::figure::Place;
 use crate::runtime::{
     FoldKind, LogEntry, LogKind, NodeState, Piece, Request, RequestStatus, Status, Step, TOOL_FAILED, fold_marks,
     fold_marks_in, log_pieces, pair_steps, reply_body,
@@ -28,7 +29,7 @@ use self::feed_list::{Anchor, FeedList, RowId, RowKey};
 use self::history::{OlderHistory, OlderRow, OlderState, history_counts, joined_entries, older_row};
 use self::waiting::{MyWaiting, OthersWaiting, WaitingView};
 use super::components::{OneLine, chip, copy_button, dot, ghost, status_word, tip};
-use super::markdown::{InlineOptions, render_markdown, render_markdown_muted, render_markdown_with_options};
+use super::markdown::{render_markdown, render_markdown_muted};
 use super::message_menu::{MessageTarget, Rewrite};
 use super::palette::pretty_key;
 use super::steer_ui::{ChatKey, SteerButton};
@@ -1903,7 +1904,7 @@ impl GraphEditor {
     ) -> AnyElement {
         let req = msg.req;
         let editing = self.rewriting(req);
-        let (text, images) = waiting::text_and_images(&msg.text);
+        let (text, images) = waiting::text_and_images(&super::figure::fold_charts(&msg.text));
         let folds = waiting::folds(&msg.text, lines);
         // Into the running work instead (steer spec 4), only while that can be.
         let steer = (self.steer_view(node, Some(req)).button == SteerButton::Ready).then(|| {
@@ -1954,6 +1955,7 @@ impl GraphEditor {
                 .child(render_markdown(
                     &format!("wait-{req}"),
                     &msg.text,
+                    Place::Finished,
                     self.copied_key.as_deref(),
                     &self.log_views,
                     cx,
@@ -2021,14 +2023,7 @@ impl GraphEditor {
     fn render_draft_card(&self, entry: &LogEntry, meta: Option<&(String, u32)>, cx: &mut Context<Self>) -> AnyElement {
         let (name, color) = meta.cloned().unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
         let key = format!("draft-{}", self.selected.unwrap_or(0));
-        let md = render_markdown_with_options(
-            &key,
-            &entry.text,
-            self.copied_key.as_deref(),
-            &self.log_views,
-            InlineOptions { draft: true },
-            cx,
-        );
+        let md = render_markdown(&key, &entry.text, Place::Draft, self.copied_key.as_deref(), &self.log_views, cx);
         div()
             .w_full()
             .px_4()
@@ -2380,7 +2375,7 @@ impl GraphEditor {
             p.draft.as_ref().map(|d| d.0.text.len()).hash(&mut h);
             p.retry.is_some().hash(&mut h);
             p.queue_len.hash(&mut h);
-            for key in keys.iter().filter(|k| k.id.is_waiting()) {
+            for key in keys.iter().filter(|k| k.id.is_waiting() || k.id == RowId::Draft) {
                 (key.id.num(), key.sig).hash(&mut h);
             }
             h.finish()
@@ -2568,7 +2563,7 @@ impl GraphEditor {
                 (RowId::WaitMine(msg.req), (text_hash(&msg.text), flags))
             }
         };
-        RowKey { id, sig }
+        RowKey { id, sig }.with_sources(self.log_views.sources_sig(id.num()))
     }
 
     /// Draws row `ix` of the feed. Side padding and the gap below are part of the row, because the
@@ -3300,7 +3295,8 @@ impl GraphEditor {
                     })),
             )
             .when(expanded, |d| {
-                let md = render_markdown(&copy_key, &body, self.copied_key.as_deref(), &self.log_views, cx);
+                let md =
+                    render_markdown(&copy_key, &body, Place::Finished, self.copied_key.as_deref(), &self.log_views, cx);
                 d.child(
                     div()
                         .ml_2()
@@ -3368,7 +3364,14 @@ impl GraphEditor {
                         .min_w_0()
                         .px_2p5()
                         .opacity(0.62)
-                        .child(render_markdown(&key, &e.text, self.copied_key.as_deref(), &self.log_views, cx))
+                        .child(render_markdown(
+                            &key,
+                            &e.text,
+                            Place::Nowhere,
+                            self.copied_key.as_deref(),
+                            &self.log_views,
+                            cx,
+                        ))
                         .into_any_element()
                 } else {
                     self.render_work_row(*step, cx)
@@ -3556,7 +3559,7 @@ impl GraphEditor {
         let body = match output {
             Some(out) if entry.kind == LogKind::Thinking => div()
                 .italic()
-                .child(render_markdown(&key, out, self.copied_key.as_deref(), &self.log_views, cx))
+                .child(render_markdown(&key, out, Place::Nowhere, self.copied_key.as_deref(), &self.log_views, cx))
                 .into_any_element(),
             Some(out) if !out.trim().is_empty() => {
                 div().font_family(MONO).child(self.log_views.plain(&format!("{key}-out"), out, cx)).into_any_element()
@@ -3714,7 +3717,14 @@ impl GraphEditor {
                                 .child(copy(raw_text, cx)),
                         )
                         .child(div().text_size(px(FS_BODY)).line_height(relative(1.55)).text_color(rgb(TEXT)).child(
-                            render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx),
+                            render_markdown(
+                                &copy_key,
+                                &entry.text,
+                                Place::Finished,
+                                self.copied_key.as_deref(),
+                                &self.log_views,
+                                cx,
+                            ),
                         )),
                 )
                 .into_any_element(),
@@ -3723,7 +3733,14 @@ impl GraphEditor {
             LogKind::Assistant => {
                 let (agent_name, agent_color) =
                     node_meta.map(|(n, c)| (n.clone(), *c)).unwrap_or_else(|| ("에이전트".to_string(), ACCENT));
-                let md = render_markdown(&copy_key, &entry.text, self.copied_key.as_deref(), &self.log_views, cx);
+                let md = render_markdown(
+                    &copy_key,
+                    &entry.text,
+                    Place::Finished,
+                    self.copied_key.as_deref(),
+                    &self.log_views,
+                    cx,
+                );
                 div()
                     .group(MSG_GROUP)
                     .w_full()
@@ -3794,7 +3811,14 @@ impl GraphEditor {
                         ))
                         .into_any_element()
                 } else {
-                    render_markdown(&copy_key, body_str, self.copied_key.as_deref(), &self.log_views, cx)
+                    render_markdown(
+                        &copy_key,
+                        body_str,
+                        Place::Finished,
+                        self.copied_key.as_deref(),
+                        &self.log_views,
+                        cx,
+                    )
                 };
                 let copy_payload = body_str.to_string();
 

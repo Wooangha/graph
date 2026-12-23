@@ -14,6 +14,7 @@ use gpui::{
 };
 use serde_json::Value;
 
+use crate::drawing::figure::Place;
 use crate::inbox::cards::{self, Card, CardKey, Choice, Draft, KeyAct, Phase, QuestionKey, StripMode, Vanished};
 use crate::inbox::view::{self, Badge, InboxView, MachineInput, ReadMarks, ViewQuestion, ViewReply};
 use crate::inbox::{InboxResponse, ReplyKind, display_name, plain_text, shorten};
@@ -1600,12 +1601,12 @@ impl GraphEditor {
             _ => None,
         };
         let body: AnyElement = match (whole, self.inbox.full.get(&key)) {
-            (Some(text), _) => render_markdown(&md_key, &text, None, &self.inbox.md, cx),
+            (Some(text), _) => render_markdown(&md_key, &text, Place::Finished, None, &self.inbox.md, cx),
             (None, Some(FullText::Pruned)) => div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(render_markdown(&md_key, &reply.preview, None, &self.inbox.md, cx))
+                .child(render_markdown(&md_key, &reply.preview, Place::Partial, None, &self.inbox.md, cx))
                 .child(
                     div().text_size(px(FS_META)).text_color(rgb(FAINT)).child("정리된 답장이라 앞부분만 남아 있어요"),
                 )
@@ -1614,7 +1615,7 @@ impl GraphEditor {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(render_markdown(&md_key, &reply.preview, None, &self.inbox.md, cx))
+                .child(render_markdown(&md_key, &reply.preview, Place::Partial, None, &self.inbox.md, cx))
                 .child(div().text_size(px(FS_META)).text_color(rgb(RED)).child(format!("전문을 읽지 못했어요: {why}")))
                 .into_any_element(),
             _ => div().text_size(px(FS_META)).text_color(rgb(FAINT)).child("불러오는 중…").into_any_element(),

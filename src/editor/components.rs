@@ -214,6 +214,11 @@ pub fn icon_button(id: &'static str, icon: &'static str, label: &'static str) ->
 
 /// Compact copy button shown on message headers and code blocks.
 pub fn copy_button(id: impl Into<ElementId>, copied: bool) -> Stateful<gpui::Div> {
+    header_button(id, "복사", copied)
+}
+
+/// The same with another label; for one that copies nothing, `copied` is always false.
+pub fn header_button(id: impl Into<ElementId>, label: &'static str, copied: bool) -> Stateful<gpui::Div> {
     div()
         .id(id.into())
         .flex_none()
@@ -231,7 +236,7 @@ pub fn copy_button(id: impl Into<ElementId>, copied: bool) -> Stateful<gpui::Div
                 .border_color(rgb(BORDER))
                 .text_color(rgb(MUTED))
                 .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT)))
-                .child("복사")
+                .child(label)
         })
 }
 

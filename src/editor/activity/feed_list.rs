@@ -59,6 +59,13 @@ pub struct RowKey {
     pub sig: (u64, u8),
 }
 
+impl RowKey {
+    /// `sources`: which of the row's charts show their source (`MarkdownTextCache::sources_sig`).
+    pub fn with_sources(self, sources: u64) -> Self {
+        Self { sig: (self.sig.0 ^ sources, self.sig.1), ..self }
+    }
+}
+
 /// The row at the top of the viewport and how far (px) it is scrolled past.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Anchor {
@@ -196,6 +203,35 @@ mod tests {
         assert!(waiting.iter().all(|r| r.num() > team_card && r.num() < u64::MAX - 4));
         // The rows at the top of the range are no waiting rows, though their top bit is set too.
         assert!(waiting.iter().all(|r| r.is_waiting()) && !others.iter().any(|r| r.is_waiting()));
+    }
+
+    /// C6: opening a chart's source has its own row measured again, whatever kind of row it is, and
+    /// no other row with the same chart.
+    #[test]
+    fn a_charts_source_changes_the_sig_of_its_row_only() {
+        use crate::editor::figure::Sources;
+
+        let chart = "```chart\n{}\n```";
+        let rows = [RowId::Card(1), RowId::Card(2), RowId::Draft, RowId::WaitMine(1), RowId::WaitMine(2)];
+        let keys = |sources: &Sources| -> Vec<RowKey> {
+            rows.iter().map(|id| RowKey { id: *id, sig: (7, 1) }.with_sources(sources.sig(id.num()))).collect()
+        };
+        let mut sources = Sources::default();
+        let drawn = keys(&sources);
+        assert!(drawn.iter().all(|key| key.sig == (7, 1)));
+        for (i, id) in rows.iter().enumerate() {
+            let key = format!("row{i}-block-0");
+            sources.toggle(&key, id.num(), chart);
+            let changed: Vec<bool> = keys(&sources).iter().zip(&drawn).map(|(a, b)| a != b).collect();
+            assert_eq!(changed, (0..rows.len()).map(|j| j == i).collect::<Vec<_>>(), "{id:?}");
+            sources.toggle(&key, id.num(), chart);
+            assert_eq!(keys(&sources), drawn);
+        }
+        // Two of one card, as an answer's chart and its closing text's: each counts.
+        sources.toggle("msg-1-block-0", 1, chart);
+        let one = keys(&sources);
+        sources.toggle("msg-9-block-0", 1, chart);
+        assert!(keys(&sources)[0] != one[0] && keys(&sources)[0] != drawn[0]);
     }
 
     #[test]

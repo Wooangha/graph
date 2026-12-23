@@ -11,6 +11,7 @@ mod cli_ui;
 mod clip;
 mod components;
 mod defaults_ui;
+mod figure;
 mod graph_edit_ui;
 mod health_ui;
 mod image_view;

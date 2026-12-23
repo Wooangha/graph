@@ -329,9 +329,12 @@ pub fn folded_lines(waiting: usize) -> usize {
 }
 
 /// Whether a message folded to `lines` lines leaves something out: more lines, a long line (a
-/// guess at the bubble's width), or pictures. Then it gets `전체 보기 ▾`.
+/// guess at the bubble's width), pictures, or a chart. Then it gets `전체 보기 ▾`.
 pub fn folds(text: &str, lines: usize) -> bool {
     const LINE_CHARS: usize = 40;
+    if crate::drawing::figure::has_chart(text) {
+        return true;
+    }
     let (text, images) = text_and_images(text);
     images > 0 || text.lines().map(|line| line.chars().count().div_ceil(LINE_CHARS).max(1)).sum::<usize>() > lines
 }
@@ -567,6 +570,12 @@ mod tests {
         let pictured =
             crate::attachments::compose_message_with_images("봐 줘", &[std::path::PathBuf::from("/tmp/a.png")]);
         assert!(folds(&pictured, 3), "pictures show only when it opens");
+        // A chart is only its title until it opens, however short: also one that can't be read, and
+        // among a few words. Other code folds as text does.
+        for text in ["```chart\n{}\n```", "~~~Chart\n~~~", "```chart", "```chart\n{}\n```\n글"] {
+            assert!(folds(text, 3), "{text:?}");
+        }
+        assert!(!folds("```rust\na\n```", 3) && !folds("- ```chart\n  ```", 3));
     }
 
     /// U13: through a mirror of an older backend. Without the `started_ms` key the waiting area

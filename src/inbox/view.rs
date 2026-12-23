@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::drawing::fence;
+use crate::drawing::{fence, figure};
 
 use super::{InboxQuestion, InboxReply, InboxResponse, ReplyKind, display_name, plain_text};
 
@@ -274,25 +274,26 @@ pub fn reply_glance(preview: &str, truncated: bool) -> String {
     // The line the cut is in: the last one with something on it. Marks pair within a line here,
     // so the cut can leave one unclosed only there.
     let cut_line = if truncated { lines.iter().rposition(|l| !plain_text(l).trim().is_empty()) } else { None };
-    // The preview ends inside a code block: the cut is in the code, not in a word that shows.
-    let mut ends_in_code = false;
     let mut k = 0;
     while k < lines.len() {
-        // A code block stands in its line as `(코드 N줄)`, after the marker of the item it opened in.
-        let (line, next) = match fence::block(&lines, k, false) {
-            Some(code) => {
-                ends_in_code = !code.closed;
-                (format!("{}(코드 {}줄)", code.item.unwrap_or_default(), code.code.len()), code.next)
-            }
-            None => {
-                ends_in_code = false;
-                (lines[k].to_string(), k + 1)
-            }
+        let Some(code) = fence::block(&lines, k, false) else {
+            pieces.extend(line_piece(&plain_text(lines[k]), cut_line == Some(k)));
+            k += 1;
+            continue;
         };
-        pieces.extend(line_piece(&plain_text(&line), cut_line == Some(k)));
-        k = next;
+        if let Some(chart) = figure::summary(&code) {
+            // Not through `line_piece`: a chart's title is no markdown.
+            pieces.push(Piece { text: plain_text(&chart), list: false, code: true });
+        } else {
+            // `(코드 N줄)`, after the marker of the item it opened in.
+            let line = format!("{}(코드 {}줄)", code.item.unwrap_or_default(), code.code.len());
+            pieces.extend(line_piece(&plain_text(&line), false).map(|piece| Piece { code: true, ..piece }));
+        }
+        k = code.next;
     }
     let mut out = String::new();
+    // The last piece stands for a code block: no word of it is cut.
+    let mut ends_in_code = false;
     for piece in pieces {
         let text = piece.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
@@ -303,6 +304,7 @@ pub fn reply_glance(preview: &str, truncated: bool) -> String {
             out.push_str(if sentence && !piece.list { " " } else { " · " });
         }
         out.push_str(&text);
+        ends_in_code = piece.code;
     }
     if out.is_empty() {
         return "빈 답장이에요".into();
@@ -326,10 +328,12 @@ pub fn reply_glance(preview: &str, truncated: bool) -> String {
 /// [추정]): a longer word stays whole.
 const GLANCE_WORD: usize = 20;
 
-/// One line of a reply in its glance. `list`: an item of a list, always joined with ` · `.
+/// One line of a reply in its glance, or one code block. `list`: an item of a list, always joined
+/// with ` · `.
 struct Piece {
     text: String,
     list: bool,
+    code: bool,
 }
 
 /// A line as the glance has it (spec 4.5 step 2); `None` for a line that is left out. `cut`: the
@@ -351,7 +355,7 @@ fn line_piece(line: &str, cut: bool) -> Option<Piece> {
             .map(|(k, c)| inline(c.trim(), cut && k == last))
             .filter(|c| !c.trim().is_empty())
             .collect();
-        return Some(Piece { text: cells.join(" · "), list: false });
+        return Some(Piece { text: cells.join(" · "), list: false, code: false });
     }
     if let Some(rest) = t.strip_prefix('>') {
         return line_piece(rest, cut);
@@ -363,14 +367,14 @@ fn line_piece(line: &str, cut: bool) -> Option<Piece> {
         if open.is_empty() || open.ends_with(' ') {
             rest = open.trim_end();
         }
-        return Some(Piece { text: inline(rest, cut), list: false });
+        return Some(Piece { text: inline(rest, cut), list: false, code: false });
     }
     if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")) {
         let rest = rest.trim_start();
         let rest = ["[ ] ", "[x] ", "[X] "].iter().find_map(|task| rest.strip_prefix(task)).unwrap_or(rest);
-        return Some(Piece { text: inline(rest, cut), list: true });
+        return Some(Piece { text: inline(rest, cut), list: true, code: false });
     }
-    Some(Piece { text: inline(t, cut), list: false })
+    Some(Piece { text: inline(t, cut), list: false, code: false })
 }
 
 /// `---`, `***`, `___` (three or more of one, spaces between allowed).
@@ -1058,6 +1062,30 @@ mod tests {
         assert_eq!(reply_glance("예:\n- ```\n  let a = 1;\n  let b", true), "예: · (코드 2줄)…");
     }
 
+    /// docs/drawing-spec.md 1.4: a chart is its title, as written.
+    #[test]
+    fn a_glance_has_a_charts_title_in_its_place() {
+        let chart = |title: &str| {
+            format!(
+                "```chart\n{{\"type\":\"bar\",\"title\":\"{title}\",\n\"x\":[\"a\"],\"series\":[{{\"name\":\"s\",\"values\":[1]}}]}}\n```"
+            )
+        };
+        for (preview, glance) in [
+            (format!("결과예요.\n{}\n끝", chart("응답 시간 비교")), "결과예요. (차트: 응답 시간 비교) 끝"),
+            (format!("앞\n\n{}", chart("하나")), "앞 · (차트: 하나)"),
+            // No marks: its title is not markdown.
+            (chart("**굵게** `a` [b](c) ~~d~~ \\\\* | e"), "(차트: **굵게** `a` [b](c) ~~d~~ \\* | e)"),
+            (chart("# 하나"), "(차트: # 하나)"),
+            (chart("둘   \u{200D}\u{202E}셋"), "(차트: 둘 셋)"),
+            // Not drawn when opened.
+            (chart("제목").replace("bar", "pie"), "(차트)"),
+            (format!("- {}", chart("제목")), "(코드 2줄)"),
+            ("```mermaid\nflowchart TD\n```".into(), "(코드 1줄)"),
+        ] {
+            assert_eq!(reply_glance(&preview, false), glance, "{preview:?}");
+        }
+    }
+
     /// Stage 2 addition test 1 (spec 4.5 step 3): marks inside a line go; what only looks like
     /// one stays.
     #[test]
@@ -1141,6 +1169,18 @@ mod tests {
             ("앞 abcdefghijklmnopqrst", true, "앞 abcdefghijklmnopqrst…"),
             // Cut inside a code block: the code is already one piece; nothing more goes.
             ("예:\n```\nlet a = 1;\nlet b", true, "예: (코드 2줄)…"),
+            // And when the block is closed, but last.
+            ("예:\n```\na\nb\n```", true, "예: (코드 2줄)…"),
+            ("예:\n```\na\nb\n```\n\n", true, "예: (코드 2줄)…"),
+            ("예:\n```\na\n```\n---", true, "예: (코드 1줄)…"),
+            ("예:\n```\na\n```\n**", true, "예: (코드 1줄)…"),
+            ("1. ```\na\n```", true, "1. (코드 1줄)…"),
+            ("```\na\n```\n그래서 이", true, "(코드 1줄) 그래서…"),
+            ("```\na\n```\n그래서", true, "(코드 1줄)…"),
+            // Only like one.
+            ("예: (코드 2줄)", true, "예: (코드…"),
+            ("예:\n```chart\n{\"title\":\"응답 시간 비교\",\"x\":[\"a", true, "예: (차트: 응답 시간 비교)…"),
+            ("예:\n```chart\n{\"title\":\"응답 시", true, "예: (차트)…"),
         ] {
             assert_eq!(reply_glance(preview, truncated), glance, "{preview:?} {truncated}");
         }

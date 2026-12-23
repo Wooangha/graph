@@ -11,7 +11,8 @@ use super::{
     MouseMoveEvent, MouseUpEvent, Pixels, Point, SelectAll, TextInput, Window, div, px,
 };
 
-/// What a text is in its document: decides how it is joined to its neighbours when copied.
+/// What a text is in its document: decides how it is joined to its neighbours when copied, and
+/// whether part of it can be selected.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Piece {
     /// A paragraph, heading or code block.
@@ -21,6 +22,10 @@ pub enum Piece {
     Item(String),
     /// A table cell in this row of the table.
     Cell(usize),
+    /// A drawing. Its text is the source it was written as and is never painted, so a selection
+    /// that touches the drawing has all of it. Whoever paints it reports it with
+    /// [`TextGroup::painted`] and starts a selection with [`TextGroup::press_figure`].
+    Figure,
 }
 
 struct Member {
@@ -143,7 +148,12 @@ impl TextGroup {
         self.0.borrow().focus.as_ref().is_some_and(|f| f.is_focused(window))
     }
 
-    pub(super) fn painted(&self, id: EntityId, visible: Bounds<Pixels>) {
+    /// The row the texts are being added to.
+    pub(crate) fn row(&self) -> u64 {
+        self.0.borrow().row
+    }
+
+    pub(crate) fn painted(&self, id: EntityId, visible: Bounds<Pixels>) {
         if visible.size.width > px(0.) && visible.size.height > px(0.) {
             self.0.borrow_mut().painted.push((id, visible));
         }
@@ -166,6 +176,22 @@ impl TextGroup {
         cx.notify(id);
     }
 
+    /// The mouse went down on the drawing `id` stands for. A click selects nothing: the drawing is
+    /// taken once the mouse has moved a little, as with a link.
+    pub(crate) fn press_figure(&self, id: EntityId, event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+        self.focus(window, cx);
+        // With Shift another place than a plain press, so that the two make a selection.
+        let (shift, at) = (event.modifiers.shift, event.position);
+        let group = self.clone();
+        cx.defer(move |cx| group.press(id, usize::from(shift), shift, Some(at), cx));
+        cx.stop_propagation();
+    }
+
+    /// Whether the drawing `view` stands for is selected, as far as that shows.
+    pub(crate) fn has_selected(&self, view: &Entity<TextInput>, window: &Window, cx: &App) -> bool {
+        self.is_focused(window) && !view.read(cx).selected_range.is_empty()
+    }
+
     fn drag_to(&self, at: Point<Pixels>, cx: &mut App) {
         let target = {
             let mut s = self.0.borrow_mut();
@@ -173,10 +199,10 @@ impl TextGroup {
                 return;
             }
             let id = if s.dragging { nearest(&s.painted, at) } else { None };
-            id.and_then(|id| Some((id, s.members.get(&id)?.view.upgrade()?)))
+            id.and_then(|id| s.members.get(&id).and_then(|m| Some((id, m.view.upgrade()?, m.piece == Piece::Figure))))
         };
-        let Some((id, view)) = target else { return };
-        let head = Some((id, view.read(cx).index_for_position(at)));
+        let Some((id, view, figure)) = target else { return };
+        let head = Some((id, if figure { usize::MAX } else { view.read(cx).index_for_position(at) }));
         if self.0.borrow().head != head {
             self.0.borrow_mut().head = head;
             self.apply(cx);
@@ -234,8 +260,9 @@ impl TextGroup {
             let (Some(a), Some(b)) = (place(s.anchor), place(s.head)) else { return };
             (s.ordered(), a.min(b), a.max(b))
         };
-        for (order, _, view) in texts {
-            let range = part_of(order, lo, hi);
+        for (order, id, view) in texts {
+            let whole = self.0.borrow().members.get(&id).is_some_and(|m| m.piece == Piece::Figure);
+            let range = part_of(order, lo, hi, whole);
             view.update(cx, |t, cx| t.select_range(range, cx));
         }
     }
@@ -267,10 +294,19 @@ impl TextGroup {
     }
 }
 
-/// The part of the text at `order` that lies between the places `lo` and `hi`.
-fn part_of(order: (usize, usize), lo: ((usize, usize), usize), hi: ((usize, usize), usize)) -> std::ops::Range<usize> {
-    if order < lo.0 || order > hi.0 {
+/// The part of the text at `order` that lies between the places `lo` and `hi`; `whole`: all of it
+/// or nothing.
+fn part_of(
+    order: (usize, usize),
+    lo: ((usize, usize), usize),
+    hi: ((usize, usize), usize),
+    whole: bool,
+) -> std::ops::Range<usize> {
+    if order < lo.0 || order > hi.0 || (whole && lo == hi) {
         return 0..0;
+    }
+    if whole {
+        return 0..usize::MAX;
     }
     (if order == lo.0 { lo.1 } else { 0 })..(if order == hi.0 { hi.1 } else { usize::MAX })
 }
@@ -423,12 +459,33 @@ mod tests {
     #[test]
     fn a_selection_takes_the_ends_partly_and_everything_between_whole() {
         let (lo, hi) = (((0, 1), 4), ((2, 0), 3));
-        assert_eq!(part_of((0, 0), lo, hi), 0..0);
-        assert_eq!(part_of((0, 1), lo, hi), 4..usize::MAX);
-        assert_eq!(part_of((1, 7), lo, hi), 0..usize::MAX);
-        assert_eq!(part_of((2, 0), lo, hi), 0..3);
-        assert_eq!(part_of((2, 1), lo, hi), 0..0);
-        assert_eq!(part_of((5, 5), ((5, 5), 2), ((5, 5), 6)), 2..6);
+        let part = |order, lo, hi| part_of(order, lo, hi, false);
+        assert_eq!(part((0, 0), lo, hi), 0..0);
+        assert_eq!(part((0, 1), lo, hi), 4..usize::MAX);
+        assert_eq!(part((1, 7), lo, hi), 0..usize::MAX);
+        assert_eq!(part((2, 0), lo, hi), 0..3);
+        assert_eq!(part((2, 1), lo, hi), 0..0);
+        assert_eq!(part((5, 5), ((5, 5), 2), ((5, 5), 6)), 2..6);
+    }
+
+    #[test]
+    fn a_selection_that_touches_a_drawing_has_all_of_it() {
+        let all = 0..usize::MAX;
+        for (lo, hi, part) in [
+            // Dragged past it, into it from above and from below, and only on it.
+            (((0, 0), 4), ((0, 2), 3), all.clone()),
+            (((0, 0), 4), ((0, 1), usize::MAX), all.clone()),
+            (((0, 1), 0), ((0, 2), 3), all.clone()),
+            (((0, 1), 0), ((0, 1), usize::MAX), all.clone()),
+            // Pressed there and in it again with Shift.
+            (((0, 1), 0), ((0, 1), 1), all),
+            // Only pressed, and dragged elsewhere.
+            (((0, 1), 0), ((0, 1), 0), 0..0),
+            (((0, 0), 4), ((0, 0), 9), 0..0),
+            (((0, 2), 0), ((1, 0), 9), 0..0),
+        ] {
+            assert_eq!(part_of((0, 1), lo, hi, true), part, "{lo:?} {hi:?}");
+        }
     }
 
     #[test]
@@ -461,6 +518,19 @@ mod tests {
                 part(1, Piece::Block, "Next card"),
             ]),
             "Intro\n\n- one\n1. two\n\na\tb\nc\n\nNext card"
+        );
+        // A drawing is its source as written, with a blank line on both sides.
+        let source = "  ```chart\n  {}\n  ```";
+        assert_eq!(join(&[part(0, Piece::Figure, source)]), source);
+        assert_eq!(
+            join(&[
+                part(0, item("- "), "one"),
+                part(0, Piece::Figure, source),
+                part(0, Piece::Figure, "~~~chart\n{}\n~~~"),
+                part(0, Piece::Block, "after"),
+                part(1, Piece::Figure, "```chart\n[]\n```"),
+            ]),
+            format!("- one\n\n{source}\n\n~~~chart\n{{}}\n~~~\n\nafter\n\n```chart\n[]\n```")
         );
     }
 }
