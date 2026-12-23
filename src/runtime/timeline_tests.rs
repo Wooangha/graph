@@ -87,3 +87,20 @@ fn messages_that_joined_themselves_or_each_other_keep_their_cards() {
     assert_eq!(paired(&each_other).1, [0; 0]);
     assert_eq!(paired(&chain).1, [2]);
 }
+
+/// Request `id` of the user to agent 5.
+fn sent(id: ReqId, status: RequestStatus) -> Request {
+    Request { id, to: 5, open: status == RequestStatus::Open, status, ..Default::default() }
+}
+
+#[test]
+fn retry_applies_only_to_the_last_request_when_it_failed() {
+    let failed = sent(4, RequestStatus::Error);
+    let older_ok = sent(3, RequestStatus::Answered);
+    assert_eq!(retryable_request(5, [&failed, &older_ok].into_iter()), Some((4, RequestStatus::Error)));
+    let newer = sent(6, RequestStatus::Open);
+    assert_eq!(retryable_request(5, [&failed, &newer].into_iter()), None); // already retried
+    assert_eq!(retryable_request(8, [&failed].into_iter()), None); // another node
+    let interrupted = sent(7, RequestStatus::Interrupted);
+    assert_eq!(retryable_request(5, [&failed, &interrupted].into_iter()), Some((7, RequestStatus::Interrupted)));
+}

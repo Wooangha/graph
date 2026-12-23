@@ -255,6 +255,13 @@ impl Hub {
         self.refresh_inbox()
     }
 
+    /// How many questions of every graph their agents wait for, and the `inbox_rev` they are of.
+    pub fn blocking_questions(&self) -> (usize, u64) {
+        self.refresh_inbox();
+        let cache = self.inbox_cache();
+        (cache.graphs.values().flat_map(|g| &g.questions).filter(|q| q.blocking).count(), cache.rev)
+    }
+
     /// `GET /api/inbox`: questions oldest first, replies newest first.
     pub fn inbox(&self) -> InboxResponse {
         self.refresh_inbox();
@@ -277,10 +284,10 @@ impl Hub {
             content: r.content.clone(),
             reply: r.reply.clone(),
             ask: r.ask.as_ref().map(plain_ask),
+            added: r.added.clone(),
         };
         self.index().graph(graph)?;
-        let loaded = self.graphs.lock().unwrap_or_else(|e| e.into_inner()).get(graph).cloned();
-        match loaded {
+        match self.loaded(graph) {
             Some(g) => g.rt.lock().requests.get(&id).map(text),
             None => self.store.load_state(graph).ok()?.requests.iter().find(|r| r.id == id).map(text),
         }

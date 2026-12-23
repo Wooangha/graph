@@ -44,13 +44,17 @@ const MAX_FS_DIRS: usize = 200;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+mod brief;
 mod client;
 mod mirror_log;
+mod once;
 mod routes;
 mod server;
 mod tunnel;
 
+use brief::*;
 pub use client::*;
+pub use once::Once;
 use routes::*;
 pub(crate) use routes::{encode_base64, redact_log_secrets};
 pub use server::*;
@@ -61,6 +65,9 @@ pub use tunnel::*;
 #[cfg(test)]
 mod tests {
     mod body_cleanup;
+    mod brief;
+    mod log_parts;
+    mod sent_twice;
     mod stopping;
 
     use super::*;
