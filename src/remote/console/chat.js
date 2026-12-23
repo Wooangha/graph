@@ -236,7 +236,17 @@ async function send(anyway){
   if(!text.trim()||sending||!canSend())return;
   const {graph,agent}=S.route,key=draftKey(),mine=draft;
   if(anyway)mine.tried=null;
-  const plan=sendPlan(mine.tried,messageFor(text,questionsHere(),!!mine.asNew),Date.now(),S.startedMs,newId);
+  let started=S.startedMs;
+  if(mine.tried){
+    // It may have been started again since the last look: then it has forgotten the id.
+    sending=true;fail(null);syncSend();
+    let error=null;
+    try{started=(await api("GET","/api/ping")).started_ms;}catch(e){error=e;}
+    sending=false;syncSend();
+    if(draft!==mine||mine.text!==text)return;
+    if(error){if(error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});kick();return;}
+  }
+  const plan=sendPlan(mine.tried,messageFor(text,questionsHere(),!!mine.asNew),Date.now(),started,newId);
   if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(true));return;}
   mine.tried=plan.tried;store.set(key,mine);
   sending=true;fail(null);syncSend();

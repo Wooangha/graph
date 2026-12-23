@@ -176,12 +176,11 @@ fn the_graph_and_each_agent_are_there_in_short() {
     assert!(b["tag"].is_string() && b.get("node").is_none());
     let boss = json!({
         "id": f.node, "name": "boss", "runtime_label": "Claude", "status": "waiting", "waiting_for_user": true,
-        "archived": false, "queued": 0, "limited": false, "turns": 0,
     });
     assert_eq!(b["nodes"][0], boss);
     // What it shares with `/api/state` says the same there.
     for (short, whole) in b["nodes"].as_array().unwrap().iter().zip(state["nodes"].as_array().unwrap()) {
-        for (key, value) in short.as_object().unwrap().iter().filter(|(key, _)| *key != "limited") {
+        for (key, value) in short.as_object().unwrap() {
             assert_eq!(*value, whole[key], "{key}");
         }
     }
@@ -236,15 +235,17 @@ fn a_limit_tells_its_reset_only_when_it_is_known() {
             st.quota_since_ms = Some(since);
         });
         let b = boss(&f);
-        let status = f.hub.graphs_status();
-        assert_eq!(status[&gid(&f)]["limited"], json!(usize::from(b["limited"] == true)), "the same judgment");
         assert_eq!(b["failure_kind"], "quota");
         (b["limited"] == true, b.get("retry_at_ms").cloned())
     };
     assert_eq!(wait(now + 2 * hour, true, now), (true, Some(json!(now + 2 * hour))));
-    assert_eq!(wait(now + hour / 2, true, now), (false, Some(json!(now + hour / 2))));
+    assert_eq!(wait(now + hour / 2, true, now), (true, Some(json!(now + hour / 2))), "a short one too");
+    assert_eq!(f.hub.graphs_status()[&gid(&f)]["limited"], 0, "there only the long ones count");
     assert_eq!(wait(now + 60_000, false, now - hour), (true, Some(Value::Null)));
-    assert_eq!(wait(now + 60_000, false, now), (false, None));
+    assert_eq!(wait(now + 60_000, false, now), (true, Some(Value::Null)));
+    set(&f, |st| st.status = Status::Running);
+    assert!(boss(&f).get("limited").is_none(), "a turn runs");
+    set(&f, |st| st.status = Status::Error);
     // Another failure's next try is known.
     set(&f, |st| {
         st.quota_retry_at_ms = None;
@@ -252,7 +253,7 @@ fn a_limit_tells_its_reset_only_when_it_is_known() {
         st.retry = Some(RetryState { kind: FailureKind::Network, attempt: 1, at_ms: 77 });
     });
     let b = boss(&f);
-    assert_eq!((&b["failure_kind"], &b["limited"]), (&json!("network"), &json!(false)));
+    assert_eq!((&b["failure_kind"], &b["limited"]), (&json!("network"), &Value::Null));
     assert_eq!(b["retry_at_ms"], 77);
 }
 
@@ -365,17 +366,18 @@ fn retry_request_is_the_one_the_app_offers() {
     assert!(again["request_id"].as_u64().unwrap() > third);
 }
 
-/// Criterion 1: 20 agents in 8 KB, all at work and with names as people give them.
+/// Criterion 1: 20 agents in 8 KB, all at work, with long names and doings.
 #[test]
 fn twenty_agents_fit_in_eight_kilobytes() {
     let (f, others) = fixture_with_nodes(19);
     {
         let mut s = f.rt.lock();
         for (i, id) in others.into_iter().chain([f.node]).enumerate() {
-            s.graph.node_mut(id).unwrap().name = format!("검토 담당 {i}");
+            // As long as names and doings get: 20 characters, 80 of Korean.
+            s.graph.node_mut(id).unwrap().name = format!("웹 화면과 서버를 함께 보는 담당 {i:02}");
             let st = s.nodes.get_mut(&id).unwrap();
             (st.status, st.turns) = (Status::Running, 120);
-            let note = Some("Run the API tests of the changed module once more".to_string());
+            let note = Some("바뀐 모듈의 시험을 다시 돌려요 ".repeat(8));
             st.log.push(LogEntry { note, ..line(LogKind::Tool, "$ cargo test") });
         }
     }

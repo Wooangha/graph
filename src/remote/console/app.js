@@ -34,7 +34,8 @@ function enter(r){
   if(r.graph!==was.graph||r.agent!==was.agent)openChat();
   if(r.screen==="graphs")remember(null);
   else if(r.graph!==null)remember({graph:r.graph,agent:r.agent});
-  render();kick();
+  // Measured where it shows: only now is the screen the one it is on.
+  render();growComposer();kick();
 }
 // Where the page was last, to come back to: ids only.
 function remember(v){try{if(v)localStorage.setItem("wovi.last",JSON.stringify(v));else localStorage.removeItem("wovi.last");}catch(e){}}

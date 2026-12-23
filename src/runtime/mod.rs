@@ -20,7 +20,7 @@ mod log_fold;
 #[allow(unused_imports)]
 pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MAX_GRAPH_CHANGES, SaveResult};
 #[allow(unused_imports)]
-pub use limit_notice::{LONG_BLOCK_MS, waits_long};
+pub use limit_notice::{LONG_BLOCK_MS, quota_waiting, waits_long};
 mod graph_edit;
 mod graph_edits;
 #[allow(unused_imports)]

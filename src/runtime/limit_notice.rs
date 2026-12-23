@@ -29,7 +29,7 @@ pub(super) struct PeerLimit {
 }
 
 /// Waits for a usage limit, without a turn running.
-fn quota_waiting(n: &NodeState) -> bool {
+pub fn quota_waiting(n: &NodeState) -> bool {
     n.status != Status::Running && n.quota_retry_at_ms.is_some()
 }
 

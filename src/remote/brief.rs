@@ -35,7 +35,6 @@ pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResu
     };
     // Locks every open graph in turn: done before this one is locked.
     let (questions, inbox_rev) = hub.blocking_questions();
-    let now_ms = chrono::Utc::now().timestamp_millis();
     let out = {
         let s = loaded.rt.lock();
         let mut out = json!({
@@ -48,7 +47,7 @@ pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResu
             "max_total_turns": s.max_total_turns,
             "questions": questions,
             "inbox_rev": inbox_rev,
-            "nodes": brief_nodes(&s, now_ms),
+            "nodes": brief_nodes(&s),
         });
         if let Some(id) = asked {
             out["node"] = brief_chat(&s, id);
@@ -65,7 +64,7 @@ pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResu
 }
 
 /// The agents as a list shows them.
-fn brief_nodes(s: &State, now_ms: i64) -> Vec<Value> {
+fn brief_nodes(s: &State) -> Vec<Value> {
     // Once for all of them, not once for each.
     let asking: HashSet<u64> = s
         .requests
@@ -78,19 +77,27 @@ fn brief_nodes(s: &State, now_ms: i64) -> Vec<Value> {
         .collect();
     let row = |n: &crate::model::AgentNode| {
         let st = s.nodes.get(&n.id);
-        let limited = st.is_some_and(|st| limited(st, now_ms));
+        // Whatever its length; `/api/graphs` counts only the long ones.
+        let limited = st.is_some_and(crate::runtime::quota_waiting);
         let mut v = json!({
             "id": n.id,
             "name": n.name,
             "runtime_label": n.runtime.label(),
             "status": st.map_or(if n.archived { "archived" } else { "idle" }, |st| st.status.label()),
-            "waiting_for_user": asking.contains(&n.id),
-            "archived": n.archived,
-            "queued": st.map_or(0, NodeState::queued),
-            "limited": limited,
-            "turns": st.map_or(0, |st| st.turns),
         });
+        // What isn't so is left out: 20 agents' names and doings fill the answer already.
+        for (key, is) in [("waiting_for_user", asking.contains(&n.id)), ("archived", n.archived), ("limited", limited)]
+        {
+            if is {
+                v[key] = true.into();
+            }
+        }
         let Some(st) = st else { return v };
+        for (key, count) in [("queued", st.queued() as u64), ("turns", st.turns as u64)] {
+            if count > 0 {
+                v[key] = count.into();
+            }
+        }
         if let Some(kind) = st.failure_kind {
             v["failure_kind"] = json!(kind);
         }
@@ -105,11 +112,6 @@ fn brief_nodes(s: &State, now_ms: i64) -> Vec<Value> {
         v
     };
     s.graph.nodes.iter().map(row).collect()
-}
-
-/// Whether an agent is said to wait for a usage limit: as `limited` in `/api/graphs` counts them.
-fn limited(st: &NodeState, now_ms: i64) -> bool {
-    crate::runtime::waits_long(st, now_ms)
 }
 
 /// When an agent goes on by itself. A limit that doesn't tell its reset has none: what the state

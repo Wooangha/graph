@@ -86,7 +86,7 @@ function chatBand(paused,n,retryRequest,now){
   if(n.limited)return {kind:"limit",text:n.retry_at_ms!=null&&n.retry_at_ms>now?`사용 한도를 다 썼어요. ${clock(n.retry_at_ms,now)}에 다시 시작해요`:"사용 한도가 풀리면 다시 시작해요"};
   if(retrying(n))return {kind:"retrying",text:"연결 오류가 났어요. 곧 다시 시도해요"};
   if(!failed(n))return null;
-  const text={Auth:"로그인이 필요해요. PC의 Wovi에서 로그인해 주세요",NotInstalled:"CLI가 없어요. PC의 Wovi에서 설치해 주세요"}[n.failure_kind]||"오류로 멈췄어요";
+  const text={auth:"로그인이 필요해요. PC의 Wovi에서 로그인해 주세요","not-installed":"CLI가 없어요. PC의 Wovi에서 설치해 주세요"}[n.failure_kind]||"오류로 멈췄어요";
   return {kind:"error",text,button:retryRequest!=null?"다시 시도":null,request:retryRequest};
 }
 

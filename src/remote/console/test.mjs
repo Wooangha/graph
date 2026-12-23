@@ -60,12 +60,12 @@ test("the chat has one band: paused, then the limit, then the error",()=>{
   assert.equal(band(false,{limited:true,retry_at_ms:at,status:"error"},4).text,"사용 한도를 다 썼어요. 15:40에 다시 시작해요");
   assert.equal(band(false,{limited:true,retry_at_ms:at},4,at-864e5).text,"사용 한도를 다 썼어요. 1월 2일 15:40에 다시 시작해요");
   for(const n of [{limited:true,retry_at_ms:null,status:"waiting"},{limited:true,retry_at_ms:at-60000}])assert.equal(band(false,n,4).text,"사용 한도가 풀리면 다시 시작해요");
-  same(band(false,{status:"error",failure_kind:"Network",retry_at_ms:at},4),{kind:"retrying",text:"연결 오류가 났어요. 곧 다시 시도해요"});
+  same(band(false,{status:"error",failure_kind:"network",retry_at_ms:at},4),{kind:"retrying",text:"연결 오류가 났어요. 곧 다시 시도해요"});
   const error=(failure_kind,retry)=>band(false,{status:"error",failure_kind},retry);
-  assert.match(error("Auth").text,/PC의 Wovi에서 로그인/);
-  assert.match(error("NotInstalled").text,/PC의 Wovi에서 설치/);
-  same(error("Other",31),{kind:"error",text:"오류로 멈췄어요",button:"다시 시도",request:31});
-  assert.equal(error("Other",null).button,null);
+  assert.match(error("auth").text,/PC의 Wovi에서 로그인/);
+  assert.match(error("not-installed").text,/PC의 Wovi에서 설치/);
+  same(error("other",31),{kind:"error",text:"오류로 멈췄어요",button:"다시 시도",request:31});
+  assert.equal(error("other",null).button,null);
   assert.equal(band(false,{status:"running"},4),null);
 });
 
@@ -229,6 +229,7 @@ function backend(state={}){
     if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:s.build||"b1",started_ms:s.started,name:"그래프",paused:false,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,nodes:[{id:7,name:"dev",runtime_label:"Claude",status:s.status,archived:false,queued:0,turns:1}],node:{id:7,log_next_seq:2,running_from:null,usage:{},draft:"",waiting:[],questions:s.questions,retry_request:null}}};
     if(path.includes("/log?"))return {body:{entries:[line(1,"UserIn","안녕")],next_seq:2,older:false,reset:false,dropped_entries:0}};
     if(path.endsWith("/message"))return s.message(body);
+    if(path==="/api/ping")return {body:{started_ms:s.started}};
     throw new Error("unexpected "+path);
   }});
 }
@@ -282,11 +283,13 @@ test("a lost answer is asked for again with the same id, also by a new page",asy
 });
 
 test("after a restart, or ten minutes, a lost text is not sent without asking",async()=>{
-  for(const later of [b=>{b.started=6;},(b,p)=>{p.clock.now+=10*60*1000;}]){
+  for(const [later,look] of [[b=>{b.started=6;},true],[b=>{b.started=6;},false],[(b,p)=>{p.clock.now+=10*60*1000;},true]]){
     const b=backend({message:()=>{throw new TypeError("network");}});
     const p=await openPage({hash:"#/g/g1/a/7",answer:b.answer});
     await p.write("해 주세요");await p.press("send");
-    b.message=()=>({body:{ok:true,request_id:9}});later(b,p);await p.look();
+    b.message=()=>({body:{ok:true,request_id:9}});later(b,p);
+    // With or without a look since: the page asks before it sends again.
+    if(look)await p.look();
     await p.press("send");
     assert.equal(p.posts().length,1);
     assert.match(p.get("sendFail").textContent,/이미 갔을 수 있어요\. 대화를 확인해 주세요/);
