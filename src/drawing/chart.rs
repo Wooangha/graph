@@ -146,8 +146,20 @@ pub struct Problem {
 }
 
 impl Problem {
-    fn new(reason: impl Into<String>) -> Self {
+    pub(super) fn new(reason: impl Into<String>) -> Self {
         Self { line: None, column: None, reason: reason.into(), found: None }
+    }
+
+    /// With `text`, which the block has there.
+    pub(super) fn with_found(self, text: &str) -> Self {
+        const FOUND_CHARS: usize = 40;
+        // Bounded first, so that a letter with thousands of marks is cut too.
+        let text = clean(&text.replace(['\n', '\r'], " ").chars().take(FOUND_CHARS * 4).collect::<String>());
+        let mut found: String = text.graphemes(true).take(FOUND_CHARS).collect();
+        if found.len() < text.len() {
+            found.push('…');
+        }
+        Self { found: Some(found).filter(|f| !f.is_empty()), ..self }
     }
 
     /// Where, and why, without anything of the block.
@@ -193,13 +205,19 @@ pub fn clean(text: &str) -> String {
     shown.trim().to_string()
 }
 
+/// Any drawing's block, before it is read (spec 4).
+pub(super) fn check_size(source_bytes: usize) -> Result<(), Problem> {
+    if source_bytes > MAX_SOURCE_BYTES {
+        return Err(Problem::new(format!("그림 원문은 {}바이트까지예요", number_text(MAX_SOURCE_BYTES as f64))));
+    }
+    Ok(())
+}
+
 /// Reads a closed block. `code`: what is between its fences. `source_bytes`: how long that was
 /// before its indentation was taken off (`code` can be the longer one: a tab taken off in part
 /// leaves spaces).
 pub fn read(code: &str, source_bytes: usize) -> Result<Chart, Problem> {
-    if source_bytes > MAX_SOURCE_BYTES {
-        return Err(Problem::new(format!("그림 원문은 {}바이트까지예요", number_text(MAX_SOURCE_BYTES as f64))));
-    }
+    check_size(source_bytes)?;
     // Checks all of the JSON. What is taken out of it below are pieces of `code`, so each one
     // tells its line.
     let whole: &RawValue = serde_json::from_str(code).map_err(|e| syntax_problem(code, &e))?;
@@ -271,15 +289,8 @@ impl<'a> Reader<'a> {
 
     /// The same, with what is written there.
     fn problem_with(&self, at: &RawValue, reason: impl Into<String>) -> Problem {
-        const FOUND_CHARS: usize = 40;
         let text = serde_json::from_str::<String>(at.get()).unwrap_or_else(|_| at.get().to_string());
-        // Bounded first, so that a letter with thousands of marks is cut too.
-        let text = clean(&text.replace(['\n', '\r'], " ").chars().take(FOUND_CHARS * 4).collect::<String>());
-        let mut found: String = text.graphemes(true).take(FOUND_CHARS).collect();
-        if found.len() < text.len() {
-            found.push('…');
-        }
-        Problem { found: Some(found).filter(|f| !f.is_empty()), ..self.problem(at, reason) }
+        self.problem(at, reason).with_found(&text)
     }
 
     /// The fields of `at`, in the order of `known`. `what`: the object, for the reasons.
