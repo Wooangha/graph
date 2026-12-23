@@ -22,7 +22,7 @@ Local changes:
   fully consumed or successfully drained fixed-length bodies keep keep-alive.
 - Small bodies (at most 1 KiB) retain upstream's eager buffering. Cleanup of a
   stalled body within the discard limit can still block that request's thread,
-  as before; this is not a general slow-client timeout or concurrency limit.
+  as before, on servers without `Limits`.
 - Two upstream unused-code warnings are suppressed/removed for path builds.
 
 The application's body size and attachment limits are unchanged. Integration
@@ -31,3 +31,36 @@ EqualReader's unit tests also cover buffer size, discard budget and truncation.
 
 Upstream checked: https://github.com/tiny-http/tiny-http/releases (0.12.0),
 https://github.com/tiny-http/tiny-http/blob/e2215636a73c7c3ac2d0a59d607454591f2cb2ac/src/util/equal_reader.rs.
+
+Phone-server limits (opt-in; the existing HTTP server remains unlimited):
+
+- `Limits`, `Server::http_with_limits` and `from_listener_with_limits` opt into
+  absolute head/body/write deadlines, an idle timeout, a header byte cap (431),
+  a live-connection cap and a bounded unread-body cleanup budget. Limited
+  listeners are plain HTTP only; TLS remains on the original server path.
+- Limited connections process requests in order and wait for response and body
+  cleanup before reading another head. Head time starts with the first byte,
+  including bytes already buffered with an earlier request. Body time starts at
+  the end of the head. Every socket read/write uses the remaining whole-phase
+  budget; `WouldBlock` and `TimedOut` both become `TimedOut`.
+- Idle expiry before/between requests closes silently. Head expiry and eager
+  small-body expiry send 408; non-eager body readers receive `TimedOut` and the
+  connection is retired. Writes, including internal error responses, have the
+  same total write budget and shut down the socket on failure.
+- `Request::reject` flushes its response before bounded body cleanup and always
+  closes. Limited ordinary unread fixed/chunked bodies use the same discard
+  budget and body deadline, including chunk framing bytes. Upgrade headers do
+  not bypass limited body cleanup. The unlimited 24 MiB cleanup and chunked behavior
+  are unchanged.
+- A per-server socket registry admits connections under the same lock used by
+  `Server::close`. RAII guards remove finished sockets, including on unwind or
+  worker-start failure. Over-cap sockets close immediately; a limited accept
+  loop survives transient accept errors and failed worker creation.
+- `Server::close` stops acceptance and shuts down all tracked sockets without
+  joining workers or waiting for port release. Limited-server drop calls it.
+  Unlimited-server drop retains the original lifecycle, including responding
+  to requests already handed to the application. The registry also lets an
+  explicit `close` interrupt an unlimited server without changing its drop.
+
+CI loopback regressions live in `src/phone/limits_tests.rs`. The existing
+`src/remote/tests/body_cleanup.rs` continues to cover the unlimited path.

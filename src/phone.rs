@@ -2,6 +2,9 @@
 //! connect them, and the way in through Tailscale Serve. No HTTP here: `remote` calls this.
 
 mod code;
+mod limits;
+#[cfg(test)]
+mod limits_tests;
 mod link;
 mod public;
 mod store;
