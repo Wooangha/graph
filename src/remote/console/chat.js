@@ -5,6 +5,7 @@ let log=emptyLog();
 // {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
 let draft={text:""};
 let sending=false,queueOpen=false;
+// By graph and request: each graph counts its requests by itself.
 const canceled=new Set();
 function draftKey(){return `wovi.draft.${S.route.graph}/${S.route.agent}`;}
 function saveDraft(){if(S.route.agent!==null)store.set(draftKey(),draft.text||draft.tried?draft:null);}
@@ -73,6 +74,7 @@ function foldable(e,cls,text,lines){
   const b=button("more",open?"접기 ▴":"전체 보기 ▾",()=>open?closeLine(e):openLine(e));
   b.setAttribute("aria-expanded",String(open));
   if(!open&&!e.cut)b.dataset.fit="1";
+  if(!open&&e.cut)needs(b);
   box.append(b);
   return box;
 }
@@ -128,7 +130,7 @@ function blockLook(b){
 }
 // `keep`: older lines came in above; what is being read stays where it is.
 function renderLog(keep){
-  const box=$("log"),node=S.brief&&S.brief.node;
+  const box=$("log"),node=nodeShown();
   if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
   const follow=log.follow;
@@ -137,7 +139,7 @@ function renderLog(keep){
   const running=!!agent&&agent.status==="running";
   const blocks=logBlocks(log.entries,running);
   const shown=new Map(),made=[],row=[];
-  if(log.older)row.push(topRow("older",()=>button("older",log.loadingOlder?"받는 중…":"이전 내용 보기",loadOlder),String(log.loadingOlder)));
+  if(log.older)row.push(topRow("older",()=>needs(button("older",log.loadingOlder?"받는 중…":"이전 내용 보기",loadOlder)),String(log.loadingOlder)));
   else if(log.dropped)row.push(topRow("lost",()=>el("div","mark center","더 오래된 내용은 PC에서 볼 수 있어요"),""));
   function topRow(key,make,look){return piece(key,look,make);}
   function piece(key,look,make){
@@ -147,7 +149,7 @@ function renderLog(keep){
     shown.set(key,{look,e});return e;
   }
   for(const b of blocks)row.push(piece(b.key,blockLook(b),()=>blockElement(b)));
-  const writing=running&&node&&node.id===S.route.agent&&node.draft;
+  const writing=running&&node&&node.draft;
   if(writing)row.push(piece("draft",node.draft,()=>{const d=el("div","msg answer draft");d.append(el("div","txt",node.draft));return d;}));
   if(!row.length)row.push(piece("empty","",()=>el("div","empty","아직 나눈 말이 없어요. 아래에 할 일을 적어 보세요")));
   // Put in place without touching what already is: a selection or an open part stays.
@@ -182,7 +184,7 @@ function band(box,b,press){
 }
 const retryIds=new Map();
 function renderChatBand(){
-  const node=S.brief&&S.brief.node,agent=agentShown();
+  const node=nodeShown(),agent=agentShown();
   const b=S.brief?chatBand(S.brief.paused,agent,node?node.retry_request:null,Date.now()):null;
   band($("chatBand"),b,()=>{
     if(b.kind==="paused")return goOn();
@@ -195,9 +197,9 @@ function goOn(){act("POST",graphPath(S.route.graph,"continue"),{},"이어서 진
 
 // ── the messages that wait ──
 function renderQueue(){
-  const box=$("queue"),node=S.brief&&S.brief.node;
-  const waiting=(node&&node.waiting||[]).filter(w=>!canceled.has(w.id));
-  const key=JSON.stringify([queueOpen,waiting]);
+  const box=$("queue"),node=nodeShown(),graph=S.route.graph;
+  const waiting=(node&&node.waiting||[]).filter(w=>!canceled.has(`${graph}/${w.id}`));
+  const key=JSON.stringify([graph,queueOpen,waiting]);
   if(box.dataset.key===key)return;
   box.dataset.key=key;box.hidden=!waiting.length;box.replaceChildren();
   if(!waiting.length){queueOpen=false;return;}
@@ -207,18 +209,18 @@ function renderQueue(){
   if(!queueOpen)return;
   for(const w of waiting){
     const row=el("div","row");
-    const b=needs(button(null,"취소",async()=>{needs(b,true);if(await act("POST",graphPath(S.route.graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(w.id);renderQueue();}else needs(b);}));
+    const b=needs(button(null,"취소",async()=>{needs(b,true);if(await act("POST",graphPath(graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(`${graph}/${w.id}`);renderQueue();}else needs(b);}));
     row.append(el("div","txt clamp c2",w.text),b);box.append(row);
   }
 }
 
 // ── the composer ──
-function questionsHere(){const node=S.brief&&S.brief.node;return node&&node.id===S.route.agent?node.questions||[]:[];}
+function questionsHere(){const node=nodeShown();return node&&node.questions||[];}
 function fail(b,press){band($("sendFail"),b,press);}
 function renderComposer(){
   const q=questionsHere();
   // `새 요청으로 보내기` was for the questions there were.
-  if(S.brief&&!q.length&&draft.asNew){draft.asNew=false;saveDraft();}
+  if(nodeShown()&&!q.length&&draft.asNew){draft.asNew=false;saveDraft();}
   const b=questionBand(q,!!draft.asNew,!!draft.closed);
   band($("askBand"),b,()=>{
     if(b.act==="send"){draft.closed=false;draft.asNew=true;draft.tried=null;send();return;}
@@ -226,7 +228,7 @@ function renderComposer(){
   });
   syncSend();
 }
-function canSend(){return online()&&S.route.agent!==null&&S.startedMs!==null;}
+function canSend(){return online()&&S.route.agent!==null&&S.brief!==null;}
 function syncSend(){
   const b=$("send");
   b.disabled=sending||!canSend()||!$("msg").value.trim();
@@ -266,16 +268,19 @@ async function send(anyway){
   try{await api("POST",graphPath(graph,`node/${agent}/message`),{...mine.tried.body,client_id:mine.tried.client_id});}
   catch(e){error=e;}
   sending=false;
-  const here=draft===mine;
+  // The chat may have been left, and come back to, meanwhile: what counts is what is written for
+  // the agent now.
+  const here=S.route.agent!==null&&draftKey()===key,now=here?draft:store.get(key)||mine;
+  const ours=!now.tried||now.tried.client_id===mine.tried.client_id;
   if(!error){
     // Written on while it went out: that stays.
-    if(mine.text===text){mine.text="";if(here)$("msg").value="";}
-    mine.tried=null;mine.asNew=false;mine.closed=false;
-  }else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요")){mine.closed=true;mine.tried=null;}
-  else if(!maybeDone(error))mine.tried=null;
-  store.set(key,mine.text||mine.tried?mine:null);
+    if(now.text===text){now.text="";if(here)$("msg").value="";}
+    now.asNew=false;now.closed=false;if(ours)now.tried=null;
+  }else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요")){now.closed=true;now.tried=null;}
+  else if(!maybeDone(error)&&ours)now.tried=null;
+  store.set(key,now.text||now.tried?now:null);
   if(here){
-    if(error&&!mine.closed&&error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});
+    if(error&&!now.closed&&error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});
     if(!error)toBottom();
     growComposer();renderComposer();
   }else syncSend();

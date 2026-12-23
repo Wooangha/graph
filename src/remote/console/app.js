@@ -4,6 +4,8 @@
 const S={route:{screen:"graphs",graph:null,agent:null},phone:false,tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0};
 const PHONE=matchMedia("(max-width:760px),(max-height:500px)");
 function agentShown(){return S.brief&&S.brief.nodes.find(n=>n.id===S.route.agent)||null;}
+// What `brief` says besides about the agent shown: not that of the one looked at before.
+function nodeShown(){const node=S.brief&&S.brief.node;return node&&node.id===S.route.agent?node:null;}
 function chatShown(){return S.route.agent!==null&&(S.phone?S.route.screen==="chat":S.tab==="log");}
 function timelineShown(){return S.route.graph!==null&&(S.phone?S.route.screen==="agents"&&S.sub==="timeline":S.tab==="timeline");}
 function questionsShown(){return S.phone?S.route.screen==="questions":S.tab==="ask";}
@@ -93,7 +95,7 @@ async function lookAtScreen(){
   if(due&&S.route.graph!==null&&!(S.phone&&lists)&&await lookAtBrief()&&S.brief){
     S.briefAt=Date.now();
     if(timelineShown())await lookAtTimeline();
-    if(chatShown()&&S.brief.node)await lookAtLog(S.brief.node);
+    if(chatShown()&&nodeShown())await lookAtLog(nodeShown());
   }
   if(term)await pollTerm();
   render();
@@ -144,7 +146,7 @@ function render(){
   if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();}
 }
 function renderNodeBar(){
-  const bar=$("nodeBar"),n=agentShown(),node=S.brief&&S.brief.node;
+  const bar=$("nodeBar"),n=agentShown(),node=nodeShown();
   const usage=node&&node.usage&&node.usage.has_usage?node.usage:null;
   const key=JSON.stringify(n?[n.id,n.name,n.status,n.waiting_for_user,n.archived,n.limited,n.retry_at_ms,usage]:null);
   if(bar.dataset.key===key)return;

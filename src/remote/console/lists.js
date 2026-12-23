@@ -89,7 +89,7 @@ let timeline=emptyTimeline();
 async function lookAtTimeline(){
   if(timeline.loaded&&timeline.tag===S.tag)return;
   const mine=timeline,tag=S.tag;
-  const j=await api("GET",graphPath(S.route.graph,"requests?limit=30"));
+  const j=await api("GET",graphPath(S.route.graph,`requests?limit=${requestsToRead(timeline.page.requests)}`));
   if(mine!==timeline)return;
   timeline.page=mergeRequests(timeline.page,j);timeline.tag=tag;timeline.loaded=true;
 }
@@ -104,14 +104,16 @@ async function olderRequests(){
   }catch(e){if(e.kind!=="auth")toast("이전 요청을 받지 못했어요. 다시 눌러 주세요");}
   finally{if(mine===timeline){timeline.loadingOlder=false;renderTimeline();}}
 }
-async function wholeRequest(id){
+// A card in full, as long as the request is what it was then (`look`).
+async function wholeRequest(id,look){
   const mine=timeline;
-  try{const j=await api("GET",graphPath(S.route.graph,`request/${id}`));if(mine!==timeline)return;timeline.full.set(id,j);renderTimeline();}
+  try{const j=await api("GET",graphPath(S.route.graph,`request/${id}`));if(mine!==timeline)return;timeline.full.set(id,{look,j});renderTimeline();}
   catch(e){if(e.kind!=="auth")toast(e.status===404?"정리된 요청이라 앞부분만 남아 있어요":"전체 글을 받지 못했어요. 다시 눌러 주세요");}
 }
 function requestCard(r){
   const c=el("div","req");const hd=el("div","hd");
-  const full=timeline.full.get(r.id);
+  const look=JSON.stringify(r),whole=timeline.full.get(r.id);
+  const full=whole&&whole.look===look?whole.j:null;
   const asking=r.status==="Open"&&r.ask_user;
   const state=asking?el("span","badge interrupted","답 기다림"):el("span","badge "+String(r.status).toLowerCase(),r.joined_into?`#${r.joined_into}에 덧붙임`:TL_LABEL[r.status]||r.status);
   hd.append(el("b",null,`#${r.id}`),el("span","who",`${r.from_name} → ${r.to_name}`),state,el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
@@ -120,18 +122,18 @@ function requestCard(r){
   const added=full&&full.added||r.added||[];
   added.forEach((t,i)=>{const from=(r.added_from||[])[i];c.append(el("div","a",`덧붙임${from!=null?` #${from}`:""} · ${t}`));});
   if(r.reply)c.append(el("div","r",full&&full.reply!=null?full.reply:cut(r.reply,r.reply_cut)));
-  if((r.content_cut||r.reply_cut||r.added_cut)&&!full)c.append(button("more","전체 보기 ▾",()=>wholeRequest(r.id)));
+  if((r.content_cut||r.reply_cut||r.added_cut)&&!full)c.append(needs(button("more","전체 보기 ▾",()=>wholeRequest(r.id,look))));
   return c;
 }
 function renderTimeline(){
   const box=$("timeline"),t=timeline;
-  const key=JSON.stringify([S.route.graph,t.loaded,t.page,t.loadingOlder,[...t.full.keys()]]);
+  const key=JSON.stringify([S.route.graph,t.loaded,t.page,t.loadingOlder,[...t.full].map(([id,w])=>[id,w.look])]);
   if(box.dataset.key===key)return;
   box.dataset.key=key;const top=box.scrollTop;box.replaceChildren();
   if(!t.loaded){box.append(el("div","empty","받는 중…"));return;}
   if(!t.page.requests.length){box.append(el("div","empty","요청이 아직 없어요"));return;}
   for(const r of t.page.requests)box.append(requestCard(r));
-  if(t.page.older)box.append(button("older",t.loadingOlder?"받는 중…":"이전 요청 보기",olderRequests));
+  if(t.page.older)box.append(needs(button("older",t.loadingOlder?"받는 중…":"이전 요청 보기",olderRequests)));
   box.scrollTop=top;
 }
 

@@ -324,6 +324,86 @@ test("a graph that isn't open is only shown, on every way in",async()=>{
   }
 });
 
+// Two agents that failed, in two graphs that count their requests alike.
+function twoAgents(){
+  const s={seen:[],hold:null,waiting:{"g1/7":[{id:12,text:"일곱의 말"}],"g1/8":[],"g2/7":[{id:12,text:"다른 그래프의 말"}]},requests:[],whole:null};
+  s.answer=async(method,path)=>{
+    if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g1",name:"g1"},{id:"g2",name:"g2"}],active_graph:"g1"},status:{g1:{},g2:{}},started_ms:5,inbox_rev:1}};
+    const [,graph]=path.match(/^\/api\/g\/([^/]+)/)||[],id=Number((path.match(/node=(\d+)/)||[])[1]);
+    if(path.includes("/brief")){
+      if(s.hold===id)await new Promise(()=>{});
+      const agent=n=>({id:n,name:"a"+n,runtime_label:"Claude",status:"error",failure_kind:"other"});
+      return {body:{open:true,tag:"t"+Math.random(),build:"b1",started_ms:5,name:graph,paused:false,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,nodes:[agent(7),agent(8)],
+        ...(id?{node:{id,log_next_seq:0,running_from:null,usage:{has_usage:true,input_tokens:id,output_tokens:0},draft:null,waiting:s.waiting[`${graph}/${id}`],questions:[],retry_request:id+4}}:{})}};
+    }
+    if(path.includes("/log?"))return {body:{entries:[],next_seq:0,older:false,reset:false,dropped_entries:0}};
+    if(path.includes("/requests?"))return {body:{requests:s.requests,older:false}};
+    if(/\/request\/\d+$/.test(path))return {body:s.whole};
+    return {body:{ok:true}};
+  };
+  return s;
+}
+const goTo=async(p,hash)=>{p.world.location.hash=hash;vm.runInContext("enter(parseRoute(location.hash))",p.world);await p.settle();};
+
+test("nothing of the agent looked at before stays under the next one (review 511)",async()=>{
+  for(const phone of [true,false]){
+    const b=twoAgents(),p=await openPage({hash:"#/g/g1/a/7",answer:b.answer,phone});
+    assert.ok(p.get("chatBand").find("다시 시도"));
+    assert.match(p.get("queue").textContent,/내 메시지 1개/);
+    // The other agent's answer is slow.
+    b.hold=8;await goTo(p,"#/g/g1/a/8");
+    assert.equal(p.get("chatBand").find("다시 시도"),null);
+    assert.equal(p.get("queue").textContent,"");
+    assert.doesNotMatch(p.get("nodeBar").textContent,/토큰/);
+  }
+});
+
+test("a cancelled message hides none of another graph's (review 511)",async()=>{
+  const b=twoAgents(),p=await openPage({hash:"#/g/g1/a/7",answer:b.answer});
+  p.get("queue").childNodes[0].onclick();
+  await p.get("queue").find("취소").onclick();await p.settle();
+  assert.equal(p.posts()[0].path,"/api/g/g1/request/12/cancel");
+  assert.equal(p.get("queue").textContent,"");
+  await goTo(p,"#/g/g2/a/7");
+  assert.match(p.get("queue").textContent,/내 메시지 1개/);
+});
+
+test("a card opened in full shows what came to it since (review 511)",async()=>{
+  const b=twoAgents();
+  const card={id:4,from_name:"user",to:7,to_name:"a7",status:"Open",created_at:"10:00:00",created_ms:1,content:"긴 요청",content_cut:true,added:["첫째"],added_from:[null]};
+  b.requests=[card];b.whole={content:"긴 요청 전부",reply:null,added:["첫째"]};
+  const p=await openPage({hash:"#/g/g1",answer:b.answer});
+  vm.runInContext('S.sub="timeline"',p.world);await p.look();
+  await p.get("timeline").find("전체 보기 ▾").onclick();await p.settle();
+  assert.match(p.get("timeline").textContent,/긴 요청 전부/);
+  assert.equal(p.get("timeline").find("전체 보기 ▾"),null);
+  await p.look();
+  assert.match(p.get("timeline").textContent,/긴 요청 전부/,"nothing came: it stays open");
+  b.requests=[{...card,status:"Answered",added:["첫째","둘째"],added_from:[null,null],reply:"긴 답",reply_cut:true}];await p.look();
+  assert.match(p.get("timeline").textContent,/둘째/);
+  b.whole={content:"긴 요청 전부",reply:"긴 답 전부",added:["첫째","둘째"]};
+  await p.get("timeline").find("전체 보기 ▾").onclick();await p.settle();
+  assert.match(p.get("timeline").textContent,/긴 요청 전부.*둘째.*긴 답 전부/s);
+});
+
+test("older cards that are open are read again",()=>{
+  const cards=(n,open)=>Array.from({length:n},(_,i)=>({id:n-i,status:open.includes(i)?"Open":"Answered"}));
+  same([[],cards(90,[]),cards(90,[3]),cards(90,[3,40]),cards(400,[350])].map(c=>lib.requestsToRead(c)),[30,30,30,46,200]);
+});
+
+test("a text sent is gone from the box also when its chat was left meanwhile (review 511)",async()=>{
+  let arrive;const b=twoAgents(),slow=new Promise(r=>{arrive=r;});
+  const p=await openPage({hash:"#/g/g1/a/7",answer:async(m,path)=>{if(path.endsWith("/message"))await slow;return b.answer(m,path);}});
+  await p.write("해 주세요");const sent=p.get("send").onclick();await p.settle();
+  await goTo(p,"#/g/g1/a/8");await goTo(p,"#/g/g1/a/7");
+  assert.equal(p.get("msg").value,"해 주세요");
+  arrive();await sent;await p.settle();
+  assert.equal(p.get("msg").value,"");
+  assert.equal(p.session.has("wovi.draft.g1/7"),false);
+  // Left for good: the next time the box is empty too.
+  assert.equal(p.posts().length,1);
+});
+
 let failed=0;
 for(const [name,run] of tests){
   try{await run();console.log("ok   "+name);}

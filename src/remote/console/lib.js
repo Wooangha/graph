@@ -232,3 +232,9 @@ function mergeRequests(have,page){
   const rest=have.requests.filter(r=>r.id<low);
   return {requests:list.concat(rest),older:rest.length?have.older:true};
 }
+// How many of the newest requests to read again: down to the oldest card still open, which is the
+// last that can change; a few more for those that came since.
+function requestsToRead(cards){
+  const open=cards.findLastIndex(r=>r.status==="Open");
+  return open<30?30:Math.min(open+6,200);
+}
