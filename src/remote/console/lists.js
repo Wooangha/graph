@@ -42,7 +42,7 @@ function renderClosed(){
   const card=el("div","closed");card.append(el("p",null,"아직 열지 않은 그래프예요"));
   if(c.auto_resume)card.append(el("p","rt","열면 남은 작업이 이어져요"));
   const graph=S.route.graph;
-  const b=button("primary","열기",async()=>{b.disabled=true;if(!await act("POST",graphPath(graph,"open"),{}))b.disabled=false;});
+  const b=needs(button("primary","열기",async()=>{needs(b,true);if(!await act("POST",graphPath(graph,"open"),{}))needs(b);}));
   card.append(b);box.append(card);
 }
 
@@ -172,19 +172,20 @@ function questionCard(q){
   const send=button("primary","보내기");send.title="답은 에이전트에게 글로만 전해져요. 앱의 권한은 바뀌지 않아요";
   const fail=el("div","fail");
   acts.append(free,el("span","spacer"),send);c.append(acts,fail);
-  function sync(){send.disabled=!(choice||ta.value.trim());}
+  function sync(){needs(send,!(choice||ta.value.trim()));}
+  needs(free);
   sync();
   // The same answer pressed again after a lost one goes with the same id.
   let tried={look:"",id:null};
   async function answer(body,shown){
     const look=JSON.stringify(body);if(tried.look!==look)tried={look,id:newId()};
-    send.disabled=free.disabled=ta.disabled=true;send.textContent="보내는 중…";fail.textContent="";
+    needs(send,true);needs(free,true);ta.disabled=true;send.textContent="보내는 중…";fail.textContent="";
     try{
       const j=await api("POST",graphPath(q.graph,`question/${q.id}/answer`),{...body,client_id:tried.id});
       const done=el("div","done",j.paused?"✓ 답했어요. 그래프가 멈춰 있어서 이어서 진행하면 전해져요":`✓ 답했어요: ${shown}`);
       c.replaceChildren(hd,done);c.dataset.answered="1";inboxKey=null;kick();
     }catch(e){
-      send.textContent="보내기";free.disabled=ta.disabled=false;sync();
+      send.textContent="보내기";needs(free);ta.disabled=false;sync();
       if(e.kind!=="auth")fail.textContent=`보내지 못했어요. 다시 보내 주세요: ${e.message}`;
     }
   }
@@ -198,7 +199,7 @@ function renderQuestions(list){
   const open=new Set(list.map(qKey));
   // Answered here: kept, folded. Closed elsewhere: dropped unless something was written in it.
   for(const [k,c] of cards){if(open.has(k)||c.dataset.answered)continue;const ta=c.querySelector("textarea");
-    if(ta&&ta.value.trim()){if(!c.dataset.closed){c.dataset.closed="1";for(const i of c.querySelectorAll("button:not(.name),input,textarea"))i.disabled=true;c.append(el("div","gone","질문이 닫혔어요. 쓴 글은 복사해서 채팅으로 보낼 수 있어요"));}continue;}
+    if(ta&&ta.value.trim()){if(!c.dataset.closed){c.dataset.closed="1";for(const i of c.querySelectorAll("button:not(.name),input,textarea")){i.disabled=true;delete i.dataset.needs;}c.append(el("div","gone","질문이 닫혔어요. 쓴 글은 복사해서 채팅으로 보낼 수 있어요"));}continue;}
     c.remove();cards.delete(k);}
   const blocking=list.filter(q=>q.blocking).length,defaults=list.length-blocking;
   for(const e of [...box.children])if(!e.classList.contains("q"))e.remove();

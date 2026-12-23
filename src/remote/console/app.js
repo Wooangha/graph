@@ -142,7 +142,7 @@ function render(){
 function renderNodeBar(){
   const bar=$("nodeBar"),n=agentShown(),node=S.brief&&S.brief.node;
   const usage=node&&node.usage&&node.usage.has_usage?node.usage:null;
-  const key=JSON.stringify(n?[n.id,n.name,n.status,n.waiting_for_user,n.archived,n.retry_at_ms,usage]:null);
+  const key=JSON.stringify(n?[n.id,n.name,n.status,n.waiting_for_user,n.archived,n.limited,n.retry_at_ms,usage]:null);
   if(bar.dataset.key===key)return;
   bar.dataset.key=key;bar.replaceChildren();
   if(!n){bar.append(el("span","stat","왼쪽에서 에이전트를 선택하세요"));return;}
@@ -150,9 +150,9 @@ function renderNodeBar(){
   if(usage)bar.append(el("span","stat",`토큰 ${usage.input_tokens}/${usage.output_tokens}`+(usage.has_cost?` · $${usage.cost_usd.toFixed(3)}`:"")));
   const path=rest=>graphPath(S.route.graph,`node/${n.id}/${rest}`);
   bar.append(el("span","spacer"),
-    button("danger","■ 중지",()=>act("POST",path("stop"),{},"중지했어요")),
-    button(null,"세션 초기화",async()=>{if(await confirmBox(n.name+"의 세션을 초기화할까요?","세션 초기화"))act("POST",path("reset"),{},"세션을 초기화했어요");}),
-    button(null,n.archived?"복원":"보관",()=>act("POST",path("archive"),{archived:!n.archived})));
+    needs(button("danger","■ 중지",()=>act("POST",path("stop"),{},"중지했어요"))),
+    needs(button(null,"세션 초기화",async()=>{if(await confirmBox(n.name+"의 세션을 초기화할까요?","세션 초기화"))act("POST",path("reset"),{},"세션을 초기화했어요");})),
+    needs(button(null,n.archived?"복원":"보관",()=>act("POST",path("archive"),{archived:!n.archived}))));
 }
 
 // ── dialogs ──
@@ -176,12 +176,13 @@ $("stopOne").onclick=async()=>{
 };
 $("more").onclick=()=>{
   const d=$("sheet");d.replaceChildren();
-  if(S.route.screen==="agents"&&!S.closed)d.append(button("danger","■ 모두 중지",()=>{d.close();stopAll();}));
+  if(S.route.screen==="agents"&&!S.closed)d.append(needs(button("danger","■ 모두 중지",()=>{d.close();stopAll();})));
   d.append(el("p",null,"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"));
   const v=el("p","rt","");d.append(v,button(null,"닫기",()=>d.close()));
   d.showModal();
   api("GET","/api/ping").then(j=>{v.textContent=`Wovi ${j.app_version}`;},()=>{});
 };
+for(const id of ["stopAll","stopOne","addAgent"])needs($(id));
 $("back").onclick=back;
 for(const b of document.querySelectorAll("#bottom button"))b.onclick=()=>go({screen:b.dataset.to,graph:null,agent:null});
 for(const b of document.querySelectorAll("#subTabs button"))b.onclick=()=>{S.sub=b.dataset.sub;render();kick();};

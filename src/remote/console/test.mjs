@@ -9,7 +9,7 @@ import vm from "node:vm";
 const here=path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/,"$1"));
 const read=n=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__","b1");
 // Values made in the script's own world compare by what they hold.
-const same=(got,want,why)=>assert.deepEqual(got===undefined?undefined:JSON.parse(JSON.stringify(got)),want,why);
+const same=(got,want,why)=>assert.deepEqual(got===undefined?undefined:JSON.parse(JSON.stringify(got)),want,...(why?[why]:[]));
 const tests=[];
 const test=(name,run)=>tests.push([name,run]);
 
@@ -39,23 +39,28 @@ test("a graph's line says what there is, and only that",()=>{
   assert.equal(lib.graphLine({running:3,questions:1,errors:1}),"실행 중 3 · 질문 1 · 오류 1");
   assert.equal(lib.graphLine({running:0,questions:0,errors:0}),"쉬는 중");
   assert.equal(lib.graphLine({paused:true,running:1}),"멈춤 · 실행 중 1");
+  assert.equal(lib.graphLine({retrying:3,limited:2}),"재시도 1 · 한도 2");
+  assert.equal(lib.graphLine({retrying:1,limited:2}),"한도 2");
   assert.equal(lib.graphLine(undefined),"아직 열지 않음");
 });
 
 test("agents are ordered once, then only come and go",()=>{
   const n=(id,status,more)=>({id,status,...more});
-  const nodes=[n(1,"idle"),n(2,"running"),n(3,"error"),n(4,"waiting",{waiting_for_user:true}),n(5,"running"),n(6,"error",{retry_at_ms:9})];
+  const nodes=[n(1,"idle"),n(2,"running"),n(3,"error"),n(4,"waiting",{waiting_for_user:true}),n(5,"running"),n(6,"error",{retry_at_ms:9}),n(7,"error",{limited:true})];
   const order=lib.agentOrder(nodes);
-  same(order,[4,3,2,5,1,6]);
+  same(order,[4,3,2,5,1,6,7]);
+  same(nodes.map(x=>lib.agentBadge(x)[1]),["대기","실행 중","오류","질문 대기","실행 중","재시도 대기","한도 대기"]);
   same(lib.keepOrder(order,[n(1,"error"),n(2,"idle"),n(5,"idle"),n(6,"idle"),n(9,"error"),n(4,"idle")]),[4,2,5,1,6,9]);
 });
 
 test("the chat has one band: paused, then the limit, then the error",()=>{
   const at=new Date(2026,0,2,15,40).getTime();
-  const band=(paused,n,retry)=>lib.chatBand(paused,n,retry);
+  const band=(paused,n,retry,now=at-60000)=>lib.chatBand(paused,n,retry,now);
   assert.equal(band(true,{limited:true,status:"error"},4).button,"이어서 진행");
   assert.equal(band(false,{limited:true,retry_at_ms:at,status:"error"},4).text,"사용 한도를 다 썼어요. 15:40에 다시 시작해요");
-  assert.equal(band(false,{limited:true,retry_at_ms:null,status:"waiting"},4).text,"사용 한도가 풀리면 다시 시작해요");
+  assert.equal(band(false,{limited:true,retry_at_ms:at},4,at-864e5).text,"사용 한도를 다 썼어요. 1월 2일 15:40에 다시 시작해요");
+  for(const n of [{limited:true,retry_at_ms:null,status:"waiting"},{limited:true,retry_at_ms:at-60000}])assert.equal(band(false,n,4).text,"사용 한도가 풀리면 다시 시작해요");
+  same(band(false,{status:"error",failure_kind:"Network",retry_at_ms:at},4),{kind:"retrying",text:"연결 오류가 났어요. 곧 다시 시도해요"});
   const error=(failure_kind,retry)=>band(false,{status:"error",failure_kind},retry);
   assert.match(error("Auth").text,/PC의 Wovi에서 로그인/);
   assert.match(error("NotInstalled").text,/PC의 Wovi에서 설치/);
@@ -84,6 +89,8 @@ test("steps are one block, a tool and its result one step",()=>{
   assert.equal(blocks[4].live,true);
   assert.equal(lib.logBlocks(entries,false)[4].live,undefined);
   assert.equal(lib.logBlocks(entries.slice(0,5),true)[1].line,"$ cargo test");
+  // A page that starts between a tool and its result.
+  same(lib.logBlocks(entries.slice(3,4),false).map(b=>[b.count,b.line]),[[0,""]]);
 });
 
 test("folded lines go under theirs, or show by themselves when it isn't here",()=>{
@@ -148,7 +155,9 @@ test("what is wrong with the connection is said after 15 seconds",()=>{
   assert.equal(lib.connBand({since:null},0),null);
   same(lib.connBand(c("none"),114999),{thin:true,text:"다시 연결하는 중…"});
   assert.equal(lib.connBand(c("none"),115000).text,"PC에 연결할 수 없어요");
-  assert.equal(lib.connBand(c("gone"),99000+3*60000).text,"PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요. PC에서 Wovi를 열어 주세요 · 3분 전 내용이에요");
+  assert.equal(lib.connBand(c("gone"),99000+3*60000).text,"PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요. PC에서 Wovi를 열어 주세요");
+  assert.equal(lib.connBand(c("gone"),99000+3*60000).old,"3분 전 내용이에요");
+  assert.equal(lib.connBand(c("gone"),99000+59000).old,null);
   assert.equal(lib.connBand(c("offline"),115000).text,"휴대폰이 인터넷에 연결되어 있지 않아요");
   assert.equal(lib.connBand(c("stopping","종료하는 중"),115000).text,"종료하는 중");
 });

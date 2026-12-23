@@ -82,6 +82,7 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 .band.on{display:flex}
 .band .txt{flex:1;min-width:0}
 .band.conn{background:#43241f}
+.band .old{color:var(--muted)}
 .band.conn.thin{background:var(--card);color:var(--muted);font-size:12px;padding:2px 16px}
 .band.ask{border:0;border-top:1px solid var(--line)}
 .band.fail{background:#43241f;border:0}

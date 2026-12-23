@@ -11,6 +11,9 @@ let token=store.get("wovi.token");
 (function(){const u=new URL(location.href);const t=u.searchParams.get("token");if(t){token=t;store.set("wovi.token",t);u.searchParams.delete("token");history.replaceState(history.state,"",u.pathname+u.search+u.hash);}})();
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;}
 function button(cls,text,press){const b=el("button",cls,text);b.type="button";b.onclick=press;return b;}
+// A button that asks the backend for something: grey while it can't be reached. `off`: grey for
+// a reason of its own.
+function needs(b,off){b.dataset.needs=off?"off":"on";b.disabled=!!off||!online();return b;}
 let toastT=null;
 function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),3500);}
 function askToken(m){
@@ -66,12 +69,13 @@ function renderConn(){
   const box=$("connBand"),b=connBand(conn,Date.now());
   $("conn").className="dot "+(token&&conn.okAt!==null&&online()?"on":"off");
   document.body.classList.toggle("offline",!online());
-  const key=b?`${b.thin}|${b.text}`:"";
+  const key=b?JSON.stringify(b):"";
   if(box.dataset.key===key)return;
   box.dataset.key=key;
   box.className="band conn"+(b?" on":"")+(b&&b.thin?" thin":"");
   box.replaceChildren();
-  if(b){box.append(el("span","txt",b.text));if(b.button)box.append(button(null,b.button,()=>kick()));}
+  for(const x of document.querySelectorAll("[data-needs]"))x.disabled=x.dataset.needs==="off"||!online();
+  if(b){const t=el("span","txt",b.text);if(b.old)t.append(el("span","old",` · ${b.old}`));box.append(t);if(b.button)box.append(button(null,b.button,()=>kick()));}
   syncSend();
 }
 // The page is older than the backend: days on a home screen. Never reloads by itself.

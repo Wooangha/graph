@@ -88,10 +88,10 @@ function stepRow(e,lines){
 function blockElement(b){
   const e=b.entry;
   if(b.type==="steps"){
-    if(b.count<=1&&!b.live){const d=el("div","msg steps");for(const s of b.steps)d.append(stepRow(s,2));return d;}
+    if(b.count<=1){const d=el("div","msg steps");for(const s of b.steps)d.append(stepRow(s,2));return d;}
     const open=b.steps.some(s=>log.groups.has(s.seq));
     const d=el("div","msg steps"+(b.live?" live":""));
-    const head=button("group",null,()=>{if(open)for(const s of b.steps)log.groups.delete(s.seq);else log.groups.add(b.steps[0].seq);renderLog();});
+    const head=button("group",null,()=>{if(open)for(const s of b.steps)log.groups.delete(s.seq);else for(const s of b.steps)log.groups.add(s.seq);renderLog();});
     head.setAttribute("aria-expanded",String(open));
     head.append(el("span","n",`작업 ${b.count}단계 ${open?"▾":"▸"}`));
     if(b.live)head.append(el("span","now",b.line));
@@ -164,14 +164,14 @@ function band(box,b,press){
   const key=b?JSON.stringify([b.text,b.button||""]):"";
   if(box.dataset.key!==key){
     box.dataset.key=key;box.classList.toggle("on",!!b);box.replaceChildren();
-    if(b){box.append(el("span","txt",b.text));if(b.button)box.append(button(null,b.button,()=>box.press()));}
+    if(b){box.append(el("span","txt",b.text));if(b.button)box.append(needs(button(null,b.button,()=>box.press())));}
   }
   box.press=press;
 }
 const retryIds=new Map();
 function renderChatBand(){
   const node=S.brief&&S.brief.node,agent=agentShown();
-  const b=S.brief?chatBand(S.brief.paused,agent,node?node.retry_request:null):null;
+  const b=S.brief?chatBand(S.brief.paused,agent,node?node.retry_request:null,Date.now()):null;
   band($("chatBand"),b,()=>{
     if(b.kind==="paused")return goOn();
     const id=b.request;
@@ -195,7 +195,7 @@ function renderQueue(){
   if(!queueOpen)return;
   for(const w of waiting){
     const row=el("div","row");
-    const b=button(null,"취소",async()=>{b.disabled=true;if(await act("POST",graphPath(S.route.graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(w.id);renderQueue();}else b.disabled=false;});
+    const b=needs(button(null,"취소",async()=>{needs(b,true);if(await act("POST",graphPath(S.route.graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(w.id);renderQueue();}else needs(b);}));
     row.append(el("div","txt clamp c2",w.text),b);box.append(row);
   }
 }

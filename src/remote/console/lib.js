@@ -44,20 +44,26 @@ function graphLine(s){
   if(s.running)parts.push(`실행 중 ${s.running}`);
   if(s.questions)parts.push(`질문 ${s.questions}`);
   if(s.errors)parts.push(`오류 ${s.errors}`);
+  // `retrying` counts those a limit holds too; `limited` here only those held for long.
+  const limited=s.limited||0,again=Math.max(0,(s.retrying||0)-limited);
+  if(again)parts.push(`재시도 ${again}`);
+  if(limited)parts.push(`한도 ${limited}`);
   return parts.length?parts.join(" · "):"쉬는 중";
 }
 // An agent's badge: its class and its words.
 function agentBadge(n){
   if(n.waiting_for_user)return ["interrupted","질문 대기"];
-  if(retrying(n))return ["interrupted","재시도 중"];
+  if(n.limited)return ["interrupted","한도 대기"];
+  if(retrying(n))return ["interrupted","재시도 대기"];
   return [n.status,STATUS[n.status]||n.status];
 }
-// It stopped on an error and tries again by itself.
-function retrying(n){return n.status==="error"&&!n.limited&&n.retry_at_ms!=null;}
+// The connection failed and it tries again by itself in a moment.
+function retrying(n){return !n.limited&&n.retry_at_ms!=null&&n.status!=="running";}
+function failed(n){return n.status==="error"&&!n.limited&&!retrying(n);}
 // Questions, then errors, then running, then the rest, each in the graph's order. The list is
 // ordered when the screen is entered and keeps that order while it is looked at.
 function agentOrder(nodes){
-  const rank=n=>n.waiting_for_user?0:n.status==="error"&&!retrying(n)?1:n.status==="running"?2:3;
+  const rank=n=>n.waiting_for_user?0:failed(n)?1:n.status==="running"?2:3;
   return nodes.map((n,i)=>[rank(n),i,n.id]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]);
 }
 // `order` for the agents there are now: gone ones out, new ones at the end.
@@ -68,14 +74,18 @@ function keepOrder(order,nodes){
 }
 
 // ── the chat's band ──
-function clock(ms){const d=new Date(ms);return `${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;}
-// One band at a time, the first that applies: paused, usage limit, error.
-function chatBand(paused,n,retryRequest){
+// `15:40`, with the day when that isn't today: a weekly limit resets days from now.
+function clock(ms,now){
+  const d=new Date(ms),time=`${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;
+  return d.toDateString()===new Date(now).toDateString()?time:`${d.getMonth()+1}월 ${d.getDate()}일 ${time}`;
+}
+// One band at a time, the first that applies: paused, usage limit, about to try again, error.
+function chatBand(paused,n,retryRequest,now){
   if(paused)return {kind:"paused",text:"그래프가 멈춰 있어요",button:"이어서 진행"};
   if(!n)return null;
-  if(n.limited)return {kind:"limit",text:n.retry_at_ms!=null?`사용 한도를 다 썼어요. ${clock(n.retry_at_ms)}에 다시 시작해요`:"사용 한도가 풀리면 다시 시작해요"};
-  if(n.status!=="error")return null;
-  if(retrying(n))return {kind:"retrying",text:`오류가 나서 ${clock(n.retry_at_ms)}에 다시 시도해요`};
+  if(n.limited)return {kind:"limit",text:n.retry_at_ms!=null&&n.retry_at_ms>now?`사용 한도를 다 썼어요. ${clock(n.retry_at_ms,now)}에 다시 시작해요`:"사용 한도가 풀리면 다시 시작해요"};
+  if(retrying(n))return {kind:"retrying",text:"연결 오류가 났어요. 곧 다시 시도해요"};
+  if(!failed(n))return null;
   const text={Auth:"로그인이 필요해요. PC의 Wovi에서 로그인해 주세요",NotInstalled:"CLI가 없어요. PC의 Wovi에서 설치해 주세요"}[n.failure_kind]||"오류로 멈췄어요";
   return {kind:"error",text,button:retryRequest!=null?"다시 시도":null,request:retryRequest};
 }
@@ -150,10 +160,9 @@ function logBlocks(entries,running){
     if(b.entry&&folds.has(b.entry.seq))b.folds=folds.get(b.entry.seq);
     if(b.type==="steps"){
       // A tool and its result are one step.
-      const calls=new Set(b.steps.filter(e=>e.kind==="Tool"&&e.call_id).map(e=>e.call_id));
-      const own=b.steps.filter((e,i)=>e.kind!=="ToolResult"||!(e.call_id?calls.has(e.call_id):i>0&&b.steps[i-1].kind==="Tool"));
+      const own=b.steps.filter(e=>e.kind!=="ToolResult");
       b.count=own.length;
-      b.line=stepLine(own[own.length-1]);
+      b.line=own.length?stepLine(own[own.length-1]):"";
     }
   }
   const last=blocks[blocks.length-1];
@@ -207,7 +216,7 @@ function connBand(c,now){
   if(now-c.since<PATIENCE_MS)return {thin:true,text:"다시 연결하는 중…"};
   const text={offline:"휴대폰이 인터넷에 연결되어 있지 않아요",gone:"PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요. PC에서 Wovi를 열어 주세요",stopping:c.message}[c.kind]||"PC에 연결할 수 없어요";
   const old=c.okAt!=null?agoMin(c.okAt,now):null;
-  return {thin:false,text:old?`${text} · ${old} 내용이에요`:text,button:"다시 시도"};
+  return {thin:false,text,old:old?`${old} 내용이에요`:null,button:"다시 시도"};
 }
 
 // ── the timeline ──
