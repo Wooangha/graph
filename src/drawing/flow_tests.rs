@@ -353,10 +353,10 @@ fn a_reason_for_the_agent_has_nothing_of_the_block() {
 }
 
 /// splitmix64: the same inputs every time.
-struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -364,13 +364,13 @@ impl Rng {
         ((z ^ (z >> 31)) % n.max(1) as u64) as usize
     }
 
-    fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
+    pub fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
         all[self.below(all.len())]
     }
 }
 
 /// A flowchart, mostly right, then perhaps broken somewhere.
-fn random_source(rng: &mut Rng) -> String {
+pub fn random_source(rng: &mut Rng) -> String {
     const PIECES: [&str; 44] = [
         "a", "b-1", "end", "o", "x", "글", " ", " ", "\t", "\n", "\n", "\r", ";", "\"", "\"", "[", "]", "(", ")", "{",
         "}", "|", "-->", "---", "-.->", "<-->", "-", ">", "<", "=", ".", "&", ":::", ":", "%%", "%%{", "}%%", "<br/>",

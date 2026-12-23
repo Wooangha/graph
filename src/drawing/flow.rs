@@ -554,4 +554,4 @@ fn shown_text(written: &str) -> String {
 
 #[cfg(test)]
 #[path = "flow_tests.rs"]
-mod tests;
+pub(super) mod tests;
