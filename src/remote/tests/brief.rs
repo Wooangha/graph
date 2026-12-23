@@ -33,6 +33,13 @@ fn set(f: &Fixture, change: impl FnOnce(&mut crate::runtime::NodeState)) {
     change(f.rt.lock().nodes.get_mut(&f.node).unwrap());
 }
 
+/// A message to `id` that waits: an agent at work, as an idle one would refuse it (a fixture's
+/// agents have no turns).
+fn waits(f: &Fixture, id: u64, text: &str) -> u64 {
+    f.rt.lock().nodes.get_mut(&id).unwrap().status = Status::Running;
+    f.rt.user_message(id, text.into()).unwrap().request_id
+}
+
 /// The turn a fixture's agent runs when it is made to: it has finished none.
 const TURN: u64 = 0;
 
@@ -129,7 +136,7 @@ fn only_open_opens_a_graph_with_work_left() {
 #[test]
 fn a_brief_shows_nothing_private() {
     let (f, others) = fixture_with_nodes(1);
-    let message = f.rt.user_message(others[0], "SECRET request".into()).unwrap().request_id;
+    let message = waits(&f, others[0], "SECRET request");
     boss_asks(&f, 900, 901, &["SECRET option"]);
     {
         let mut s = f.rt.lock();
@@ -308,7 +315,7 @@ fn an_open_chat_gets_its_log_place_draft_waiting_messages_and_questions() {
     assert_eq!(call(&f, "GET", &format!("/api/g/{}/brief?node=x", gid(&f))).unwrap_err().0, 400);
 
     let words = "가".repeat(250);
-    let mine = f.rt.user_message(f.node, words.clone()).unwrap().request_id;
+    let mine = waits(&f, f.node, &words);
     boss_asks(&f, 900, 901, &[]);
     boss_asks(&f, 900, 902, &[]);
     // An older request's question: the chat box doesn't answer that one.
@@ -350,7 +357,7 @@ fn retry_request_is_the_one_the_app_offers() {
         let app = crate::runtime::retryable_request(f.node, s.requests.values());
         app.map(|(id, _)| id)
     };
-    let send = |text: &str| f.rt.user_message(f.node, text.into()).unwrap().request_id;
+    let send = |text: &str| waits(&f, f.node, text);
     let first = send("one");
     assert_eq!(retry(), Value::Null, "still open");
     for status in [RequestStatus::Error, RequestStatus::Interrupted] {

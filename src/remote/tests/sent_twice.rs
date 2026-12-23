@@ -111,6 +111,8 @@ fn sent_twice_at_once_it_is_made_once() {
 #[test]
 fn a_refused_call_is_made_when_it_is_sent_again() {
     let f = fixture();
+    // At work: an idle agent without turns would refuse the message.
+    f.rt.lock().nodes.get_mut(&f.node).unwrap().status = crate::runtime::Status::Running;
     let id = f.rt.user_message(f.node, "the task".into()).unwrap().request_id;
     let retry = || post(&f, &format!("/api/request/{id}/retry"), json!({ "client_id": "r" }));
     assert_eq!(retry().unwrap_err().0, 409, "still open");
