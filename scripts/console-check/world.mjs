@@ -24,7 +24,13 @@ export class Backend{
     this.child=spawn(this.bin,["daemon",`127.0.0.1:${this.port}`,"--token",TOKEN],{cwd:path.join(this.dir,"work"),env:{HOME:path.join(this.dir,"home"),AI_GRAPH_STORE:path.join(this.dir,"store"),TMPDIR:path.join(this.dir,"tmp"),PATH:path.join(here,"fakebin")+":/usr/bin:/bin",LANG:"C.UTF-8"},stdio:"ignore"});
     await until("백엔드가 켜짐",()=>this.call("GET","/api/ping"));
   }
-  async stop(){const c=this.child;if(!c)return;this.child=null;const gone=new Promise(r=>c.once("exit",r));c.kill("SIGTERM");await Promise.race([gone,wait(8000).then(()=>c.kill("SIGKILL"))]);await gone;}
+  // As the app stops it: everything is saved first. A signal would lose what isn't on the disk yet.
+  async stop(){
+    const c=this.child;if(!c)return;
+    const gone=new Promise(r=>c.once("exit",r));
+    await this.call("POST","/api/shutdown",{});this.child=null;
+    await Promise.race([gone,wait(8000).then(()=>c.kill("SIGKILL"))]);await gone;
+  }
   async call(method,p,body){
     const r=await fetch(`http://127.0.0.1:${this.port}${p}`,{method,headers:{Authorization:"Bearer "+TOKEN,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const t=await r.text();if(!r.ok)throw new Error(`${method} ${p} ${r.status} ${t}`);return JSON.parse(t);

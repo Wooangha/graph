@@ -195,14 +195,15 @@ async 7(g){
   await until("이어짐",async()=>await p.text("#connBand")===null,20000);const n=proxy.log.length;await p.tap("#send");await p.shows("#sendFail","이미 갔을 수 있어요. 대화를 확인해 주세요");
   assert.equal(proxy.api(n).filter(e=>e.path.endsWith("/message")).length,0);assert.equal(await p.value("#msg"),"다시 켠 뒤에 누르기");assert.deepEqual(await looks(p),[]);const end=()=>p.js(()=>{const l=document.querySelector("#log");return l.scrollHeight-l.scrollTop-l.clientHeight;});assert.ok(await end()<=2,"띠가 생겨도 맨 아래를 봄");
   // Looking above: nothing moves, and `새 글 ↓` says there is more.
-  // Also when the room changes before the scroll event comes.
+  // Also when the room changes before the scroll event comes. Low enough that 40 is far from the end.
+  assert.equal(await requests(g.shop,"다시 켠 뒤에 누르기"),1);await p.size(390,560);await wait(200);
   for(const what of ["band","composer","render"]){
     const top=await p.js(what=>{toBottom();const l=document.querySelector("#log"),m=document.querySelector("#msg"),was=m.value;l.scrollTop=40;
       if(what==="band"){fail({text:"띠"});fail(null);}else if(what==="composer"){m.value="가\n나\n다";growComposer();m.value=was;growComposer();}else render();return l.scrollTop;},what);
     await wait(100);assert.equal(top,40,what);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40,what);
     await p.js(()=>toBottom());
   }
-  await p.js(()=>{document.querySelector("#log").scrollTop=40;});await say(g.shop,1,"위를 볼 때 온 말");await p.shows("#newLines","새 글 ↓",9000);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40);await p.tap("#newLines");await wait(100);assert.ok(await end()<=2);
+  await p.js(()=>{document.querySelector("#log").scrollTop=40;});await say(g.shop,1,"위를 볼 때 온 말");await p.shows("#newLines","새 글 ↓",9000);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40);await p.tap("#newLines");await wait(100);assert.ok(await end()<=2);await p.size(390,844);await wait(200);
   await p.shot("390-이미-갔을-수-있어요");
   await p.close();
   // The words of the other failures, side by side in time: each needs its 15 seconds.
