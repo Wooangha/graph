@@ -1,6 +1,10 @@
 //! Using Wovi from a phone (docs/mobile-spec.md 4, 5): the connected devices, the codes that
 //! connect them, and the way in through Tailscale Serve. No HTTP here: `remote` calls this.
 
+mod limits;
+#[cfg(test)]
+mod limits_tests;
+
 use serde::{Deserialize, Serialize};
 
 /// What `/api/phone` answers (spec 4.7), and what the app's card shows. Every call that changes

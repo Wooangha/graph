@@ -14,12 +14,18 @@ const DISCARD_BUFFER_BYTES: usize = 16 * 1024;
 pub struct EqualReader<R: Read> {
     reader: R,
     size: usize,
+    max_discard: usize,
     closed: Arc<AtomicBool>,
 }
 
 impl<R: Read> EqualReader<R> {
     pub fn new(reader: R, size: usize, closed: Arc<AtomicBool>) -> Self {
+        Self::with_limit(reader, size, closed, MAX_DISCARD_BYTES)
+    }
+
+    pub fn with_limit(reader: R, size: usize, closed: Arc<AtomicBool>, max_discard: usize) -> Self {
         Self {
+            max_discard,
             reader,
             size,
             closed,
@@ -45,7 +51,7 @@ impl<R: Read> Read for EqualReader<R> {
 
 impl<R: Read> Drop for EqualReader<R> {
     fn drop(&mut self) {
-        if self.size <= MAX_DISCARD_BYTES {
+        if self.size <= self.max_discard {
             let mut buf = [0; DISCARD_BUFFER_BYTES];
             while self.size > 0 {
                 match self.read(&mut buf) {

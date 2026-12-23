@@ -52,6 +52,10 @@ use chunked_transfer::Decoder;
 ///
 /// If you want to build fake requests to test your server, use [`TestRequest`](crate::test::TestRequest).
 pub struct Request {
+    limited: bool,
+    closed: Arc<AtomicBool>,
+    socket: Option<Arc<crate::limits::SocketGuard>>,
+
     // where to read the body from
     data_reader: Option<Box<dyn Read + Send + 'static>>,
 
@@ -137,7 +141,7 @@ pub fn new_request<R, W>(
     version: HTTPVersion,
     headers: Vec<Header>,
     remote_addr: Option<SocketAddr>,
-    mut source_data: R,
+    source_data: R,
     writer: W,
     closed: Arc<AtomicBool>,
 ) -> Result<Request, RequestCreationError>
@@ -145,6 +149,38 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    new_request_with_limit(
+        secure,
+        method,
+        path,
+        version,
+        headers,
+        remote_addr,
+        source_data,
+        writer,
+        closed,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_request_with_limit<R, W>(
+    secure: bool,
+    method: Method,
+    path: String,
+    version: HTTPVersion,
+    headers: Vec<Header>,
+    remote_addr: Option<SocketAddr>,
+    mut source_data: R,
+    writer: W,
+    closed: Arc<AtomicBool>,
+    max_discard: Option<usize>,
+) -> Result<Request, RequestCreationError>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let request_closed = closed.clone();
     // finding the transfer-encoding header
     let transfer_encoding = headers
         .iter()
@@ -190,7 +226,7 @@ where
 
     // we wrap `source_data` around a reading whose nature depends on the transfer-encoding and
     // content-length headers
-    let reader = if connection_upgrade {
+    let reader = if connection_upgrade && max_discard.is_none() {
         // if we have a `Connection: upgrade`, always keeping the whole reader
         Box::new(source_data) as Box<dyn Read + Send + 'static>
     } else if let Some(content_length) = content_length {
@@ -217,16 +253,23 @@ where
 
             Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
         } else {
-            let data_reader = EqualReader::new(source_data, content_length, closed);
+            let data_reader = match max_discard {
+                Some(max) => EqualReader::with_limit(source_data, content_length, closed, max),
+                None => EqualReader::new(source_data, content_length, closed),
+            };
             Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
         }
     } else if transfer_encoding.is_some() {
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
         // over the message (RFC2616 #3.6)
         Box::new(FusedReader::new(ChunkedReader {
-            decoder: Decoder::new(source_data),
+            decoder: Decoder::new(DiscardReader {
+                inner: source_data,
+                left: None,
+            }),
             closed,
             finished: false,
+            max_discard,
         })) as Box<dyn Read + Send + 'static>
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
@@ -236,6 +279,9 @@ where
     };
 
     Ok(Request {
+        limited: max_discard.is_some(),
+        closed: request_closed,
+        socket: None,
         data_reader: Some(reader),
         response_writer: Some(Box::new(writer) as Box<dyn Write + Send + 'static>),
         remote_addr,
@@ -250,11 +296,41 @@ where
     })
 }
 
+// Bound wire bytes too: chunk framing must not bypass the discard budget.
+struct DiscardReader<R> {
+    inner: R,
+    left: Option<usize>,
+}
+
+impl<R: Read> Read for DiscardReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = match self.left {
+            Some(0) => {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "discard limit reached",
+                ))
+            }
+            Some(left) => buf.len().min(left),
+            None => buf.len(),
+        };
+        let n = self.inner.read(&mut buf[..limit])?;
+        if let Some(left) = &mut self.left {
+            *left -= n;
+        }
+        Ok(n)
+    }
+}
+
 // The decoder does not drain on drop. An unread chunk must not be parsed as a request.
 struct ChunkedReader<R: Read> {
-    decoder: Decoder<R>,
+    decoder: Decoder<DiscardReader<R>>,
     closed: Arc<AtomicBool>,
     finished: bool,
+    max_discard: Option<usize>,
 }
 
 impl<R: Read> Read for ChunkedReader<R> {
@@ -272,6 +348,19 @@ impl<R: Read> Read for ChunkedReader<R> {
 
 impl<R: Read> Drop for ChunkedReader<R> {
     fn drop(&mut self) {
+        if let Some(mut left) = self.max_discard {
+            self.decoder.get_mut().left = Some(left);
+            let mut buf = [0; 16 * 1024];
+            while !self.finished && left > 0 && !self.closed.load(Ordering::Acquire) {
+                let n = left.min(buf.len());
+                match self.read(&mut buf[..n]) {
+                    Ok(0) => break,
+                    Ok(n) => left -= n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
         if !self.finished {
             self.closed.store(true, Ordering::Release);
         }
@@ -471,10 +560,28 @@ impl Request {
         R: Read,
     {
         let res = self.respond_impl(response);
-        if let Some(sender) = self.notify_when_responded.take() {
-            sender.send(()).unwrap();
+        if !self.limited {
+            if let Some(sender) = self.notify_when_responded.take() {
+                sender.send(()).unwrap();
+            }
         }
         res
+    }
+
+    /// Sends the response before bounded body cleanup, then always closes the connection.
+    pub fn reject<R: Read>(mut self, response: Response<R>) -> io::Result<()> {
+        let result = self.respond_impl(response);
+        drop(self.data_reader.take());
+        self.closed.store(true, Ordering::Release);
+        if let Some(socket) = &self.socket {
+            socket.shutdown();
+        }
+        result
+    }
+
+    pub(crate) fn with_socket(mut self, socket: Option<Arc<crate::limits::SocketGuard>>) -> Self {
+        self.socket = socket;
+        self
     }
 
     fn respond_impl<R>(&mut self, response: Response<R>) -> Result<(), IoError>
@@ -526,9 +633,22 @@ impl Drop for Request {
     fn drop(&mut self) {
         if self.response_writer.is_some() {
             let response = Response::empty(500);
-            let _ = self.respond_impl(response); // ignoring any potential error
+            let _ = self.respond_impl(response);
+            if !self.limited {
+                if let Some(sender) = self.notify_when_responded.take() {
+                    sender.send(()).unwrap();
+                }
+            }
+        }
+        if self.limited {
+            drop(self.data_reader.take());
+            if self.closed.load(Ordering::Acquire) {
+                if let Some(socket) = &self.socket {
+                    socket.shutdown();
+                }
+            }
             if let Some(sender) = self.notify_when_responded.take() {
-                sender.send(()).unwrap();
+                let _ = sender.send(());
             }
         }
     }
