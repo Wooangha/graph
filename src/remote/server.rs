@@ -319,7 +319,10 @@ pub(super) fn respond_html(req: tiny_http::Request) {
 }
 
 fn console_response() -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    let html = CONSOLE_HTML.replace("__UNLIMITED__", &crate::model::UNLIMITED.to_string());
+    let html = CONSOLE_HTML
+        .replace("__UNLIMITED__", &crate::model::UNLIMITED.to_string())
+        // The page says so when the backend it talks to is of another build (mobile spec 2.10).
+        .replace("__BUILD__", &crate::client::build_id());
     tiny_http::Response::from_data(html.into_bytes())
         .with_header(header("Content-Type: text/html; charset=utf-8"))
         .with_header(header("Cache-Control: no-store"))
@@ -334,116 +337,97 @@ fn console_response() -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
 // ───────────────────────────── web console ─────────────────────────────
 
 /// The web console, one page: `console/page.html` with its style and script put in. They are
-/// files of their own so that `node` can test the script's functions.
+/// files of their own so that `node` can test the script's functions (`console/test.mjs`).
 pub(super) static CONSOLE_HTML: LazyLock<String> = LazyLock::new(|| {
     include_str!("console/page.html")
         .replace("/*STYLE*/\n", include_str!("console/style.css"))
-        .replace("/*SCRIPT*/\n", include_str!("console/console.js"))
+        .replace("/*SCRIPT*/\n", &CONSOLE_SCRIPT.concat())
 });
+
+/// The console's script, in the order it runs.
+const CONSOLE_SCRIPT: [&str; 5] = [
+    include_str!("console/lib.js"),
+    include_str!("console/net.js"),
+    include_str!("console/lists.js"),
+    include_str!("console/chat.js"),
+    include_str!("console/app.js"),
+];
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_HTML, console_response};
+    use super::{CONSOLE_HTML, CONSOLE_SCRIPT, console_response};
     use std::io::Read;
 
+    fn script() -> &'static str {
+        CONSOLE_HTML.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0
+    }
+
     #[test]
-    fn the_console_page_has_its_style_and_script() {
+    fn the_console_page_has_its_style_and_whole_script() {
         for marker in ["/*STYLE*/", "/*SCRIPT*/"] {
             assert!(!CONSOLE_HTML.contains(marker), "{marker}");
         }
-        assert!(CONSOLE_HTML.contains("<style>\n:root{") && CONSOLE_HTML.contains("<script>\n\"use strict\";"));
+        assert!(CONSOLE_HTML.contains("<style>\n:root{"));
+        // Up to the page's own `</script>`: no part of the script ends it early.
+        assert_eq!(script(), format!("\n{}", CONSOLE_SCRIPT.concat()));
     }
 
     #[test]
-    fn served_console_html_resolves_the_unlimited_marker_and_preserves_turn_labels() {
+    fn served_console_html_resolves_its_markers_and_preserves_turn_labels() {
         let mut html = String::new();
         console_response().into_reader().read_to_string(&mut html).unwrap();
-        assert!(!html.contains("__UNLIMITED__"));
-        let header = html.split_once("function renderHeader(){").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(!html.contains("__UNLIMITED__") && !html.contains("__BUILD__"));
         let unlimited = crate::model::UNLIMITED;
-        assert!(header.contains(&format!(
-            "const turns=st.max_total_turns==={unlimited}?`${{st.total_turns}}`:`${{st.total_turns}}/${{st.max_total_turns}}`;"
+        assert!(html.contains(&format!(
+            "S.brief.max_total_turns==={unlimited}?S.brief.total_turns:`${{S.brief.total_turns}}/${{S.brief.max_total_turns}}`"
         )));
-        assert!(header.contains(" · 턴 ${turns} · "));
+        assert!(html.contains(&format!("const BUILD=\"{}\";", crate::client::build_id())));
     }
 
-    /// Reply-rules spec test 30, the console's side: it draws what the backend folded under the
-    /// line named, puts every line's seq on it, and asks again for a turn that is over.
+    /// No text ever goes in as HTML, anywhere in the script; and the token is kept for the tab
+    /// only (mobile spec 2.4, 2.9).
     #[test]
-    fn console_draws_folded_lines_under_their_line() {
-        let poll = CONSOLE_HTML.split_once("async function pollLog(){").unwrap().1.split_once("\n}").unwrap().0;
-        for part in [
-            "d.dataset.seq=e.seq",
-            r#"box.querySelector(`.e[data-seq="${e.folded_into}"]`)"#,
-            r#"if(into&&e.fold_kind==="same")continue;"#,
-            r#"el("summary",null,"마무리 글 보기")"#,
-            "`답장 보냄 · req ${e.req_id}`",
-            r#"const refold=foldFrom!==null&&!running;"#,
-            "if(!refold&&running===logRun&&n.log_next_seq===logNext&&box.childNodes.length)return;",
-            "foldFrom=j.running_from??null;",
-            r#"d.dataset.rid=e.req_id;"#,
-        ] {
-            assert!(poll.contains(part), "{part}");
+    fn console_text_only_goes_in_as_text() {
+        let sinks = [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "DOMParser",
+            "createContextualFragment",
+            "setHTML",
+            "srcdoc",
+            "javascript:",
+        ];
+        for sink in sinks {
+            assert!(!script().contains(sink), "{sink}");
         }
-        // Text only ever goes in as text.
-        assert!(!poll.contains("innerHTML"));
-    }
-
-    /// Ask-user stage 3 test 1, the console's side: its questions come from the API the app uses,
-    /// asked again only when `inbox_rev` moves, answers go to the question's route, and no text
-    /// ever goes in as HTML.
-    #[test]
-    fn console_lists_questions_from_the_inbox_and_answers_them_as_text() {
-        let script = CONSOLE_HTML.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
-        for part in [
-            r#"const g=await api("GET","/api/graphs");"#,
-            "const key=`${g.started_ms}:${g.inbox_rev}`;",
-            r#"if(key!==inboxKey){const j=await api("GET","/api/inbox");"#,
-            "`/api/g/${encodeURIComponent(q.graph)}/question/${q.id}/answer`",
-            "answer({delegate:true},",
-            r#"el("div","lbl","에이전트의 질문"),el("div","txt",q.ask.question)"#,
-            r#"ta.placeholder="직접 쓰거나 덧붙이기 (비밀번호나 키는 적지 마세요)";"#,
-            r#"send.title="답은 에이전트에게 글로만 전해져요. 앱의 권한은 바뀌지 않아요";"#,
-            "j.paused?",
-            r#"n.waiting_for_user?el("span","badge interrupted","질문 대기")"#,
-            r#"asking?el("span","badge interrupted","답 기다림")"#,
-            r#"if(t!=="ask")for(const [k,c] of cards)if(c.dataset.answered||c.dataset.closed){c.remove();cards.delete(k);}"#,
-        ] {
-            assert!(script.contains(part), "{part}");
-        }
-        for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {
-            assert!(!script.contains(sink), "{sink}");
-        }
-        // Text goes in through `el` (textContent) or text nodes only.
-        let el = script.split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
+        // Text goes in through `el` (textContent) or as text nodes only.
+        let el = script().split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
         assert!(el.contains("e.textContent=text"));
-    }
-
-    /// Steer spec 4: a message that joined a request has no card; the request lists the words.
-    #[test]
-    fn console_timeline_shows_joined_messages_inside_their_request() {
-        let timeline = CONSOLE_HTML.split_once("function renderTimeline(){").unwrap().1.split_once("\n}").unwrap().0;
-        for part in
-            ["if(r.shown_in!=null)continue;", r#"el("div","a",`덧붙임${from!=null?` #${from}`:""} · ${short(t,600)}`)"#]
-        {
-            assert!(timeline.contains(part), "{part}");
+        for line in script().lines().filter(|l| l.contains("localStorage.setItem")) {
+            assert!(line.contains(r#"localStorage.setItem("wovi.last""#), "{line}");
         }
-        let at = |part: &str| timeline.find(part).unwrap();
-        assert!(at("short(r.content") < at("r.added||[]") && at("r.added||[]") < at("short(r.reply"));
     }
 
-    /// The console's script parses, where `node` is installed.
+    /// The console never asks for `/api/state`, whose answer holds everything (mobile spec 3).
     #[test]
-    fn console_script_parses() {
+    fn console_reads_the_light_answers_only() {
+        assert!(!script().contains("/api/state") && script().contains("brief?tag="));
+    }
+
+    /// What the console decides, tested by `console/test.mjs`, where `node` is installed.
+    #[test]
+    fn console_script_tests() {
         if std::process::Command::new("node").arg("--version").output().is_err() {
             return;
         }
-        let script = CONSOLE_HTML.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
-        let script = script.replace("__UNLIMITED__", "0");
-        let path = std::env::temp_dir().join(format!("ai-graph-console-{}.js", std::process::id()));
-        std::fs::write(&path, script).unwrap();
-        let out = std::process::Command::new("node").arg("--check").arg(&path).output().unwrap();
-        std::fs::remove_file(&path).ok();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let test = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/remote/console/test.mjs");
+        let out = std::process::Command::new("node").arg(test).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("criterion 10"), "{text}");
     }
 }

@@ -2,76 +2,106 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="referrer" content="no-referrer">
 <title>Wovi 원격 콘솔</title>
 <style>
 /*STYLE*/
 </style>
 </head>
-<body>
+<body class="wide">
+<div id="app">
 <header>
+  <button type="button" id="back" aria-label="뒤로" hidden>‹</button>
   <div class="dot" id="conn"></div>
-  <h1>Wovi <span>원격</span></h1>
+  <h1 id="title">Wovi <span>원격</span></h1>
+  <span id="titleBadge"></span>
   <span class="stat" id="stats"></span>
   <div class="spacer"></div>
-  <button class="danger" id="stopAll">■ 모두 정지</button>
+  <button type="button" class="danger" id="stopAll">■ 모두 중지</button>
+  <button type="button" class="danger" id="stopOne" hidden>■ 중지</button>
+  <button type="button" id="more" aria-label="더 보기" hidden>⋯</button>
 </header>
+<div class="band" id="newBand" role="status"></div>
+<div class="band conn" id="connBand" role="status"></div>
+<div id="subTabs" hidden>
+  <button type="button" data-sub="agents">에이전트</button>
+  <button type="button" data-sub="timeline">타임라인</button>
+</div>
 <main>
-  <aside>
-    <h2>에이전트</h2>
+  <div class="scroll" id="v-graphs" hidden></div>
+  <aside id="side">
+    <h2 class="wide-only">그래프</h2>
+    <select class="wide-only" id="graphPick" aria-label="그래프"></select>
+    <h2 class="wide-only">에이전트</h2>
+    <div class="band" id="pausedBand"></div>
     <div id="agents"></div>
-    <div class="newagent">
-      <select id="newRt"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select>
-      <button class="primary" id="addAgent">+ 추가</button>
+    <div class="newagent wide-only">
+      <select id="newRt" aria-label="실행 환경"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select>
+      <button type="button" class="primary" id="addAgent">+ 추가</button>
       <input id="newName" placeholder="이름 (선택)">
     </div>
   </aside>
-  <section>
-    <div class="tabs">
-      <button class="tab on" data-tab="log">로그 · 채팅</button>
-      <button class="tab" data-tab="timeline">타임라인</button>
-      <button class="tab" data-tab="term">터미널</button>
-      <button class="tab" data-tab="ask">질문<span class="n" id="askCount"></span></button>
+  <section id="work">
+    <div class="tabs wide-only">
+      <button type="button" class="tab on" data-tab="log">로그 · 채팅</button>
+      <button type="button" class="tab" data-tab="timeline">타임라인</button>
+      <button type="button" class="tab" data-tab="term">터미널</button>
+      <button type="button" class="tab" data-tab="ask">질문<span class="n" id="askCount"></span></button>
     </div>
-    <div class="view on" id="v-log">
-      <div class="bar" id="nodeBar"><span class="stat">왼쪽에서 에이전트를 선택하세요.</span></div>
-      <div class="scroll" id="log"></div>
-      <div class="composer">
-        <textarea id="msg" placeholder="메시지 입력 — Enter 전송, Shift+Enter 줄바꿈"></textarea>
-        <button class="primary" id="send">전송</button>
+    <div class="view" id="v-closed" hidden></div>
+    <div class="view" id="v-log">
+      <div class="bar wide-only" id="nodeBar"><span class="stat">왼쪽에서 에이전트를 선택하세요</span></div>
+      <div class="band" id="chatBand"></div>
+      <div class="logbox">
+        <div class="scroll" id="log"></div>
+        <button type="button" id="newLines" hidden>새 글 ↓</button>
+      </div>
+      <div id="queue" hidden></div>
+      <div class="band ask" id="askBand"></div>
+      <div class="band fail" id="sendFail" role="status"></div>
+      <div class="composer" id="composer">
+        <textarea id="msg" rows="1" placeholder="메시지 보내기…" aria-label="메시지"></textarea>
+        <button type="button" class="primary" id="send">보내기</button>
       </div>
     </div>
-    <div class="view" id="v-timeline">
+    <div class="view" id="v-timeline" hidden>
       <div class="scroll" id="timeline"></div>
     </div>
-    <div class="view" id="v-ask">
+    <div class="view" id="v-ask" hidden>
       <div class="scroll" id="questions"></div>
     </div>
-    <div class="view" id="v-term">
-      <div class="bar"><span class="stat" id="termCwd"></span><span class="spacer"></span><span class="badge" id="termState">idle</span></div>
+    <div class="view" id="v-term" hidden>
+      <div class="bar"><span class="stat" id="termCwd"></span><span class="spacer"></span><span class="badge" id="termState">대기</span></div>
       <div class="scroll" id="term"></div>
       <div class="composer">
         <input id="cmd" placeholder="명령 입력 후 Enter">
-        <button class="primary" id="run">실행</button>
-        <button class="danger" id="termStop">중지</button>
+        <button type="button" class="primary" id="run">실행</button>
+        <button type="button" class="danger" id="termStop">중지</button>
       </div>
     </div>
   </section>
 </main>
+<nav id="bottom" hidden>
+  <button type="button" data-to="graphs">그래프</button>
+  <button type="button" data-to="questions">질문<span class="n" id="askCountPhone"></span></button>
+</nav>
+</div>
+<dialog id="confirm"><p id="confirmText"></p><div class="acts"><button type="button" id="confirmNo">취소</button><button type="button" class="danger" id="confirmYes"></button></div></dialog>
+<dialog id="sheet"></dialog>
 <div class="modal" id="tokModal"><div class="box">
   <b>접속 토큰</b>
   <p id="tokMsg">서버를 띄운 콘솔에 표시된 토큰을 입력하세요.</p>
   <input id="tokIn" type="password" placeholder="64자리 토큰" autocomplete="off">
-  <button class="primary" id="tokOk">연결</button>
+  <button type="button" class="primary" id="tokOk">연결</button>
 </div></div>
 <div class="modal" id="setupModal"><div class="box">
   <b>아직 그래프가 없어요</b>
   <p>이 컴퓨터에서 에이전트가 작업할 폴더의 절대 경로를 입력하면 빈 그래프를 만들어요.</p>
   <input id="setupWs" placeholder="/home/me/project" autocomplete="off">
-  <button class="primary" id="setupOk">그래프 만들기</button>
+  <button type="button" class="primary" id="setupOk">그래프 만들기</button>
 </div></div>
-<div id="toast"></div>
+<div id="toast" role="status"></div>
 <script>
 /*SCRIPT*/
 </script>

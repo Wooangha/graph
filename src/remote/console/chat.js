@@ -1,0 +1,261 @@
+// The chat: an agent's log, what waits, the bands and the composer.
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+let log=emptyLog();
+// What is written for the agent shown, kept per agent for as long as the tab lives:
+// {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
+let draft={text:""};
+let sending=false,queueOpen=false;
+const canceled=new Set();
+function draftKey(){return `wovi.draft.${S.route.graph}/${S.route.agent}`;}
+function saveDraft(){if(S.route.agent!==null)store.set(draftKey(),draft.text||draft.tried?draft:null);}
+function openChat(){
+  log=emptyLog();queueOpen=false;
+  draft=(S.route.agent!==null&&store.get(draftKey()))||{text:""};
+  $("log").replaceChildren();$("newLines").hidden=true;
+  $("msg").value=draft.text;fail(null);growComposer();
+}
+function logPath(rest){return graphPath(S.route.graph,`node/${S.route.agent}/log?${rest}`);}
+async function lookAtLog(node){
+  const mine=log;
+  const ask=async rest=>{const j=await api("GET",logPath(rest));return mine===log?j:null;};
+  let since=null,j=null;
+  if(log.loaded){
+    since=logSince(log,node);
+    if(since===null)return;
+    j=await ask(`since=${since}&max_text=${MAX_TEXT}`);
+    // The turn ended between the two calls: its lines are judged now, from its first one.
+    if(j&&log.foldFrom!==null&&log.foldFrom<since&&(j.running_from??null)!==log.foldFrom){since=log.foldFrom;j=await ask(`since=${since}&max_text=${MAX_TEXT}`);}
+    if(!j)return;
+    if(j.reset||j.next_seq<log.next){log.loaded=false;log.entries=[];}
+  }
+  if(!log.loaded){
+    since=null;j=await ask(`last=${LOG_LINES}&max_text=${MAX_TEXT}`);
+    if(!j)return;
+    log.older=!!j.older;log.dropped=j.dropped_entries>0;
+  }
+  log.entries=mergeLog(log.entries,j,since);
+  log.loaded=true;log.next=j.next_seq;log.foldFrom=j.running_from??null;
+  if(log.entries.length>KEEP_LINES&&atBottom()){log.entries=log.entries.slice(-KEEP_LINES);log.older=true;}
+}
+async function loadOlder(){
+  if(log.loadingOlder||!log.entries.length)return;
+  const mine=log;log.loadingOlder=true;renderLog();
+  try{
+    const j=await api("GET",logPath(`before=${log.entries[0].seq}&limit=${LOG_LINES}&max_text=${MAX_TEXT}`));
+    if(mine!==log)return;
+    log.entries=mergeLog(log.entries,j,null);log.older=!!j.older;
+  }catch(e){if(e.kind!=="auth")toast("이전 내용을 받지 못했어요. 다시 눌러 주세요");}
+  finally{if(mine===log){log.loadingOlder=false;renderLog(true);}}
+}
+// Opens a line that shows in part; one the backend cut is asked for in full first.
+async function openLine(e){
+  const mine=log;
+  if(e.cut){
+    try{const j=await api("GET",logPath(`only=${e.seq}`));if(mine!==log)return;log.entries=mergeLog(log.entries,j,null);}
+    catch(err){if(err.kind!=="auth")toast("전체 글을 받지 못했어요. 다시 눌러 주세요");return;}
+  }
+  log.open.add(e.seq);renderLog();
+}
+function closeLine(e){log.open.delete(e.seq);renderLog();}
+
+function atBottom(){const b=$("log");return b.scrollHeight-b.scrollTop-b.clientHeight<60;}
+function toBottom(){const b=$("log");b.scrollTop=b.scrollHeight;$("newLines").hidden=true;}
+// Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
+// their button (`fitFolds`), so this doesn't guess at the width.
+function foldable(e,cls,text,lines){
+  const open=log.open.has(e.seq);
+  const box=el("div","fold-box");
+  box.append(el("div",cls+(open?"":` clamp c${lines}`),text));
+  const b=button("more",open?"접기 ▴":"전체 보기 ▾",()=>open?closeLine(e):openLine(e));
+  b.setAttribute("aria-expanded",String(open));
+  if(!open&&!e.cut)b.dataset.fit="1";
+  box.append(b);
+  return box;
+}
+function fitFolds(root){
+  for(const b of root.querySelectorAll("button.more[data-fit]")){const t=b.previousSibling;if(t.clientHeight&&t.scrollHeight<=t.clientHeight+1)b.remove();}
+}
+const STEP_NAME={Thinking:"생각",Tool:"도구",ToolResult:"결과",System:"알림"};
+function stepText(e){
+  const text=e.kind==="Tool"&&e.note?`${e.note}\n${e.text}`:e.text||e.tool_name||"";
+  return e.details?`${text}\n\n${e.details}`:text;
+}
+function stepRow(e,lines){
+  const d=el("div","step "+e.kind);
+  d.append(el("span","k",`${e.time} ${STEP_NAME[e.kind]||e.kind}`),foldable(e,"txt",stepText(e),lines));
+  return d;
+}
+function blockElement(b){
+  const e=b.entry;
+  if(b.type==="steps"){
+    if(b.count<=1&&!b.live){const d=el("div","msg steps");for(const s of b.steps)d.append(stepRow(s,2));return d;}
+    const open=b.steps.some(s=>log.groups.has(s.seq));
+    const d=el("div","msg steps"+(b.live?" live":""));
+    const head=button("group",null,()=>{if(open)for(const s of b.steps)log.groups.delete(s.seq);else log.groups.add(b.steps[0].seq);renderLog();});
+    head.setAttribute("aria-expanded",String(open));
+    head.append(el("span","n",`작업 ${b.count}단계 ${open?"▾":"▸"}`));
+    if(b.live)head.append(el("span","now",b.line));
+    d.append(head);
+    if(open)for(const s of b.steps)d.append(stepRow(s,12));
+    return d;
+  }
+  const d=el("div","msg "+b.type);d.dataset.seq=e.seq;
+  if(b.type==="user"){
+    const bubble=el("div","bubble");bubble.append(foldable(e,"txt",b.text,12));
+    d.append(bubble,el("div","when",e.time+(e.joined?" · 작업 중에 덧붙임":"")));
+  }else if(b.type==="peer"){
+    d.append(el("div","head",`${b.head} · ${e.time}`),foldable(e,"txt",b.text,2));
+  }else if(b.type==="error"){
+    d.append(el("div","head",`오류 · ${e.time}`),foldable(e,"txt",b.text,12));
+  }else{
+    d.append(el("div","head",(b.to&&b.to!=="user"&&b.to!=="사용자"?`→ ${b.to}에게 답장 · `:"")+e.time),el("div","txt",b.text));
+  }
+  for(const f of b.folds||[]){
+    if(f.fold_kind==="delivered"){d.append(el("div","mark",f.req_id!=null?`답장 보냄 · req ${f.req_id}`:"답장 보냄"));continue;}
+    const c=el("details","closing");c.append(el("summary",null,"마무리 글 보기"),el("div","txt",f.text));d.append(c);
+  }
+  return d;
+}
+// Everything a block's element shows: the element is made again only when this changes.
+function blockLook(b){
+  const line=e=>[e.seq,e.cut?1:0,e.text.length,log.open.has(e.seq)?1:0];
+  if(b.type!=="steps")return JSON.stringify([b.type,line(b.entry),(b.folds||[]).map(f=>[f.seq,f.fold_kind])]);
+  return JSON.stringify([b.count,b.live?b.line:null,b.steps.some(s=>log.groups.has(s.seq)),b.steps.map(line)]);
+}
+// `keep`: older lines came in above; what is being read stays where it is.
+function renderLog(keep){
+  const box=$("log"),node=S.brief&&S.brief.node;
+  if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
+  if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
+  const first=!log.shown.size,follow=first||atBottom();
+  const height=box.scrollHeight,top=box.scrollTop;
+  const agent=agentShown();
+  const running=!!agent&&agent.status==="running";
+  const blocks=logBlocks(log.entries,running);
+  const shown=new Map(),made=[],row=[];
+  if(log.older)row.push(topRow("older",()=>button("older",log.loadingOlder?"받는 중…":"이전 내용 보기",loadOlder),String(log.loadingOlder)));
+  else if(log.dropped)row.push(topRow("lost",()=>el("div","mark center","더 오래된 내용은 PC에서 볼 수 있어요"),""));
+  function topRow(key,make,look){return piece(key,look,make);}
+  function piece(key,look,make){
+    const was=log.shown.get(key);
+    const e=was&&was.look===look?was.e:make();
+    if(!was||was.e!==e)made.push(e);
+    shown.set(key,{look,e});return e;
+  }
+  for(const b of blocks)row.push(piece(b.key,blockLook(b),()=>blockElement(b)));
+  const writing=running&&node&&node.id===S.route.agent&&node.draft;
+  if(writing)row.push(piece("draft",node.draft,()=>{const d=el("div","msg answer draft");d.append(el("div","txt",node.draft));return d;}));
+  if(!row.length)row.push(piece("empty","",()=>el("div","empty","아직 나눈 말이 없어요. 아래에 할 일을 적어 보세요")));
+  // Put in place without touching what already is: a selection or an open part stays.
+  let at=box.firstChild;
+  for(const e of row){if(e===at)at=at.nextSibling;else box.insertBefore(e,at);}
+  while(at){const next=at.nextSibling;at.remove();at=next;}
+  log.shown=shown;
+  for(const e of made)fitFolds(e);
+  if(keep)box.scrollTop=top+box.scrollHeight-height;
+  else if(follow)toBottom();
+  else if(made.length&&box.scrollHeight>height)$("newLines").hidden=false;
+}
+$("log").addEventListener("scroll",()=>{if(atBottom())$("newLines").hidden=true;},{passive:true});
+$("newLines").onclick=toBottom;
+
+// ── bands ──
+function band(box,b,press){
+  const key=b?JSON.stringify([b.text,b.button||""]):"";
+  if(box.dataset.key!==key){
+    box.dataset.key=key;box.classList.toggle("on",!!b);box.replaceChildren();
+    if(b){box.append(el("span","txt",b.text));if(b.button)box.append(button(null,b.button,()=>box.press()));}
+  }
+  box.press=press;
+}
+const retryIds=new Map();
+function renderChatBand(){
+  const node=S.brief&&S.brief.node,agent=agentShown();
+  const b=S.brief?chatBand(S.brief.paused,agent,node?node.retry_request:null):null;
+  band($("chatBand"),b,()=>{
+    if(b.kind==="paused")return goOn();
+    const id=b.request;
+    if(!retryIds.has(id))retryIds.set(id,newId());
+    act("POST",graphPath(S.route.graph,`request/${id}/retry`),{client_id:retryIds.get(id)},"다시 보냈어요");
+  });
+}
+function goOn(){act("POST",graphPath(S.route.graph,"continue"),{},"이어서 진행해요");}
+
+// ── the messages that wait ──
+function renderQueue(){
+  const box=$("queue"),node=S.brief&&S.brief.node;
+  const waiting=(node&&node.waiting||[]).filter(w=>!canceled.has(w.id));
+  const key=JSON.stringify([queueOpen,waiting]);
+  if(box.dataset.key===key)return;
+  box.dataset.key=key;box.hidden=!waiting.length;box.replaceChildren();
+  if(!waiting.length){queueOpen=false;return;}
+  const head=button("group",`내 메시지 ${waiting.length}개가 기다려요 ${queueOpen?"▾":"▸"}`,()=>{queueOpen=!queueOpen;renderQueue();});
+  head.setAttribute("aria-expanded",String(queueOpen));
+  box.append(head);
+  if(!queueOpen)return;
+  for(const w of waiting){
+    const row=el("div","row");
+    const b=button(null,"취소",async()=>{b.disabled=true;if(await act("POST",graphPath(S.route.graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(w.id);renderQueue();}else b.disabled=false;});
+    row.append(el("div","txt clamp c2",w.text),b);box.append(row);
+  }
+}
+
+// ── the composer ──
+function questionsHere(){const node=S.brief&&S.brief.node;return node&&node.id===S.route.agent?node.questions||[]:[];}
+function fail(b,press){band($("sendFail"),b,press);}
+function renderComposer(){
+  const q=questionsHere();
+  // `새 요청으로 보내기` was for the questions there were.
+  if(S.brief&&!q.length&&draft.asNew){draft.asNew=false;saveDraft();}
+  const b=questionBand(q,!!draft.asNew,!!draft.closed);
+  band($("askBand"),b,()=>{
+    if(b.act==="send"){draft.closed=false;draft.asNew=true;draft.tried=null;send();return;}
+    draft.asNew=b.act==="new";draft.tried=null;saveDraft();renderComposer();
+  });
+  syncSend();
+}
+function canSend(){return online()&&S.route.agent!==null&&S.startedMs!==null;}
+function syncSend(){
+  const b=$("send");
+  b.disabled=sending||!canSend()||!$("msg").value.trim();
+  b.textContent=sending?"보내는 중…":"보내기";
+  $("composer").hidden=S.route.agent===null;
+}
+function growComposer(){const t=$("msg");t.style.height="auto";t.style.height=t.scrollHeight+t.offsetHeight-t.clientHeight+"px";}
+$("msg").oninput=()=>{
+  // Other words are another message.
+  if($("msg").value!==draft.text){draft.text=$("msg").value;draft.tried=null;draft.closed=false;fail(null);}
+  saveDraft();growComposer();renderComposer();
+};
+// Enter sends only with a keyboard of its own: on a phone it is the only way to a new line.
+function enterSends(){return !S.phone&&!matchMedia("(pointer: coarse)").matches;}
+$("msg").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&enterSends()){e.preventDefault();send();}};
+$("send").onclick=()=>send();
+async function send(anyway){
+  const text=$("msg").value;
+  if(!text.trim()||sending||!canSend())return;
+  const {graph,agent}=S.route,key=draftKey(),mine=draft;
+  if(anyway)mine.tried=null;
+  const plan=sendPlan(mine.tried,messageFor(text,questionsHere(),!!mine.asNew),Date.now(),S.startedMs,newId);
+  if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(true));return;}
+  mine.tried=plan.tried;store.set(key,mine);
+  sending=true;fail(null);syncSend();
+  let error=null;
+  try{await api("POST",graphPath(graph,`node/${agent}/message`),{...mine.tried.body,client_id:mine.tried.client_id});}
+  catch(e){error=e;}
+  sending=false;
+  const here=draft===mine;
+  if(!error){
+    // Written on while it went out: that stays.
+    if(mine.text===text){mine.text="";if(here)$("msg").value="";}
+    mine.tried=null;mine.asNew=false;mine.closed=false;
+  }else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요")){mine.closed=true;mine.tried=null;}
+  else if(!maybeDone(error))mine.tried=null;
+  store.set(key,mine.text||mine.tried?mine:null);
+  if(here){
+    if(error&&!mine.closed&&error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});
+    if(!error)toBottom();
+    growComposer();renderComposer();
+  }else syncSend();
+  kick();
+}
