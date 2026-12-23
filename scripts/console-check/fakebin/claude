@@ -1,0 +1,29 @@
+#!/usr/bin/node
+// A stand-in for the Claude CLI: no account, no network but the backend's own MCP address.
+const fs=require("fs");
+const args=process.argv.slice(2);
+if(args.includes("--version")){console.log("9.9.9 (Claude Code)");process.exit(0);}
+if(!args.includes("-p")){process.exit(0);}
+const say=o=>process.stdout.write(JSON.stringify(o)+"\n");
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const content=(...c)=>say({type:"assistant",message:{model:"claude-fake",content:c}});
+let n=0;
+const step=async(what,cmd,ms)=>{const id="t"+process.pid+"_"+(++n);content({type:"tool_use",id,name:"Bash",input:{command:cmd,description:what}});await wait(ms);say({type:"user",message:{content:[{type:"tool_result",tool_use_id:id,content:"ok "+n}]}});};
+(async()=>{
+  const prompt=fs.readFileSync(0,"utf8");
+  const mcp=JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config")+1],"utf8")).mcpServers.graph;
+  const tool=(name,a)=>fetch(mcp.url,{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json, text/event-stream",...mcp.headers},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:a}})}).then(r=>r.text());
+  say({type:"system",subtype:"init",session_id:"s-"+process.pid});
+  content({type:"thinking",thinking:"무엇을 할지 생각해요"});
+  let final="다 했어요";
+  if(prompt.includes("둘 다 물어봐")){for(const q of ["색은 무엇으로 할까요?","글꼴은 무엇으로 할까요?"])await tool("ask",{to:"user",question:q});final="물어봤어요";}
+  else if(prompt.includes("물어봐")){await tool("ask",{to:"user",question:"첫 화면에 무엇을 먼저 보일까요? 쓰는 사람이 처음 보는 화면이라 하나만 고르면 좋겠어요",context:"지금은 상품 목록이 먼저예요",options:[{label:"상품 목록",detail:"지금과 같아요"},{label:"장바구니",detail:"다시 온 사람이 이어서 사기 쉬워요"}],recommend:"장바구니"});final="물어봤어요";}
+  else if(prompt.includes("오류 내"))  {say({type:"result",subtype:"error_during_execution",is_error:true,result:"가짜 오류예요"});return;}
+  else{
+    const m=prompt.match(/천천히 (\d+)/),steps=m?+m[1]:2;
+    for(let i=0;i<steps;i++)await step(`${i+1}번째 파일을 살펴봐요`,"cat src/lib.rs | head -"+(i+1),m?500:20);
+    if(prompt.includes("답장"))final="답이 왔네요. 이어서 할게요";
+  }
+  content({type:"text",text:final});
+  say({type:"result",subtype:"success",result:final,session_id:"s-"+process.pid,usage:{input_tokens:100,output_tokens:20},total_cost_usd:0.01});
+})();

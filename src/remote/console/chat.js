@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent for as long as the tab lives:
 // {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
@@ -35,7 +35,7 @@ async function lookAtLog(node){
   }
   log.entries=mergeLog(log.entries,j,since);
   log.loaded=true;log.next=j.next_seq;log.foldFrom=j.running_from??null;
-  if(log.entries.length>KEEP_LINES&&atBottom()){log.entries=log.entries.slice(-KEEP_LINES);log.older=true;}
+  if(log.entries.length>KEEP_LINES&&log.follow){log.entries=log.entries.slice(-KEEP_LINES);log.older=true;}
 }
 async function loadOlder(){
   if(log.loadingOlder||!log.entries.length)return;
@@ -59,7 +59,9 @@ async function openLine(e){
 function closeLine(e){log.open.delete(e.seq);renderLog();}
 
 function atBottom(){const b=$("log");return b.scrollHeight-b.scrollTop-b.clientHeight<60;}
-function toBottom(){const b=$("log");b.scrollTop=b.scrollHeight;$("newLines").hidden=true;}
+// `log.follow`: the end was looked at last. It stays in sight as lines come, and as bands and the
+// composer take room from the log.
+function toBottom(){const b=$("log");log.follow=true;b.scrollTop=b.scrollHeight;$("newLines").hidden=true;}
 // Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
 // their button (`fitFolds`), so this doesn't guess at the width.
 function foldable(e,cls,text,lines){
@@ -127,7 +129,7 @@ function renderLog(keep){
   const box=$("log"),node=S.brief&&S.brief.node;
   if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
-  const first=!log.shown.size,follow=first||atBottom();
+  const follow=log.follow;
   const height=box.scrollHeight,top=box.scrollTop;
   const agent=agentShown();
   const running=!!agent&&agent.status==="running";
@@ -156,7 +158,8 @@ function renderLog(keep){
   else if(follow)toBottom();
   else if(made.length&&box.scrollHeight>height)$("newLines").hidden=false;
 }
-$("log").addEventListener("scroll",()=>{if(atBottom())$("newLines").hidden=true;},{passive:true});
+$("log").addEventListener("scroll",()=>{log.follow=atBottom();if(log.follow)$("newLines").hidden=true;},{passive:true});
+if(window.ResizeObserver)new ResizeObserver(()=>{if(log.follow)toBottom();}).observe($("log"));
 $("newLines").onclick=toBottom;
 
 // ── bands ──

@@ -244,7 +244,7 @@ let width=0;
 function refit(){
   // Folded text is measured: at another width it is laid out again.
   if(innerWidth===width)return;
-  width=innerWidth;const follow=atBottom();log.shown=new Map();$("log").replaceChildren();
+  width=innerWidth;const follow=log.follow;log.shown=new Map();$("log").replaceChildren();
   if(!$("v-log").hidden){renderLog();if(follow)toBottom();}
   growComposer();
 }
@@ -254,9 +254,9 @@ window.addEventListener("resize",refit);
 // how much is left. Not while the user zooms with two fingers, which changes it too.
 function fitKeyboard(){
   const v=window.visualViewport;if(!v||Math.abs(v.scale-1)>0.01)return;
-  const follow=atBottom(),root=document.documentElement.style;
+  const root=document.documentElement.style;
   root.setProperty("--vh",v.height+"px");root.setProperty("--vtop",v.offsetTop+"px");
-  if(follow)toBottom();
+  if(log.follow)toBottom();
 }
 if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);visualViewport.addEventListener("scroll",fitKeyboard);fitKeyboard();}
 
