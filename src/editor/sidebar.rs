@@ -1596,10 +1596,12 @@ impl GraphEditor {
             );
 
         let body = match self.tab {
-            Tab::Activity => self.render_activity(id, cx),
-            Tab::Settings => self.render_settings(&node, cx),
             // The team tab only exists for groups; a node falls back to its activity.
-            Tab::Team => self.render_activity(id, cx),
+            Tab::Activity | Tab::Team => {
+                let log = self.render_activity(id, cx);
+                self.with_drop_zone(id, log, cx)
+            }
+            Tab::Settings => self.render_settings(&node, cx),
         };
         let mut out = vec![header.into_any_element()];
         out.extend(self.render_confirm(Confirm::ClearLog(id), cx));
@@ -2165,9 +2167,17 @@ impl GraphEditor {
                         },
                     ))),
             );
+        // Files dropped on a group's log go to its leader's composer.
         let body = match (self.tab, leader) {
-            (Tab::Activity, Some(l)) => self.render_activity(l, cx),
-            (Tab::Team, _) => self.render_team_feed(gid, cx),
+            (Tab::Activity, Some(l)) => {
+                let log = self.render_activity(l, cx);
+                self.with_drop_zone(l, log, cx)
+            }
+            (Tab::Team, Some(l)) => {
+                let feed = self.render_team_feed(gid, cx);
+                self.with_drop_zone(l, feed, cx)
+            }
+            (Tab::Team, None) => self.render_team_feed(gid, cx),
             _ => self.render_group_settings(&g, cx),
         };
         vec![header.into_any_element(), body]

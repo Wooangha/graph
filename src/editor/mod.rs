@@ -11,6 +11,7 @@ mod cli_ui;
 mod clip;
 mod components;
 mod defaults_ui;
+mod drop_ui;
 mod figure;
 mod graph_edit_ui;
 mod health_ui;
@@ -340,6 +341,7 @@ pub struct GraphEditor {
     _chat_sub: Subscription,
     _chat_other_sub: Subscription,
     _chat_image_sub: Subscription,
+    _chat_files_sub: Subscription,
     pub(super) pending_images: Vec<PathBuf>,
     /// Files (not pictures) to send with the composer's message (attachments spec).
     pub(super) pending_files: Vec<activity::PendingFile>,
@@ -524,11 +526,16 @@ impl GraphEditor {
                 r.backend
             }
         };
-        let chat = cx.new(|cx| TextInput::new(cx, "", "메시지 보내기… (Shift+Enter 줄바꿈)").chat());
+        let chat = cx.new(|cx| TextInput::new(cx, "", "메시지 보내기… (Shift+Enter 줄바꿈)").chat().takes_files());
         let chat_sub =
             cx.subscribe(&chat, |this: &mut Self, _, _: &Submit, cx| this.chat_key(steer_ui::ChatKey::Enter, cx));
         let chat_other_sub = cx.subscribe(&chat, |this: &mut Self, _, _: &SubmitOther, cx| {
             this.chat_key(steer_ui::ChatKey::Secondary, cx);
+        });
+        // Files copied in a file manager and pasted into the chat (attachments spec 5).
+        let chat_files_sub = cx.subscribe(&chat, |this: &mut Self, _, files: &crate::text_input::PasteFiles, cx| {
+            this.add_attachments(files.0.clone());
+            cx.notify();
         });
         let chat_image_sub = cx.subscribe(&chat, |this: &mut Self, _, image: &PasteImage, cx| {
             let ext = match image.0.format() {
@@ -679,6 +686,7 @@ impl GraphEditor {
             _chat_sub: chat_sub,
             _chat_other_sub: chat_other_sub,
             _chat_image_sub: chat_image_sub,
+            _chat_files_sub: chat_files_sub,
             pending_images: Vec::new(),
             pending_files: Vec::new(),
             attach_failed: None,

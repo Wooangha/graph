@@ -132,6 +132,9 @@ pub struct SubmitOther;
 /// Emitted for each clipboard image pasted into an editable chat composer.
 pub struct PasteImage(pub gpui::Image);
 
+/// Files copied in a file manager, pasted into an input that takes them (`takes_files`).
+pub struct PasteFiles(pub Vec<std::path::PathBuf>);
+
 pub struct LinkClicked(pub SharedString);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,6 +431,8 @@ pub struct TextInput {
     placeholder: SharedString,
     multiline: bool,
     submit_on_enter: bool,
+    /// Copied files paste as `PasteFiles`, not as their paths (the chat composer).
+    takes_files: bool,
     masked: bool,
     bare: bool,
     read_only: bool,
@@ -458,6 +463,7 @@ impl EventEmitter<Changed> for TextInput {}
 impl EventEmitter<Submit> for TextInput {}
 impl EventEmitter<SubmitOther> for TextInput {}
 impl EventEmitter<PasteImage> for TextInput {}
+impl EventEmitter<PasteFiles> for TextInput {}
 impl EventEmitter<LinkClicked> for TextInput {}
 
 impl TextInput {
@@ -468,6 +474,7 @@ impl TextInput {
             placeholder: SharedString::from(placeholder.to_string()),
             multiline: false,
             submit_on_enter: false,
+            takes_files: false,
             masked: false,
             bare: false,
             read_only: false,
@@ -588,6 +595,12 @@ impl TextInput {
         self.bare = true;
         self.multiline = true;
         self.submit_on_enter = true;
+        self
+    }
+
+    /// Copied files (with no text) paste as attachments: `PasteFiles` (attachments spec 5).
+    pub fn takes_files(mut self) -> Self {
+        self.takes_files = true;
         self
     }
 
@@ -902,12 +915,13 @@ impl TextInput {
             return;
         }
         let Some(item) = cx.read_from_clipboard() else { return };
-        match clipboard_paste_content(item.entries(), self.read_only, self.submit_on_enter) {
+        match clipboard_paste_content(item.entries(), self.read_only, self.submit_on_enter, self.takes_files) {
             Some(ClipboardPaste::Images(images)) => {
                 for image in images {
                     cx.emit(PasteImage(image));
                 }
             }
+            Some(ClipboardPaste::Files(paths)) => cx.emit(PasteFiles(paths)),
             Some(ClipboardPaste::Text(text)) => {
                 let text = text.replace("\r\n", "\n");
                 let text = if self.multiline { text } else { text.replace('\n', " ") };
@@ -1168,6 +1182,7 @@ impl TextInput {
 enum ClipboardPaste {
     Text(String),
     Images(Vec<gpui::Image>),
+    Files(Vec<std::path::PathBuf>),
 }
 
 /// What Enter (with `shift`, Shift+Enter) does in a field.
@@ -1219,7 +1234,12 @@ fn enter_key(composing: bool, shift: bool, multiline: bool, submit_on_enter: boo
 
 /// A chat paste prefers images so alternate text from the same clipboard item is not inserted.
 /// Other inputs retain GPUI's ordinary concatenation of string entries and ignore image entries.
-fn clipboard_paste_content(entries: &[ClipboardEntry], read_only: bool, chat: bool) -> Option<ClipboardPaste> {
+fn clipboard_paste_content(
+    entries: &[ClipboardEntry],
+    read_only: bool,
+    chat: bool,
+    files: bool,
+) -> Option<ClipboardPaste> {
     if read_only {
         return None;
     }
@@ -1246,7 +1266,21 @@ fn clipboard_paste_content(entries: &[ClipboardEntry], read_only: bool, chat: bo
             has_text = true;
         }
     }
-    // Copied files paste as their paths, like `ClipboardItem::text` (gpui 0.2 gave them as text).
+    // Copied files alone: attachments where the input takes them (attachments spec 5).
+    if !has_text && files {
+        let paths: Vec<std::path::PathBuf> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !paths.is_empty() {
+            return Some(ClipboardPaste::Files(paths));
+        }
+    }
+    // Elsewhere they paste as their paths, like `ClipboardItem::text` (gpui 0.2 gave them as text).
     if !has_text {
         for entry in entries {
             if let ClipboardEntry::ExternalPaths(paths) = entry {
@@ -2118,24 +2152,24 @@ mod tests {
             ClipboardEntry::Image(second.clone()),
         ];
         assert_eq!(
-            clipboard_paste_content(&entries, false, true),
+            clipboard_paste_content(&entries, false, true, false),
             Some(ClipboardPaste::Images(vec![first.clone(), second])),
         );
         assert_eq!(
-            clipboard_paste_content(&[ClipboardEntry::Image(first.clone())], false, true),
+            clipboard_paste_content(&[ClipboardEntry::Image(first.clone())], false, true, false),
             Some(ClipboardPaste::Images(vec![first])),
         );
         assert_eq!(
-            clipboard_paste_content(&entries, false, false),
+            clipboard_paste_content(&entries, false, false, false),
             Some(ClipboardPaste::Text("alternate text".to_string())),
         );
         // Cells copied from Excel on Windows: their text, not a picture of them.
         let bitmap = Image::from_bytes(ImageFormat::Bmp, vec![7, 8, 9]);
         let cells = vec![ClipboardEntry::from("a\tb".to_string()), ClipboardEntry::Image(bitmap.clone())];
-        assert_eq!(clipboard_paste_content(&cells, false, true), Some(ClipboardPaste::Text("a\tb".to_string())));
+        assert_eq!(clipboard_paste_content(&cells, false, true, false), Some(ClipboardPaste::Text("a\tb".to_string())));
         // A screenshot is a bitmap alone.
         assert_eq!(
-            clipboard_paste_content(&[ClipboardEntry::Image(bitmap.clone())], false, true),
+            clipboard_paste_content(&[ClipboardEntry::Image(bitmap.clone())], false, true, false),
             Some(ClipboardPaste::Images(vec![bitmap])),
         );
     }
@@ -2145,12 +2179,31 @@ mod tests {
         let files = ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec!["C:\\a.txt".into()].into()));
         for chat in [false, true] {
             assert_eq!(
-                clipboard_paste_content(std::slice::from_ref(&files), false, chat),
+                clipboard_paste_content(std::slice::from_ref(&files), false, chat, false),
                 Some(ClipboardPaste::Text("C:\\a.txt".to_string())),
             );
         }
-        let with_text = [ClipboardEntry::from("name".to_string()), files];
-        assert_eq!(clipboard_paste_content(&with_text, false, false), Some(ClipboardPaste::Text("name".to_string())));
+        let with_text = [ClipboardEntry::from("name".to_string()), files.clone()];
+        assert_eq!(
+            clipboard_paste_content(&with_text, false, false, false),
+            Some(ClipboardPaste::Text("name".to_string()))
+        );
+        // D4: the chat composer takes copied files as attachments; with text too, the text goes.
+        let two = ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec!["/a.txt".into(), "/b dir".into()].into()));
+        assert_eq!(
+            clipboard_paste_content(std::slice::from_ref(&two), false, true, true),
+            Some(ClipboardPaste::Files(vec!["/a.txt".into(), "/b dir".into()])),
+        );
+        assert_eq!(
+            clipboard_paste_content(&with_text, false, true, true),
+            Some(ClipboardPaste::Text("name".to_string()))
+        );
+        // Another input (a working-folder field) still gets the path as text.
+        assert_eq!(
+            clipboard_paste_content(std::slice::from_ref(&files), false, false, false),
+            Some(ClipboardPaste::Text("C:\\a.txt".to_string())),
+        );
+        assert_eq!(clipboard_paste_content(std::slice::from_ref(&files), true, true, true), None, "read-only");
     }
 
     #[test]
@@ -2158,14 +2211,14 @@ mod tests {
         let entries = vec![ClipboardEntry::from("한글\r\n".to_string()), ClipboardEntry::from("second".to_string())];
         for chat in [false, true] {
             assert_eq!(
-                clipboard_paste_content(&entries, false, chat),
+                clipboard_paste_content(&entries, false, chat, false),
                 Some(ClipboardPaste::Text("한글\r\nsecond".to_string())),
             );
-            assert_eq!(clipboard_paste_content(&entries, true, chat), None);
-            assert_eq!(clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], true, chat), None,);
+            assert_eq!(clipboard_paste_content(&entries, true, chat, true), None);
+            assert_eq!(clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], true, chat, true), None,);
         }
-        assert_eq!(clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], false, false), None,);
-        assert_eq!(clipboard_paste_content(&[], false, true), None);
+        assert_eq!(clipboard_paste_content(&[ClipboardEntry::Image(Image::empty())], false, false, false), None,);
+        assert_eq!(clipboard_paste_content(&[], false, true, false), None);
     }
 
     fn base_run() -> TextRun {

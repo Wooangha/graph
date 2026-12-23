@@ -2758,7 +2758,7 @@ impl GraphEditor {
                                     .px_2()
                                     .text_size(px(FS_BODY_SM))
                                     .child("📎 첨부")
-                                    .tooltip(tip("파일 첨부"))
+                                    .tooltip(tip("파일 첨부 (끌어다 놓아도 돼요)"))
                                     .on_click(
                                         cx.listener(|this, _: &ClickEvent, _, cx| this.pick_chat_attachments(cx)),
                                     ),
