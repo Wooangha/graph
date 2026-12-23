@@ -1008,7 +1008,11 @@ impl AgentRuntime {
         // A closed question under an open request stays: asked again, it gives its answer (2.2).
         let open: std::collections::HashSet<ReqId> = s.requests.values().filter(|r| r.open).map(|r| r.id).collect();
         s.requests.retain(|id, r| {
-            r.open || referenced.contains(id) || (r.ask.is_some() && r.parent.is_some_and(|p| open.contains(&p)))
+            r.open
+                || referenced.contains(id)
+                || (r.ask.is_some() && r.parent.is_some_and(|p| open.contains(&p)))
+                // A message that joined an open request shows only inside it (steer spec 4).
+                || r.joined_into.is_some_and(|n| open.contains(&n))
         });
         drop(s);
         self.bump();

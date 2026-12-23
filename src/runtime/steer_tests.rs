@@ -874,6 +874,32 @@ fn a_message_passed_on_shows_inside_the_request_it_joined() {
     }
 }
 
+/// Spec 4: clearing the finished requests leaves a message that joined one still being worked on,
+/// and takes both once that one is closed.
+#[test]
+fn clearing_finished_requests_keeps_a_message_inside_an_open_one() {
+    let t = team();
+    let (r, job) = t.working();
+    let m = t.send("use tabs");
+    t.pass_on(m).unwrap();
+    t.stops(&job);
+    let next = t.turn();
+    let before = t.req(m);
+    t.rt.clear_completed_requests();
+    assert!(t.req(r).open);
+    assert_eq!((t.req(m).content, t.req(m).created_at), (before.content, before.created_at));
+    {
+        let s = t.rt.lock();
+        let joined = JoinedMessages::of(s.requests.values());
+        assert_eq!((joined.shown_in(m), joined.added_from(&s.requests[&r])), (Some(r), vec![Some(m)]));
+    }
+    t.done(&next, "done");
+    assert!(!t.req(r).open);
+    t.rt.clear_completed_requests();
+    let s = t.rt.lock();
+    assert!(!s.requests.contains_key(&r) && !s.requests.contains_key(&m));
+}
+
 /// Its words became a request of their own: the message is not in the other one, so it keeps its
 /// card, and one that was read before stays inside.
 #[test]
