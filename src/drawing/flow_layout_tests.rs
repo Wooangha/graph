@@ -487,6 +487,10 @@ fn texts_break_at_spaces_first_and_are_never_cut() {
     let family = "👩\u{200d}👩\u{200d}👧";
     assert_eq!(lines(&family.repeat(11)), [family.repeat(10), family.to_string()]);
     assert_eq!(lines(&"e\u{301}".repeat(11)), ["e\u{301}".repeat(10), "e\u{301}".to_string()]);
+    // Also with a font that has only its parts, where half of one would still fit.
+    let parts = |t: &str| t.chars().count() as f32 * 10.;
+    let halves = wrap(&family.repeat(2), 70., &Font { width: &parts, line_height: 10. });
+    assert_eq!(halves.lines, [family, family]);
     let size = wrap("01234 67890 abc", 100., &Font { width: &ten, line_height: 15.5 }).size;
     assert_eq!(size, Size { w: 90., h: 31. });
     // A letter wider than the line is there all the same.
