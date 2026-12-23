@@ -158,6 +158,15 @@ fn a_value_that_would_cover_another_is_left_out() {
     let same = [Some(5.), Some(6.)];
     let l = lay(&chart(Kind::Line, &["a", "b"], &[&same, &same]), 340.);
     assert_eq!(words(&l, Role::Value), ["5", "6"]);
+    // The first series' 50 would be on the marker of the 55 over it.
+    let l = lay(&chart(Kind::Line, &["a", "b"], &[&[Some(50.), Some(0.)], &[Some(55.), Some(100.)]]), 340.);
+    assert_eq!((words(&l, Role::Value), l.markers.len()), (vec!["0", "55", "100"], 4));
+    // A marker of its own line is no reason: in this narrow one each value is on the next one's.
+    let rising: Vec<_> = (0..12).map(|i| Some(if i < 11 { 500 + i * 9 } else { 600 } as f64)).collect();
+    let l = lay(&many(Kind::Line, 12, &rising), 0.);
+    let values = texts(&l, Role::Value);
+    assert_eq!(values.len(), 12);
+    assert!(values.iter().zip(&l.markers[1..]).all(|(value, next)| value.area.overlaps(&next.area())));
     // A "–" is there first: the 0 beside it is left out, not the "–".
     let zeros = [Some(1234567.), Some(0.0000001)];
     let c = chart(Kind::Bar, &["a", "b"], &[&zeros, &[None, None], &[None, None], &[None, None]]);
@@ -316,6 +325,31 @@ fn check(c: &Chart, available: f32) {
             }
             // Each part has one, so a lone value does.
             assert!(l.markers.iter().filter(|m| m.series == s).count() >= runs.len());
+        }
+        if c.writes_values() {
+            // So few values all have their markers, in the same order.
+            assert_eq!(l.markers.len(), measured);
+            let values = c.series.iter().flat_map(|s| &s.values).flatten();
+            // Where each value would be, but for those on another series' marker.
+            let free: Vec<(String, Rect)> = values
+                .zip(&l.markers)
+                .map(|(value, own)| {
+                    let text = number_text(*value);
+                    let w = measure(&text);
+                    let x = within(own.at.x - w / 2., w, l.grid[0].from.x, l.width);
+                    (own.series, text, Rect { x, y: own.at.y - MARKER - TEXT_GAP - ROW, w, h: ROW })
+                })
+                .filter(|(s, _, area)| !l.markers.iter().any(|m| m.series != *s && m.area().overlaps(area)))
+                .map(|(_, text, area)| (text, area))
+                .collect();
+            let shown = all(&[Role::Value]);
+            for value in &shown {
+                assert!(free.iter().any(|(text, area)| (text, area) == (&value.text, &value.area)), "{value:?}");
+            }
+            // And none is missing without a reason.
+            for (text, area) in &free {
+                assert!(shown.iter().any(|t| t.area.overlaps(area)), "{text} {area:?}");
+            }
         }
         return;
     }

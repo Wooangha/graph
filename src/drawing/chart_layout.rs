@@ -116,6 +116,13 @@ pub struct Marker {
     pub at: Point,
 }
 
+impl Marker {
+    /// As much room as any shape takes.
+    fn area(&self) -> Rect {
+        Rect { x: self.at.x - MARKER, y: self.at.y - MARKER, w: 2. * MARKER, h: 2. * MARKER }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Tick,
@@ -362,13 +369,16 @@ impl Layout {
         self.texts.push(Text { text, role, area });
     }
 
-    /// Puts `notes` where `place` says. A value that would cover part of another note is left out.
+    /// Puts `notes` where `place` says. A value is left out where it would cover part of another
+    /// note, or of another series' marker, which has to be there already: it would seem to belong
+    /// to that one.
     fn notes(&mut self, notes: &[Note], font: Font, place: impl Fn(&Note) -> Point) {
         let mut placed: Vec<Rect> = Vec::new();
         for note in notes {
             let Point { x, y } = place(note);
             let area = Rect { x, y, w: note.width, h: font.line_height };
-            if note.role == Role::Null || !placed.iter().any(|p| p.overlaps(&area)) {
+            let others = self.markers.iter().filter(|m| m.series != note.series).map(Marker::area);
+            if note.role == Role::Null || !placed.iter().copied().chain(others).any(|p| p.overlaps(&area)) {
                 placed.push(area);
                 self.texts.push(Text { text: note.text.clone(), role: note.role, area });
             }
