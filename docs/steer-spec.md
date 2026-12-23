@@ -2,7 +2,7 @@
 
 일하는 중인 에이전트에게, 하던 일을 버리지 않고 사용자의 말을 바로 전하는 약속이다.
 
-상태: 1단계(이어 하기) 구현함(2026-12-23, dev B팀, 요청 434). 2단계와 Codex `app-server`는 하지 않았다. 손으로 볼 S6, S9, S10과 사용자가 정할 것 하나(0절 끝)가 남아 있다. 초안은 2026-12-20(head 요청 414), design-check 대조(417), qa-lead 검토(420, 조건부 통과) 반영.
+상태: 1단계(이어 하기) 구현함(2026-12-23, dev B팀, 요청 434). 2단계와 Codex `app-server`는 하지 않았다. 손으로 볼 S9, S10과 사용자가 정할 것 하나(0절 끝)가 남아 있다. 초안은 2026-12-20(head 요청 414), design-check 대조(417), qa-lead 검토(420, 조건부 통과) 반영.
 표시: [추정] 시험하지 않은 값이나 판단.
 
 ## 0. 결정
@@ -29,9 +29,9 @@
 
 | 런타임 | 지금 실행 방식 | 턴 안에 넣기 | 이어 하기 |
 |---|---|---|---|
-| Claude | 턴마다 `claude -p --output-format stream-json`, 프롬프트는 stdin 글, `--resume <세션>` | `--input-format stream-json`으로 stdin을 열어 두면, 최근 버전은 도구 사이에 사용자 메시지를 받는다고 여러 공개 사례가 말한다. 공식 문서는 찾지 못했다. 버전에 따라 무시되거나 턴이 끝난 뒤 새 턴으로 처리되고, 세션 기록에 남지 않은 보고도 있다 [추정] | 프로세스를 끊고 `--resume`. 세션은 진행 중에 기록된다 [추정, 1단계 시험 S6] |
-| Codex | 턴마다 `codex exec [resume <id>] --json`, 프롬프트는 stdin | `exec`에는 없다. `codex app-server`의 `turn/steer`(진행 중인 턴에 입력을 붙임, `expectedTurnId` 필요, 턴이 끝났으면 거절)는 있다. 실행 방식을 바꿔야 해서 나중 | 프로세스를 끊고 `exec resume` [추정, S6] |
-| Antigravity | 턴마다 `agy acp`, `session/new` 또는 `session/resume`, `session/prompt` | ACP에는 진행 중인 턴에 넣는 길이 없다. `session/cancel` 뒤 같은 세션에 새 `session/prompt`를 보낸다 | 1단계는 다른 둘처럼 프로세스를 끊고, 다음 턴은 `session/resume` [추정, S6]. `session/cancel`로 부드럽게 멈추기는 `acp.rs`가 턴 도중 stdin과 세션 번호를 밖에 내놓아야 해서(지금은 `drive_acp`의 지역 변수, stdout을 막고 읽음) 나중 |
+| Claude | 턴마다 `claude -p --output-format stream-json`, 프롬프트는 stdin 글, `--resume <세션>` | `--input-format stream-json`으로 stdin을 열어 두면, 최근 버전은 도구 사이에 사용자 메시지를 받는다고 여러 공개 사례가 말한다. 공식 문서는 찾지 못했다. 버전에 따라 무시되거나 턴이 끝난 뒤 새 턴으로 처리되고, 세션 기록에 남지 않은 보고도 있다 [추정] | 프로세스를 끊고 `--resume`. 세션은 진행 중에 기록된다(S6에서 확인: 끊기 전에 읽은 것을 기억함) |
+| Codex | 턴마다 `codex exec [resume <id>] --json`, 프롬프트는 stdin | `exec`에는 없다. `codex app-server`의 `turn/steer`(진행 중인 턴에 입력을 붙임, `expectedTurnId` 필요, 턴이 끝났으면 거절)는 있다. 실행 방식을 바꿔야 해서 나중 | 프로세스를 끊고 `exec resume`(S6에서 확인: 끊기 전에 읽은 것을 기억함) |
+| Antigravity | 턴마다 `agy acp`, `session/new` 또는 `session/resume`, `session/prompt` | ACP에는 진행 중인 턴에 넣는 길이 없다. `session/cancel` 뒤 같은 세션에 새 `session/prompt`를 보낸다 | 1단계는 다른 둘처럼 프로세스를 끊고, 다음 턴은 `session/resume`(S6에서 확인: 새 세션 안내 없이 이어졌고, 끊기 전에 읽은 것을 기억함). `session/cancel`로 부드럽게 멈추기는 `acp.rs`가 턴 도중 stdin과 세션 번호를 밖에 내놓아야 해서(지금은 `drive_acp`의 지역 변수, stdout을 막고 읽음) 나중 |
 
 참고한 공개 자료: anthropics/claude-code 이슈 #41230, #117279, tiann/hapi #888·#1351, OpenAI Codex app-server의 `turn/steer`를 쓰는 공개 PR들, agentclientprotocol.com의 cancellation 문서. 모두 이 앱에서 시험하지 않았다.
 
@@ -110,7 +110,7 @@ you sent for it is still open, answer it as usual.
 ### 구현하며 정한 것 (2026-12-23)
 - **말이 남아 있는 때.** 덧붙인 말은 그 말을 받은 턴이 잘 끝날 때까지 `steer_notes`에 남는다. 이어 하는 턴이 재시도, 한도, 대신 실행, 재시작으로 다시 돌면 다시 준다. 저장은 `Project.steer`에 한다(비면 적지 않는다).
 - **모델이 아직 아무 답도 하지 않은 턴을 멈추면** 받은 글을 못 읽은 것으로 보고, 요청 글이나 답장 글을 덧붙인 말 앞에 다시 넣는다. 그 턴이 세션의 첫 턴이었으면 세션도 새로 시작한다(저장되지 않은 세션을 `--resume`하면 실패할 수 있다). 못 읽은 한도 알림은 덧붙인 말 뒤에 따로 다시 간다. 대신 실행만 읽은 글은 원래 에이전트의 세션에 없으므로 역시 다시 넣는다.
-- **Antigravity에는 요청 글을 늘 넣는다.** 세션을 잇지 못하면 말없이 새 세션을 여는데(`acp.rs`), 끊은 직후에는 그럴 가능성이 더 크기 때문이다. S6에서 확인한다.
+- **Antigravity에는 요청 글을 늘 넣는다.** 세션을 잇지 못하면 말없이 새 세션을 여는데(`acp.rs`), 끊은 직후에는 그럴 가능성이 더 크기 때문이다. S6(2026-12-23)에서는 두 번 끊어 두 번 다 `session/resume`으로 이어졌다(`이전 세션을 이어갈 수 없어서 새 세션으로 시작해요` 줄 없음). 새 세션이 열리는 경우는 보지 못했으니 이 규칙은 그대로 둔다.
 - **프롬프트.** 6항의 머리 끝에 ` · #nonce`를, 글 끝에 `--- end #nonce`를 붙인다(다른 메시지와 같은 규칙). 세션이 없으면 `Your session … kept` 대신 `What it did in your folder is still there`라고 쓴다.
 - **새 요청으로 바뀐 말**은 덧붙인 줄이 이미 로그에 있으므로 다시 적지 않는다(`Request.words_logged`). 그 요청을 `수정`하면 고친 글이 새 줄로 적힌다.
 - **재시작 저장.** 덧붙인 말이 있는 턴은 `running`을 답장 묶음이 아니라 `Request(N)`으로 적는다. 덧붙인 줄의 `turn_id`는 다시 켠 뒤에도 이어 하는 턴의 번호다. 이어 하는 턴이 시작한 뒤에 껐으면 다시 도는 턴은 그다음 번호다.
@@ -179,7 +179,9 @@ you sent for it is still open, answer it as usual.
 - [x] S8. 접기: 멈춘 턴, 덧붙인 줄, 이어 하는 턴이 `fold_marks`에서 세 덩이로 나뉜다.
 
 1단계 (손, 계정 사용량을 쓰므로 사용자에게 먼저 묻는다)
-- [ ] S6. Claude, Codex, Antigravity 에이전트마다 긴 작업(파일 여러 개 읽기)을 시킨 뒤 중간에 `다른 폴더를 봐 줘`를 전한다. 에이전트가 앞서 읽은 것을 기억한 채 방향을 바꾸고, 요청에 한 번만 답한다. Antigravity가 끊긴 뒤 `session/resume`으로 앞 일을 기억하는지 본다.
+- [x] S6. Claude, Codex, Antigravity 에이전트마다 긴 작업(파일 여러 개 읽기)을 시킨 뒤 중간에 `다른 폴더를 봐 줘`를 전한다. 에이전트가 앞서 읽은 것을 기억한 채 방향을 바꾸고, 요청에 한 번만 답한다. Antigravity가 끊긴 뒤 `session/resume`으로 앞 일을 기억하는지 본다.
+  - 2026-12-23, origin/main 3d519ac의 headless 빌드, 임시 저장소, 명령 실행 꺼짐, Claude haiku low, Codex gpt-6-luna low, Antigravity gemini-4-hydrogen-low. 세 런타임 모두 됨. d1.txt를 읽은 직후(1.6~4.7초) 전했고 `{joined}`가 왔다. 로그는 셋 다 `UserIn`(새 턴 번호), `↪ 하던 단계를 멈추고 덧붙인 말로 이어서 해요`, other/ 읽기, `ReplyOut` 한 번 순서였다. 답에는 끊기 전에 읽은 `red`와 새로 읽은 동물이 함께 있었다.
+  - Antigravity는 답장을 받은 턴(`current`가 답장)에서도 봤다. 동료의 답장을 받고 d1.txt를 읽은 직후 전하니 `{joined}`, 이어 하는 턴이 답장 글(`heron`)과 `red`를 기억한 채 o1.txt를 읽고 한 번 답했다. 이 턴은 모델이 이미 답을 시작한 뒤라 답장 글을 다시 넣지 않는 경우다. 모델이 아무 답도 하기 전에 멈춰 답장 글을 다시 넣는 경우는 손으로 보지 않았다(S3a 시험이 있다).
 - [ ] S9. 대기 말풍선의 `지금 전하기`, 우클릭 메뉴, `Ctrl+Enter`가 된다. 다른 에이전트의 요청을 하는 중이면 안내 줄이 보인다.
 - [ ] S10. 옆 판 380px에서 `전하기`, 보내기, 첨부 버튼이 겹치지 않는다.
 

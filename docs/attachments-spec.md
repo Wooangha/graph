@@ -64,7 +64,7 @@
 ```
 [Attached local files]
 The user attached these files. They are copies made when the message was sent.
-Read them with your file-reading tool when the task needs them. Do not unpack
+Read them with your file-reading tool or a read-only command when the task needs them. Do not unpack
 archives or run attached programs unless the user asks. Absolute paths:
 - /home/u/.ai-graph-attachments/2026-12/1766200000000-0-report.pdf (PDF, 1.2 MB)
 - /home/u/.ai-graph-attachments/2026-12/1766200000000-1-main.rs (text, 14 KB)
@@ -72,7 +72,10 @@ archives or run attached programs unless the user asks. Absolute paths:
 ```
 
    종류는 확장자로 정하고, 모르는 확장자는 앞 8 KB가 UTF-8이면 `text`, 아니면 `binary`다. 이름표: `text`, `PDF`, `image`, `archive`(zip, tar, gz, tgz, 7z, rar), `office document`(docx, xlsx, pptx, hwp, hwpx), `binary`. 크기는 B/KB/MB 소수 한 자리.
-7. 런타임마다 따로 할 것은 없다. Claude의 `Read`는 텍스트, PDF, 사진을 읽는다. Codex와 Antigravity는 자기 읽기 도구나 명령으로 읽는다. 못 읽는 종류면 에이전트가 그렇다고 말한다. 파일은 작업 폴더 밖에 있으므로, 에이전트가 작업 폴더 밖을 읽을 수 있어야 한다. 지금 버튼으로 고른 사진(원래 경로 그대로, 대개 작업 폴더 밖)과 같은 조건이다. 그것이 실제로 읽히는지는 확인하지 못했다 [추정]. **1단계를 시작하기 전에 먼저 확인한다(F0)**: 읽기 전용 Claude(`-p`, `default` 권한 모드)가 작업 폴더 밖 첨부 폴더의 파일을 `Read`하는가. 안 되면 이 설계(작업 폴더 밖에 두기)를 다시 정한다.
+7. 런타임마다 따로 할 것은 없다. Claude의 `Read`는 텍스트, PDF, 사진을 읽는다. Codex와 Antigravity는 자기 읽기 도구나 명령으로 읽는다. 못 읽는 종류면 에이전트가 그렇다고 말한다. 파일은 작업 폴더 밖에 있으므로, 에이전트가 작업 폴더 밖을 읽을 수 있어야 한다. 지금 버튼으로 고른 사진(원래 경로 그대로, 대개 작업 폴더 밖)과 같은 조건이다. **F0에서 확인했다(2026-12-23, origin/main 3d519ac의 headless 빌드, 임시 저장소와 임시 작업 폴더, 세 에이전트 모두 명령 실행 꺼짐).** 저장소의 형제 폴더 `<저장소>-attachments/2026-12/`에 둔 텍스트 하나와 작은 PDF 하나를 세 런타임 모두 읽었고, 저장소 안의 가짜 파일은 세 런타임 모두 막혔다. 이 설계(작업 폴더 밖에 두기)는 그대로 간다.
+   - Claude(haiku, low): `Read`로 텍스트와 PDF를 읽었다. 저장소 파일은 `File is in a directory that is denied by your permission settings`로 막혔다.
+   - Codex(gpt-6-luna, low): 따로 읽기 도구가 없어 읽기 전용 명령으로 읽는다. `cat`으로 텍스트, `pdftotext 파일 -`로 PDF를 읽었다. 저장소 파일은 `Command denied by sandbox`로 막혔다. 그래서 위 프롬프트는 `file-reading tool or a read-only command`라고 쓴다. `셸 명령은 쓰지 마`나 `읽기 도구로만`이라고 하면 Codex는 빈 명령을 한 번 돌리고 못 읽는다고 답했다. PDF는 그 PC에 `pdftotext` 같은 도구가 있어야 읽힌다(없으면 못 읽는다고 말한다).
+   - Antigravity(gemini-4-hydrogen-low): `Read`로 텍스트를, `Read`의 PDF 쪽 읽기(page_text, page_image)로 PDF를 읽었다. 저장소 파일은 앱의 `Deny::Store`로 막혔다(`앱 저장소 폴더는 읽을 수 없어요`). 주의: 막히는 읽기와 다른 읽기를 한 번에 함께 내면, 막히지 않은 읽기까지 빈 `실패:`로 끝나고 답도 `(빈 응답)`이었다. 첨부만 읽는 보통 경우에는 문제가 없지만, `acp.rs`가 권한 요청을 거절하는 방식(거절인지 취소인지)을 따로 살펴볼 일이다.
 
 ## 4. 원격 백엔드
 
@@ -132,7 +135,7 @@ archives or run attached programs unless the user asks. Absolute paths:
 - [ ] F5. 프롬프트의 `[Attached local files]` 블록이 6항의 모양이다. 사진만 있으면 지금 블록만 있다. Codex의 `-i`는 사진에만 붙는다.
 - [ ] F6. 원격: `POST /api/attachments/file`이 20 MB까지 받는다. 이름은 3절 3항대로 정리한다(빈 이름은 `file`, `a/b.txt`는 `a_b.txt`). 20 MB를 넘으면 413이다. 옛 백엔드(`features` 없음)에서는 파일이 든 메시지를 보내기 전에 막는다.
 - [ ] F7. 비밀 같은 이름 목록에 `!` 표시가 붙는다.
-- [ ] F0. (1단계 전에, 손, 사용자에게 먼저 묻는다) 3절 7항의 확인. 결과를 이 문서에 적는다.
+- [x] F0. (1단계 전에, 손, 사용자에게 먼저 묻는다) 3절 7항의 확인. 2026-12-23에 세 런타임 모두 됨. 결과는 3절 7항.
 - [ ] F11. 모든 OS에서 첨부 폴더가 저장소 밖이다(Windows `%APPDATA%\ai-graph-attachments`, 대소문자와 `\` 모양 포함). 읽기 전용 Claude의 `--disallowedTools`, Codex의 `filesystem` 설정, Antigravity의 `Deny::Store` 판정이 첨부 폴더(형제 폴더 포함)를 막지 않고 저장소는 여전히 막는다.
 - [ ] F12. 공백과 괄호가 든 이름(`보고서 (최종).pdf`)이 꺾쇠 링크로 붙고, 로그 배지와 `extract_attachment_paths`에서 깨지지 않는다.
 
