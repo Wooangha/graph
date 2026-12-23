@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,at:[0,0,0],open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent for as long as the tab lives:
 // {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
@@ -60,11 +60,17 @@ async function openLine(e){
 function closeLine(e){log.open.delete(e.seq);renderLog();}
 
 function atBottom(){const b=$("log");return b.scrollHeight-b.scrollTop-b.clientHeight<60;}
-// `log.follow`: the end was looked at last. It stays in sight as lines come, and as bands and the
-// composer take room from the log.
-function toBottom(){const b=$("log");log.follow=true;b.scrollTop=b.scrollHeight;scrolled();$("newLines").hidden=true;}
-// Where the log stands: another place in the same room is somebody's scrolling.
-function scrolled(){const b=$("log"),was=log.at,at=[b.scrollTop,b.scrollHeight,b.clientHeight];log.at=at;return {moved:at[0]!==was[0],resized:at[1]!==was[1]||at[2]!==was[2]};}
+// `log.follow`: the end was looked at last, and stays in sight. Whatever here changes the room or
+// the lines calls `noteScroll` first and `keepEnd` last. So a place other than `log.top` is
+// somebody's scrolling, also when its event hasn't come yet. (The browser moves the place only
+// when the room grows at the end, and then it is still the end.)
+function noteScroll(){
+  const top=$("log").scrollTop;
+  if(log.top===null||top===log.top)return;
+  log.top=top;log.follow=atBottom();if(log.follow)$("newLines").hidden=true;
+}
+function toBottom(){const b=$("log");log.follow=true;b.scrollTop=b.scrollHeight;log.top=b.scrollTop;$("newLines").hidden=true;}
+function keepEnd(){if(log.follow)toBottom();}
 // Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
 // their button (`fitFolds`), so this doesn't guess at the width.
 function foldable(e,cls,text,lines){
@@ -133,7 +139,7 @@ function renderLog(keep){
   const box=$("log"),node=nodeShown();
   if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
-  const follow=log.follow;
+  noteScroll();const follow=log.follow;
   const height=box.scrollHeight,top=box.scrollTop;
   const agent=agentShown();
   const running=!!agent&&agent.status==="running";
@@ -158,27 +164,21 @@ function renderLog(keep){
   while(at){const next=at.nextSibling;at.remove();at=next;}
   log.shown=shown;
   for(const e of made)fitFolds(e);
-  if(keep)box.scrollTop=top+box.scrollHeight-height;
+  if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
   else if(follow)toBottom();
   else if(made.length&&box.scrollHeight>height)$("newLines").hidden=false;
 }
-// The event comes a moment later: by then lines or a band may have changed the room, which moves
-// the place by itself. That doesn't end the following; only scrolling does.
-$("log").addEventListener("scroll",()=>{
-  const {moved,resized}=scrolled();
-  if(log.follow&&resized){toBottom();return;}
-  if(!moved)return;
-  log.follow=atBottom();if(log.follow)$("newLines").hidden=true;
-},{passive:true});
-if(window.ResizeObserver)new ResizeObserver(()=>{if(log.follow)toBottom();}).observe($("log"));
+$("log").addEventListener("scroll",noteScroll,{passive:true});
+if(window.ResizeObserver)new ResizeObserver(keepEnd).observe($("log"));
 $("newLines").onclick=toBottom;
 
 // ── bands ──
 function band(box,b,press){
   const key=b?JSON.stringify([b.text,b.button||""]):"";
   if(box.dataset.key!==key){
-    box.dataset.key=key;box.classList.toggle("on",!!b);box.replaceChildren();
+    noteScroll();box.dataset.key=key;box.classList.toggle("on",!!b);box.replaceChildren();
     if(b){box.append(el("span","txt",b.text));if(b.button)box.append(needs(button(null,b.button,()=>box.press())));}
+    keepEnd();
   }
   box.press=press;
 }
@@ -201,17 +201,18 @@ function renderQueue(){
   const waiting=(node&&node.waiting||[]).filter(w=>!canceled.has(`${graph}/${w.id}`));
   const key=JSON.stringify([graph,queueOpen,waiting]);
   if(box.dataset.key===key)return;
-  box.dataset.key=key;box.hidden=!waiting.length;box.replaceChildren();
-  if(!waiting.length){queueOpen=false;return;}
+  noteScroll();box.dataset.key=key;box.hidden=!waiting.length;box.replaceChildren();
+  if(!waiting.length){queueOpen=false;keepEnd();return;}
   const head=button("group",`내 메시지 ${waiting.length}개가 기다려요 ${queueOpen?"▾":"▸"}`,()=>{queueOpen=!queueOpen;renderQueue();});
   head.setAttribute("aria-expanded",String(queueOpen));
   box.append(head);
-  if(!queueOpen)return;
+  if(!queueOpen){keepEnd();return;}
   for(const w of waiting){
     const row=el("div","row");
     const b=needs(button(null,"취소",async()=>{needs(b,true);if(await act("POST",graphPath(graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(`${graph}/${w.id}`);renderQueue();}else needs(b);}));
     row.append(el("div","txt clamp c2",w.text),b);box.append(row);
   }
+  keepEnd();
 }
 
 // ── the composer ──
@@ -235,7 +236,7 @@ function syncSend(){
   b.textContent=sending?"보내는 중…":"보내기";
   $("composer").hidden=S.route.agent===null;
 }
-function growComposer(){const t=$("msg");t.style.height="auto";t.style.height=t.scrollHeight+t.offsetHeight-t.clientHeight+"px";}
+function growComposer(){const t=$("msg");noteScroll();t.style.height="auto";t.style.height=t.scrollHeight+t.offsetHeight-t.clientHeight+"px";keepEnd();}
 $("msg").oninput=()=>{
   // Other words are another message.
   if($("msg").value!==draft.text){draft.text=$("msg").value;draft.tried=null;draft.closed=false;fail(null);}

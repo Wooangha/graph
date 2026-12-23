@@ -71,12 +71,12 @@ function renderConn(){
   document.body.classList.toggle("offline",!online());
   const key=b?JSON.stringify(b):"";
   if(box.dataset.key===key)return;
-  box.dataset.key=key;
+  noteScroll();box.dataset.key=key;
   box.className="band conn"+(b?" on":"")+(b&&b.thin?" thin":"");
   box.replaceChildren();
   for(const x of document.querySelectorAll("[data-needs]"))x.disabled=x.dataset.needs==="off"||!online();
   if(b){const t=el("span","txt",b.text);if(b.old)t.append(el("span","old",` · ${b.old}`));box.append(t);if(b.button)box.append(button(null,b.button,()=>kick()));}
-  syncSend();
+  syncSend();keepEnd();
 }
 // The page is older than the backend: days on a home screen. Never reloads by itself.
 function checkBuild(build){

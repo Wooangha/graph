@@ -179,8 +179,10 @@ async 7(g){
   assert.match(await p.text("#log"),/끊기 전 말/);assert.equal(await p.value("#msg"),"쓰던 글");await p.type("!");assert.equal(await p.value("#msg"),"쓰던 글!");
   assert.deepEqual(await looks(p),[],"끊김 띠");await p.shot("390-끊김-띠");await p.size(320,640);assert.deepEqual(await looks(p),[],"끊김 띠 320");await p.shot("320-끊김-띠");await p.size(390,844);
   const gaps=proxy.api().filter(e=>e.at>=t0-100).map(e=>e.at).filter((t,i,a)=>!i||t-a[i-1]>300);console.log("  다시 하는 간격(초):",gaps.slice(1).map((t,i)=>((t-gaps[i])/1000).toFixed(1)).join(" "));
+  // The button looks at once, not when the wait of up to 15 seconds is over.
+  await until("막 다시 해 봄",async()=>Date.now()-proxy.api().at(-1).at<400,17000);const tries=proxy.api().length;await p.tap("#connBand button","다시 시도");await until("바로 조회",async()=>proxy.api().length>tries,1500);
   await b.start();await b.call("GET",`/api/g/${g.shop}/state`);await say(g.shop,1,"다시 켠 뒤 말");
-  await p.tap("#connBand button","다시 시도");await until("띠 없음",async()=>await p.text("#connBand")===null);
+  await until("띠 없음",async()=>await p.text("#connBand")===null,17000);
   await p.shows("#log","다시 켠 뒤 말",9000);await until("끝",async()=>await status(g.shop,1)==="idle");await wait(5500);
   const seen=await lines(),there=(await b.call("GET",`/api/g/${g.shop}/node/1/log`)).entries.filter(e=>["UserIn","Assistant","ReplyOut","Error"].includes(e.kind)&&e.folded_into==null).map(e=>e.seq);
   assert.deepEqual(seen,there,"줄이 빠지거나 겹치지 않음");
@@ -192,6 +194,13 @@ async 7(g){
   await until("이어짐",async()=>await p.text("#connBand")===null,20000);const n=proxy.log.length;await p.tap("#send");await p.shows("#sendFail","이미 갔을 수 있어요. 대화를 확인해 주세요");
   assert.equal(proxy.api(n).filter(e=>e.path.endsWith("/message")).length,0);assert.equal(await p.value("#msg"),"다시 켠 뒤에 누르기");assert.deepEqual(await looks(p),[]);const end=()=>p.js(()=>{const l=document.querySelector("#log");return l.scrollHeight-l.scrollTop-l.clientHeight;});assert.ok(await end()<=2,"띠가 생겨도 맨 아래를 봄");
   // Looking above: nothing moves, and `새 글 ↓` says there is more.
+  // Also when the room changes before the scroll event comes.
+  for(const what of ["band","composer","render"]){
+    const top=await p.js(what=>{toBottom();const l=document.querySelector("#log"),m=document.querySelector("#msg"),was=m.value;l.scrollTop=40;
+      if(what==="band"){fail({text:"띠"});fail(null);}else if(what==="composer"){m.value="가\n나\n다";growComposer();m.value=was;growComposer();}else render();return l.scrollTop;},what);
+    await wait(100);assert.equal(top,40,what);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40,what);
+    await p.js(()=>toBottom());
+  }
   await p.js(()=>{document.querySelector("#log").scrollTop=40;});await say(g.shop,1,"위를 볼 때 온 말");await p.shows("#newLines","새 글 ↓",9000);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40);await p.tap("#newLines");await wait(100);assert.ok(await end()<=2);
   await p.shot("390-이미-갔을-수-있어요");
   await p.close();

@@ -143,7 +143,7 @@ function render(){
   band($("pausedBand"),S.phone&&S.brief&&S.brief.paused?{text:"그래프가 멈춰 있어요",button:"이어서 진행"}:null,goOn);
   if(timelineShown())renderTimeline();
   if(!S.phone)renderNodeBar();
-  if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();}
+  if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();keepEnd();}
 }
 function renderNodeBar(){
   const bar=$("nodeBar"),n=agentShown(),node=nodeShown();
@@ -261,7 +261,7 @@ function fitKeyboard(){
   const v=window.visualViewport;if(!v||Math.abs(v.scale-1)>0.01)return;
   const root=document.documentElement.style;
   root.setProperty("--vh",v.height+"px");root.setProperty("--vtop",v.offsetTop+"px");
-  if(log.follow)toBottom();
+  keepEnd();
 }
 if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);visualViewport.addEventListener("scroll",fitKeyboard);fitKeyboard();}
 
