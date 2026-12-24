@@ -1915,7 +1915,9 @@ test("an answer that may have arrived isn't sent again as words (review 580)",as
   p.shop.call=async(m,u,b)=>{const a=await call(m,u,b);if(m==="POST")throw new TypeError("network");return a;};
   await p.push("보내기","bottom");p.shop.call=call;await p.look();
   assert.match(p.get("bottom").textContent,/답이 이미 전해졌을 수 있어요대화 보기/);
-  await p.push("대화 보기","bottom");same([p.hash(),p.get("msg").value],["#/g/g1/a/1",""]);
+  // Something else was written since: those words did not go.
+  text().value="아니면 문자로";text().oninput({target:text()});await p.settle();assert.match(p.get("bottom").textContent,/이미 닫혔어요대화로 보내기/);
+  await p.push("대화로 보내기","bottom");same([p.hash(),p.get("msg").value],["#/g/g1/a/1","아니면 문자로"]);
 });
 
 test("a finger that lets go of what was taken off the page is off (review 580)",async()=>{

@@ -272,7 +272,7 @@ function askShown(){return openQuestions().find(q=>qKey(q)===askKey())||(answers
 function askOpen(){return openQuestions().some(q=>qKey(q)===askKey())&&!(answers.get(askKey())||{}).closed;}
 function askFace(q,size){return q.graph===S.route.graph&&nodeOf(q.node)?faceOf(q.node,size,true):strangeFace(q.name,size);}
 function askShut(q){return limited()&&!!S.graphs&&!S.graphs.status[q.graph];}
-function choose(q,label){const a=answerOf(q);if(a.busy)return;a.pick=a.pick===label?null:label;a.fail=null;buzz(8);render();}
+function choose(q,label){const a=answerOf(q);if(a.busy)return;a.pick=a.pick===label?null:label;a.fail=null;a.lost=false;buzz(8);render();}
 // Among the choices the arrows go from one to the next.
 function choices(e){
   const by={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key],all=[...e.currentTarget.querySelectorAll("button:not(:disabled)")],at=all.indexOf(e.target);
@@ -317,7 +317,7 @@ function askPage(){
 function askField(q){
   const a=answerOf(q),t=el("textarea");
   t.rows=1;t.id="askText";t.value=a.text;t.placeholder=(q.ask.options||[]).length?"직접 쓰거나 덧붙이기":"답을 적어 주세요";t.setAttribute("aria-label","답");
-  t.oninput=()=>{a.text=t.value;a.fail=null;t.style.height="auto";t.style.height=t.scrollHeight+"px";render();};
+  t.oninput=()=>{a.text=t.value;a.fail=null;a.lost=false;t.style.height="auto";t.style.height=t.scrollHeight+"px";render();};
   return t;
 }
 function askFloor(){
@@ -344,7 +344,7 @@ async function answerQuestion(q,free){
   try{done=await api("POST",graphPath(q.graph,`question/${q.id}/answer`),{...body,client_id:a.tried.id});}catch(e){error=e;}
   a.busy=false;
   if(was!==life)return;
-  // Nobody said whether it arrived.
+  // Nobody said whether it arrived: until something else is written.
   if(error&&!error.unsent&&(!error.status||error.status>=500))a.lost=true;
   if(error){
     if(error.code==="graph_closed"){delete S.graphs.status[q.graph];S.graphsDue=true;}
