@@ -21,6 +21,7 @@ use crate::client::PHONE_TOO_OLD;
 use crate::phone::{CodeState, Link, NewCode, PhoneStatus, Unsaved};
 
 const WARNING: &str = "연결한 휴대폰은 에이전트를 통해 이 PC의 파일을 보고 명령을 실행할 수 있어요";
+const IS_PUBLIC: &str = "이 주소가 공개 인터넷에 열려 있어요. 안전을 위해 휴대폰 연결을 멈췄어요";
 const DOWNLOAD: &str = "https://tailscale.com/download";
 const MAX_DEVICES: usize = 10;
 /// How often the backend is asked while the card is on screen, and otherwise: then only for what
@@ -39,7 +40,7 @@ const HELP: &[(&str, &str)] = &[
     ("끊기로 되돌릴 수 없는 일", "끊기는 앞으로의 접속만 막아요. 그 휴대폰으로 이미 한 일은 되돌리지 않아요"),
     (
         "접속 토큰을 새로 만들기",
-        "백엔드를 종료하고, 저장소 폴더의 daemon-token 파일을 지운 뒤 Wovi를 다시 여세요. 다른 PC와 웹 콘솔은 새 토큰으로 다시 연결해야 해요",
+        "백엔드를 종료하고, {저장소}/daemon-token 파일을 지운 뒤 Wovi를 다시 여세요. 다른 PC와 웹 콘솔은 새 토큰으로 다시 연결해야 해요",
     ),
     (
         "백엔드가 꺼진 동안",
@@ -105,7 +106,9 @@ fn way_items(s: &PhoneStatus, pairing: bool) -> Vec<Item> {
         Link::HttpsOff | Link::NoRoute => ("이 명령을 한 번 실행해 주세요", TEXT),
         Link::PortMoved => ("휴대폰 연결의 포트가 바뀌었어요. 명령을 다시 실행해 주세요", AMBER),
         Link::NoRoom => ("Tailscale의 443, 8443, 10443이 모두 쓰이고 있어요. 하나를 비워 주세요", TEXT),
-        Link::Public => ("이 주소가 공개 인터넷에 열려 있어요. 안전을 위해 휴대폰 연결을 멈췄어요", RED),
+        Link::Public if s.command.is_some() || s.look_command.is_some() => (IS_PUBLIC, RED),
+        // Not seen to be public now: private once, or not read since.
+        Link::Public => ("이 주소가 공개 인터넷에 열린 것을 보고 휴대폰 연결을 멈췄어요", RED),
         Link::Ready => ("준비됐어요", GREEN),
         Link::Unknown => ("Tailscale 상태를 읽지 못했어요", TEXT),
     };
@@ -118,10 +121,17 @@ fn way_items(s: &PhoneStatus, pairing: bool) -> Vec<Item> {
                 items.push(text(format!("같은 포트의 {other_paths}도 함께 비공개가 돼요"), AMBER));
             }
         }
-        Link::Public => {
-            items.push(text("Wovi가 바꿀 수 없는 설정이에요. 이 명령으로 어디가 열려 있는지 확인해 주세요", TEXT));
-            items.push(Item::Copy("phone-serve-status", "tailscale serve status".into()));
-        }
+        Link::Public => match &s.look_command {
+            Some(look) => {
+                items.push(text("Wovi가 바꿀 수 없는 설정이에요. 이 명령으로 어디가 열려 있는지 확인해 주세요", TEXT));
+                items.push(Item::Copy("phone-look-command", look.clone()));
+            }
+            None => {
+                let said = "비공개인 것을 두 번 이어서 확인하면 저절로 다시 열려요. Tailscale이 꺼져 있으면 켜 주세요";
+                items.push(text(said, TEXT));
+                items.push(Item::Buttons(vec![("다시 확인", Command::Again)]));
+            }
+        },
         Link::Unknown => items.extend(s.reason.as_ref().map(|why| text(why, FAINT))),
         _ => {}
     }
@@ -160,15 +170,18 @@ fn way_items(s: &PhoneStatus, pairing: bool) -> Vec<Item> {
     items
 }
 
+fn unsaved_text(unsaved: Unsaved) -> &'static str {
+    match unsaved {
+        Unsaved::TurnedOff => "지금은 껐지만 저장하지 못했어요. 백엔드를 다시 켜면 다시 열릴 수 있어요",
+        Unsaved::Disconnected => "지금은 끊었지만 저장하지 못했어요. 백엔드를 다시 켜면 되살아날 수 있어요",
+    }
+}
+
 /// What went wrong with the list or the file, above everything the user may do next.
 fn trouble_items(s: &PhoneStatus) -> Vec<Item> {
     let mut items = Vec::new();
     if let Some(unsaved) = s.unsaved {
-        let said = match unsaved {
-            Unsaved::TurnedOff => "지금은 껐지만 저장하지 못했어요. 백엔드를 다시 켜면 다시 열릴 수 있어요",
-            Unsaved::Disconnected => "지금은 끊었지만 저장하지 못했어요. 백엔드를 다시 켜면 되살아날 수 있어요",
-        };
-        items.push(text(said, RED));
+        items.push(text(unsaved_text(unsaved), RED));
         // Whichever it was: turning it on or off to what it is writes the whole file again.
         items.push(Item::Buttons(vec![("다시 시도", Command::Enable(s.enabled))]));
     }
@@ -194,8 +207,7 @@ fn news(old: Option<&PhoneStatus>, new: &PhoneStatus) -> Vec<ToastSpec> {
     let begins = |link| is(new, link) && old.is_none_or(|old| !is(old, link));
     let mut out = Vec::new();
     if begins(Link::Public) {
-        let said = "이 주소가 공개 인터넷에 열려 있어요. 안전을 위해 휴대폰 연결을 멈췄어요";
-        out.push(ToastSpec::new(Severity::Error, said).with_key("phone-public"));
+        out.push(ToastSpec::new(Severity::Error, IS_PUBLIC).with_key("phone-public"));
     }
     if begins(Link::PortMoved) {
         let said = "휴대폰 연결의 포트가 바뀌었어요. 명령을 다시 실행해 주세요";
@@ -216,6 +228,8 @@ fn news(old: Option<&PhoneStatus>, new: &PhoneStatus) -> Vec<ToastSpec> {
 /// The code on the card.
 struct Pairing {
     new: NewCode,
+    /// How much had been sent when it came in: what answers that can be from before the code.
+    since: u64,
     ends: Instant,
     /// The dark modules of the QR code, as runs: the row, and from where to where.
     runs: Vec<(i32, i32, i32)>,
@@ -224,10 +238,10 @@ struct Pairing {
 }
 
 impl Pairing {
-    fn new(new: NewCode) -> Option<Self> {
+    fn new(new: NewCode, since: u64) -> Option<Self> {
         let qr = QrCode::encode_text(&new.url, QrCodeEcc::Low).ok()?;
         let ends = Instant::now() + Duration::from_millis(new.expires_in_ms);
-        Some(Self { ends, runs: dark_runs(&qr), modules: qr.size() + 2 * QR_EDGE, new })
+        Some(Self { since, ends, runs: dark_runs(&qr), modules: qr.size() + 2 * QR_EDGE, new })
     }
 
     fn left(&self) -> Duration {
@@ -263,14 +277,18 @@ pub(super) struct PhoneCard {
     /// The code on the card ran out.
     expired: bool,
     help: bool,
-    /// What a button started and that isn't answered yet. The others wait in `queue`: none is lost,
-    /// least of all [끊기] and [끄기].
+    /// What a button started and that isn't answered yet. The others wait in `queue`: none is lost.
     running: Option<Command>,
     queue: VecDeque<Command>,
+    /// [끊기] and [끄기] on their way: they wait for nothing that is slow, as nothing in the backend
+    /// holds them up either.
+    urgent: Vec<Command>,
     /// The timer has asked and waits. Not told apart on the card.
     polling: bool,
-    /// Counts what was sent: an answer to anything but the last is out of date.
+    /// Counts what was sent, and which of it the status is from: an earlier one that comes in later
+    /// is out of date.
     sent: u64,
+    status_from: u64,
     asked_at: Option<Instant>,
     /// Why the last button didn't do it: stays until the next one.
     error: Option<String>,
@@ -298,10 +316,15 @@ fn preview() -> Option<&'static str> {
 }
 
 impl PhoneCard {
-    /// Takes over an answer. Returns what to tell the user.
-    fn answered(&mut self, new: PhoneStatus) -> Vec<ToastSpec> {
+    /// Takes over the answer to the `sent`-th question. Returns what to tell the user.
+    fn answered(&mut self, new: PhoneStatus, sent: u64) -> Vec<ToastSpec> {
+        self.unread = None;
+        if sent < self.status_from {
+            return Vec::new();
+        }
+        self.status_from = sent;
         let news = news(self.status.as_ref(), &new);
-        if self.pairing.is_some() {
+        if self.pairing.as_ref().is_some_and(|p| p.since < sent) || !new.enabled {
             let connected = self
                 .status
                 .as_ref()
@@ -316,7 +339,6 @@ impl PhoneCard {
         if !new.enabled || new.link != Link::Ready {
             self.expired = false;
         }
-        self.unread = None;
         self.status = Some(new);
         news
     }
@@ -328,6 +350,7 @@ impl PhoneCard {
         let every = if self.shown { ASK_EVERY } else { ASK_HIDDEN_EVERY };
         !self.polling
             && self.running.is_none()
+            && self.urgent.is_empty()
             && (self.shown || !too_old)
             && self.asked_at.is_none_or(|at| now.saturating_duration_since(at) >= every)
     }
@@ -339,14 +362,109 @@ impl PhoneCard {
             self.pairing = None;
             self.expired = false;
         }
-        if self.running.is_none() {
-            return *command != Command::Poll || !self.polling;
+        if *command == Command::Poll {
+            return !self.polling && self.running.is_none() && self.urgent.is_empty();
         }
-        let again = self.running.as_ref() == Some(command) || self.queue.contains(command);
-        if !again && !matches!(command, Command::Poll | Command::Again) {
+        if self.is_running(command) || self.queue.contains(command) {
+            return false;
+        }
+        if *command == Command::Enable(false) {
+            self.queue.clear();
+        }
+        // On and off reach the backend one after the other, or the first one could win.
+        let is_switch = |c: &Command| matches!(c, Command::Enable(_));
+        let switching = self.running.iter().chain(&self.urgent).any(is_switch);
+        let now = match command {
+            Command::Disconnect(_) => true,
+            Command::Enable(false) => !switching,
+            _ => self.running.is_none() && !switching,
+        };
+        if !now && *command != Command::Again {
             self.queue.push_back(command.clone());
         }
-        false
+        now
+    }
+
+    fn is_running(&self, command: &Command) -> bool {
+        self.running.as_ref() == Some(command) || self.urgent.contains(command)
+    }
+
+    /// Marks it as sent. Returns its number.
+    fn start(&mut self, command: &Command) -> u64 {
+        match command {
+            Command::Poll => self.polling = true,
+            Command::Disconnect(_) | Command::Enable(false) => self.urgent.push(command.clone()),
+            _ => self.running = Some(command.clone()),
+        }
+        if *command != Command::Poll {
+            self.error = None;
+        }
+        self.asked_at = Some(Instant::now());
+        self.sent += 1;
+        self.sent
+    }
+
+    /// Takes in what came back for the `sent`-th question. Returns what to tell the user, and what
+    /// to do next.
+    fn finish(
+        &mut self,
+        command: &Command,
+        sent: u64,
+        answer: anyhow::Result<Answer>,
+    ) -> (Vec<ToastSpec>, Option<Command>) {
+        match command {
+            Command::Poll => self.polling = false,
+            Command::Disconnect(_) | Command::Enable(false) => self.urgent.retain(|c| c != command),
+            _ => self.running = None,
+        }
+        let mut news = Vec::new();
+        match answer {
+            Ok(Answer::Status(status)) => {
+                let unsaved = status.unsaved.filter(|_| *command != Command::Poll);
+                news = self.answered(status, sent);
+                // [끊기] is on a toast too: then the card may not be there to say what became of it.
+                match unsaved {
+                    Some(unsaved) if !self.shown => {
+                        news.push(ToastSpec::new(Severity::Error, unsaved_text(unsaved)).with_key("phone-unsaved"));
+                    }
+                    None if matches!(command, Command::Disconnect(_)) => {
+                        news.push(ToastSpec::new(Severity::Info, "끊었어요"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Answer::Code(new)) => {
+                self.expired = false;
+                // Turned off meanwhile, or not looked at any more: nobody is to use it.
+                let wanted = self.shown && self.status.as_ref().is_none_or(|s| s.enabled);
+                self.pairing = Pairing::new(new, self.sent).filter(|_| wanted);
+                if self.pairing.is_none() {
+                    self.error = wanted.then(|| "QR을 만들지 못했어요. 다시 시도해 주세요".into());
+                    self.queue.push_back(Command::DropCode);
+                } else if let Some(status) = &mut self.status {
+                    status.code = CodeState::Waiting;
+                }
+            }
+            Err(e) if *command == Command::Poll => self.unread = Some(e.to_string()),
+            Err(e) => {
+                let what = match command {
+                    Command::Disconnect(_) => Some("기기를 끊지 못했어요"),
+                    Command::Enable(false) => Some("휴대폰 연결을 끄지 못했어요"),
+                    _ => None,
+                };
+                if let Some(what) = what.filter(|_| !self.shown) {
+                    let toast = ToastSpec::new(
+                        Severity::Error,
+                        format!("{what}. 설정의 휴대폰에서 보기에서 다시 시도해 주세요"),
+                    );
+                    news.push(toast.with_details(e.to_string()));
+                }
+                // No code because it was turned off meanwhile is no news.
+                let off = *command == Command::NewCode && self.status.as_ref().is_some_and(|s| !s.enabled);
+                self.error = (!off).then(|| e.to_string());
+            }
+        }
+        (news, self.queue.pop_front())
     }
 }
 
@@ -362,17 +480,8 @@ impl GraphEditor {
         if let Some(state) = preview() {
             return self.pretend(state, command);
         }
-        if command == Command::Poll {
-            self.phone.polling = true;
-        } else {
-            // What the timer asked may be from before this.
-            self.phone.polling = false;
-            self.phone.running = Some(command.clone());
-            self.phone.error = None;
-        }
-        self.phone.sent += 1;
-        self.phone.asked_at = Some(Instant::now());
-        let (sent, shown, backend) = (self.phone.sent, self.phone.shown, self.local_backend().clone());
+        let sent = self.phone.start(&command);
+        let (shown, backend) = (self.phone.shown, self.local_backend().clone());
         cx.spawn(async move |this, cx| {
             let asked = command.clone();
             let answer = cx.background_executor().spawn(async move {
@@ -387,52 +496,18 @@ impl GraphEditor {
             });
             let answer = answer.await;
             this.update(cx, |this, cx| {
-                if this.phone.sent == sent {
-                    this.phone_answered(command, answer, cx);
+                let (news, next) = this.phone.finish(&command, sent, answer);
+                for toast in news {
+                    this.notice_spec(toast);
                 }
+                if let Some(next) = next {
+                    this.phone_command(next, cx);
+                }
+                cx.notify();
             })
             .ok();
         })
         .detach();
-    }
-
-    fn phone_answered(&mut self, command: Command, answer: anyhow::Result<Answer>, cx: &mut Context<Self>) {
-        let phone = &mut self.phone;
-        (phone.running, phone.polling) = (None, false);
-        let mut news = Vec::new();
-        match answer {
-            Ok(Answer::Status(status)) => {
-                let gone = matches!(command, Command::Disconnect(_)) && status.unsaved != Some(Unsaved::Disconnected);
-                news = phone.answered(status);
-                if gone {
-                    news.push(ToastSpec::new(Severity::Info, "끊었어요"));
-                }
-            }
-            Ok(Answer::Code(new)) => {
-                phone.expired = false;
-                phone.pairing = Pairing::new(new);
-                match (&phone.pairing, &mut phone.status) {
-                    (None, _) => phone.error = Some("QR을 만들지 못했어요. 다시 시도해 주세요".into()),
-                    // So that the next answer isn't the first to say so.
-                    (_, Some(status)) => status.code = CodeState::Waiting,
-                    _ => {}
-                }
-                // Not looked at any more: nobody is to use it.
-                if phone.pairing.is_none() || !phone.shown {
-                    phone.queue.push_back(Command::DropCode);
-                }
-            }
-            Err(e) if command == Command::Poll => phone.unread = Some(e.to_string()),
-            Err(e) => phone.error = Some(e.to_string()),
-        }
-        let next = phone.queue.pop_front();
-        for toast in news {
-            self.notice_spec(toast);
-        }
-        if let Some(next) = next {
-            self.phone_command(next, cx);
-        }
-        cx.notify();
     }
 
     /// Esc. Whether there was a code to close.
@@ -490,7 +565,7 @@ impl GraphEditor {
             let mut all = self.phone.focus.borrow_mut();
             all.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
         };
-        let running = self.phone.running.as_ref() == Some(&command);
+        let running = self.phone.is_running(&command) || self.phone.queue.contains(&command);
         let label = match (&command, running) {
             (Command::NewCode, true) => "만드는 중…",
             (Command::Again, true) => "확인하는 중…",
@@ -653,6 +728,7 @@ impl GraphEditor {
             );
         body = body.child(div().flex().child(help));
         if phone.help {
+            let store = crate::store::Store::open_default().root().display().to_string();
             for (title, said) in HELP {
                 body = body.child(
                     div()
@@ -660,7 +736,7 @@ impl GraphEditor {
                         .text_xs()
                         .line_height(relative(1.5))
                         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(*title))
-                        .child(div().text_color(rgb(MUTED)).child(*said)),
+                        .child(div().text_color(rgb(MUTED)).child(said.replace("{저장소}", &store))),
                 );
             }
         }
@@ -700,6 +776,7 @@ const EXAMPLES: &[&str] = &[
     "port-moved",
     "public",
     "public-other",
+    "public-wait",
     "no-room",
     "ready",
     "other-paths",
@@ -740,7 +817,7 @@ fn example(state: &str) -> PhoneStatus {
             "https-off" => Link::HttpsOff,
             "no-route" => Link::NoRoute,
             "port-moved" => Link::PortMoved,
-            "public" | "public-other" => Link::Public,
+            "public" | "public-other" | "public-wait" => Link::Public,
             "no-room" => Link::NoRoom,
             "unknown" => Link::Unknown,
             _ => Link::Ready,
@@ -755,6 +832,7 @@ fn example(state: &str) -> PhoneStatus {
             s.command = Some("tailscale serve --bg --https=443 http://127.0.0.1:50123".into());
             s.devices = vec![device(0)];
         }
+        "public-other" => s.look_command = Some("tailscale serve status".into()),
         "public" => {
             s.command = Some("tailscale serve --bg --https=443 http://127.0.0.1:7879".into());
             s.other_paths = vec!["/foo".into()];
@@ -799,7 +877,7 @@ impl GraphEditor {
         self.phone.help = state == "help";
         self.phone.expired = state == "expired";
         if state == "code" {
-            self.phone.pairing = Pairing::new(example_code());
+            self.phone.pairing = Pairing::new(example_code(), 0);
         }
     }
 
@@ -813,7 +891,7 @@ impl GraphEditor {
                 s.link = if on { Link::Ready } else { Link::Checking };
             }
             Command::NewCode => {
-                self.phone.pairing = Pairing::new(example_code());
+                self.phone.pairing = Pairing::new(example_code(), 0);
                 self.phone.expired = false;
                 s.code = CodeState::Waiting;
             }

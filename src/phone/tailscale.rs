@@ -373,6 +373,11 @@ pub(super) fn close_command(mac_app: bool, https_port: u16) -> String {
     format!("{} serve --https={https_port} --set-path=/ off", typed(mac_app))
 }
 
+/// Shows every way there is.
+pub(super) fn look_command(mac_app: bool) -> String {
+    format!("{} serve status", typed(mac_app))
+}
+
 #[cfg(test)]
 #[path = "tailscale_tests.rs"]
 mod tests;

@@ -338,14 +338,12 @@ impl Server {
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
                     Ok((sock, _)) => {
-                        let cap = limits
-                            .as_ref()
-                            .map_or(usize::MAX, |limits| limits.max_connections);
-                        let guard = match inside_connections.register(&sock, cap) {
-                            Ok(Some(guard)) => guard,
-                            _ => continue,
-                        };
                         if let Some(limits) = &limits {
+                            let cap = limits.max_connections;
+                            let guard = match inside_connections.register(&sock, cap) {
+                                Ok(Some(guard)) => guard,
+                                _ => continue,
+                            };
                             let limits = limits.clone();
                             let registry = inside_connections.clone();
                             let messages = inside_messages.clone();
@@ -357,7 +355,7 @@ impl Server {
                             continue;
                         }
                         use util::RefinedTcpStream;
-                        let (mut read_closable, mut write_closable) = match ssl {
+                        let (read_closable, write_closable) = match ssl {
                             None => RefinedTcpStream::new(sock),
                             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
                             Some(ref ssl) => {
@@ -374,8 +372,6 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        read_closable.set_guard(guard.clone());
-                        write_closable.set_guard(guard);
                         Ok(ClientConnection::new(write_closable, read_closable))
                     }
                     Err(e) => Err(e),
@@ -427,7 +423,8 @@ impl Server {
         })
     }
 
-    /// Stops accepting and shuts down every connected socket. Does not wait for the port.
+    /// Stops accepting and, on a server with [`Limits`], shuts down every connected socket. Does
+    /// not wait for the port.
     pub fn close(&self) {
         self.connections.close();
         if self.close.swap(true, Relaxed) {

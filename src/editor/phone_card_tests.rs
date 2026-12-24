@@ -48,6 +48,7 @@ fn phone_each_state_says_what_table_6_2_has() {
             &["tailscale serve status"],
             &[],
         ),
+        ("public-wait", "이 주소가 공개 인터넷에 열린 것을 보고 휴대폰 연결을 멈췄어요", &[], &[again]),
         ("no-room", "Tailscale의 443, 8443, 10443이 모두 쓰이고 있어요. 하나를 비워 주세요", &[], &[again]),
         ("ready", "준비됐어요", &["https://wovi-preview.tail1234.ts.net"], &["휴대폰 연결"]),
         ("unknown", "Tailscale 상태를 읽지 못했어요", &[], &[again]),
@@ -138,7 +139,7 @@ fn phone_news_is_told_once_and_old_devices_are_none() {
 fn with_code(devices: Vec<PhoneDevice>) -> PhoneCard {
     PhoneCard {
         status: Some(PhoneStatus { code: CodeState::Waiting, devices, ..example("ready") }),
-        pairing: Pairing::new(example_code()),
+        pairing: Pairing::new(example_code(), 0),
         shown: true,
         ..Default::default()
     }
@@ -151,9 +152,9 @@ fn phone_a_code_goes_from_the_card_when_it_is_no_use_any_more() {
     let devices = example("devices").devices;
 
     let mut card = with_code(vec![]);
-    card.answered(status(CodeState::Waiting, vec![]));
+    card.answered(status(CodeState::Waiting, vec![]), 1);
     assert!(card.pairing.is_some());
-    assert_eq!(card.answered(status(CodeState::None, devices[..1].to_vec())).len(), 1);
+    assert_eq!(card.answered(status(CodeState::None, devices[..1].to_vec()), 2).len(), 1);
     assert_eq!((card.pairing.is_some(), card.expired), (false, false), "a phone used it");
 
     for (new, expired) in [
@@ -163,34 +164,95 @@ fn phone_a_code_goes_from_the_card_when_it_is_no_use_any_more() {
         (example("off"), false),
     ] {
         let mut card = with_code(vec![]);
-        card.answered(new);
+        card.answered(new, 1);
         assert_eq!((card.pairing.is_some(), card.expired), (false, expired));
     }
 }
 
-/// [끊기] and [끄기] are never lost behind something slow, and the timer never holds them up.
+fn sent(card: &mut PhoneCard, command: Command) -> Option<u64> {
+    card.take(&command).then(|| card.start(&command))
+}
+
+/// [끊기] and [끄기] go out at once, whatever slow thing is under way; the others wait their turn.
 #[test]
-fn phone_a_press_is_never_lost() {
+fn phone_a_press_is_never_lost_and_disconnecting_never_waits() {
     let mut card = with_code(vec![]);
-    card.polling = true;
-    assert!(card.take(&Command::Disconnect("a".into())), "the timer's question doesn't count");
-    assert!(!card.take(&Command::Poll), "one at a time");
-    card.running = Some(Command::NewCode);
-    for command in [
-        Command::Disconnect("a".into()),
-        Command::Poll,
-        Command::NewCode,
-        Command::Again,
-        Command::Disconnect("a".into()),
-        Command::Disconnect("b".into()),
-    ] {
-        assert!(!card.take(&command));
-    }
+    let cut = |id: &str| Command::Disconnect(id.into());
+    assert!(sent(&mut card, Command::Poll).is_some());
+    assert!(sent(&mut card, Command::Poll).is_none(), "one at a time");
+    assert!(sent(&mut card, Command::Again).is_some(), "the timer's question doesn't count");
+    assert!(sent(&mut card, cut("a")).is_some());
+    assert!(sent(&mut card, cut("a")).is_none(), "pressed twice");
+    assert!(sent(&mut card, cut("b")).is_some());
+    assert!(sent(&mut card, Command::NewCode).is_none());
+    assert!(sent(&mut card, Command::NewCode).is_none());
+    assert!(card.queue == [Command::NewCode]);
     assert!(card.pairing.is_some());
-    assert!(!card.take(&Command::Enable(false)));
+    assert!(sent(&mut card, Command::Enable(false)).is_some());
     assert!(card.pairing.is_none(), "off the screen at once");
-    let waiting = [Command::Disconnect("a".into()), Command::Disconnect("b".into()), Command::Enable(false)];
-    assert!(card.queue == waiting);
+    assert!(card.queue.is_empty(), "no code once it is off");
+
+    // On and off get there in the order they were pressed.
+    assert!(sent(&mut card, Command::Enable(true)).is_none());
+    let (_, next) = card.finish(&Command::Enable(false), 5, Ok(Answer::Status(example("off"))));
+    assert!(next == Some(Command::Enable(true)));
+    card.running = None;
+    assert!(sent(&mut card, Command::Enable(true)).is_some());
+    assert!(sent(&mut card, Command::Enable(false)).is_none());
+    assert!(card.queue == [Command::Enable(false)]);
+}
+
+/// What was asked first can be answered last.
+#[test]
+fn phone_an_answer_from_before_changes_nothing() {
+    let devices = example("devices");
+    let mut card = PhoneCard { status: Some(devices.clone()), shown: true, ..Default::default() };
+    let again = sent(&mut card, Command::Again).unwrap();
+    let cut = Command::Disconnect(devices.devices[0].id.clone());
+    let cut_at = sent(&mut card, cut.clone()).unwrap();
+    let left = PhoneStatus { devices: devices.devices[1..].to_vec(), ..devices.clone() };
+    let (told, _) = card.finish(&cut, cut_at, Ok(Answer::Status(left.clone())));
+    assert_eq!(told.iter().map(|t| t.message.as_str()).collect::<Vec<_>>(), ["끊었어요"]);
+    let (told, _) = card.finish(&Command::Again, again, Ok(Answer::Status(devices.clone())));
+    assert!(told.is_empty(), "it isn't connected again");
+    assert!(card.status == Some(left) && card.running.is_none() && card.urgent.is_empty());
+
+    // Nor does it take a code away that was made since.
+    let cut = Command::Disconnect("b".into());
+    let code = sent(&mut card, Command::NewCode).unwrap();
+    let cut_at = sent(&mut card, cut.clone()).unwrap();
+    card.finish(&Command::NewCode, code, Ok(Answer::Code(example_code())));
+    card.finish(&cut, cut_at, Ok(Answer::Status(example("ready"))));
+    assert!(card.pairing.is_some());
+    // One that comes when it was turned off is dropped, and so is why there is none.
+    for answer in [Ok(Answer::Code(example_code())), Err(anyhow::anyhow!("아직"))] {
+        let made = answer.is_ok();
+        let mut card = PhoneCard { status: Some(example("off")), shown: true, ..Default::default() };
+        let code = sent(&mut card, Command::NewCode).unwrap();
+        let (_, next) = card.finish(&Command::NewCode, code, answer);
+        assert!(card.pairing.is_none() && card.error.is_none());
+        assert_eq!(next == Some(Command::DropCode), made);
+    }
+}
+
+/// [끊기] on a toast is pressed where the card isn't seen: what went wrong is told there too.
+#[test]
+fn phone_what_fails_away_from_the_card_is_told_in_a_toast() {
+    let told = |shown: bool, command: Command, answer: anyhow::Result<Answer>| {
+        let mut card = PhoneCard { status: Some(example("devices")), shown, ..Default::default() };
+        let at = sent(&mut card, command.clone()).unwrap();
+        let (toasts, _) = card.finish(&command, at, answer);
+        toasts.into_iter().map(|t| (t.severity, t.message)).collect::<Vec<_>>()
+    };
+    let cut = || Command::Disconnect("a".into());
+    let failed = || Err(anyhow::anyhow!("백엔드에 닿지 못했어요. 다시 시도해 주세요"));
+    let unsaved = || Ok(Answer::Status(PhoneStatus { devices: vec![], ..example("unsaved") }));
+    let away = told(false, cut(), failed());
+    assert_eq!((away.len(), away[0].0), (1, Severity::Error));
+    assert!(away[0].1.starts_with("기기를 끊지 못했어요"));
+    assert_eq!(told(false, cut(), unsaved()), [(Severity::Error, unsaved_text(Unsaved::Disconnected).to_string())]);
+    assert!(told(true, cut(), failed()).is_empty() && told(true, cut(), unsaved()).is_empty(), "the card says so");
+    assert!(told(false, Command::Poll, failed()).is_empty() && told(false, Command::DropCode, failed()).is_empty());
 }
 
 #[test]
@@ -231,7 +293,7 @@ fn phone_the_qr_code_says_the_address() {
     let n = qr.size();
     // Version 3, all of it in one block: what follows needn't put blocks back together.
     assert_eq!((n, qr.error_correction_level()), (29, QrCodeEcc::Low));
-    let pairing = Pairing::new(new.clone()).unwrap();
+    let pairing = Pairing::new(new.clone(), 0).unwrap();
     assert_eq!(pairing.modules, n + 8);
     let mut dark = vec![false; (n * n) as usize];
     for &(y, from, to) in &pairing.runs {

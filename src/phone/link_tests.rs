@@ -1020,12 +1020,15 @@ fn a_public_way_stops_everything_until_it_is_private_again() {
         for _ in 0..3 {
             assert_eq!(rig.read(), Link::Public);
             assert!(!rig.link.accepting());
+            let status = rig.link.status();
+            assert_eq!((status.command, status.look_command), (None, None), "it isn't known to be public now");
         }
     }
     rig.serve(ways(&[(443, 7879)]));
     assert_eq!(rig.read(), Link::Public);
     assert!(!rig.link.accepting(), "once is not enough");
-    assert_eq!(rig.link.status().command.as_deref(), Some(command));
+    let nothing_to_do = |rig: &Rig| (rig.link.status().command, rig.link.status().look_command) == (None, None);
+    assert!(nothing_to_do(&rig), "it is private already");
     rig.runs(|_| Ran::Failed);
     rig.read();
     rig.serve(ways(&[(443, 7879)]));
@@ -1033,6 +1036,15 @@ fn a_public_way_stops_everything_until_it_is_private_again() {
     assert_eq!(rig.read(), Link::Ready);
     assert!(rig.link.accepting());
     assert_eq!(rig.saved()["public_stop"], false);
+
+    // Public on another port as well: not ours to change, so only where to look.
+    let mut both = public(443, 7879);
+    both["TCP"] = json!({ "10000": { "TCPForward": "127.0.0.1:7879" } });
+    both["AllowFunnel"][format!("{NAME}:10000")] = json!(true);
+    rig.serve(both);
+    assert_eq!(rig.read(), Link::Public);
+    let status = rig.link.status();
+    assert_eq!((status.command, status.look_command.as_deref()), (None, Some("tailscale serve status")));
 }
 
 #[test]
