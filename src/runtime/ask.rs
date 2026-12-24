@@ -778,7 +778,7 @@ impl AgentRuntime {
                         AnswerError::Closed { reason: api.message.clone(), outcome: None }
                     }
                     Some(api) => AnswerError::Invalid(api.message.clone()),
-                    None => AnswerError::Invalid(format!("{e:#}")),
+                    None => AnswerError::Invalid(crate::remote::plain_error(&e)),
                 }),
             };
         }

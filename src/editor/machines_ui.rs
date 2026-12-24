@@ -597,7 +597,7 @@ impl GraphEditor {
                     _ => {
                         // The machine on screen is back on a new tunnel: follow the same graph there.
                         if active && !matches!(self.view, ViewState::Loading(_)) {
-                            let graph = Some(self.active_graph_id.clone()).filter(|g| !g.is_empty());
+                            let graph = self.graph_to_open_again();
                             self.open_graph(id, graph, cx);
                         }
                     }
@@ -976,6 +976,10 @@ impl GraphEditor {
                 self.connect_machine(machine, cx);
             }
             self.notice(format!("{label}에 연결하는 중이에요. 연결되면 바로 열어요."));
+            // The graph that was being opened isn't any more.
+            if matches!(self.view, ViewState::Loading(_)) {
+                self.view = self.view_to_return_to();
+            }
             cx.notify();
             return;
         };
@@ -1049,8 +1053,12 @@ impl GraphEditor {
         let Some(m) = self.machine(&machine) else { return };
         if m.connected() {
             self.open_graph(machine, Some(graph), cx);
-        } else if m.reconnect.retry_in(Instant::now()).is_some() || m.state == ConnState::Connecting {
+        } else if m.reconnect.retry_in(Instant::now()).is_some()
+            || matches!(m.state, ConnState::Connecting | ConnState::Installing)
+        {
+            let label = m.label().to_string();
             self.pending_open = Some(PendingOpen { nav_gen: self.nav_gen, machine, graph: Some(graph) });
+            self.notice(format!("{label}에 다시 연결하는 중이에요. 연결되면 바로 열어요."));
         } else if m.state != ConnState::Off {
             self.notice_error("그래프를 불러오지 못했어요: 연결이 끊겼어요. 다시 연결한 뒤 열어 주세요");
         }
@@ -1078,6 +1086,7 @@ impl GraphEditor {
         let msg = format!("그래프를 불러오지 못했어요: {}", plain_error(&e));
         if machine == self.active_machine {
             self.view = ViewState::Unavailable(msg);
+            self.failed_graph = Some(target);
         } else {
             // Stay where we were; the other machine's graph just didn't open.
             self.view = self.view_to_return_to();
@@ -1129,8 +1138,13 @@ impl GraphEditor {
 
     /// "다시 시도" on an unavailable view.
     pub(super) fn retry_view(&mut self, cx: &mut Context<Self>) {
-        let graph = Some(self.active_graph_id.clone()).filter(|g| !g.is_empty());
+        let graph = self.graph_to_open_again();
         self.open_graph(self.active_machine.clone(), graph, cx);
+    }
+
+    /// The graph `다시 시도` or a new connection of the machine on screen opens.
+    fn graph_to_open_again(&self) -> Option<String> {
+        graph_to_open_again(&self.view, self.failed_graph.as_deref(), &self.active_graph_id)
     }
 
     /// Puts `machine` on screen in one step: its backend, store, graph list, runtime and view
@@ -1179,6 +1193,7 @@ impl GraphEditor {
         }
         prev.shutdown();
         self.view = view;
+        self.failed_graph = None;
         if let Some(b) = &backend {
             self.store = b.store();
         }
@@ -1458,9 +1473,26 @@ impl GraphEditor {
     }
 }
 
+/// See `GraphEditor::graph_to_open_again`: the graph that failed while the view says so, not the one
+/// shown before it.
+fn graph_to_open_again(view: &ViewState, failed: Option<&str>, shown: &str) -> Option<String> {
+    let failed = failed.filter(|_| matches!(view, ViewState::Unavailable(_)));
+    Some(failed.unwrap_or(shown)).filter(|g| !g.is_empty()).map(String::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Request 597: `다시 시도` is about the graph that didn't open.
+    #[test]
+    fn trying_again_opens_the_graph_that_failed_not_the_one_before() {
+        let gone = ViewState::Unavailable("x".into());
+        assert_eq!(graph_to_open_again(&gone, Some("b"), "a").as_deref(), Some("b"));
+        assert_eq!(graph_to_open_again(&gone, None, "a").as_deref(), Some("a"));
+        assert_eq!(graph_to_open_again(&ViewState::Ready, Some("b"), "a").as_deref(), Some("a"));
+        assert_eq!(graph_to_open_again(&gone, None, ""), None, "the machine's own choice");
+    }
 
     #[test]
     fn renaming_or_folding_a_machine_keeps_its_connection() {

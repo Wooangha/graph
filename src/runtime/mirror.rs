@@ -850,7 +850,7 @@ impl AgentRuntime {
         // What the backend didn't send again, as this has it already.
         let same: Vec<u64> = decode(&v["requests_same"]);
         let mut tags: HashMap<u64, String> = decode(&v["request_tags"]);
-        let mut lost_some = requests.is_none();
+        let mut lost_some = false;
         let nodes: Vec<MirrorNode> =
             v["nodes"].as_array().into_iter().flatten().filter_map(MirrorNode::decode).collect();
         // `None` from a backend without agents' graph edits.
@@ -924,7 +924,9 @@ impl AgentRuntime {
         record_mirror_lock(held);
         if let Some(b) = &self.remote {
             let mut known = b.request_tags.lock().unwrap_or_else(|e| e.into_inner());
-            if lost_some {
+            // Unreadable ones (of a newer backend) are asked for again too, but with the next news:
+            // at once would be over and over.
+            if lost_some || requests.is_none() {
                 tags.clear();
             } else {
                 for id in decode::<Vec<u64>>(&v["requests_same"]) {
@@ -1372,6 +1374,13 @@ mod tests {
         assert_eq!(rt.apply_mirror(&v), 0, "the next poll is answered at once");
         assert!(tags().is_empty(), "and with all requests");
         assert!(!rt.lock().requests.contains_key(&1));
+
+        // A newer backend's that this app can't read: no rush, as asking again won't help.
+        let mut v = usage_snapshot(103, 0);
+        v["requests"] = json!([{ "id": "not a number" }]);
+        v["request_tags"] = json!({ "1": "a" });
+        assert_eq!(rt.apply_mirror(&v), 103);
+        assert!(tags().is_empty());
 
         // An older backend sends them all, without tags.
         let mut v = usage_snapshot(103, 0);

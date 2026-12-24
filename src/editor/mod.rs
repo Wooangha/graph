@@ -247,6 +247,8 @@ pub struct GraphEditor {
     view: machines_ui::ViewState,
     /// The last view that was not `Loading`.
     settled_view: Option<machines_ui::ViewState>,
+    /// The graph of the machine on screen that didn't open, while the view says so.
+    failed_graph: Option<String>,
     machine_dialog: Option<machine_dialog::MachineDialog>,
     remote_folder_picker: Option<remote_fs_modal::RemoteFolderPicker>,
     /// A remote folder picker to open at the next render (opening needs the window).
@@ -623,6 +625,7 @@ impl GraphEditor {
             nav_gen: 0,
             view: machines_ui::ViewState::Loading("그래프 여는 중…".into()),
             settled_view: None,
+            failed_graph: None,
             machine_dialog: None,
             remote_folder_picker: None,
             folder_picker_request: None,
@@ -993,7 +996,7 @@ impl GraphEditor {
             let got = cx.background_executor().spawn(async move { backend.set_settings(&s) }).await;
             this.update(cx, |this, cx| {
                 if let Err(e) = got {
-                    this.notice(format!("설정 저장 실패: {e:#}"));
+                    this.notice(format!("설정 저장 실패: {}", crate::remote::plain_error(&e)));
                     if this.active_machine == machine {
                         this.refresh_backend_settings(cx);
                     }
@@ -2330,7 +2333,7 @@ impl GraphEditor {
                                     this.notice(format!("열었어요: {shown}"));
                                     this.open_graph(machine, Some(meta.id), cx);
                                 }
-                                Err(e) => this.notice(format!("열기 실패: {e:#}")),
+                                Err(e) => this.notice(format!("열기 실패: {}", crate::remote::plain_error(&e))),
                             },
                             cx,
                         );

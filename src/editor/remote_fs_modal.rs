@@ -199,7 +199,7 @@ impl GraphEditor {
                     }
                     Err(error) => {
                         picker.missing = error.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 404);
-                        picker.error = Some(format!("{error:#}"));
+                        picker.error = Some(crate::remote::plain_error(&error));
                     }
                 }
                 cx.notify();
@@ -290,7 +290,7 @@ impl GraphEditor {
                                     .to_string()
                             }
                             Some(e) => format!("폴더를 만들지 못했어요: {}", e.message),
-                            None => format!("폴더를 만들지 못했어요: {error:#}"),
+                            None => format!("폴더를 만들지 못했어요: {}", crate::remote::plain_error(&error)),
                         };
                         match picker.new_folder.as_mut() {
                             Some(draft) => draft.error = Some(message),

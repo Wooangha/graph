@@ -588,8 +588,5 @@ pub(super) fn standin_on_answer(v: &serde_json::Value) -> Result<Option<Runtime>
 }
 
 fn remote_line(e: anyhow::Error) -> String {
-    match e.downcast_ref::<crate::remote::RemoteApiError>() {
-        Some(api) => api.message.clone(),
-        None => format!("{e:#}"),
-    }
+    crate::remote::plain_error(&e)
 }
