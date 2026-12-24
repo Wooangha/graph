@@ -217,6 +217,20 @@ fn a_limit_named_differently_by_turns_and_usage_is_one_line() {
     assert_eq!(lines(shown(Some(&turns), Some(&two), NOW)).len(), 3);
 }
 
+/// The CLI knows more weekly names than the documented ones, and a turn might tell them.
+#[test]
+fn a_weekly_limit_of_an_unknown_name_is_not_the_accounts() {
+    let usage =
+        asked(NOW - 300, &[("weekly_all", "", 20., LATER, "normal"), ("weekly_scoped", "Fable", 30., LATER, "normal")]);
+    let told = |names: &[(&str, f64, i64)]| lines(shown(Some(&turn(NOW, "allowed", names)), Some(&usage), NOW));
+    let (fable, apps) = (line("주간 · Fable", 30.), line("seven day oauth apps", 90.));
+    assert_eq!(
+        told(&[("seven_day", 0.25, LATER), ("seven_day_oauth_apps", 0.9, LATER)]),
+        [apps.clone(), line("주간", 25.), fable.clone()]
+    );
+    assert_eq!(told(&[("seven_day_oauth_apps", 0.9, LATER)]), [apps, line("주간", 20.), fable]);
+}
+
 #[test]
 fn a_limit_that_has_reset_shows_no_old_share() {
     let usage = asked(

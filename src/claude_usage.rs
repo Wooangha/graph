@@ -183,7 +183,9 @@ struct Reading {
 
 /// Which limit a window is: how long, and for whom ("" for the whole account).
 fn limit_of(w: &LimitWindow) -> (Option<u64>, String) {
-    let whom = w.label.split_once(" · ").map_or("", |(_, whom)| whom).to_lowercase();
+    // A name of any other form is a limit this doesn't know: its own, not the account's.
+    let whole = if matches!(w.label.as_str(), "5시간" | "주간") { "" } else { w.label.as_str() };
+    let whom = w.label.split_once(" · ").map_or(whole, |(_, whom)| whom).to_lowercase();
     // The turns name these two themselves; `/usage` has the server's name of the model.
     let family = ["opus", "sonnet"].into_iter().find(|f| whom.contains(f));
     let length = window_minutes(w);
