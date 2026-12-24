@@ -676,6 +676,11 @@ pub fn new_upload(own: &Path, shared: &Path, id: &str) -> anyhow::Result<(PathBu
 /// and with the time of now: `첨부 폴더 비우기` keeps what is new. `NotFound`: the file, or a part
 /// of it, isn't there any more.
 pub fn send_upload(root: &Path, from: &Path, name: &str, size: u64) -> std::io::Result<PathBuf> {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    send_upload_at(root, from, name, size, ms)
+}
+
+fn send_upload_at(root: &Path, from: &Path, name: &str, size: u64, ms: u128) -> std::io::Result<PathBuf> {
     let file = OpenOptions::new().write(true).open(from)?;
     match file.metadata()?.len().cmp(&size) {
         std::cmp::Ordering::Less => return Err(std::io::ErrorKind::NotFound.into()),
@@ -690,7 +695,6 @@ pub fn send_upload(root: &Path, from: &Path, name: &str, size: u64) -> std::io::
     let other = |e: std::io::Error| std::io::Error::other(e.to_string());
     let month = root.join(this_month());
     private_dir(root).and_then(|()| private_dir(&month)).map_err(other)?;
-    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
     move_into(&month, from, ms, name)
 }
 
@@ -2074,5 +2078,37 @@ mod tests {
         let path = save_named_bytes_in(&d.0, "", b"").unwrap();
         assert!(path.file_name().unwrap().to_string_lossy().ends_with("-file"));
         assert!(save_named_bytes("x", &vec![0u8; MAX_FILE_BYTES as usize + 1]).is_err());
+    }
+
+    /// The app puts files there too: one of the same name stays as it is.
+    #[test]
+    fn an_upload_is_not_written_over_a_file_that_is_there() {
+        let d = TempDir::new();
+        let (own, shared) = (d.0.join("own"), d.0.join("shared"));
+        let upload = |id: &str| {
+            let (root, path) = new_upload(&own, &shared, id).unwrap();
+            fs::write(&path, id).unwrap();
+            (root, path)
+        };
+        // All in the same millisecond.
+        let (root, path) = upload("1");
+        let first = send_upload_at(&root, &path, "a.txt", 1, 7).unwrap();
+        assert_eq!(first.file_name().unwrap(), "7-0-a.txt");
+        let month = first.parent().unwrap();
+        fs::write(month.join("7-1-a.txt"), "the app's").unwrap();
+        let (root, path) = upload("2");
+        let second = send_upload_at(&root, &path, "a.txt", 1, 7).unwrap();
+        assert_eq!(second.file_name().unwrap(), "7-2-a.txt");
+        for (name, text) in [("7-0-a.txt", "1"), ("7-1-a.txt", "the app's"), ("7-2-a.txt", "2")] {
+            assert_eq!(fs::read_to_string(month.join(name)).unwrap(), text);
+        }
+        // What is gone, or lost a part, isn't taken for the file, and leaves no name behind.
+        let count = || fs::read_dir(month).unwrap().count();
+        let (root, path) = upload("3");
+        assert_eq!(send_upload(&root, &path, "b.txt", 2).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(count(), 3);
+        send_upload(&root, &path, "b.txt", 1).unwrap();
+        assert_eq!(send_upload(&root, &path, "b.txt", 1).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(count(), 4);
     }
 }

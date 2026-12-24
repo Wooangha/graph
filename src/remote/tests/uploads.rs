@@ -568,49 +568,6 @@ fn nothing_deletes_a_file_that_was_sent() {
     }
 }
 
-/// The app puts files there too: one of the same name stays as it is.
-#[test]
-fn a_file_that_is_there_already_is_not_written_over() {
-    let dir = std::env::temp_dir().join(format!("wovi-over-{}", std::process::id()));
-    let (own, shared) = (dir.join("own"), dir.join("shared"));
-    let upload = |id: &str| {
-        let (root, path) = attachments::new_upload(&own, &shared, id).unwrap();
-        std::fs::write(&path, id).unwrap();
-        (root, path)
-    };
-    let (root, path) = upload("1");
-    let first = attachments::send_upload(&root, &path, "a.txt", 1).unwrap();
-    let month = first.parent().unwrap();
-    // The names of the next moments, with the first number.
-    let name = first.file_name().unwrap().to_str().unwrap();
-    let ms: u128 = name.split('-').next().unwrap().parse().unwrap();
-    for ms in ms..ms + 3000 {
-        std::fs::write(month.join(format!("{ms}-0-a.txt")), "the app's").unwrap();
-    }
-    let (root, path) = upload("2");
-    let second = attachments::send_upload(&root, &path, "a.txt", 1).unwrap();
-    assert!(second.file_name().unwrap().to_str().unwrap().ends_with("-1-a.txt"), "{second:?}");
-    assert_eq!(std::fs::read(&second).unwrap(), b"2");
-    for ms in ms..ms + 3000 {
-        assert_eq!(std::fs::read(month.join(format!("{ms}-0-a.txt"))).unwrap(), b"the app's");
-    }
-    // What is gone, or lost a part, isn't taken for the file, and leaves no name behind.
-    let count = || std::fs::read_dir(month).unwrap().count();
-    let before = count();
-    let (root, path) = upload("3");
-    for size in [2, 1] {
-        let sent = attachments::send_upload(&root, &path, "b.txt", size);
-        if size == 1 {
-            assert!(sent.is_ok());
-        } else {
-            assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::NotFound);
-            assert_eq!(count(), before);
-        }
-    }
-    assert_eq!(attachments::send_upload(&root, &path, "b.txt", 1).unwrap_err().kind(), std::io::ErrorKind::NotFound);
-    std::fs::remove_dir_all(&dir).ok();
-}
-
 // ───── 나.6: when they go ─────
 
 #[test]
@@ -766,35 +723,39 @@ fn a_file_that_vanished_is_uploaded_again() {
 
 // ───── 나.7: the bodies ─────
 
-#[test]
-fn slow_pieces_take_two_places_and_ten_seconds_at_most() {
+/// Two phones, the first of them `Phones`' own, where a body may take `body`; the token of the other.
+fn phones_with_body_limit(body: Duration) -> (Phones, String) {
     let p = off_phones();
-    let limits = crate::phone::limits();
-    assert_eq!(limits.body, Duration::from_secs(10));
-    p.f.hub.phone.set_limits(tiny_http::Limits { body: Duration::from_secs(3), ..limits });
+    p.f.hub.phone.set_limits(tiny_http::Limits { body, ..crate::phone::limits() });
     p.turn(true);
     p.ready();
     let (device, token) = p.connect("slow");
     let (_, other) = p.connect("other");
-    let p = Phones { token, device, ..p };
-    let id = p.create("a", 2000).json()["upload"].as_str().unwrap().to_string();
-    // Longer than what is read with the head.
-    let mut slow: Vec<TcpStream> = (0..2).map(|_| p.start_piece(&p.token, &id, 0, 2000)).collect();
-    for wire in &mut slow {
-        wire.write_all(b"x").unwrap();
+    (Phones { token, device, ..p }, other)
+}
+
+impl Phones {
+    /// Pieces of 2,000 bytes, more than what is read with the head, that stop after the first byte.
+    fn slow_pieces(&self, id: &str, count: usize) -> Vec<TcpStream> {
+        let piece = |_| {
+            let mut wire = self.start_piece(&self.token, id, 0, 2000);
+            wire.write_all(b"x").unwrap();
+            wire
+        };
+        (0..count).map(piece).collect()
     }
-    let began = Instant::now();
+}
+
+/// Nothing here is over by its time: whoever waited for a slow piece would wait for the hour.
+#[test]
+fn slow_pieces_take_two_places_at_most() {
+    let (p, other) = phones_with_body_limit(Duration::from_secs(3600));
+    let id = p.create("a", 2000).json()["upload"].as_str().unwrap().to_string();
+    let slow = p.slow_pieces(&id, 2);
     // Counted, not asked for: a piece to find out would take a place of its own.
     wait_until("the two are in", || p.uploads().pieces(&p.device) == 2);
     assert_eq!(p.put(&id, 0, b"").status, 503);
-    let more: Vec<TcpStream> = (0..14)
-        .map(|_| {
-            let mut wire = p.start_piece(&p.token, &id, 0, 2000);
-            wire.write_all(b"x").unwrap();
-            wire
-        })
-        .collect();
-    for mut wire in more {
+    for mut wire in p.slow_pieces(&id, 14) {
         // Not to the end of the connection: what is left of the piece is waited for.
         let mut status = [0; 12];
         wire.read_exact(&mut status).unwrap();
@@ -802,11 +763,19 @@ fn slow_pieces_take_two_places_and_ten_seconds_at_most() {
         assert_eq!(p.app("GET", "/api/ping", None)["ok"], true);
         assert_eq!(p.json(&other, "GET", &p.graph("brief"), &Value::Null).status, 200);
     }
-    // None of these waited for the slow ones.
-    let asked = began.elapsed();
-    let late: Vec<_> = slow.into_iter().map(|wire| read_reply(wire).no()).collect();
-    assert_eq!(late, [(408, "late".to_string()), (408, "late".to_string())]);
-    assert!(asked < MOMENT, "{asked:?}");
+    assert_eq!(p.uploads().pieces(&p.device), 2, "the slow ones are still there");
+    drop(slow);
+    wait_until("free again", || p.put(&id, 0, b"").status == 200);
+}
+
+#[test]
+fn a_slow_piece_ends_after_ten_seconds() {
+    assert_eq!(crate::phone::limits().body, Duration::from_secs(10));
+    let (p, _) = phones_with_body_limit(Duration::from_secs(3));
+    let id = p.create("a", 2000).json()["upload"].as_str().unwrap().to_string();
+    for wire in p.slow_pieces(&id, 2) {
+        assert_eq!(read_reply(wire).no(), (408, "late".to_string()));
+    }
     wait_until("free again", || p.put(&id, 0, b"").status == 200);
     assert_eq!(p.put(&id, 0, &[1; 2000]).json(), json!({ "offset": 2000 }));
     // What isn't a piece keeps its own limit.
