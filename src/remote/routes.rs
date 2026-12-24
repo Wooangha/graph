@@ -12,6 +12,14 @@ pub(super) fn api_err(code: u16, msg: impl Into<String>) -> (u16, String) {
     (code, msg.into())
 }
 
+/// Graph `gid`, which is open: this never opens one, as that can start its agents.
+fn open_graph(hub: &Hub, gid: &str) -> Result<Arc<crate::daemon::Loaded>, (u16, String)> {
+    hub.loaded(gid).ok_or_else(|| match hub.index().graph(gid) {
+        Some(_) => api_err(409, "the graph isn't open"),
+        None => api_err(404, format!("unknown graph {gid:?}")),
+    })
+}
+
 /// Whether a call changes what the backend saves, so it is refused once the backend is stopping.
 /// A new route counts as one unless it is named here.
 pub(super) fn changes_state(method: &tiny_http::Method, segs: &[&str]) -> bool {
@@ -122,11 +130,13 @@ pub(super) fn route<'a>(
         (Get, ["api", "g", gid, "brief"]) => return brief(hub, gid, query),
         // How the graph is laid out, when `brief` says that changed. It must not load the graph either.
         (Get, ["api", "g", gid, "map"]) => {
-            let loaded = hub.loaded(gid).ok_or_else(|| match hub.index().graph(gid) {
-                Some(_) => api_err(409, "the graph isn't open"),
-                None => api_err(404, format!("unknown graph {gid:?}")),
-            })?;
-            return Ok(map(&loaded.rt.lock()));
+            return Ok(map(&open_graph(hub, gid)?.rt.lock()));
+        }
+        // A request and all that came of it (phone-screens spec 2.4). It must not load the graph.
+        (Get, ["api", "g", gid, "request", id, "flow"]) => {
+            let id: u64 = id.parse().map_err(|_| api_err(400, "the request id must be a number"))?;
+            let flow = flow(&open_graph(hub, gid)?.rt.lock(), id);
+            return flow.ok_or_else(|| api_err(404, "no such request; it may be pruned"));
         }
         // The only way for a screen to open a graph: that may start its agents (mobile spec 3.1).
         (Post, ["api", "g", gid, "open"]) => {

@@ -46,6 +46,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod brief;
 mod client;
+mod jobs;
 mod mirror_log;
 mod once;
 mod phone_port;
@@ -56,6 +57,7 @@ mod uploads;
 
 use brief::*;
 pub use client::*;
+use jobs::flow;
 pub use once::Once;
 pub use phone_port::PhonePort;
 use routes::*;
@@ -69,6 +71,7 @@ pub use tunnel::*;
 mod tests {
     mod body_cleanup;
     mod brief;
+    mod jobs;
     mod log_parts;
     mod phone;
     mod phone_routes;

@@ -12,7 +12,9 @@ use crate::inbox::{
     display_name, plain_text,
 };
 use crate::model::Graph;
-use crate::runtime::{Ask, AskOutcome, Party, Request, RequestStatus};
+use crate::runtime::{
+    Ask, AskOutcome, Family, Party, REPLY_CHARS, Request, RequestStatus, first_line, first_of_reply, title_of,
+};
 
 use super::Hub;
 
@@ -39,6 +41,9 @@ impl GraphInbox {
         self.questions == other.questions && self.replies == other.replies
     }
 }
+
+/// How many agents a reply names (`who`).
+const WHO: usize = 3;
 
 /// What a graph's part is made from.
 struct Source<'a> {
@@ -118,7 +123,8 @@ impl Source<'_> {
         })
     }
 
-    fn reply(&self, r: &Request) -> Option<InboxReply> {
+    /// `family`: that of a graph's requests, made once for all its replies.
+    fn reply(&self, r: &Request, family: &Family, is_open: bool) -> Option<InboxReply> {
         let defaulted = r.ask.as_ref().filter(|a| matches!(a.outcome, Some(AskOutcome::Default)));
         let (kind, node) = match (defaulted, r.from) {
             (Some(_), Party::Node(node)) => (ReplyKind::Default, node),
@@ -126,6 +132,16 @@ impl Source<'_> {
             _ => return None,
         };
         let text = plain_text(r.reply.as_deref().unwrap_or_default());
+        let (first, below) = match defaulted {
+            Some(ask) => (ask.default.as_deref().and_then(|text| first_line(text, REPLY_CHARS)), Vec::new()),
+            None => (first_of_reply(r).map(String::from), family.below(r.id)),
+        };
+        let mut others: Vec<u64> = Vec::new();
+        for to in below.iter().map(|r| r.to).filter(|to| *to != node) {
+            if !others.contains(&to) {
+                others.push(to);
+            }
+        }
         Some(InboxReply {
             graph: self.id.to_string(),
             graph_name: display_name(self.name),
@@ -137,6 +153,12 @@ impl Source<'_> {
             preview: text.chars().take(PREVIEW_CHARS).collect(),
             truncated: text.chars().count() > PREVIEW_CHARS,
             ask: defaulted.map(plain_ask),
+            title: title_of(self.graph, r).map(String::from),
+            first,
+            created_ms: r.created_ms,
+            jobs: below.len(),
+            agents: others.len(),
+            who: if is_open { others.into_iter().take(WHO).collect() } else { Vec::new() },
         })
     }
 
@@ -152,7 +174,11 @@ impl Source<'_> {
         let mut newest: Vec<&Request> = self.requests.values().copied().filter(|r| r.is_inbox_reply()).collect();
         newest.sort_by_key(|r| std::cmp::Reverse((r.finished_ms.unwrap_or(r.created_ms), r.id)));
         newest.truncate(REPLIES_PER_GRAPH);
-        let replies: Vec<InboxReply> = newest.into_iter().filter_map(|r| self.reply(r)).collect();
+        let replies: Vec<InboxReply> = {
+            let family = Family::of(self.graph, self.requests.values().copied());
+            // Made from its runtime, it is open.
+            newest.into_iter().filter_map(|r| self.reply(r, &family, version.is_some())).collect()
+        };
         GraphInbox { version, name: self.name.to_string(), questions, replies }
     }
 }
@@ -279,17 +305,24 @@ impl Hub {
     /// the request is unknown, or the request was pruned. A graph that is not loaded is not
     /// loaded for this: its state file is read.
     pub fn request_text(&self, graph: &str, id: u64) -> Option<RequestText> {
-        let text = |r: &Request| RequestText {
+        let text = |graph: &Graph, r: &Request| RequestText {
             id: r.id,
             content: r.content.clone(),
             reply: r.reply.clone(),
             ask: r.ask.as_ref().map(plain_ask),
             added: r.added.clone(),
+            title: title_of(graph, r).map(String::from),
         };
         self.index().graph(graph)?;
         match self.loaded(graph) {
-            Some(g) => g.rt.lock().requests.get(&id).map(text),
-            None => self.store.load_state(graph).ok()?.requests.iter().find(|r| r.id == id).map(text),
+            Some(g) => {
+                let s = g.rt.lock();
+                s.requests.get(&id).map(|r| text(&s.graph, r))
+            }
+            None => {
+                let project = self.store.load_state(graph).ok()?;
+                project.requests.iter().find(|r| r.id == id).map(|r| text(&project.graph, r))
+            }
         }
     }
 }

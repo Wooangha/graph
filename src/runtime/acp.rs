@@ -609,12 +609,15 @@ fn is_web_tool(tool: &Value) -> bool {
     let kind = tool["kind"].as_str().unwrap_or("");
     kind == "fetch"
         || kind != "execute"
-            && ["title", "name", "toolName"].iter().filter_map(|k| tool[*k].as_str()).any(|name| {
-                let name = name.trim().to_ascii_lowercase();
-                WEB_TOOLS.iter().any(|w| name.starts_with(w))
-                    || name.starts_with("browser_")
-                    || name.contains("_browser_")
-            })
+            && ["title", "name", "toolName"]
+                .iter()
+                .filter_map(|k| tool[*k].as_str())
+                .any(|name| names_web_tool(&name.trim().to_ascii_lowercase()))
+}
+
+/// Whether `name`, in small letters, is of one of agy's tools that go online.
+pub fn names_web_tool(name: &str) -> bool {
+    WEB_TOOLS.iter().any(|w| name.starts_with(w)) || name.starts_with("browser_") || name.contains("_browser_")
 }
 
 /// agy's call to a tool of another MCP server (agy reports it as `execute`): whether that server
