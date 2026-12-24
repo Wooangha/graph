@@ -370,7 +370,12 @@ fn what_a_phone_gets_has_nothing_private_in_it() {
         let what = what.replace("{g}", &g).replace("{node}", &p.f.node.to_string());
         seen.iter().find(|(asked, _)| *asked == what).unwrap_or_else(|| panic!("{what}")).1.json()
     };
-    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    // Sorted: with the app, `serde_json` keeps them as they were put in.
+    let keys = |v: &Value| {
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
     assert_eq!(keys(&of("GET /api/ping")), ["access", "app_version", "build_id", "ok", "started_ms"]);
     let graphs = of("GET /api/graphs");
     assert_eq!(keys(&graphs), ["inbox_rev", "index", "started_ms", "status"]);

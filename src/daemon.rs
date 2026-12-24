@@ -668,7 +668,7 @@ impl Hub {
     }
 
     /// As if the last save of graph `id` had failed with `error`.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn set_save_error(&self, id: &str, error: &str) {
         self.save_errors.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), error.to_string());
     }
