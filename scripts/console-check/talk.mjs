@@ -17,6 +17,12 @@ const scroll=(p,to)=>p.js(async to=>{const b=$("log");b.scrollTop=to<0?b.scrollH
 const kick=async p=>{p.s.shop.tag++;await p.js(()=>{kick();});};
 const near=async(what,want,by=2)=>{let last;await until(`${want} 가까이`,async()=>{last=await what();return last!==null&&Math.abs(last-want)<=by;}).catch(()=>{throw new Error(`${want}이어야 하는데 ${last}`);});};
 
+// Its first line is further back than the log that is asked for: whose it is, the PC says.
+async function longTurn(fx){
+  const p=await on(fx,"deep",HEAD);await p.shows("#log .p-alone","시험을 하나씩");await p.shows("#log .p-alone",/\d+단계 넘게/);await p.shows("#log .p-alone","중지");same(await looks(p),[]);
+  p.s.shop.finish(1,553,LONG);await p.js(()=>{kick();});await until("답이 됨",()=>p.js(()=>!document.querySelector("#log .p-alone")));await near(()=>from(p,"결제를 두 단계로"),12);await p.end();
+}
+
 const parts={
   // 9.7.2: from the home, by its first line; the last line is far below.
   async opens(fx){
@@ -43,10 +49,13 @@ const parts={
     shop.set(1,{status:"running",does:"답을 쓰는 중"});shop.jobs=shop.jobs.filter(j=>j.id===553).map(j=>({...j,state:"running"}));
     for(const n of [300,1500,2700]){shop.drafts[1]=LONG.slice(0,n).slice(-2000);await kick(p);await until("자람 "+n,()=>p.js(n=>(document.querySelector("#log .p-draft")?.textContent.length||0)>n*.8,n));}
     await near(()=>from(p,"결제를 두 단계로"),12);
-    // Read on in it: it stays there while it grows.
-    await scroll(p,await where(p)+400);const at=await where(p);shop.drafts[1]=LONG.slice(0,3100).slice(-2000);await kick(p);await wait(300);await near(()=>where(p),at);await scroll(p,-1);
     shop.finish(1,553,LONG);await p.js(()=>{kick();});await until("답이 됨",()=>p.js(()=>!document.querySelector("#log .p-draft,#log .p-nowcard")));await near(()=>from(p,"결제를 두 단계로"),12);
     same(await p.js(()=>[document.activeElement.id,$("msg").value]),["msg","그리고 이것"]);await p.end();
+    await longTurn(fx);
+    // Read on in it: it stays there while it grows, and at its end once it is the answer.
+    const r=await on(fx,"busy",HEAD);r.s.shop.drafts[1]=LONG.slice(0,1500);r.s.shop.set(1,{status:"running",does:"답을 쓰는 중"});r.s.shop.jobs=r.s.shop.jobs.filter(j=>j.id===553).map(j=>({...j,state:"running"}));await kick(r);await r.shows("#log .p-draft","결제를 두 단계로");
+    await scroll(r,await where(r)+200);const at=await where(r);r.s.shop.drafts[1]=LONG.slice(0,2700).slice(-2000);await kick(r);await wait(300);await near(()=>where(r),at);await scroll(r,-1);
+    r.s.shop.finish(1,553,LONG);await r.js(()=>{kick();});await until("답이 됨",()=>r.js(()=>!document.querySelector("#log .p-draft")&&!!document.querySelector("#log .p-tail")));await wait(200);assert.ok(await end(r)<3);await r.end();
     // Looking further up: not a pixel, but the arrow has a dot, and a line above says so when it is read past.
     const q=await on(fx,"busy",HEAD);await until("맨 아래",async()=>await end(q)<3);await scroll(q,200);const was=await where(q),seen=await from(q,"배송이 어디쯤",".p-mine");
     q.s.shop.finish(1,553,LONG);await q.js(()=>{kick();});await until("답이 옴",async()=>await from(q,"결제를 두 단계로")!==null);await wait(300);

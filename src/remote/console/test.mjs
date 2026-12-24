@@ -2037,7 +2037,7 @@ test("photos are gone with the device they were sent from, and are never in the 
 // A log in short: [kind, turn, turn_req, req_id, more]; its groups as `번호 [parts]`.
 const talk=(rows,o={})=>{
   const entries=rows.map(([kind,turn_id,turn_req,req_id,more={}],i)=>({seq:i+1,kind,text:kind+(i+1),ms:NOW+i,...(turn_id!=null?{turn_id}:{}),...(turn_req!=null?{turn_req}:{}),...(req_id!=null?{req_id}:{}),...more}));
-  const groups=lib.talkGroups(entries,{open:new Set(o.open||[]),alone:o.alone??null,running:!!o.running});
+  const groups=lib.talkGroups(entries,{open:new Set(o.open||[]),alone:o.alone??null,running:!!o.running,now:o.now??null,waits:!!o.waits});
   return groups.map(g=>`${g.request}${g.open?" open":""}: ${g.parts.map(p=>p.type==="between"?`(${p.lines.map(e=>e.seq).join(" ")})`:`${p.type}${p.entry.seq}`+(p.ended?` [${p.ended}]`:"")+(p.notes&&p.notes.length?` +${p.notes.map(e=>e.seq)}`:"")+(p.folds&&p.folds.length?` /${p.folds.map(e=>e.seq)}`:"")).join(" ")}`);
 };
 const END={text:"턴 종료 · Opus 5.6"},SENT=(into,to="user")=>({text:`→ ${to} (req 1): 답`,peer:to,folded_into:into,fold_kind:"delivered"});
@@ -2070,6 +2070,13 @@ test("a chat goes by its requests: the words, what was done meanwhile, the answe
   same(talk([["Tool",1],["Assistant",1],["System",1,1,null,END],["ReplyOut",1,1,1,SENT(2)]]),["1: (1) answer2 [Opus 5.6]"]);
   same(talk([["UserIn"],["Tool"],["Assistant"],["UserIn"],["Assistant"]]),["null: user1 (2) answer3","null: user4 answer5"]);
   same(talk([["UserIn"],["Tool"],["Assistant"]],{running:true}),["null open: user1 (2) words3"]);
+  // The turn that runs, when the line that says whose it is isn't here either: the PC says. The one before is not that one's.
+  const mid=[["Assistant",3],["Tool",4],["Assistant",4]];
+  same(talk(mid,{open:[1]}),["null: (1 2) answer3"]);
+  same(talk(mid,{open:[1],now:{from:2,request:1}}),["null: answer1","1 open: (2) words3"]);
+  // It waits, and nobody said for what: for the last that wasn't answered.
+  const held=[["UserIn",1,1,1],["Assistant",1],["ReplyOut",1,1,1,SENT(2)],["RequestIn",2,2,2,{peer:"lead"}],["Assistant",2]];
+  same(talk(held),["1: user1 answer2","2: given4 answer5"]);same(talk(held,{waits:true}),["1: user1 answer2","2 open: given4 words5"]);
   // By itself at it, its last words are told beside its face.
   same(talk([["UserIn",1,1,1],["Tool",1],["Assistant",1]],{open:[1],alone:1}),["1 open: user1 (2 3)"]);
   // A waiting message that was changed, and what the app noted beside an answer.
@@ -2104,6 +2111,24 @@ test("a chat on the phone: its groups, what goes on, and only what differs is ma
   await p.push("head","topbar");await p.push("접힌 줄 모두 펼치기","sheet");await p.settle();assert.ok(has("지금 결제 화면부터 볼게요."));
 });
 
+test("a long turn, the days, the beads and what is being written (review 592)",async()=>{
+  const p=await openShop("deep","#/g/g1/a/1"),box=p.get("log"),said=()=>box.childNodes.map(e=>e.textContent),has=(t,q=p)=>q.get("log").childNodes.map(e=>e.textContent).find(x=>x.includes(t));
+  // More of it than the log here: who is at it, with the way to stop it, and no number that is too small.
+  assert.match(has("40분"),/40분 · 50단계 넘게 · 명령 실행 중중지$/);
+  p.shop.finish(1,553,"다 했어요.");await p.look();assert.ok(!said().some(t=>/중지$/.test(t)));assert.match(said().at(-1),/^다 했어요\./);
+  // Folded or not, the threads keep their beads.
+  const q=await openShop("busy","#/g/g1/a/1"),beads=()=>everyOne(q.get("log")).filter(e=>/p-bead/.test(e.className)).length,n=beads();assert.ok(n>0);
+  for(let i=0;i<4;i++){await q.push("그 사이에 한 말","log");assert.equal(beads(),n);}
+  // Asked days ago and still open: under what was answered today, with its day beside the time.
+  const line=q.shop.logOf("g1",1).find(e=>e.req_id===553&&e.kind==="UserIn");line.ms-=3*864e5;const d=await openPageAgain(q);
+  assert.equal(d.filter(t=>/^(오늘|어제|\d+월 \d+일)$/.test(t)).length,new Set(d.filter(t=>/^(오늘|어제|\d+월 \d+일)$/.test(t))).size);
+  assert.ok(d.some(t=>/장바구니에서 결제까지.*\d+월 \d+일 (오전|오후)/.test(t)));
+  // A new and short draft isn't the end of the one before; a long one goes on from its beginning.
+  const whole=t=>vm.runInContext(`wholeDraft(${JSON.stringify(t)})`,p.world),long=Array.from({length:900},(_,i)=>i+"번 ").join("");
+  whole("먼저 화면을 볼게요. 네, 알겠어요");assert.equal(whole("네"),"네");whole(null);
+  whole(long.slice(0,2500));assert.equal(whole(long.slice(1000,3000)),long.slice(0,3000));
+});
+async function openPageAgain(q){vm.runInContext("log=emptyLog();leftChats.clear();kick()",q.world);await q.settle();await q.look();return q.get("log").childNodes.map(e=>e.textContent);}
 test("what was just sent stands there at once, and the box is as before if it doesn't go (9.2)",async()=>{
   const p=await openShop("quiet","#/g/g1/a/1"),last=()=>p.get("log").childNodes.at(-1).textContent;
   let go=null;const call=p.shop.call.bind(p.shop);p.shop.call=async(m,path,b)=>{if(m==="POST")await new Promise(r=>go=r);return call(m,path,b);};

@@ -72,6 +72,8 @@ export class Shop{
     this.asks[0].ask.options[0].label="주문할 수 있게 하고 전화번호로 찾게 하기";void three;
   }
 
+  // By itself at a turn that is longer than what a phone asks for of the log at first.
+  deep(){this.quiet();this.set(1,runs("명령 실행 중","시험을 하나씩 돌리고 있어요"));this.jobs=[this.job(553,553,null,null,1,CART,40,"running")];this.long=74;}
   // An answer 600 lines back, and one of a request that is there no more.
   farBack=0;purged=null;
   distant(){this.quiet();this.farBack=330;this.replies.push(this.replyOf(300),this.replyOf(299));this.purged=299;}
@@ -134,6 +136,7 @@ export class Shop{
       at("SendOut","→ design-lead (req 537): 배송 조회 화면의 규칙을 정해 주세요.",203,{turn_id:4,peer:"design-lead",req_id:537});steps(6,202,190,4);
       at("ReplyIn","← design-lead 답장 (req 537): 규칙을 정했어요. **상자마다** 따로 보여 줘요.",186,{turn_id:5,turn_req:536,peer:"design-lead",req_id:537});at("Assistant","규칙이 나와서 화면을 만들기 시작해요.",185,{turn_id:5});steps(6,120,20,5);
       answer(ANSWER,15.01,5,536);
+      if(this.long){at("UserIn",CART,40,{turn_id:9,turn_req:553,req_id:553});steps(this.long,39,1,9);return out;}
       if(this.jobs.some(j=>j.id===553)){
         at("UserIn",CART,13,{turn_id:6,turn_req:553,req_id:553});at("Assistant","지금 결제 화면부터 볼게요.",12.8,{turn_id:6});steps(5,12.7,12.1,6);
         at("SendOut",`→ design-lead (req 555): ${TASK}`,12,{turn_id:6,peer:"design-lead",req_id:555});at("SendOut","→ back-lead (req 556): 가끔 실패하는 결제 시험을 고쳐 주세요.",11,{turn_id:6,peer:"back-lead",req_id:556});

@@ -210,13 +210,15 @@ const USER_NAME="사용자",ENDS=/^■ */;
 // The log as the phone shows it, one group for each request:
 // {key, request, first, ms, open, answer, parts}, in the order they were answered, and what isn't done last.
 // `open`: the requests that aren't over; `alone`: the one its agent is at by itself, whose last
-// words are told elsewhere; `running`: for a log without numbers.
+// words are told elsewhere; `running`: for a log without numbers. `now`: {from, request} of the
+// turn that runs, as the line that says whose it is may be further back than the log here.
+// `waits`: its agent waits for others, and nobody said for which request: for the last one.
 //
 // A part is what was said to it (`user`, `given` by an agent), what it did meanwhile (`between`),
 // an `error`, how it was stopped (`stop`), the last it said so far (`words`), or its `answer`.
 // Whose a line is, the turn says (`turn_req` of the lines that open and close it): in a turn that
 // reads another agent's answer `req_id` is the number of what was given to that one.
-function talkGroups(entries,{open=new Set(),alone=null,running=false}={}){
+function talkGroups(entries,{open=new Set(),alone=null,running=false,now:turnNow=null,waits=false}={}){
   const here=new Map(entries.map(e=>[e.seq,e])),asked=new Map(),began=new Map(),edits=new Map(),folds=new Map(),over=new Map(),questions=new Map();
   for(const e of entries){
     if(e.turn_id!=null){
@@ -235,7 +237,7 @@ function talkGroups(entries,{open=new Set(),alone=null,running=false}={}){
     if(e.kind==="ToolResult"&&!e.text)continue;
     if(e.folded_into!=null&&here.has(e.folded_into))continue;
     if(e.kind==="UserIn"&&e.req_id!=null&&!e.joined&&edits.get(e.req_id)!==e.seq)continue;
-    const turn=e.turn_id??null,request=(turn!==null?asked.get(turn):undefined)??e.turn_req??null;
+    const turn=e.turn_id??null,request=(turn!==null?asked.get(turn):undefined)??e.turn_req??(turnNow&&turn!==null&&e.seq>=turnNow.from?turnNow.request:null);
     if(e.kind==="RequestIn"||e.kind==="UserIn"&&!e.joined&&(request===null||request===e.req_id)){
       now=group(e.req_id??"line "+e.seq,e,e.req_id??null);
       if(!now.first)now.first=e;
@@ -248,9 +250,10 @@ function talkGroups(entries,{open=new Set(),alone=null,running=false}={}){
     if(turn!==null&&request===null)by.set("turn "+turn,now);
     if(now.first!==e)now.lines.push(e);
   }
+  const held=waits&&!open.size?groups.findLast(g=>g.request!==null&&!over.has(g.request)):null;
   for(const g of groups){
     const end=g.request!==null?over.get(g.request):undefined;
-    g.open=!end&&(g.request!==null?open.has(g.request):running&&g===groups[groups.length-1]);
+    g.open=!end&&(g.request!==null?open.has(g.request)||g===held:running&&g===groups[groups.length-1]);
     g.answer=null;
     // What was sent as the answer may be the words themselves, with a mark that they were. One that
     // ended otherwise has the words after the last of the work; a failure another agent told of (`← `)

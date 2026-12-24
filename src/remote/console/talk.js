@@ -26,7 +26,9 @@ function workedOn(){
 function aloneAt(){const at=workedOn();return at!==null&&!givenHere(at).length?at:null;}
 // The log's groups, made anew only when a line or what is open changed.
 function talkNow(){
-  const n=agentShown(),how={open:openHere(),alone:aloneAt(),running:!!n&&n.status==="running"},key=JSON.stringify([[...how.open],how.alone,how.running]);
+  const n=agentShown(),at=workedOn(),how={open:openHere(),alone:aloneAt(),running:!!n&&n.status==="running",now:at!==null&&log.foldFrom!==null?{from:log.foldFrom,request:at}:null,
+    // No more than some of the work is told.
+    waits:!!n&&n.status==="waiting"&&S.brief.more_jobs>0},key=JSON.stringify([[...how.open],how.alone,how.running,how.now,how.waits]);
   if(!log.talk||log.talk.entries!==log.entries||log.talk.key!==key)log.talk={entries:log.entries,key,groups:talkGroups(log.entries,how)};
   return log.talk.groups;
 }
@@ -67,10 +69,10 @@ function mineElement(p,note,photos){
   return d;
 }
 // What another agent gave it.
-function givenElement(p){
+function givenElement(p,day){
   const e=p.entry,d=el("section","p-card p-gave"),open=log.open.has(e.seq),to=peerAgent(e.peer),job=jobOf(e.req_id??null);
   const by=e.peer||"다른 에이전트",line=to!==null?button("p-peer p-by p-press",null,()=>goToPeer(to)):el("div","p-by");
-  line.append(el("b",null,by),`${subject(by).slice(by.length)} 맡긴 일${e.ms?` · ${clockWords(e.ms)}`:""}`);
+  line.append(el("b",null,by),`${subject(by).slice(by.length)} 맡긴 일${e.ms?` · ${day?day+" ":""}${clockWords(e.ms)}`:""}`);
   const title=job&&job.title||shortTitle(mdBare(p.text));
   d.append(line,el("p","p-t",title));
   if(open)d.append(marked(e,p.text,"given"));
@@ -148,10 +150,10 @@ function nowCard(key,given,job){
     done>0&&(to?h("button",{class:"p-rest p-press",key:"done",on:to},h("span",{class:"p-grow"},`끝난 일 ${done}개`),icon("next",16,2.2)):h("p",{class:"p-rest",key:"done"},`끝난 일 ${done}개`)));
 }
 function aloneRow(request){
-  const n=agentShown(),job=jobOf(request),from=log.foldFrom,steps=from===null?0:log.entries.filter(e=>e.seq>=from&&e.kind==="Tool").length;
+  const n=agentShown(),job=jobOf(request),from=log.foldFrom,steps=from===null?0:log.entries.filter(e=>e.seq>=from&&e.kind==="Tool").length,more=steps>0&&log.entries[0].seq>from?" 넘게":"";
   return h("div",{class:"p-alone",key:"alone"},face(n.id,36,{state:"run"}),
     h("div",{class:"p-grow"},h("p",{class:"p-two",key:"says",swap:true},n.says??"메시지를 읽고 있어요"),
-      h("p",{class:"p-by p-num",key:"does",live:()=>[job&&tookWords(pcNow()-job.ms),steps&&`${steps}단계`,n.does].filter(Boolean).join(" · ")})),
+      h("p",{class:"p-by p-num",key:"does",live:()=>[job&&tookWords(pcNow()-job.ms),steps&&`${steps}단계${more}`,n.does].filter(Boolean).join(" · ")})),
     h("button",{class:"p-again p-press",key:"stop",needs:true,"aria-label":`${n.name} 중지`,on:()=>stopAgent(n)},"중지"));
 }
 
@@ -160,6 +162,7 @@ function renderTalk(){
   const box=$("log"),agent=agentShown(),node=nodeShown();
   if(S.route.agent===null){box.replaceChildren();return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","불러오는 중…"));return;}
+  beads.room=8;
   const last=log.entries.findLast(e=>turnEnd(e)===null),end=last?last.seq:-1,came=end>log.end;log.end=end;
   noteScroll();
   const follow=log.follow,held=follow?null:heldPlace(box),shown=new Map(),made=[],row=[];
@@ -171,17 +174,23 @@ function renderTalk(){
   // Made in place, as what it tells changes all the time.
   const alive=(key,...kids)=>show(piece(key,"live",()=>el("div","p-piece")),...kids);
   const at=log.single?null:workedOn(),draft=wholeDraft(at!==null||agent&&agent.status==="running"?node&&node.draft:null);
-  let drawn=!draft,day=null;
+  let drawn=!draft,day=null,until=0;
   const write=()=>{if(drawn)return;drawn=true;alive("h draft",h("div",{class:"p-head",key:"one"},face(S.route.agent,28,{state:"run"}),h("span",{class:"p-by"},"쓰는 중…")));piece("written",draft,()=>draftElement(draft));};
   const line=e=>[e.seq,e.cut?1:0,e.text.length,log.open.has(e.seq)?1:0];
-  const dated=(key,ms)=>{if(!ms)return;const text=daySaid(ms,pcNow());if(text!==day)piece("day "+key,text,()=>el("div","p-day",text));day=text;};
+  // What began on an earlier day than what stands over it says so itself: the days don't go back.
+  const dated=(key,ms)=>{
+    if(!ms)return null;
+    const text=daySaid(ms,pcNow());
+    if(text===day)return null;
+    if(ms<until)return text;
+    piece("day "+key,text,()=>el("div","p-day",text));day=text;until=ms;return null;
+  };
   const tell=(g,fresh)=>{
-    dated(g.key,g.ms);
-    const wait=g.open&&queuedHere(g.request)?"앞의 일이 끝나면 시작해요":null;
+    const before=dated(g.key,g.ms),wait=g.open&&queuedHere(g.request)?"앞의 일이 끝나면 시작해요":null;
     for(const p of g.parts){
       const e=p.entry;
-      if(p.type==="user"){const photos=photosOf(S.route.graph,S.route.agent,e),note=e===g.first?wait:null;piece("e"+e.seq,JSON.stringify([line(e),note,photos&&photos.look,p.asked]),()=>mineElement(p,note,photos));}
-      else if(p.type==="given")piece("e"+e.seq,JSON.stringify([line(e),peerAgent(e.peer),(jobOf(e.req_id??null)||{}).title]),()=>givenElement(p));
+      if(p.type==="user"){const photos=photosOf(S.route.graph,S.route.agent,e),note=e!==g.first?null:wait||before&&`${before} ${clockWords(e.ms)}`;piece("e"+e.seq,JSON.stringify([line(e),note,photos&&photos.look,p.asked]),()=>mineElement(p,note,photos));}
+      else if(p.type==="given")piece("e"+e.seq,JSON.stringify([line(e),peerAgent(e.peer),(jobOf(e.req_id??null)||{}).title,before]),()=>givenElement(p,before));
       else if(p.type==="between")piece(p.key,JSON.stringify([betweenWords(p),betweenOpen(p)?p.lines.map(x=>[line(x),peerAgent(x.peer)]):0]),()=>betweenElement(p));
       else if(p.type==="error")piece("e"+e.seq,JSON.stringify(line(e)),()=>errorElement(p));
       else if(p.type==="stop")piece("e"+e.seq,"",()=>el("div","p-stopped",p.text));
@@ -214,6 +223,8 @@ function renderTalk(){
     if(going){dated("going",going.ms);piece("going",going.note||"",()=>{const e=mineElement({entry:{seq:"going",kind:"UserIn",text:going.text,ms:going.ms},text:going.text},going.note,null);e.classList.add(going.rises?"p-rise":"p-still");return e;});}
     if(!groups.length&&!going&&row.length<1)piece("empty page","",()=>el("div","p-lost p-empty","아직 나눈 말이 없어요. 아래에 할 일을 적어 보세요"));
   }
+  // Whoever read on in what was being written is at its end now, and stays there.
+  const readOn=!draft&&log.free&&log.shown.has("written");
   placeRows(box,row);
   log.shown=shown;log.wasOpen=new Set(groups.filter(g=>g.request!==null&&!g.answer).map(g=>g.key));
   if(!draft)log.free=false;
@@ -223,7 +234,7 @@ function renderTalk(){
   const goal=log.single?!log.single.placed&&one:log.jump!==null&&groupHere(log.jump);
   if(log.single)log.single.placed=true;
   if(goal){log.jump=null;goToGroup(goal);}
-  else if(follow&&arrived.length)goToGroup(arrived[arrived.length-1]);
+  else if(follow&&arrived.length&&!readOn)goToGroup(arrived[arrived.length-1]);
   else if(follow)settle();
   else if(held){
     const now=key=>shown.get(key)||key==="written"&&arrived.length&&shown.get("e"+arrived[arrived.length-1].answer.seq),was=held.find(p=>now(p.key));
@@ -236,7 +247,7 @@ function renderTalk(){
 // What is being written, from its beginning: the backend tells the last 2000 letters of it.
 function wholeDraft(text){
   const was=log.written;
-  if(text&&was&&!text.startsWith(was.slice(0,200))){const at=was.indexOf(text.slice(0,200));if(at>0)text=was.slice(0,at)+text;}
+  if(text&&text.length>=1900&&was&&!text.startsWith(was.slice(0,200))){const at=was.indexOf(text.slice(0,200));if(at>0)text=was.slice(0,at)+text;}
   return log.written=text||null;
 }
 // What is in sight and below, from the top: [{key, top}]. More than one, as older lines may join the
