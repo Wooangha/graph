@@ -176,8 +176,9 @@ try{
   const few={agents:[[1,"하나",0,0,null],[2,"둘",400,0,null],[3,"아주아주 긴 이름을 가진 에이전트",0,200,null],[4,"넷",0,300,null]],groups:[],edges:[[1,2],[2,1]]};g.loose=await make("연결이 없는 것도 있는 그래프",project(few));
   g.shut=await make("쉬는 그래프",alone([[1,"혼자",0,0,null]]));
   for(const id of [g.team,g.calm,g.news,g.none,g.loose])await b.call("POST",`/api/g/${id}/open`,{});
-  await Promise.all(Object.entries(parts).filter(([n])=>!only||only.includes(n)).map(async([n,run])=>{
-    try{await run(g);}catch(e){failed++;console.log(`기준 가.${n} ✗ ${e.stack}`);}}));
+  const go=async n=>{if(!only||only.includes(n))try{await parts[n](g);}catch(e){failed++;console.log(`기준 가.${n} ✗ ${e.stack}`);}};
+  // 4 by itself: a window that another one opens over gets Tab, but its Enter presses nothing.
+  await Promise.all([go("5"),go("6")]);await go("4");
   if(fx.errors.length){failed++;console.log("페이지 오류:",[...new Set(fx.errors)].slice(0,8));}
 }catch(e){failed++;console.log("준비 실패",e.stack);}
 finally{
