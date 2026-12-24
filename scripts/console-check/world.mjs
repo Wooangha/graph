@@ -22,13 +22,15 @@ export class Backend{
   }
   async start(){
     this.child=spawn(this.bin,["daemon",`127.0.0.1:${this.port}`,"--token",TOKEN],{cwd:path.join(this.dir,"work"),env:{HOME:path.join(this.dir,"home"),AI_GRAPH_STORE:path.join(this.dir,"store"),TMPDIR:path.join(this.dir,"tmp"),PATH:path.join(here,"fakebin")+":/usr/bin:/bin",LANG:"C.UTF-8"},stdio:"ignore"});
-    await until("백엔드가 켜짐",()=>this.call("GET","/api/ping"));
+    // A new binary on a busy PC takes its time.
+    await until("백엔드가 켜짐",()=>this.call("GET","/api/ping"),30000);
   }
   // As the app stops it: everything is saved first. A signal would lose what isn't on the disk yet.
   async stop(){
     const c=this.child;if(!c)return;
     const gone=new Promise(r=>c.once("exit",r));
-    await this.call("POST","/api/shutdown",{});this.child=null;
+    this.child=null;
+    try{await this.call("POST","/api/shutdown",{});}catch(e){c.kill("SIGKILL");}
     await Promise.race([gone,wait(8000).then(()=>c.kill("SIGKILL"))]);await gone;
   }
   async call(method,p,body){
@@ -64,6 +66,8 @@ export class Proxy{
   api(since=0){return this.log.slice(since).filter(e=>e.path.startsWith("/api/"));}
 }
 export class Browser{
+  // A tab hides the one opened before it; pages used side by side need a `window` each.
+  kind="tab";
   async start(){
     this.dir=fs.mkdtempSync(path.join(root,"fx-"));
     fs.writeFileSync(path.join(this.dir,"user.js"),'user_pref("browser.shell.checkDefaultBrowser",false);user_pref("datareporting.policy.dataSubmissionEnabled",false);user_pref("app.update.enabled",false);user_pref("browser.startup.page",0);user_pref("network.captive-portal-service.enabled",false);user_pref("network.connectivity-service.enabled",false);user_pref("browser.tabs.unloadOnLowMemory",false);\n');
@@ -81,9 +85,10 @@ export class Browser{
   send(method,params={}){const id=++this.id;return new Promise((ok,no)=>{this.waiting.set(id,{ok,no});this.ws.send(JSON.stringify({id,method,params}));});}
   async stop(){try{await this.send("browser.close");}catch(e){}const c=this.child;await Promise.race([new Promise(r=>c.exitCode!==null?r():c.once("exit",r)),wait(6000).then(()=>c.kill("SIGKILL"))]);fs.rmSync(this.dir,{recursive:true,force:true});}
   // A page in a user context of its own: no storage shared with the others.
-  async page(width,height,preload){
-    const {userContext}=await this.send("browser.createUserContext");
-    const {context}=await this.send("browsingContext.create",{type:"tab",userContext});
+  // `user`: that of another page, to be a second tab beside it.
+  async page(width,height,preload,user){
+    const userContext=user||(await this.send("browser.createUserContext")).userContext;
+    const {context}=await this.send("browsingContext.create",{type:this.kind,userContext});
     const p=new Page(this,context,userContext);await p.size(width,height);
     if(preload)this.fast.add(context);
     if(preload)await this.send("script.addPreloadScript",{functionDeclaration:preload,contexts:[context]});
@@ -104,7 +109,17 @@ class Page{
   }
   async shot(name){const {data}=await this.b.send("browsingContext.captureScreenshot",{context:this.context});fs.writeFileSync(path.join(shots,name+".png"),Buffer.from(data,"base64"));}
   // A tap in the middle of what `sel` (or the button with `text`) shows: a real pointer event.
+  // On a busy PC the finger may stay down for longer than a tap takes, and Firefox makes no click
+  // of that, on any page: only then it is done again.
   async tap(sel,text){
+    for(;;){
+      await this.js(()=>{const t=window.lastTap={down:0,held:0,click:false};const on=(n,f)=>addEventListener(n,f,{capture:true,once:true});on("pointerdown",()=>{t.down=performance.now();});on("pointerup",()=>{t.held=performance.now()-t.down;});on("click",()=>{t.click=true;});});
+      await this.press(sel,text);
+      const long=await this.js(async()=>{const t=window.lastTap;if(!t||t.click||t.held<250)return false;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return !t.click;}).catch(()=>false);
+      if(!long)return;
+    }
+  }
+  async press(sel,text){
     const at=await until(`${sel} ${text||""} 보임`,()=>this.js((sel,text)=>{const e=[...document.querySelectorAll(sel)].find(e=>e.getClientRects().length&&!e.disabled&&(!text||e.textContent.includes(text)));if(!e)return null;const top=e.getBoundingClientRect();if(top.bottom<0||top.top>innerHeight)e.scrollIntoView({block:"center"});const r=e.getBoundingClientRect();return [r.left+r.width/2,r.top+Math.min(r.height/2,40)];},sel,text));
     const [x,y]=at.map(Math.round);
     await this.b.send("input.performActions",{context:this.context,actions:[{type:"pointer",id:"f",parameters:{pointerType:"touch"},actions:[{type:"pointerMove",x,y},{type:"pointerDown",button:0},{type:"pointerUp",button:0}]}]});
@@ -113,5 +128,7 @@ class Page{
   text(sel){return this.js(sel=>{const e=document.querySelector(sel);return e&&e.getClientRects().length?e.innerText:null;},sel);}
   value(sel){return this.js(sel=>document.querySelector(sel).value,sel);}
   shows(sel,what,ms){return until(`${sel}에 ${what}`,async()=>{const t=await this.text(sel);return t!==null&&(what instanceof RegExp?what.test(t):t.includes(what))&&(t||" ");},ms);}
+  // This tab only, or with all that share its storage.
+  async shut(){await this.b.send("browsingContext.close",{context:this.context});}
   async close(){await this.b.send("browser.removeUserContext",{userContext:this.user});}
 }

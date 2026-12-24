@@ -8,6 +8,7 @@ const KEEP_LINES=2000;
 const RESEND_MS=10*60*1000;
 const READ_MS=5000,WRITE_MS=15000;
 const PATIENCE_MS=15000;
+const TRUST_MS=15000;
 
 // ── routes ──
 // `#/`, `#/questions`, `#/g/{graph}`, `#/g/{graph}/a/{agent}`; anything else is the graph list.
@@ -199,26 +200,79 @@ function sendPlan(tried,body,now,startedMs,newId){
 }
 // Whether a failed change may have been done all the same: no answer, a gateway's, or the
 // backend's own while it stops.
-function maybeDone(e){return e.kind==="none"||e.kind==="offline"||e.kind==="gone"||e.kind==="stopping";}
+function maybeDone(e){return e.kind==="none"||e.kind==="offline"||e.kind==="gone"||e.kind==="stopping"||e.kind==="other";}
+
+// Whether a failed change is certain not to have been done: it never went out, or the phones'
+// port turned it away before it did anything (mobile spec 4.6).
+function neverDone(e){return !!e.unsent||e.code==="stopped"||e.code==="preparing"||e.code==="busy";}
 
 // ── the connection ──
-// What kind of failure an answer is; `null`: the backend answered.
-function answerFailure(status,isJson){
+// What kind of failure an answer is; `null`: the backend answered. `stopping` and `stopped`
+// bring their own words.
+function answerFailure(status,isJson,code){
   if(status===502||status===504||(status===503&&!isJson))return "gone";
   if(status===503)return "stopping";
+  if(status===403&&code==="stopped")return "stopped";
   return null;
 }
 const RETRY_S=[1,2,4,8,15];
 function retryDelay(failures){return RETRY_S[Math.min(Math.max(failures,1),RETRY_S.length)-1]*1000;}
 function agoMin(ms,now){const m=Math.floor((now-ms)/60000);return m<1?null:m<60?`${m}분 전`:m<1440?`${Math.floor(m/60)}시간 전`:`${Math.floor(m/1440)}일 전`;}
 // The strip under the header while the backend can't be reached; `null` when it can.
-// `c`: {since, kind, message, okAt}, `since` the first failure.
-function connBand(c,now){
+// `c`: {since, kind, message, okAt}, `since` the first failure. `phone`: on the phones' port.
+const OTHER_SERVER="이 주소에서 다른 프로그램이 답하고 있어요. PC의 Wovi에서 휴대폰 연결을 확인해 주세요";
+function noAnswer(phone){return "PC에 연결할 수 없어요"+(phone?". PC가 켜져 있는지, 휴대폰의 Tailscale이 켜져 있는지 확인해 주세요":"");}
+function connText(kind,message,phone){
+  return {offline:"휴대폰이 인터넷에 연결되어 있지 않아요",gone:"PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요. PC에서 Wovi를 열어 주세요",stopping:message,stopped:message,other:OTHER_SERVER}[kind]||noAnswer(phone);
+}
+function connBand(c,now,phone){
   if(c.since===null)return null;
   if(now-c.since<PATIENCE_MS)return {thin:true,text:"다시 연결하는 중…"};
-  const text={offline:"휴대폰이 인터넷에 연결되어 있지 않아요",gone:"PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요. PC에서 Wovi를 열어 주세요",stopping:c.message}[c.kind]||"PC에 연결할 수 없어요";
+  const text=connText(c.kind,c.message,phone);
   const old=c.okAt!=null?agoMin(c.okAt,now):null;
   return {thin:false,text,old:old?`${old} 내용이에요`:null,button:"다시 시도"};
+}
+
+// ── a phone connected by a code (mobile spec 4.3, 4.5) ──
+const DISCONNECTED="이 기기의 연결이 끊겼어요. PC의 Wovi에서 새 코드를 만들어 다시 연결해 주세요";
+const LEFT_ON_PC="PC의 기기 목록에는 남아 있어요. PC에서도 끊어 주세요";
+// A code as the backend reads it: eight letters, however typed; `null`: that is none.
+function readCode(text){
+  const code=String(text||"").toUpperCase().replace(/[\s\-\u2010-\u2015\u2212]/g,"").replace(/O/g,"0").replace(/[IL]/g,"1");
+  return /^[0-9A-HJKMNP-TV-Z]{8}$/.test(code)?code:null;
+}
+// The code an address brings (`#pair=K7QM3XWD`). `null`: not such an address; `{code:null}`: one
+// with no code that can be read.
+function pairOf(hash){
+  const m=/^#\/?pair=(.*)$/s.exec(String(hash||""));if(!m)return null;
+  let text=m[1];try{text=decodeURIComponent(text);}catch(e){}
+  return {code:readCode(text)};
+}
+// `iPhone · Safari`: what the PC lists this browser as unless another name is written.
+// `touch`: how many fingers it feels; an iPad says it is a Mac.
+function deviceName(agent,touch){
+  const ua=String(agent||""),has=r=>r.test(ua);
+  const android=/Android[^;)]*;\s*([^;)]+)/.exec(ua);
+  const model=android?android[1].replace(/\s+Build\/.*$/,"").trim():"";
+  const on=has(/iPhone|iPod/)?"iPhone":has(/iPad/)||has(/Macintosh/)&&touch>1?"iPad":has(/Android/)?(/^(K|Mobile|Tablet|wv|rv:.*)?$/.test(model)?"Android":model):has(/Windows/)?"Windows":has(/Macintosh/)?"Mac":has(/CrOS/)?"Chromebook":has(/Linux/)?"Linux":"";
+  const by=has(/SamsungBrowser/)?"삼성 인터넷":has(/Edg(A|iOS)?\//)?"Edge":has(/OPR\/|OPT\//)?"Opera":has(/Firefox\/|FxiOS\//)?"Firefox":has(/Chrome\/|CriOS\//)?"Chrome":has(/Safari\//)?"Safari":"";
+  return nameToSend([on,by].filter(Boolean).join(" · "));
+}
+function nameToSend(text){return [...String(text||"").trim()].slice(0,40).join("")||"휴대폰";}
+// Whether the server has to show who it is before it gets the token. `ok`: when the last request
+// it answered well went out, by two clocks: a phone asleep may stop the one, a wrong date moves
+// the other. `null`: none since the page was opened or shown, or since a failure.
+function needsHello(ok,now){
+  if(ok===null)return true;
+  return [now.wall-ok.wall,now.steady-ok.steady].some(ms=>!(ms>=0&&ms<TRUST_MS));
+}
+function hex(bytes){return [...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,"0")).join("");}
+// What the backend that knows `token` answers to `nonce`: HMAC-SHA256 with the SHA-256 of the
+// token's letters as its key, as the backend keeps only that.
+async function helloProof(subtle,token,nonce){
+  const text=s=>new TextEncoder().encode(s),sha={name:"HMAC",hash:"SHA-256"};
+  const key=await subtle.importKey("raw",await subtle.digest("SHA-256",text(token)),sha,false,["sign"]);
+  return hex(await subtle.sign("HMAC",key,text("wovi-hello:"+nonce)));
 }
 
 // ── the timeline ──

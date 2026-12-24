@@ -431,8 +431,8 @@ mod tests {
         }
     }
 
-    /// No text ever goes in as HTML, anywhere in the script; and the token is kept for the tab
-    /// only (mobile spec 2.4, 2.9).
+    /// No text ever goes in as HTML, anywhere in the script; and the master token is kept for the
+    /// tab only (mobile spec 2.4, 2.9).
     #[test]
     fn console_text_only_goes_in_as_text() {
         let sinks = [
@@ -454,9 +454,31 @@ mod tests {
         // Text goes in through `el` (textContent) or as text nodes only.
         let el = script().split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
         assert!(el.contains("e.textContent=text"));
-        for line in script().lines().filter(|l| l.contains("localStorage.setItem")) {
-            assert!(line.contains(r#"localStorage.setItem("wovi.last""#), "{line}");
+        // `localStorage` gets the last place, and what `POST /api/pair` gave: a device's own token.
+        for line in script().lines().filter(|l| l.contains("localStorage") && l.contains("setItem")) {
+            let place = line.contains(r#"localStorage.setItem("wovi.last",JSON.stringify(v))"#);
+            let device = line.contains(r#"localStorage.setItem("wovi.device",JSON.stringify(d))"#);
+            assert!(place || device, "{line}");
         }
+        assert_eq!(script().matches("localStorage.setItem").count(), 2);
+        assert_eq!(script().matches("keepDevice(").count(), 2, "its definition and `pair`");
+        assert!(script().contains("keepDevice({id:j.device,token:j.token})"));
+        // No other way in: `localStorage.x=…`, or under another name.
+        assert!(!script().contains("localStorage[") && !script().contains("=localStorage"));
+    }
+
+    /// Every request goes through `call`, and `api` asks the phones' port who it is before the
+    /// token goes along (mobile spec 4.5).
+    #[test]
+    fn the_token_goes_out_in_one_place() {
+        assert_eq!(script().matches("fetch(").count(), 1);
+        assert_eq!(script().matches("\"Authorization\"").count(), 1);
+        for other in ["XMLHttpRequest", "sendBeacon", "WebSocket", "EventSource"] {
+            assert!(!script().contains(other), "{other}");
+        }
+        let api = script().split_once("async function api(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let (check, send) = (api.find("await knownServer()").unwrap(), api.find("await call(").unwrap());
+        assert!(check < send);
     }
 
     /// The console never asks for `/api/state`, whose answer holds everything (mobile spec 3).

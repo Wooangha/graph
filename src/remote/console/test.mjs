@@ -2,18 +2,19 @@
 // one. `node test.mjs` runs it by hand. The page itself is looked at with a browser
 // (docs/mobile-spec.md 8); here a page of plain objects stands in for it.
 import assert from "node:assert/strict";
+import {createHash,createHmac,webcrypto} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
 const here=path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/,"$1"));
-const read=n=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__","b1").replaceAll("__PHONE_PORT__","false");
+const read=(n,port=false)=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__",port?"":"b1").replaceAll("__PHONE_PORT__",String(port));
 // Values made in the script's own world compare by what they hold.
 const same=(got,want,why)=>assert.deepEqual(got===undefined?undefined:JSON.parse(JSON.stringify(got)),want,...(why?[why]:[]));
 const tests=[];
 const test=(name,run)=>tests.push([name,run]);
 
-const lib=vm.createContext({});
+const lib=vm.createContext({TextEncoder});
 vm.runInContext(read("lib.js"),lib);
 
 test("a screen's address leads back to it, and up",()=>{
@@ -173,6 +174,60 @@ test("a newer page of requests keeps the older cards it reaches",()=>{
   same(merged(p([],false),p([3],true)),[[3],true]);
 });
 
+test("a code is read however it is typed, as the backend reads it",()=>{
+  for(const typed of ["K7QM-3XWD","k7qm3xwd"," k7 qm\u20143x-wd\n","K7QM\u00a03XWD"])assert.equal(lib.readCode(typed),"K7QM3XWD",typed);
+  assert.equal(lib.readCode("oOiI-lL00"),"00111100");
+  for(const typed of ["",null,"K7QM3XW","K7QM3XWDD","K7QM3XWU","K7QM3XW한","K7QM3XW!"])assert.equal(lib.readCode(typed),null,typed);
+  same(["#pair=K7QM3XWD","#/pair=k7qm-3xwd","#pair=K7QM%2D3XWD","#pair=","#pair=%E0%A4%A"].map(lib.pairOf),[{code:"K7QM3XWD"},{code:"K7QM3XWD"},{code:"K7QM3XWD"},{code:null},{code:null}]);
+  same(["","#/","#/g/pair=K7QM3XWD","#/questions"].map(lib.pairOf),[null,null,null,null]);
+});
+
+test("a device is named by its kind and its browser",()=>{
+  const apple="AppleWebKit/605.1.15 (KHTML, like Gecko)",blink="AppleWebKit/537.36 (KHTML, like Gecko)";
+  for(const [ua,touch,want] of [
+    [`Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) ${apple} Version/18.1 Mobile/15E148 Safari/604.1`,5,"iPhone · Safari"],
+    [`Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) ${apple} CriOS/130.0 Mobile/15E148 Safari/604.1`,5,"iPhone · Chrome"],
+    [`Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ${apple} Version/18.1 Safari/605.1.15`,5,"iPad · Safari"],
+    [`Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ${apple} Version/18.1 Safari/605.1.15`,0,"Mac · Safari"],
+    [`Mozilla/5.0 (Linux; Android 10; K) ${blink} Chrome/130.0.0.0 Mobile Safari/537.36`,5,"Android · Chrome"],
+    [`Mozilla/5.0 (Linux; Android 14; SM-S911B) ${blink} SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36`,5,"SM-S911B · 삼성 인터넷"],
+    [`Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A) ${blink} Chrome/130.0.0.0 Mobile Safari/537.36 EdgA/130.0`,5,"Pixel 8 · Edge"],
+    ["Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0",5,"Android · Firefox"],
+    ["Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0",0,"Linux · Firefox"],
+    ["",0,"휴대폰"],[undefined,undefined,"휴대폰"],
+  ])assert.equal(lib.deviceName(ua,touch),want,ua);
+  same([lib.nameToSend("  내 폰 "),lib.nameToSend(" "),[...lib.nameToSend("📱".repeat(50))].length],["내 폰","휴대폰",40]);
+});
+
+test("when the server has to show who it is (criterion 13)",()=>{
+  const at=(wall,steady=wall)=>({wall,steady});
+  assert.equal(lib.needsHello(null,at(1000)),true);
+  same([0,5000,14999,15000,60000].map(ms=>lib.needsHello(at(1000),at(1000+ms))),[false,false,false,true,true]);
+  // One clock stood still while the phone slept, the other was set back.
+  assert.equal(lib.needsHello(at(1000),at(61000,1000)),true);
+  assert.equal(lib.needsHello(at(1000),at(900,2000)),true);
+  assert.equal(lib.needsHello(at(1000),at(NaN,2000)),true);
+});
+
+// As the backend does it: `hmac_hex` in src/phone, with the token's SHA-256 as the key.
+const proofOf=(token,nonce)=>createHmac("sha256",createHash("sha256").update(token).digest()).update("wovi-hello:"+nonce).digest("hex");
+test("the page works out the same proof as the backend (criterion 13)",async()=>{
+  const token="0123456789abcdef".repeat(4);
+  for(const nonce of ["abcdefghijklmnop","f".repeat(64),"-_".repeat(20)])assert.equal(await lib.helloProof(webcrypto.subtle,token,nonce),proofOf(token,nonce));
+});
+
+test("what is said on the phones' port when the PC can't be reached (2.10)",()=>{
+  const text=(kind,message,phone=true)=>lib.connBand({since:100000,kind,message,okAt:null},115000,phone).text;
+  assert.equal(text("none"),"PC에 연결할 수 없어요. PC가 켜져 있는지, 휴대폰의 Tailscale이 켜져 있는지 확인해 주세요");
+  assert.equal(text("none","",false),"PC에 연결할 수 없어요");
+  assert.equal(text("other"),"이 주소에서 다른 프로그램이 답하고 있어요. PC의 Wovi에서 휴대폰 연결을 확인해 주세요");
+  assert.equal(text("stopped","멈췄어요"),"멈췄어요");
+  assert.equal(text("stopping","준비하는 중"),"준비하는 중");
+  same([[403,true,"stopped"],[403,true,"not_allowed"],[403,false,null],[503,true,"preparing"],[503,true,"busy"],[503,false,null]].map(a=>lib.answerFailure(...a)),["stopped",null,null,"stopping","stopping","gone"]);
+  same([{unsent:true},{code:"stopped"},{code:"preparing"},{code:"busy"},{code:"graph_closed"},{}].map(e=>lib.neverDone(e)),[true,true,true,true,false,false]);
+  assert.equal(lib.maybeDone({kind:"other"}),true);
+});
+
 // ── the whole script on a page of plain objects ──
 class FakeElement{
   constructor(tag){this.tag=tag;this.childNodes=[];this.dataset={};this.style={setProperty(){}};this.className="";this.value="";this.hidden=false;this.parent=null;this.own=null;this.scrollTop=this.scrollHeight=this.clientHeight=this.offsetHeight=0;
@@ -193,31 +248,39 @@ class FakeElement{
   querySelector(){return null;}
   querySelectorAll(){return [];}
   setAttribute(){} removeAttribute(){} addEventListener(){} focus(){} blur(){}
+  showModal(){this.open=true;}
+  close(v){this.open=false;this.returnValue=v;if(this.onclose)this.onclose();}
   find(text){return this.childNodes.map(c=>c.tag==="button"&&c.textContent===text?c:c.find(text)).find(Boolean)||null;}
 }
 // A page at `hash` whose backend is `answer(method, path, body)`: {status, body} or a throw.
-async function openPage({hash,answer,phone=true,session=new Map(),clock={now:1e12}}){
-  const ids=new Map(),calls=[],timers=[];
+// `port`: the page of the phones' port; `local`: its `localStorage`, shared by a browser's tabs.
+async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(),clock={now:1e12},port=false}){
+  const ids=new Map(),calls=[],timers=[],went=[],heard={};
+  const listen=(what,f)=>{(heard[what]=heard[what]||[]).push(f);};
   const get=id=>{if(!ids.has(id))ids.set(id,new FakeElement("div"));return ids.get(id);};
-  const storage=m=>({getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>m.set(k,v),removeItem:k=>m.delete(k)});
-  session.set("wovi.token",'"t"');
+  const storage=m=>({get length(){return m.size;},key:i=>[...m.keys()][i]??null,getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>m.set(k,v),removeItem:k=>m.delete(k)});
+  if(!port)session.set("wovi.token",'"t"');
   class FakeDate extends Date{constructor(...a){a.length?super(...a):super(clock.now);}static now(){return clock.now;}}
   const world={
-    console,URL,AbortController,Map,Set,JSON,Date:FakeDate,crypto:{randomUUID:()=>crypto.randomUUID()},
-    location:{href:"http://x/"+hash,hash},history:{state:null,replaceState(s,_,h){this.state=s;if(h)world.location.hash=h;},pushState(s,_,h){this.state=s;world.location.hash=h;}},
-    sessionStorage:storage(session),localStorage:storage(new Map()),navigator:{onLine:true},innerWidth:390,
+    console,URL,AbortController,Map,Set,JSON,Date:FakeDate,performance:{now:()=>clock.now},TextEncoder,
+    crypto:{randomUUID:()=>webcrypto.randomUUID(),getRandomValues:a=>webcrypto.getRandomValues(a),subtle:webcrypto.subtle},
+    location:{href:"http://x/"+hash,pathname:"/",search:"",hash:hash.slice(Math.max(hash.indexOf("#"),0))},history:{state:null,replaceState(s,_,h){this.state=s;went.push(h);if(h!=null)world.location.hash=h.slice(h.includes("#")?h.indexOf("#"):h.length);},pushState(s,_,h){this.state=s;world.location.hash=h;},back(){}},
+    sessionStorage:storage(session),localStorage:storage(local),navigator:{onLine:true,userAgent:"Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0",maxTouchPoints:0},innerWidth:390,
     setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length;},clearTimeout:t=>{if(timers[t-1])timers[t-1][0]=null;},
     matchMedia:q=>({matches:q.includes("max-width")?phone:false,addEventListener(){}}),
-    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),querySelectorAll:()=>[],addEventListener(){}},
-    addEventListener(){},
-    fetch:async(url,o)=>{const body=o.body?JSON.parse(o.body):undefined;calls.push({method:o.method,path:url,body});const a=await answer(o.method,url,body);return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
+    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),querySelectorAll:()=>[],addEventListener:listen},
+    addEventListener:listen,
+    fetch:async(url,o)=>{const body=o.body?JSON.parse(o.body):undefined;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});const a=await answer(o.method,url,body,o.headers.Authorization);return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
   };
   world.window=world;
   vm.createContext(world);
-  vm.runInContext(["lib.js","net.js","lists.js","chat.js","app.js"].map(read).join(""),world);
-  const settle=async()=>{for(let i=0;i<60;i++)await null;await new Promise(r=>setImmediate(r));};
+  vm.runInContext(["lib.js","net.js","lists.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
+  // `subtle` answers from another thread.
+  const settle=async()=>{for(let k=0;k<(port?12:1);k++){for(let i=0;i<60;i++)await null;await new Promise(r=>port?setTimeout(r,1):setImmediate(r));}};
   await settle();
-  return {get,calls,settle,world,session,clock,
+  return {get,calls,settle,world,session,local,clock,went,
+    async hear(what,event={}){for(const f of heard[what]||[])f(event);await settle();},
+    async hide(yes){world.document.hidden=yes;await this.hear("visibilitychange");},
     posts:()=>calls.filter(c=>c.method==="POST"),
     async press(id){await get(id).onclick();await settle();},
     async write(t){get("msg").value=t;get("msg").oninput();await settle();},
@@ -402,6 +465,359 @@ test("a text sent is gone from the box also when its chat was left meanwhile (re
   assert.equal(p.session.has("wovi.draft.g1/7"),false);
   // Left for good: the next time the box is empty too.
   assert.equal(p.posts().length,1);
+});
+
+test("steps unfolded aren't new lines; a line that came is",async()=>{
+  const lines=[line(1,"UserIn","안녕"),line(2,"Tool","ls"),line(3,"Tool","cat"),line(4,"Assistant","답")];
+  const b=backend({status:"idle"}),answer=b.answer;
+  const p=await openPage({hash:"#/g/g1/a/7",answer:(m,path,body)=>path.includes("/log?")?{body:{entries:lines,next_seq:lines.length+1,older:false,reset:false,dropped_entries:0}}:path.includes("/brief")?{body:{...answer(m,path,body).body,node:{id:7,log_next_seq:lines.length+1,running_from:null,usage:{},draft:"",waiting:[],questions:[]}}}:answer(m,path,body)});
+  const box=p.get("log");
+  // Read further up.
+  vm.runInContext("log.follow=false",p.world);
+  box.scrollHeight=1000;box.childNodes.find(c=>c.className.includes("steps")).childNodes[0].onclick();
+  assert.equal(box.childNodes.find(c=>c.className.includes("steps")).childNodes.length,3);
+  assert.equal(p.get("newLines").hidden,true);
+  lines.push(line(5,"Assistant","또"));await p.look();
+  assert.equal(p.get("newLines").hidden,false);
+});
+
+// ── the phones' port (mobile spec 4) ──
+const DEVICE={id:"0123456789abcdef",token:"ab".repeat(32)};
+const connected=(d=DEVICE)=>new Map([["wovi.device",JSON.stringify(d)]]);
+// The backend behind the phones' port; `devices` it knows, `codes` that work. `other`: another
+// program has the port and answers everything alike.
+function phonePort(state={}){
+  const s=Object.assign(backend(state),{devices:{[DEVICE.id]:DEVICE.token},codes:{K7QM3XWD:{id:"fedcba9876543210",token:"cd".repeat(32)}},other:null,fail:null,open:{g1:{}},inbox:[]},state),chat=s.answer;
+  s.answer=async(method,path,body,auth)=>{
+    if(s.other)return s.other(method,path);
+    if(s.fail){const f=s.fail(method,path);if(f)return f;}
+    if(path==="/api/pair"){const d=s.codes[body.code];if(!d)return {status:403,body:{error:"코드가 맞지 않거나 시간이 지났어요. PC에서 새 코드를 만들어 주세요",code:"code"}};delete s.codes[body.code];s.devices[d.id]=d.token;return {body:{device:d.id,name:body.name,token:d.token}};}
+    const gone={status:401,body:{error:"끊겼어요",code:"disconnected"}};
+    if(path==="/api/phone/hello")return s.devices[body.device]?{body:{proof:proofOf(s.devices[body.device],body.nonce)}}:gone;
+    const id=Object.keys(s.devices).find(id=>"Bearer "+s.devices[id]===auth);
+    if(!id)return gone;
+    if(path==="/api/phone/me"){delete s.devices[id];return {body:{ok:true}};}
+    if(path==="/api/ping")return {body:{ok:true,started_ms:s.started,build_id:s.build||"p1",app_version:"0.9.0",access:"phone"}};
+    if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g1",name:"상점"},{id:"g2",name:"쉬는 그래프"}]},status:s.open,started_ms:s.started,inbox_rev:1}};
+    if(path==="/api/inbox")return {body:{questions:s.inbox}};
+    if(path.endsWith("/open")){s.open[path.split("/")[3]]={};return {body:{ok:true}};}
+    if(path.endsWith("/answer"))return s.open[path.split("/")[3]]?{body:{ok:true}}:{status:409,body:{error:"아직 열지 않은 그래프예요",code:"graph_closed"}};
+    return chat(method,path,body);
+  };
+  return s;
+}
+const openPhone=(b,more={})=>openPage({hash:"",port:true,local:connected(),answer:b.answer,...more});
+const paths=(p,from=0)=>p.calls.slice(from).map(c=>c.path.replace(/\?.*/,""));
+const sentToken=(p,from=0)=>p.calls.slice(from).some(c=>c.auth);
+const covered=p=>!p.get("connect").hidden;
+const LOST="이 기기의 연결이 끊겼어요. PC의 Wovi에서 새 코드를 만들어 다시 연결해 주세요";
+// Everything the page holds of the graphs, in its boxes and in what it keeps.
+const holds=(p,text)=>["title","v-graphs","agents","log","questions","timeline","nodeBar","chatBand","askBand","queue","msg"].some(id=>(p.get(id).textContent+p.get(id).value).includes(text))||[...p.session.values(),...p.local.values()].some(v=>v.includes(text));
+
+test("a code in the address is gone at once, and nothing goes out before the press (criterion 8)",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#pair=k7qm-3xwd",local:new Map()});
+  assert.ok(!p.went[0].includes("pair"),"before anything else");
+  assert.equal(p.world.location.hash,"#/");
+  assert.equal(covered(p),true);
+  assert.equal(p.get("connectText").textContent,"이 휴대폰을 PC의 Wovi에 연결할까요?");
+  assert.equal(p.get("pairCodeRow").hidden,true);
+  assert.equal(p.get("deviceName").value,"Linux · Firefox");
+  await p.look();await p.hide(true);await p.hide(false);await p.hear("online");
+  same(p.calls,[]);
+  p.get("deviceName").value="  내 폰 ";await p.press("pairGo");
+  same([p.calls[0].path,p.calls[0].body,p.calls[0].auth],["/api/pair",{code:"K7QM3XWD",name:"내 폰"},null]);
+  assert.equal(covered(p),false);
+  assert.match(p.get("v-graphs").textContent,/상점/);
+  same(JSON.parse(p.local.get("wovi.device")),{id:"fedcba9876543210",token:"cd".repeat(32)});
+  // The server showed who it is before it got the new token.
+  same(paths(p).slice(0,3),["/api/pair","/api/phone/hello","/api/graphs"]);
+  same([p.calls[1].auth,p.calls[2].auth],[null,"Bearer "+"cd".repeat(32)]);
+});
+
+test("without a code one is asked for, and a wrong one says so (criterion 8)",async()=>{
+  const b=phonePort(),p=await openPhone(b,{local:new Map(),session:new Map([["wovi.draft.g1/7",'{"text":"옛 글"}']])});
+  assert.equal(p.session.size,0,"what an earlier connection left");
+  assert.equal(p.get("pairCodeRow").hidden,false);
+  p.get("pairCode").value="K7QM";await p.press("pairGo");
+  same(p.calls,[]);
+  assert.match(p.get("pairFail").textContent,/여덟 글자/);
+  p.get("pairCode").value="00000000";p.get("deviceName").value="";await p.press("pairGo");
+  assert.equal(p.calls[0].body.name,"휴대폰");
+  assert.equal(p.get("pairFail").textContent,"코드가 맞지 않거나 시간이 지났어요. PC에서 새 코드를 만들어 주세요");
+  assert.equal(p.local.has("wovi.device"),false);
+  b.fail=()=>{throw new TypeError("network");};await p.press("pairGo");
+  assert.match(p.get("pairFail").textContent,/^PC에 연결할 수 없어요\. PC가 켜져/);
+  b.fail=null;p.get("pairCode").value="k7qm 3xwd";await p.press("pairGo");
+  assert.equal(covered(p),false);
+});
+
+test("a code from the address that fails is written by hand the next time",async()=>{
+  const b=phonePort({codes:{}}),p=await openPhone(b,{hash:"#pair=K7QM3XWD",local:new Map()});
+  await p.press("pairGo");
+  assert.equal(p.get("pairCodeRow").hidden,false);
+  assert.match(p.get("pairFail").textContent,/^코드가 맞지 않거나/);
+});
+
+test("another code, in a tab that is connected: asks first, and a new connection keeps the text",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("쓰던 글");
+  const before=p.calls.length;
+  // Only what is behind `#` changes: the page isn't loaded again.
+  p.world.location.hash="#pair=K7QM3XWD";await p.hear("popstate");
+  assert.equal(p.world.location.hash,"#/g/g1/a/7");
+  assert.equal(covered(p),true);
+  await p.look();await p.hide(true);await p.hide(false);
+  assert.equal(p.calls.length,before,"nothing before the press");
+  // Kept as it is.
+  await p.press("pairKeep");
+  assert.equal(covered(p),false);
+  assert.ok(p.calls.length>before);
+  p.world.location.hash="#pair=K7QM3XWD";await p.hear("popstate");
+  const from=p.calls.length;await p.press("pairGo");
+  assert.equal(JSON.parse(p.local.get("wovi.device")).token,"cd".repeat(32));
+  assert.equal(p.get("msg").value,"쓰던 글");
+  assert.ok(p.calls.slice(from).every(c=>c.auth!=="Bearer "+DEVICE.token),"the old token isn't used any more");
+  // Opened anew with a code while connected: the same.
+  const q=await openPhone(phonePort(),{hash:"#pair=K7QM3XWD"});
+  same(q.calls,[]);assert.equal(q.get("pairKeep").hidden,false);
+  assert.ok(!q.world.location.hash.includes("K7QM3XWD"));
+  // While the page was in the middle of a look: what comes after it isn't asked for.
+  let go;const slow=new Promise(r=>{go=r;}),c=phonePort({fail:(m,path)=>path==="/api/graphs"?slow:null}),t=await openPhone(c);
+  t.world.location.hash="#pair=K7QM3XWD";await t.hear("popstate");
+  const asked=t.calls.length;assert.equal(t.calls.at(-1).path,"/api/graphs");
+  c.fail=null;go(await c.answer("GET","/api/graphs",undefined,"Bearer "+DEVICE.token));await t.settle();
+  assert.equal(t.calls.length,asked);
+});
+
+test("the server shows who it is before it gets the token (criterion 13)",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  same([paths(p)[0],p.calls[0].auth,p.calls[0].body.device],["/api/phone/hello",null,DEVICE.id]);
+  assert.match(p.calls[0].body.nonce,/^[0-9a-f]{64}$/);
+  const hellos=()=>paths(p).filter(x=>x==="/api/phone/hello").length;
+  // Not again within fifteen seconds of an answer, and then once, for all that ask at a time.
+  p.clock.now+=14000;await p.look();assert.equal(hellos(),1);
+  p.clock.now+=15000;const from=p.calls.length;
+  vm.runInContext('Promise.all(["/api/ping","/api/graphs","/api/inbox"].map(x=>api("GET",x)))',p.world);await p.settle();
+  assert.equal(hellos(),2);same(paths(p,from)[0],"/api/phone/hello");
+  const nonces=p.calls.filter(c=>c.path==="/api/phone/hello").map(c=>c.body.nonce);
+  assert.notEqual(nonces[0],nonces[1]);
+});
+
+const FAKES={
+  "a page for everything":()=>({body:"<h1>it works</h1>"}),
+  "json for everything":()=>({body:{ok:true}}),
+  "a wrong proof":()=>({body:{proof:"0".repeat(64),ok:true}}),
+  "not found":()=>({status:404,body:{error:"not found"}}),
+  "no login":()=>({status:401,body:"login"}),
+  "a login of json":()=>({status:401,body:{error:"login"}}),
+};
+test("another program on the port never gets the token (criterion 13)",async()=>{
+  for(const [name,other] of Object.entries(FAKES)){
+    const cases={
+      "after a request that failed":async(p,b)=>{b.fail=()=>{throw new TypeError("network");};await p.look();b.fail=null;b.other=other;const from=p.calls.length;await p.look();return from;},
+      "shown again":async(p,b)=>{await p.hide(true);b.other=other;const from=p.calls.length;await p.hide(false);return from;},
+      "a text sent 15 s after the last answer":async(p,b)=>{await p.write("비밀 이야기");b.other=other;p.clock.now+=15000;const from=p.calls.length;await p.press("send");return from;},
+      "disconnecting":async(p,b)=>{b.other=other;p.clock.now+=15000;const from=p.calls.length;const over=vm.runInContext("disconnect()",p.world);p.get("confirmYes").onclick();await over;await p.settle();return from;},
+    };
+    for(const [when,run] of Object.entries(cases)){
+      const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+      const from=await run(p,b),why=`${name}, ${when}`;
+      assert.ok(p.calls.length>from,why);
+      assert.equal(sentToken(p,from),false,why);
+      assert.ok(p.calls.slice(from).every(c=>c.path==="/api/phone/hello"),why);
+      assert.ok(!JSON.stringify(p.calls.slice(from)).includes(DEVICE.token),why);
+      if(when==="disconnecting"){assert.equal(p.local.has("wovi.device"),false,why);continue;}
+      assert.ok(p.local.has("wovi.device"),why);
+      if(when.startsWith("a text"))assert.equal(p.get("msg").value,"비밀 이야기",why);
+      // Said once it has lasted; and once the backend is back, `다시 시도` goes on.
+      if(name.includes("login")&&other().body.error){assert.equal(covered(p),true,why);assert.equal(p.get("helloAgain").hidden,false);}
+      else{
+        p.clock.now+=16000;await p.look();
+        assert.match(p.get("connBand").textContent,/^이 주소에서 다른 프로그램이 답하고 있어요/,why);
+        b.other=null;p.get("connBand").find("다시 시도").onclick();await p.settle();
+        assert.equal(p.get("connBand").textContent,"",why);
+      }
+    }
+  }
+});
+
+test("a check begun before the page was hidden isn't used (criterion 13)",async()=>{
+  const b=phonePort(),p=await openPhone(b);
+  await p.hide(true);
+  let answer;const first=new Promise(r=>{answer=r;});
+  let held=0;const real=b.answer;
+  b.fail=(m,path)=>path==="/api/phone/hello"&&!held++?first:null;
+  await p.hide(false);
+  const asked=p.calls.at(-1);assert.equal(asked.path,"/api/phone/hello");
+  // Hidden and shown, the server another one by now; then the old answer, a good one, comes.
+  await p.hide(true);await p.hide(false);
+  b.other=FAKES["json for everything"];const from=p.calls.length;
+  answer({body:{proof:proofOf(DEVICE.token,asked.body.nonce)}});await p.settle();
+  assert.ok(p.calls.length>from);assert.equal(sentToken(p,from),false);
+});
+
+test("a 401 erases the token, the texts and what was shown (criterion 8)",async()=>{
+  const b=phonePort({questions:[QUESTION]}),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("쓰던 글");assert.ok(holds(p,"쓰던 글")&&holds(p,"안녕"));
+  // Disconnected on the PC between a check and the next request.
+  delete b.devices[DEVICE.id];await p.look();
+  assert.equal(covered(p),true);
+  assert.equal(p.get("connectText").textContent,LOST);
+  for(const text of ["쓰던 글","안녕","첫 화면","dev","g1",DEVICE.token])assert.equal(holds(p,text),false,text);
+  same([p.local.size,p.session.size,p.world.location.hash,p.get("helloAgain").hidden],[0,0,"#/",true]);
+  const from=p.calls.length;await p.look();await p.hide(true);await p.hide(false);
+  assert.equal(p.calls.length,from);
+});
+
+test("a 401 of a server not yet known only covers what is there (criterion 13)",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("쓰던 글");
+  delete b.devices[DEVICE.id];p.clock.now+=15000;await p.press("send");
+  assert.equal(covered(p),true);
+  assert.equal(p.get("connectText").textContent,LOST);
+  same([p.get("helloAgain").hidden,p.get("msg").value,p.local.has("wovi.device")],[false,"쓰던 글",true]);
+  assert.ok(p.world.document.body.className.includes("connecting"));
+  assert.equal(p.get("conn").className,"dot off");
+  // What is written there stays when the page comes back from the PC's code.
+  p.get("pairCode").value="K7";await p.hide(true);await p.hide(false);
+  assert.equal(p.get("pairCode").value,"K7");
+  b.devices[DEVICE.id]=DEVICE.token;await p.press("helloAgain");await p.settle();
+  assert.equal(covered(p),false);assert.equal(p.get("msg").value,"쓰던 글");
+  // Or connected anew: the text stays too.
+  delete b.devices[DEVICE.id];p.clock.now+=15000;await p.look();
+  p.get("pairCode").value="K7QM3XWD";await p.press("pairGo");
+  assert.equal(covered(p),false);assert.equal(p.get("msg").value,"쓰던 글");
+  assert.equal(JSON.parse(p.local.get("wovi.device")).id,"fedcba9876543210");
+});
+
+test("a late 401 of the token before erases nothing of the new one",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("쓰던 글");
+  for(const how of ["this tab","another tab"]){
+    let late;const slow=new Promise(r=>{late=r;});let one=true;
+    b.fail=(m,path)=>path.includes("/brief")&&one?(one=false,slow):null;
+    p.look();await p.settle();
+    const next={id:how,token:how==="this tab"?"ef".repeat(32):"12".repeat(32)};b.devices[next.id]=next.token;
+    if(how==="this tab"){b.codes={K7QM3XWD:next};p.world.location.hash="#pair=K7QM3XWD";await p.hear("popstate");await p.press("pairGo");}
+    else p.local.set("wovi.device",JSON.stringify(next));
+    late({status:401,body:{error:"끊겼어요",code:"disconnected"}});await p.settle();
+    assert.equal(JSON.parse(p.local.get("wovi.device")).token,next.token,how);
+    assert.equal(covered(p),false,how);assert.equal(p.get("msg").value,"쓰던 글",how);
+    const from=p.calls.length;await p.look();
+    assert.ok(p.calls.slice(from).some(c=>c.auth==="Bearer "+next.token),how);
+  }
+});
+
+test("another tab disconnects, or connects",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("쓰던 글");
+  p.local.delete("wovi.device");await p.hear("storage",{key:"wovi.device"});
+  assert.equal(p.get("connectText").textContent,LOST);
+  assert.equal(holds(p,"쓰던 글"),false);
+  p.local.set("wovi.device",JSON.stringify(DEVICE));await p.hear("storage",{key:"wovi.device"});
+  assert.equal(covered(p),false);assert.match(p.get("v-graphs").textContent,/상점/);
+  // Asleep, it heard nothing: it looks for itself.
+  p.local.clear();const from=p.calls.length;await p.look();
+  assert.equal(covered(p),true);assert.equal(p.calls.length,from);
+});
+
+test("an answer that comes after everything was erased brings nothing back",async()=>{
+  let late;const slow=new Promise(r=>{late=r;});
+  const b=phonePort({message:()=>slow}),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("쓰던 글");const sent=p.get("send").onclick();await p.settle();
+  p.local.clear();await p.hear("storage",{key:null});
+  late({body:{ok:true,request_id:9}});await sent;await p.settle();
+  assert.equal(holds(p,"쓰던 글"),false);same([p.local.size,p.session.size],[0,0]);
+});
+
+test("disconnecting from the phone",async()=>{
+  const leave=async(p,yes=true)=>{
+    p.get("more").onclick();await p.settle();p.get("sheet").find("이 기기 연결 끊기").onclick();
+    p.get(yes?"confirmYes":"confirmNo").onclick();await p.settle();};
+  const b=phonePort(),p=await openPhone(b);
+  await leave(p,false);assert.ok(b.devices[DEVICE.id]&&p.local.has("wovi.device"));
+  await leave(p);
+  same([b.devices,p.local.size,covered(p)],[{},0,true]);
+  assert.equal(p.get("connectText").textContent,"이 기기의 연결을 끊었어요");
+  for(const fail of [()=>{throw new TypeError("network");},()=>({status:502,body:"bad gateway"}),()=>({status:403,body:{error:"멈췄어요",code:"stopped"}}),(m,path)=>path==="/api/phone/me"?{status:500,body:{error:"저장하지 못했어요"}}:null]){
+    const b=phonePort(),p=await openPhone(b);b.fail=fail;await leave(p);
+    same([p.local.size,p.get("connectText").textContent],[0,"PC의 기기 목록에는 남아 있어요. PC에서도 끊어 주세요"]);
+  }
+  // The wide console's page has no such thing.
+  const w=await openPage({hash:"#/g/g1",answer:backend().answer});w.get("more").onclick();
+  assert.equal(w.get("sheet").find("이 기기 연결 끊기"),null);
+});
+
+test("stopped, or getting ready: said as it is, and the token stays",async()=>{
+  for(const [status,code,error] of [[403,"stopped","PC에서 휴대폰 연결을 멈췄어요. PC의 Wovi를 확인해 주세요"],[503,"preparing","PC의 Wovi가 준비하는 중이에요"]]){
+    const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+    // Turned away at the request itself: it wasn't done, so the text is a new one.
+    await p.write("해 주세요");b.fail=(m,path)=>path.endsWith("/message")?{status,body:{error,code}}:null;await p.press("send");
+    assert.equal(JSON.parse(p.session.get("wovi.draft.g1/7")).tried,null);
+    b.fail=()=>({status,body:{error,code}});await p.look();p.clock.now+=15000;await p.look();
+    assert.ok(p.get("connBand").textContent.startsWith(error));
+    same([covered(p),p.local.has("wovi.device"),p.get("msg").value,p.get("send").disabled],[false,true,"해 주세요",true]);
+  }
+});
+
+test("a text that may have gone keeps its id through a check that fails",async()=>{
+  const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
+  await p.write("해 주세요");b.fail=(m,path)=>{if(path.endsWith("/message"))throw new TypeError("network");return null;};await p.press("send");
+  const id=p.posts().find(c=>c.path.endsWith("/message")).body.client_id;
+  assert.equal(JSON.parse(p.session.get("wovi.draft.g1/7")).tried.client_id,id);
+  b.fail=(m,path)=>({status:503,body:{error:"준비",code:"preparing"}});vm.runInContext("answered()",p.world);await p.press("send");
+  assert.equal(JSON.parse(p.session.get("wovi.draft.g1/7")).tried.client_id,id);
+  b.fail=null;await p.look();await p.press("send");
+  same(p.posts().filter(c=>c.path.endsWith("/message")).map(c=>c.body.client_id),[id,id]);
+});
+
+const ask=(graph,id)=>({graph,graph_name:"그래프 "+graph,id,node:7,name:"qa",created_ms:1e12,blocking:true,path:{},ask:{question:"무엇을?",options:[]}});
+test("a question of a graph that isn't open is opened first, and what was written stays (criterion 8)",async()=>{
+  const b=phonePort({inbox:[ask("g1",1),ask("g2",2)]}),p=await openPhone(b,{hash:"#/questions"});
+  const card=g=>p.get("questions").childNodes.find(c=>c.dataset.key?.startsWith(g+"/"));
+  const parts=c=>{const [acts,shut]=c.childNodes.filter(x=>x.className.startsWith("acts"));return [acts.hidden,shut.hidden];};
+  same([parts(card("g1")),parts(card("g2"))],[[false,true],[true,false]]);
+  assert.match(card("g2").textContent,/아직 열지 않은 그래프예요열기/);
+  const box=card("g2").childNodes.find(c=>c.tag==="textarea");box.value="장바구니";box.oninput();
+  await card("g2").find("열기").onclick();await p.settle();
+  same(parts(card("g2")),[false,true]);assert.equal(box.value,"장바구니");
+  // Closed again on the PC before the answer: the same look comes back.
+  b.open={g1:{}};card("g2").find("보내기").onclick();await p.settle();
+  same(parts(card("g2")),[true,false]);assert.equal(box.value,"장바구니");
+  await card("g2").find("열기").onclick();await p.settle();
+  card("g2").find("보내기").onclick();await p.settle();
+  assert.match(card("g2").textContent,/✓ 답했어요: 장바구니/);
+});
+
+test("the wide page of the phones' port has nothing of what a phone may not do (2.8)",async()=>{
+  const p=await openPhone(phonePort(),{phone:false});
+  assert.ok(p.world.document.body.className.includes("limited"));
+  // The first graph that is open: the phone isn't told which one the PC looks at.
+  assert.equal(p.world.location.hash,"#/g/g1");
+  vm.runInContext("openAgent('g1',7)",p.world);await p.settle();
+  for(const [text,there] of [["■ 중지",true],["세션 초기화",false],["보관",false]])assert.equal(!!p.get("nodeBar").find(text),there,text);
+  assert.equal(p.get("more").hidden,false);
+  const b=phonePort(),none=b.answer;b.answer=async(...a)=>a[1]==="/api/graphs"?{body:{index:{graphs:[]},status:{},started_ms:5,inbox_rev:1}}:none(...a);
+  const q=await openPhone(b,{phone:false});
+  assert.equal(q.get("setupModal").classList.contains("on"),false);
+  assert.match(q.get("agents").textContent,/PC의 Wovi에서 만들어 주세요/);
+});
+
+test("the phones' page knows a newer version by the first build it was told",async()=>{
+  const b=phonePort(),p=await openPhone(b);
+  assert.equal(p.get("newBand").textContent,"");
+  b.started=6;await p.look();assert.equal(p.get("newBand").textContent,"");
+  b.started=7;b.build="p2";await p.look();
+  assert.match(p.get("newBand").textContent,/새 버전이 있어요새로고침/);
+});
+
+test("the master token is never kept for longer than the tab, nor read on the phones' port",async()=>{
+  const w=await openPage({hash:"#/g/g1/a/7",answer:backend().answer});
+  w.get("tokIn").value="m".repeat(64);w.get("tokOk").onclick();await w.settle();
+  assert.ok(w.session.get("wovi.token").includes("mmm"));
+  assert.ok([...w.local.values()].every(v=>!v.includes("mmm")));
+  const p=await openPhone(phonePort(),{local:new Map(),session:new Map([["wovi.token",'"master"']]),hash:"?token=master"});
+  same(p.calls,[]);assert.equal(p.get("tokModal").classList.contains("on"),false);assert.equal(covered(p),true);
 });
 
 let failed=0;
