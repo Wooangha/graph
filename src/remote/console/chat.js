@@ -1,5 +1,9 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:false,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
+// Of a phone's (`talk.js`): `jump`: the request to go to, `fresh`: nobody was shown it yet, `say`:
+// opened to write, `talk`: its groups, `wasOpen`: those that weren't over, `went`: what was just
+// sent, `single`: one request by itself, `came`: something new is further down, `free`: what is
+// being written is followed to its end.
+function emptyLog(){return {fresh:true,say:false,talk:null,wasOpen:new Set(),went:null,single:null,came:false,free:false,readOn:false,loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:null,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
 // files}. `tried`: this went out and no answer came. `files`: see attach.js.
@@ -12,8 +16,12 @@ function draftKey(){return `${S.route.graph}/${S.route.agent}`;}
 function saveDraft(){if(S.route.agent!==null)keepDraft(draftKey(),draft);}
 // Chats left for that of an agent named in them, to come back to as they were (mobile spec 11.5).
 const leftChats=new Map();
+function leaveChat(){
+  noteScroll();log.loadingOlder=false;leftChats.delete(draftKey());leftChats.set(draftKey(),log);
+  if(leftChats.size>8)leftChats.delete(leftChats.keys().next().value);
+}
 function goToPeer(agent){
-  noteScroll();log.loadingOlder=false;leftChats.set(draftKey(),log);
+  leaveChat();
   go({screen:"chat",graph:S.route.graph,agent});
 }
 // The one agent of that name; `null`: none, or it can't be told which.
@@ -21,12 +29,15 @@ function peerAgent(name){
   const named=(S.brief?S.brief.nodes:[]).filter(n=>n.name===name);
   return named.length===1&&named[0].id!==S.route.agent?named[0].id:null;
 }
+// `toWrite`: the next chat is opened to write in it.
+let toWrite=false;
 // `back`: with the browser's own way back.
 function openChat(back){
   const key=S.route.agent!==null?draftKey():null,was=back&&leftChats.get(key);
   if(!back||was)leftChats.delete(key);
   log=was||emptyLog();
-  if(!was)log.jump=S.phone&&S.route.at!=null;
+  if(!was&&S.phone){log.jump=S.route.at??null;log.say=toWrite;}
+  toWrite=false;
   // Laid out anew where it shows, at what was read.
   if(was)logWidth=0;
   queueOpen=false;waiting=null;
@@ -96,11 +107,12 @@ function noteScroll(){
   if(width!==logWidth){logWidth=width;layAgain();return;}
   const top=b.scrollTop;
   if(log.top===null||top===log.top)return;
-  log.top=top;log.follow=atBottom();
-  if(log.follow)$("newLines").hidden=true;else noteReading();
+  log.top=top;log.follow=atBottom();log.free=true;
+  if(log.follow){log.came=false;$("newLines").hidden=true;}else noteReading();
+  if(S.phone){renderAbove();syncSend();}
 }
 function toBottom(){
-  const b=$("log");log.follow=true;$("newLines").hidden=true;
+  const b=$("log");log.follow=true;log.came=false;log.free=true;$("newLines").hidden=true;
   if(b.offsetWidth){b.scrollTop=b.scrollHeight;log.top=b.scrollTop;}
 }
 // The piece at the top of what is read, and where it stands: pixels below the edge, or the part
@@ -117,20 +129,23 @@ function layAgain(){
   const b=$("log"),more=$("newLines").hidden,was=log.reading;
   log.top=null;log.shown=new Map();b.replaceChildren();renderLog();
   if(log.follow)return;
-  $("newLines").hidden=more;
+  if(!S.phone)$("newLines").hidden=more;
   const at=was&&log.shown.get(was.key);
+  // What was read is something else by now.
+  if(!at&&S.phone){toBottom();return;}
   if(at){const r=at.e.getBoundingClientRect();b.scrollTop+=r.top-b.getBoundingClientRect().top-was.below+was.above*r.height;}
   log.top=b.scrollTop;noteReading();
 }
-function keepEnd(){if(log.follow)toBottom();}
+function keepEnd(){if(log.follow){if(S.phone)settle();else toBottom();}}
 // Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
 // their button (`fitFolds`), so this doesn't guess at the width.
-// `whole`: what shows once all of it does, if that isn't the text as it is.
-function foldable(e,cls,text,lines,whole){
+// `whole`: what shows once all of it does, if that isn't the text as it is. `skip`: names of
+// attachments that needn't be told.
+function foldable(e,cls,text,lines,whole,skip){
   const open=log.open.has(e.seq);
   const box=el("div","fold-box"),part=el("div",cls+(open?"":` clamp c${lines}`));
   if(open&&whole)box.append(whole());
-  else{if(PLAIN[e.kind])part.append(text);else withFiles(part,text,e.cut,e.kind==="UserIn");box.append(part);}
+  else{if(PLAIN[e.kind])part.append(text);else withFiles(part,text,e.cut,e.kind==="UserIn",skip);box.append(part);}
   const b=button("more",open?"접기 ▴":"전체 보기 ▾",()=>open?closeLine(e):openLine(e));
   b.setAttribute("aria-expanded",String(open));
   if(!open&&!e.cut){b.dataset.fit="1";b.whole=whole;}
@@ -140,8 +155,8 @@ function foldable(e,cls,text,lines,whole){
 }
 // `text` into `box`, its attachments by their names only: the page can't open the PC's files.
 // `links`: with its addresses to press.
-function withFiles(box,text,cut,links){
-  attachmentParts(text,cut).forEach((p,i,all)=>{
+function withFiles(box,text,cut,links,skip){
+  attachmentParts(text,cut).filter(p=>typeof p==="string"||!skip||!skip.has(p.file)).forEach((p,i,all)=>{
     if(typeof p!=="string"){box.append(el("span","file",`${p.image?"▣":"▤"} ${p.file}`));return;}
     const said=all[i+1]?oneBreak(p):p;
     box.append(...(links?mdWords(said):[said]));
@@ -224,8 +239,17 @@ function blockLook(b){
   if(b.type!=="steps")return JSON.stringify([b.type,line(b.entry),(b.folds||[]).map(f=>[f.seq,f.fold_kind]),b.ended||"",log.ends.has(b.entry.seq),b.type==="peer"?peerAgent(b.entry.peer):null]);
   return JSON.stringify([b.count,b.live?1:0,b.live||b.count<=1?b.line:null,b.ended||"",b.steps.some(s=>log.groups.has(s.seq)),b.steps.map(line)]);
 }
+// Put in place without touching what already is: a selection or an open part stays. What goes is
+// stepped over and taken out last; if it held its place, all that follows it would be moved.
+function placeRows(box,row){
+  const stays=new Set(row),staying=e=>{while(e&&!stays.has(e))e=e.nextSibling;return e;};
+  let at=staying(box.firstChild);
+  for(const e of row){if(e===at)at=staying(at.nextSibling);else box.insertBefore(e,at);}
+  for(const e of [...box.childNodes])if(!stays.has(e))e.remove();
+}
 // `keep`: older lines came in above; what is being read stays where it is.
 function renderLog(keep){
+  if(S.phone){renderTalk();return;}
   const box=$("log"),node=nodeShown();
   if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
@@ -250,19 +274,10 @@ function renderLog(keep){
   const writing=running&&node&&node.draft;
   if(writing)row.push(piece("draft",node.draft,()=>{const d=el("div","msg answer draft");d.append(el("div","txt",node.draft));return d;}));
   if(!row.length)row.push(piece("empty","",()=>el("div","empty","아직 나눈 말이 없어요. 아래에 할 일을 적어 보세요")));
-  // Put in place without touching what already is: a selection or an open part stays. What goes is
-  // stepped over and taken out last; if it held its place, all that follows it would be moved.
-  const stays=new Set(row),staying=e=>{while(e&&!stays.has(e))e=e.nextSibling;return e;};
-  let at=staying(box.firstChild);
-  for(const e of row){if(e===at)at=staying(at.nextSibling);else box.insertBefore(e,at);}
-  for(const e of [...box.childNodes])if(!stays.has(e))e.remove();
+  placeRows(box,row);
   log.shown=shown;
   for(const e of made)fitFolds(e);
-  const goal=log.jump?shown.get("e"+answerAt(S.route.at)):null;
-  if(goal&&box.offsetWidth){
-    log.jump=false;box.scrollTop+=goal.e.getBoundingClientRect().top-box.getBoundingClientRect().top-10;
-    log.top=box.scrollTop;log.follow=atBottom();
-  }else if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
+  if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
   else if(follow)toBottom();
   else if(came)$("newLines").hidden=false;
   if(!log.follow&&log.top!==null)noteReading();
@@ -357,9 +372,13 @@ function canSend(){return online()&&S.route.agent!==null&&S.brief!==null;}
 function syncSend(){
   const b=$("send");
   b.disabled=!waiting&&(!!sending||!canSend()||!hasWords());
-  b.textContent=waiting?`올리는 중 ${uploadPercent(filesOf(draft))}%`:sending?"보내는 중…":"보내기";
+  const says=waiting?`올리는 중 ${uploadPercent(filesOf(draft))}%`:sending?"보내는 중…":"보내기";
   $("msg").readOnly=!!waiting;
-  $("composer").hidden=S.route.agent===null;
+  const n=agentShown(),away=S.phone&&!!n&&!!n.archived;
+  $("composer").hidden=S.route.agent===null||away;$("putAway").hidden=!away;
+  if(S.phone){dressSend(b,says);$("msg").classList.toggle("p-gone",leavesBox());$("msg").placeholder=n?`${n.name}에게 말하기`:"메시지 보내기…";}
+  else b.textContent=says;
+  if(!S.phone&&b.dataset.look){delete b.dataset.look;b.classList.remove("p-down");b.removeAttribute("aria-label");$("msg").placeholder="메시지 보내기…";$("msg").classList.remove("p-gone");}
 }
 // Out of sight it can't be measured: `renderComposer` does it once it is back, or has another width.
 let msgWidth=0;
@@ -376,7 +395,7 @@ $("msg").oninput=()=>{
 // Enter sends only with a keyboard of its own: on a phone it is the only way to a new line.
 function enterSends(){return !S.phone&&!matchMedia("(pointer: coarse)").matches;}
 $("msg").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&enterSends()){e.preventDefault();if(!waiting)send();}};
-$("send").onclick=()=>{if(waiting)stopWaiting();else send();};
+$("send").onclick=()=>{if(leadsDown())toBottom();else if(waiting)stopWaiting();else send();};
 // `how`: `message`, or `steer` into the request `onto`, which is the one shown when it is pressed.
 async function send(how="message",anyway,onto){
   const text=$("msg").value,files=filesOf(draft);
@@ -402,7 +421,9 @@ async function send(how="message",anyway,onto){
   if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(how,true));return;}
   const before=mine.tried;
   mine.tried=plan.tried;keepDraft(key,mine);
-  sending={how,key};fail(null);renderComposer();
+  const from=log.next;
+  sending={how,key,text,shown:how==="message"?shownText(text,files):null};fail(null);renderComposer();
+  if(S.phone&&how==="message"){log.single=null;toBottom();renderLog();}
   let error=null,done=null;
   try{done=await api("POST",graphPath(graph,`node/${agent}/${how}`),{...mine.tried.body,client_id:mine.tried.client_id});}
   catch(e){error=e;}
@@ -420,7 +441,9 @@ async function send(how="message",anyway,onto){
     if(now.text===text){now.text="";if(here)$("msg").value="";}
     now.files=filesOf(now).filter(f=>!went.has(f.id));
     now.asNew=false;now.closed=false;if(ours)now.tried=null;
+    keepPhotos(graph,agent,requestMade(how,done),files);
     if(how==="steer")toast(steered(done),3000);
+    else if(here&&S.phone)log.went={key,from,text:shownText(text,files),ms:pcNow()};
   }else if(error.code==="upload_gone"){
     if(ours)now.tried=null;
     const gone=filesOf(now).filter(f=>(error.uploads||[]).includes(f.id));
@@ -438,5 +461,6 @@ async function send(how="message",anyway,onto){
     growComposer();
   }
   renderComposer();
+  if(S.phone)renderLog();
   kick();
 }

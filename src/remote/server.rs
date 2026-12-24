@@ -391,7 +391,9 @@ const CONSOLE_SCRIPT: [&str; 13] = [
     include_str!("console/map.js"),
     include_str!("console/flow.js"),
     include_str!("console/attach.js"),
+    include_str!("console/thumbs.js"),
     include_str!("console/chat.js"),
+    include_str!("console/talk.js"),
     include_str!("console/home.js"),
     include_str!("console/app.js"),
 ];
@@ -526,6 +528,20 @@ mod tests {
         let api = script().split_once("async function api(").unwrap().1.split_once("\n}\n").unwrap().0;
         let (check, send) = (api.find("await knownServer()").unwrap(), api.find("await call(").unwrap());
         assert!(check < send);
+    }
+
+    /// One place makes a picture, of a photo this page made small itself. What was kept in the
+    /// browser is looked at again before it is one (phone screens spec 9.5).
+    #[test]
+    fn console_pictures_are_photos_it_made() {
+        assert!(script().contains(r#"return isThumb(p.data)&&h("img",{src:p.data,"#));
+        assert!(script().contains(r"/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(data)"));
+        for once in ["src:", "\"img\",{", "data:image"] {
+            assert_eq!(script().matches(once).count(), 1, "{once}");
+        }
+        for never in [".src", "\"src\"", "createObjectURL"] {
+            assert!(!script().contains(never), "{never}");
+        }
     }
 
     /// The console never asks for `/api/state`, whose answer holds everything (mobile spec 3).

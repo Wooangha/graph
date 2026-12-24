@@ -208,3 +208,135 @@ function givenWork(brief,agent,now,under){
     return {...r,doing:heldWords(n,now)||(n&&n.waiting_for_user?"답을 기다리고 있어요":(kids.get(j.id)||[]).some(k=>k.end==null)?"답을 기다려요":"곧 이어서 해요")};
   });
 }
+
+// ── a chat by its requests (9.1) ──
+// The user in the log's own words: of an answered question, and of an answer.
+const USER_NAME="사용자",ENDS=/^■ */;
+// The log as the phone shows it, one group for each request:
+// {key, request, first, ms, open, answer, parts}, in the order they were answered, and what isn't done last.
+// `open`: the requests that aren't over; `alone`: the one its agent is at by itself, whose last
+// words are told elsewhere; `running`: for a log without numbers. `now`: {from, request} of the
+// turn that runs, as the line that says whose it is may be further back than the log here.
+// `waits`: its agent waits for others, and nobody said for which request: for the last one.
+//
+// A part is what was said to it (`user`, `given` by an agent), what it did meanwhile (`between`),
+// an `error`, how it was stopped (`stop`), the last it said so far (`words`), or its `answer`.
+// Whose a line is, the turn says (`turn_req` of the lines that open and close it): in a turn that
+// reads another agent's answer `req_id` is the number of what was given to that one.
+function talkGroups(entries,{open=new Set(),alone=null,running=false,now:turnNow=null,waits=false}={}){
+  const here=new Map(entries.map(e=>[e.seq,e])),asked=new Map(),began=new Map(),edits=new Map(),folds=new Map(),over=new Map(),questions=new Map();
+  for(const e of entries){
+    if(e.turn_id!=null){
+      if(e.turn_req!=null&&!asked.has(e.turn_id))asked.set(e.turn_id,e.turn_req);
+      if(!began.has(e.turn_id))began.set(e.turn_id,e.seq);
+    }
+    // An edited waiting message comes again under its request: the old text was never delivered.
+    if(e.kind==="UserIn"&&e.req_id!=null&&!e.joined)edits.set(e.req_id,e.seq);
+    if(e.folded_into!=null&&here.has(e.folded_into)&&e.fold_kind!=="same")folds.set(e.folded_into,(folds.get(e.folded_into)||[]).concat(e));
+    if((e.kind==="ReplyOut"||e.kind==="Error"&&e.text.startsWith("→ "))&&e.req_id!=null)over.set(e.req_id,e);
+    if(e.kind==="SendOut"&&e.peer===USER_NAME&&e.req_id!=null)questions.set(e.req_id,messageBody(e));
+  }
+  const groups=[],by=new Map();let now=null;
+  const group=(id,e,request)=>{let g=by.get(id);if(!g){g={key:request!==null?"q"+request:"r"+e.seq,request,first:null,lines:[]};groups.push(g);by.set(id,g);}return g;};
+  for(const e of entries){
+    if(e.kind==="ToolResult"&&!e.text)continue;
+    if(e.folded_into!=null&&here.has(e.folded_into))continue;
+    if(e.kind==="UserIn"&&e.req_id!=null&&!e.joined&&edits.get(e.req_id)!==e.seq)continue;
+    const turn=e.turn_id??null,request=(turn!==null?asked.get(turn):undefined)??e.turn_req??(turnNow&&turn!==null&&e.seq>=turnNow.from?turnNow.request:null);
+    if(e.kind==="RequestIn"||e.kind==="UserIn"&&!e.joined&&(request===null||request===e.req_id)){
+      now=group(e.req_id??"line "+e.seq,e,e.req_id??null);
+      if(!now.first)now.first=e;
+    }else if(over.get(e.req_id)===e)now=group(e.req_id,e,e.req_id);
+    else if(request!==null){
+      // Words of others that came after the answer: what is made of them stands by itself.
+      const end=over.get(request),late=end&&turn!==null&&began.get(turn)>end.seq;
+      now=group(late?"turn "+turn:request,e,late?null:request);
+    }else now=turn!==null&&by.get("turn "+turn)||now||group("line "+e.seq,e,null);
+    if(turn!==null&&request===null)by.set("turn "+turn,now);
+    if(now.first!==e)now.lines.push(e);
+  }
+  const held=waits&&!open.size?groups.findLast(g=>g.request!==null&&!over.has(g.request)&&!g.lines.some(e=>e.kind==="System"&&ENDS.test(e.text))):null;
+  for(const g of groups){
+    const end=g.request!==null?over.get(g.request):undefined;
+    g.open=!end&&(g.request!==null?open.has(g.request)||g===held:running&&g===groups[groups.length-1]);
+    g.answer=null;
+    // What was sent as the answer may be the words themselves, with a mark that they were. One that
+    // ended otherwise has the words after the last of the work; a failure another agent told of (`← `)
+    // is part of the work.
+    g.done=!!end&&end.kind==="ReplyOut";
+    if(g.done)g.answer=here.get(end.folded_into)||end;
+    else if(!g.open)for(let i=g.lines.length-1;i>=0&&!g.answer;i--){
+      const e=g.lines[i];
+      if(e.kind==="Assistant")g.answer=e;
+      else if(!(e.kind==="System"||e.kind==="Thinking"||e.kind==="Error"&&!e.text.startsWith("← ")))break;
+    }
+    g.ms=(g.first||g.lines[0]||{}).ms;
+    g.parts=talkParts(g,folds,questions,g.open&&(g.request===null||g.request!==alone));
+    delete g.lines;
+  }
+  const at=g=>g.open?Infinity:g.answer?g.answer.seq:g.last;
+  return groups.map((g,i)=>[at(g),i,g]).sort((a,b)=>a[0]===b[0]?a[1]-b[1]:a[0]-b[0]).map(x=>x[2]);
+}
+const DOES={Assistant:"said",Tool:"steps",SendOut:"mail",ReplyIn:"mail",ReplyOut:"mail",RequestIn:"mail",Thinking:"thoughts"};
+function talkParts(g,folds,questions,tells){
+  const parts=[],lines=g.lines,last=tells?lines.findLast(e=>e.kind==="Assistant")||null:null;
+  let run=null;
+  const put=p=>{run=null;parts.push(p);},step=e=>{if(!run)parts.push(run={type:"between",key:"b"+e.seq,lines:[]});run.lines.push(e);};
+  if(g.first)put({type:g.first.kind==="UserIn"?"user":"given",entry:g.first,text:g.first.kind==="UserIn"?g.first.text:messageBody(g.first)});
+  let ended=null;
+  for(const e of lines){
+    if(e===g.answer)put({type:"answer",entry:e,text:e.kind==="ReplyOut"?messageBody(e):e.text,ended:null,folds:(folds.get(e.seq)||[]).filter(f=>f.fold_kind!=="delivered"),notes:[]});
+    else if(e===last)continue;
+    else if(e.kind==="UserIn")put({type:"user",entry:e,text:e.text,joined:true});
+    else if(e.kind==="ReplyIn"&&e.peer===USER_NAME)put({type:"user",entry:e,text:messageBody(e),asked:questions.get(e.req_id)??null});
+    else if(e.kind==="Error"){
+      const text=(e.text.startsWith("→ ")||e.text.startsWith("← ")?messageBody(e):e.text).replace(/^\[system_error\]\s*/,"");
+      // The request's own end says again what stopped the turn.
+      if(!parts.some(p=>p.type==="error"&&p.text.includes(text)))put({type:"error",entry:e,text});
+    }else if(e.kind==="System"&&ENDS.test(e.text)&&!(g.answer&&g.done&&e.seq>g.answer.seq))put({type:"stop",entry:e,text:e.text.replace(ENDS,"")});
+    else step(e);
+    if(turnEnd(e)!==null)ended=e;
+  }
+  if(last)parts.push({type:"words",entry:last,text:last.text});
+  g.last=Math.max(g.first?g.first.seq:0,...lines.filter(e=>e.kind!=="System").map(e=>e.seq),...(g.first?[]:lines.slice(0,1).map(e=>e.seq)));
+  const answer=parts.find(p=>p.type==="answer");
+  const told=p=>p.lines.some(e=>DOES[e.kind]);
+  for(const p of parts)if(p.type==="between")countPart(p);
+  if(!answer)return parts;
+  // How the turn ended, and other notes of the app, go with the answer.
+  const own=e=>turnEnd(e)!==null&&(answer.entry.turn_id!=null?e.turn_id===answer.entry.turn_id:e===ended);
+  for(const p of parts)if(p.type==="between"){
+    const end=p.lines.find(own);if(!end)continue;
+    answer.ended=turnEnd(end);p.lines=p.lines.filter(e=>e!==end);
+  }
+  for(const p of parts)if(p.type==="between"&&!told(p))answer.notes.push(...p.lines);
+  return parts.filter(p=>p.type!=="between"||told(p));
+}
+function countPart(p){
+  p.said=0;p.steps=0;p.mail=0;p.thoughts=0;
+  for(const e of p.lines)if(DOES[e.kind])p[DOES[e.kind]]++;
+}
+// `그 사이에 한 말 3개 · 작업 12단계`
+function betweenWords(p){
+  const some=[p.said&&`그 사이에 한 말 ${p.said}개`,p.steps&&`작업 ${p.steps}단계`].filter(Boolean);
+  return some.length?some.join(" · "):p.mail?`주고받은 말 ${p.mail}개`:p.thoughts?`생각 ${p.thoughts}번`:`알림 ${p.lines.length}개`;
+}
+// Whether these words stand out over what follows: one short sentence.
+function oneSentence(text){
+  const t=text.trim();
+  return t!==""&&!t.includes("\n")&&seenLetters(t).length<=60&&!/[.!?。！？…]["'”’)\]]*\s/.test(t);
+}
+// What was given, in one line, when nobody gave it a name.
+function shortTitle(text){
+  const line=text.split("\n").map(l=>l.replace(/^[\s#>*\-+\d.)\]\[]+(?=\S)/,"").trim()).find(Boolean)||"맡긴 일";
+  const all=seenLetters(line);return all.length>60?all.slice(0,59).join("")+"…":line;
+}
+function withWords(name){return name+(closedSound(name)?"과":"와");}
+function clockWords(ms){return timeWords(ms,ms);}
+// Over the first of a day: `오늘`, `어제`, or its date.
+function daySaid(ms,now){
+  const day=t=>new Date(t).toDateString(),d=new Date(now);
+  if(day(ms)===day(now))return "오늘";
+  d.setDate(d.getDate()-1);
+  return day(ms)===d.toDateString()?"어제":dayWords(ms);
+}

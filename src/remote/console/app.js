@@ -50,6 +50,7 @@ function enter(r,back){
   S.depth=depth();
   if(was.agent!==null)saveDraft();
   if(was.graph!==null)leavePage(was);
+  if(S.phone&&was.agent!==null&&log.loaded&&(r.agent!==was.agent||r.graph!==was.graph))leaveChat();
   r=fitting(r);
   S.route=r;
   if(r.graph!==was.graph){leaveGraph(was.graph);S.brief=null;S.tag="";S.closed=null;timeline=emptyTimeline();plan=emptyPlan();tops.clear();archivedOpen=false;knownGraph(r.graph);}
@@ -145,7 +146,7 @@ function clearScreen(){
   openChat();
   for(const id of ["askBand","steerBand","chatBand","mapBand"])band($(id),null);
   for(const id of ["questions","graphPick","v-closed","agents","timeline","nodeBar","queue","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
-  for(const id of ["topbar","page","bottom","sheet"])wipe($(id));
+  for(const id of ["topbar","page","bottom","sheet","above"])wipe($(id));
   render();
 }
 
@@ -328,7 +329,7 @@ if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);
 (function start(){
   S.phone=PHONE.matches;drafts.tidy();
   // What an earlier connection left in this tab isn't for the next one.
-  if(PHONE_PORT&&!device)forget(null);
+  if(PHONE_PORT&&!device)forget(null);else tidyPhotos();
   if(openedWith)showConnect({code:openedWith.code});
   // The page was closed with a sheet over it: that is one step too many.
   if(history.state&&history.state.sheet){sheet.stepping=true;history.back();}

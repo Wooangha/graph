@@ -75,7 +75,7 @@ async 4(g){
     // What one said last, or asks, in its card.
     for(const [name,said] of [["dev 3명","결론: 통과"],["release","코드"],["dev 3명","첫 화면에 무엇을"],["head","명령 실행 중"]]){await p.tap(named(name));await p.shows(".p-picked",said);assert.deepEqual(await looks(p),[],`${size} ${name}`);if(name==="head")await p.shot(`${size}-그래프-고름`);await p.tap('.p-picked [aria-label="닫기"]');}
     // A member's chat and back, by the phone's own way.
-    await p.tap(named("qa 2명"));await p.shows(".p-picked","qa-test");await p.tap(".p-picked .p-pal","qa-test");await p.shows(HEAD,"qa-test");await p.shows("#v-log","보내기");await p.history(-1);await p.shows(".p-picked","qa-test");
+    await p.tap(named("qa 2명"));await p.shows(".p-picked","qa-test");await p.tap(".p-picked .p-pal","qa-test");await p.shows(HEAD,"qa-test");await p.shows("#send","");await p.history(-1);await p.shows(".p-picked","qa-test");
     await p.close();
   }));
   // The other states of the screen.

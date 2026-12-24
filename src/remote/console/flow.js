@@ -4,7 +4,6 @@
 // list.
 function emptyCourse(){return {graph:null,id:null,data:null,tag:null,gone:false,failed:false,pick:null};}
 let course=emptyCourse();
-function openFlow(request){go({screen:"flow",graph:S.route.graph,agent:null,flow:request});}
 async function lookAtFlow(){
   const r=S.route;
   if(course.graph!==r.graph||course.id!==r.flow)course={...emptyCourse(),graph:r.graph,id:r.flow};
@@ -37,7 +36,7 @@ function flowPage(){
   return [h("div",{class:"p-hello p-course",key:"hello"},h("h1",{tabindex:"-1"},courseWords(first,name,others))),
     coursePicture(bars),
     title(`맡긴 일 ${count}개`),
-    h("div",{class:"p-steps",key:"steps"},given.map(j=>courseRow(j,bars.days))),
+    h("div",{class:"p-gives",key:"steps"},given.map(j=>courseRow(j,bars.days))),
     d.more>0&&h("p",{class:"p-by p-note",key:"more"},`나머지 ${d.more}개는 보이지 않아요`)];
 }
 // All of it is in the list, too.

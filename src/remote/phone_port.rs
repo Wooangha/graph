@@ -1119,6 +1119,7 @@ fn log(v: &Value) -> Value {
         "cut",
         "joined",
         "turn_id",
+        "turn_req",
     ];
     within(&mut out, v, "entries", |entries| each(entries, |e| pick(e, &line)));
     out

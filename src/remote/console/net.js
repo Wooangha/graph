@@ -177,6 +177,7 @@ function keepDevice(d){
   try{localStorage.setItem("wovi.device",JSON.stringify(d));}catch(e){}
   // A browser that keeps nothing: connected for as long as this page is open.
   const kept=readDevice();unsaved=!kept||kept.token!==d.token;
+  tidyPhotos();
 }
 // Another tab may have disconnected, or connected anew, also while this one was asleep.
 function syncDevice(){
@@ -184,10 +185,11 @@ function syncDevice(){
   const kept=readDevice();
   if((kept&&kept.token)===(device&&device.token))return;
   if(!kept){forget(DISCONNECTED);return;}
-  device=kept;token=kept.token;distrust();
+  device=kept;token=kept.token;distrust();tidyPhotos();
   if(connect.on){if(connect.code)renderConnect();else hideConnect();}
 }
-// Erases what is kept and shown here: the token, what was being written, where the page was.
+// Erases what is kept and shown here: the token, what was being written, where the page was, the
+// photos sent.
 function forget(message){
   life++;device=null;token=null;unsaved=false;distrust();
   for(const kept of ["localStorage","sessionStorage"])try{
@@ -195,6 +197,7 @@ function forget(message){
     for(let i=0;i<all.length;i++)if(all.key(i).startsWith("wovi."))ours.push(all.key(i));
     for(const k of ours)all.removeItem(k);
   }catch(e){}
+  forgetPhotos();
   Object.assign(conn,{since:null,kind:null,message:"",okAt:null,failures:0});
   clearTimeout(timer);clearScreen();
   showConnect({message:connect.code?null:message,code:connect.code});renderConn();

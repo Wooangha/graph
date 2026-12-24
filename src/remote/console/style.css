@@ -105,6 +105,7 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 .closed p{margin:0}
 .composer{display:flex;gap:8px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel)}
 .composer{align-items:flex-end;flex:none}
+.composer .field{display:contents}
 .composer textarea{flex:1;min-width:0;resize:none;line-height:1.5;max-height:calc(7.5em + 14px);overflow:auto}
 .composer button{flex:none}
 .req{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 12px;margin:6px 0}

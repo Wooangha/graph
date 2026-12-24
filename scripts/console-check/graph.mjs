@@ -1,28 +1,24 @@
 // The `자(PC)` criteria of docs/phone-screens-spec.md 10.6 and 11 in this PC's Firefox:
-//   node scripts/console-check/graph.mjs [shapes,shapes390,large,states,keeps,lying,moves,keys,course]
+//   node scripts/console-check/graph.mjs [shapes,shapes390,large,states,keeps,lying,moves,keys,ways,course]
 // As home.mjs: the page is put together from the source and speaks to a `Shop`, so nothing is built
 // and no backend runs. All of them run side by side, in about a minute. Pictures go to
 // ~/.cache/wovi-mobile-shots, or the folder `SHOTS` names.
 import assert from "node:assert/strict";
 import {Browser,until,wait} from "./world.mjs";
 import {Stage} from "./stage.mjs";
+import * as hand from "./hand.mjs";
 import {SHAPES} from "./shapes.mjs";
-const only=process.argv[2]?process.argv[2].split(","):null,done=[];
-const same=(a,b,...why)=>assert.deepEqual(JSON.parse(JSON.stringify(a??null)),b,...why);
-async function on(fx,state,hash="#/g/g1/map",{width=390,height=844,change}={}){
-  const s=await new Stage(state).start();if(change)change(s.shop);
-  const p=await s.phone(fx,width,height);await p.open(s.url+hash);
-  await until("그려짐",()=>p.js(()=>!!document.querySelector(".p-graph,.p-course1,#page .p-hello")));await p.js(()=>document.fonts.ready.then(()=>new Promise(r=>setTimeout(r,320))));
-  // A finger that a busy PC held down for too long is put down again.
-  const press=p.press.bind(p),tap=p.tap,js=p.js.bind(p);p.press=(...a)=>tap.call({js,press},...a);
-  p.s=s;p.end=async()=>{await p.close();await s.stop();};
+const {same}=hand;
+// `change` is done to the shop before the phone looks at it.
+async function on(fx,state,hash="#/g/g1/map",{width,height,change}={}){
+  const stage=await new Stage(state).start();if(change)change(stage.shop);
+  const p=await hand.on(fx,state,hash,{width,height,stage}),end=p.end;p.end=async()=>{await end();await stage.stop();};
   p.look=()=>p.js(()=>new Promise(r=>{kick();setTimeout(r,250);}));
-  p.at=()=>p.js(()=>location.hash);
   return p;
 }
 // Of the faces and the names as they are drawn: over one another, over the edge, cut, or too small
 // for a finger; and of the page, too wide.
-const looks=p=>p.js(()=>{
+const looks=async p=>{await hand.still(p);return p.js(()=>{
   const bad=[],spots=[...document.querySelectorAll(".p-spot")].map(e=>{const words=[...e.querySelectorAll(".p-name>*")].map(x=>x.getBoundingClientRect()),f=e.querySelector(".p-av").getBoundingClientRect();return {e,name:e.getAttribute("aria-label").split(",")[0],r:e.getBoundingClientRect(),boxes:[f,...words]};});
   const hit=(a,b)=>a.left<b.right-1&&b.left<a.right-1&&a.top<b.bottom-1&&b.top<a.bottom-1;
   const page=document.querySelector("#page .p-page")||$("page");if(document.documentElement.scrollWidth>innerWidth||page.scrollWidth>page.clientWidth)bad.push("페이지가 옆으로 넘침");
@@ -39,7 +35,7 @@ const looks=p=>p.js(()=>{
     if(e.matches("button")&&(r.height<43.5||r.width<43.5))bad.push(`작은 단추 ${e.className} ${e.textContent.slice(0,16)} ${Math.round(r.width)}×${Math.round(r.height)}`);
   }
   return bad.slice(0,6);
-});
+});};
 const spot=name=>`.p-spot[aria-label^="${name},"]`;
 const picked=p=>p.js(()=>[...document.querySelectorAll('.p-spot[aria-pressed=true]')].map(e=>e.getAttribute("aria-label")));
 const seats=p=>p.js(()=>[...document.querySelectorAll(".p-spot")].map(e=>[e.dataset.at,e.style.left,e.style.top].join()));
@@ -149,6 +145,20 @@ const parts={
     same(await p.js(()=>[...document.querySelectorAll(".p-map>:not(button)")].every(e=>e.getAttribute("aria-hidden")==="true")),true);await p.end();
     return "Tab은 가운데, 둘레 시계 방향, 따로 있는 것. Enter로 고르고 Esc, ×, 빈 곳으로 놓음";
   },
+  // 11: from an answer and from what goes on, and back to where one was reading.
+  async ways(fx){
+    for(const [state,hash,press,words,to] of [["quiet","#/g/g1/a/1","#log .p-head","head와 7명이","#/g/g1/r/536"],["busy","#/g/g1/a/1","#log .p-nowcard button.p-rest","끝난 일","#/g/g1/r/553"]]){
+      const p=await on(fx,state,hash,{width:390,height:640});await p.shows("#log",words);
+      const where=()=>p.js((sel,words)=>{const e=[...document.querySelectorAll(sel)].find(e=>e.textContent.includes(words));return [$("log").scrollTop,Math.round(e.getBoundingClientRect().top)];},press,words);
+      await p.js((sel,words)=>{[...document.querySelectorAll(sel)].find(e=>e.textContent.includes(words)).scrollIntoView({block:"center"});},press,words);await wait(300);
+      for(const back of [()=>p.press("#backGo"),()=>p.history(-1)]){
+        const was=await where();await p.press(press,words);await hand.reach(p,to);await p.shows("#page","맡긴 일");same(await looks(p),[],state);await p.shot(`390-흐름-${state==="quiet"?"답에서":"하는-일에서"}`);
+        await back();await until("대화",async()=>(await p.at()).startsWith("#/g/g1/a/1"));await p.shows("#log",words);await wait(500);const now=await where();assert.ok(Math.abs(now[1]-was[1])<=2,`${state} ${was} → ${now}`);
+      }
+      await p.end();
+    }
+    return "답의 머리와 끝난 일을 누르면 흐름으로 가고, ‹와 뒤로 가기로 읽던 자리에 돌아옴";
+  },
   // 11
   async course(fx){
     for(const [width,height] of [[320,640],[390,844],[844,390]]){
@@ -178,13 +188,4 @@ const parts={
     return "200개와 20명이 320·390·844에서 넘치지 않음. 막대와 줄이 서로 밝히고, 다시 받아도 고른 것과 스크롤이 남음";
   },
 };
-const names=Object.keys(parts).filter(n=>!only||only.includes(n)),failed=[];
-await Promise.all([0,1].map(async()=>{
-  const fx=new Browser();fx.kind="window";await fx.start();
-  try{for(;;){
-    const name=names.shift();if(!name)return;const t0=Date.now();
-    try{const said=await parts[name](fx);assert.deepEqual(fx.errors.splice(0).filter(e=>!/NetworkError|network/i.test(e)),[]);done.push(name);console.log(`${name} ✓ ${said} (${Math.round((Date.now()-t0)/1000)}초)`);}
-    catch(e){failed.push(name);console.log(`${name} ✗ ${e.stack.split("\n").slice(0,14).join("\n")}\n${fx.errors.splice(0).join("\n")}`);}
-  }}finally{await fx.stop();}
-}));
-console.log(failed.length?`실패 ${failed.join(", ")}`:`모두 ${done.length}개 통과`);process.exit(failed.length?1:0);
+await hand.run(parts);

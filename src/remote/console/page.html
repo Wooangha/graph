@@ -62,6 +62,7 @@
     <div class="view" id="v-log">
       <div class="bar wide-only" id="nodeBar"><span class="stat">왼쪽에서 에이전트를 선택하세요</span></div>
       <div class="band" id="chatBand"></div>
+      <div id="above" hidden></div>
       <div class="logbox">
         <div class="scroll" id="log"></div>
         <button type="button" id="newLines" hidden>새 글 ↓</button>
@@ -72,13 +73,14 @@
       <div class="band fail" id="sendFail" role="status"></div>
       <div id="chips" hidden></div>
       <div class="composer" id="composer">
-        <button type="button" id="attach" aria-label="첨부" hidden>＋</button>
+        <div class="field"><button type="button" id="attach" aria-label="첨부" hidden>＋</button>
         <input type="file" id="fromCamera" accept="image/*" capture="environment" hidden>
         <input type="file" id="fromPhotos" accept="image/*" multiple hidden>
         <input type="file" id="fromFiles" multiple hidden>
-        <textarea id="msg" rows="1" placeholder="메시지 보내기…" aria-label="메시지"></textarea>
+        <textarea id="msg" rows="1" placeholder="메시지 보내기…" aria-label="메시지"></textarea></div>
         <button type="button" class="primary" id="send">보내기</button>
       </div>
+      <div id="putAway" hidden>보관한 에이전트예요. 되돌리기는 PC에서 할 수 있어요</div>
     </div>
     <div class="view" id="v-timeline" hidden>
       <div class="scroll" id="timeline"></div>
