@@ -1256,7 +1256,7 @@ impl GraphEditor {
     fn weekly_runs_out(&self, now: i64) -> Vec<(Runtime, f64)> {
         let Some(shown) = self.shown_quota() else { return Vec::new() };
         // Drawn every frame: Claude's from memory only, not its file.
-        let claude = shown.claude.clone().or_else(|| quota::claude_quota_in_memory().map(QuotaInfo::Available));
+        let claude = self.shown_claude_quota().or_else(|| quota::claude_quota_in_memory().map(QuotaInfo::Available));
         [
             (Runtime::CodexCli, Some(shown.codex.clone())),
             (Runtime::Agy, Some(shown.agy.clone())),
@@ -1280,7 +1280,7 @@ impl GraphEditor {
             Some(q) => (q.codex.clone(), q.agy.clone()),
             None => (loading(), loading()),
         };
-        let claude = shown.and_then(|q| q.claude.clone()).unwrap_or_else(quota::claude_quota);
+        let claude = self.shown_claude_quota().unwrap_or_else(quota::claude_quota);
         // A remote machine whose backend can't read its own: these are this PC's.
         let this_pc = shown.is_some_and(|q| q.this_pc);
         let checked = shown.map(|q| quota::age_text(q.checked_at, now));
@@ -1339,6 +1339,35 @@ impl GraphEditor {
                 )
         };
 
+        // A limit that only says how many are left: no bar, as there is no "of how many".
+        let count_tile = |c: quota::LimitCount| {
+            let label = c.label.replace("Claude and GPT models", "Claude·GPT").replace("Gemini Models", "Gemini");
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .py_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().text_color(rgb(TEXT)).whitespace_nowrap().overflow_hidden().child(label))
+                        .when_some(c.resets_at, |d, at| {
+                            d.child(div().text_xs().text_color(rgb(FAINT)).child(quota::reset_text(at, now)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if c.left == 0 { RED } else { TEXT }))
+                        .child(c.left.to_string()),
+                )
+        };
+
         let section = |rt: Runtime, info: QuotaInfo, this_pc: bool| {
             let head = div()
                 .flex()
@@ -1363,6 +1392,7 @@ impl GraphEditor {
                             text
                         })
                     });
+                    let counts: Vec<_> = q.counts.into_iter().map(count_tile).collect();
                     let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
                     let tiles: Vec<_> = q
                         .windows
@@ -1391,7 +1421,7 @@ impl GraphEditor {
                             .child(div().flex_1())
                             .when_some(age, |d, a| d.child(div().text_xs().text_color(rgb(FAINT)).child(a))),
                         )
-                        .child(div().flex().flex_col().children(tiles))
+                        .child(div().flex().flex_col().children(tiles).children(counts))
                         .children(warnings)
                         .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
                 }

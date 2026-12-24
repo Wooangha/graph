@@ -3,8 +3,9 @@
 //! - Codex answers `account/rateLimits/read` over `codex app-server` with the live 5-hour /
 //!   weekly usage %. When that fails we fall back to the `rate_limits` it writes into every session
 //!   rollout under `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (the newest one).
-//! - Claude has no query command or cache file for it, but `claude -p --output-format
-//!   stream-json` emits a `rate_limit_event` each turn; the runtime records the latest here.
+//! - Claude: `claude -p --output-format stream-json` emits a `rate_limit_event` each turn; the
+//!   runtime records the latest here. For showing, the backend also asks `/usage`
+//!   ([`crate::claude_usage`]).
 //! - Antigravity has `agy usage --json`, a quota lookup that spends no model tokens.
 
 use std::path::{Path, PathBuf};
@@ -25,9 +26,21 @@ pub struct LimitWindow {
     pub minutes: Option<u64>,
 }
 
+/// A limit told as how many are left, not of how many: no share can be worked out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LimitCount {
+    pub label: String,
+    pub left: u64,
+    /// Unix seconds.
+    pub resets_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountQuota {
     pub windows: Vec<LimitWindow>,
+    /// Apart from `windows`, whose readers (and older apps) all go by the share used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counts: Vec<LimitCount>,
     pub plan: Option<String>,
     /// Extra state worth showing (e.g. "한도 도달").
     pub note: Option<String>,
@@ -762,7 +775,7 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
         (rl["credits"]["has_credits"] == true)
             .then(|| format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?")))
     });
-    Some(AccountQuota { windows, plan: rl["plan_type"].as_str().map(String::from), note, observed_at: None })
+    Some(AccountQuota { windows, plan: rl["plan_type"].as_str().map(String::from), note, ..Default::default() })
 }
 
 /// Parses the `account/rateLimits/read` result of `codex app-server` (camelCase fields).
@@ -789,7 +802,13 @@ pub fn parse_codex_live_rate_limits(result: &Value) -> Option<AccountQuota> {
         (rl["credits"]["hasCredits"] == true)
             .then(|| format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?")))
     });
-    Some(AccountQuota { windows, plan: rl["planType"].as_str().map(String::from), note, observed_at: Some(now_secs()) })
+    Some(AccountQuota {
+        windows,
+        plan: rl["planType"].as_str().map(String::from),
+        note,
+        observed_at: Some(now_secs()),
+        ..Default::default()
+    })
 }
 
 /// Live Codex limits through `codex app-server` (`account/rateLimits/read`). Like `agy usage`
@@ -946,7 +965,7 @@ pub fn parse_claude_rate_limit(info: &Value) -> Option<AccountQuota> {
         Some("allowed_warning") => Some("한도 경고 구간".to_string()),
         _ => None,
     };
-    Some(AccountQuota { windows, plan: None, note, observed_at: Some(now_secs()) })
+    Some(AccountQuota { windows, note, observed_at: Some(now_secs()), ..Default::default() })
 }
 
 fn claude_quota_file() -> std::path::PathBuf {
@@ -1021,32 +1040,41 @@ fn agy_window(group: &str, window: &str, remaining_fraction: f64, reset: Option<
         minutes: window_minutes_of_label(&label),
         label: format!("{} · {}", group.trim(), label),
         used_percent: ((1. - remaining_fraction) * 100.).clamp(0., 100.),
-        resets_at: reset
-            .filter(|r| !r.trim().is_empty())
-            .and_then(|r| chrono::DateTime::parse_from_rfc3339(r.trim()).ok())
-            .map(|t| t.timestamp()),
+        resets_at: agy_reset(reset),
     }
 }
 
-/// Parses `agy usage --json`: `command.data.groups[].buckets[]` with `remaining_fraction`.
-/// Falls back to the tab-separated table in `response` when the structured data is missing.
+fn agy_reset(reset: Option<&str>) -> Option<i64> {
+    let at = chrono::DateTime::parse_from_rfc3339(reset?.trim()).ok()?;
+    Some(at.timestamp())
+}
+
+/// Parses `agy usage --json`: `command.data.groups[].buckets[]`, each with a `remaining_fraction`
+/// or, on plans counted in requests, a `remaining_amount` (a 64-bit integer, which JSON made from
+/// protobuf may write as text); one with neither isn't known to `agy` itself. Falls back to the tab-separated table in `response` when the structured data is missing.
 pub fn parse_agy_usage_json(v: &Value) -> Option<AccountQuota> {
-    let windows: Vec<LimitWindow> = v["command"]["data"]["groups"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|g| {
-            let group = g["name"].as_str().unwrap_or("?");
-            g["buckets"].as_array().into_iter().flatten().filter_map(move |b| {
-                let window = b["window"].as_str().or(b["name"].as_str())?;
-                Some(agy_window(group, window, b["remaining_fraction"].as_f64()?, b["reset_time"].as_str()))
-            })
-        })
-        .collect();
-    if windows.is_empty() {
+    let (mut windows, mut counts) = (Vec::new(), Vec::new());
+    for g in v["command"]["data"]["groups"].as_array().into_iter().flatten() {
+        let group = g["name"].as_str().unwrap_or("?");
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            let Some(window) = b["window"].as_str().or(b["name"].as_str()) else { continue };
+            let reset = b["reset_time"].as_str();
+            let amount = &b["remaining_amount"];
+            if let Some(fraction) = b["remaining_fraction"].as_f64() {
+                windows.push(agy_window(group, window, fraction, reset));
+            } else if let Some(left) = amount.as_i64().or_else(|| amount.as_str()?.trim().parse().ok()) {
+                counts.push(LimitCount {
+                    label: format!("{} · {}", group.trim(), agy_window_label(window)),
+                    left: left.max(0) as u64,
+                    resets_at: agy_reset(reset),
+                });
+            }
+        }
+    }
+    if windows.is_empty() && counts.is_empty() {
         return v["response"].as_str().and_then(parse_agy_usage_text);
     }
-    Some(AccountQuota { windows, plan: None, note: None, observed_at: Some(now_secs()) })
+    Some(AccountQuota { windows, counts, observed_at: Some(now_secs()), ..Default::default() })
 }
 
 /// Parses plain `agy usage`: "group<TAB>limit name<TAB>86%<TAB>reset time" per line.
@@ -1060,7 +1088,7 @@ pub fn parse_agy_usage_text(text: &str) -> Option<AccountQuota> {
             Some(agy_window(group, name, remaining / 100., rest.first().copied()))
         })
         .collect();
-    (!windows.is_empty()).then(|| AccountQuota { windows, plan: None, note: None, observed_at: Some(now_secs()) })
+    (!windows.is_empty()).then(|| AccountQuota { windows, observed_at: Some(now_secs()), ..Default::default() })
 }
 
 /// Runs `agy usage --json` (a quota lookup, not a model call) with the CLI at `agy` (`None`: not
@@ -1298,6 +1326,47 @@ mod tests {
             {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.48,"reset_time":"2026-12-09T18:33:59Z"}]},
         {"name":"Claude and GPT models","buckets":[
             {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1}]}]}}}"#;
+
+    /// Made up from the names and types in `agy` itself: no account at hand is counted this way.
+    #[test]
+    fn agy_limits_told_as_a_count_are_kept_beside_the_shares() {
+        let usage = |buckets: Value| {
+            parse_agy_usage_json(
+                &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": buckets}]}},
+                "response": "Gemini Models\tWeekly Limit Remaining\tquota info unavailable\t\n"}),
+            )
+        };
+        let q = usage(json!([
+            {"window": "weekly", "remaining_amount": 1200, "reset_time": "2026-12-16T13:33:59Z"},
+            {"window": "5h", "remaining_amount": "35"},
+            {"window": "daily", "remaining_amount": 0},
+            {"window": "weekly", "remaining_fraction": 0.25, "remaining_amount": 7},
+            {"window": "5h"},
+            {"window": "5h", "remaining_amount": "many"},
+        ]))
+        .unwrap();
+        let count = |label: &str, left, resets_at| LimitCount { label: label.into(), left, resets_at };
+        assert_eq!(
+            q.counts,
+            [
+                count("Gemini Models · 주간", 1200, Some(1797428039)),
+                count("Gemini Models · 5시간", 35, None),
+                count("Gemini Models · daily", 0, None),
+            ]
+        );
+        // The share is what is shown where there is one.
+        assert_eq!(q.windows.iter().map(|w| w.used_percent).collect::<Vec<_>>(), [75.]);
+
+        // Counts only: shown, but no share is made up for those who go by one.
+        let q = usage(json!([{"window": "weekly", "remaining_amount": 0}])).unwrap();
+        assert_eq!((q.windows.len(), q.counts.len()), (0, 1));
+        assert_eq!(crate::quota_ahead::weekly_window(&q, 0), None);
+        assert_eq!(serde_json::from_value::<AccountQuota>(serde_json::to_value(&q).unwrap()).unwrap(), q);
+        assert_eq!(usage(json!([{"window": "weekly"}])), None, "agy doesn't know either");
+        // As before for everyone else: no new field, and an older reading still reads.
+        let plain = parse_agy_usage_json(&serde_json::from_str(AGY_JSON).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&plain).unwrap().get("counts"), None);
+    }
 
     #[test]
     fn parses_agy_usage_json() {

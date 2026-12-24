@@ -85,6 +85,8 @@ pub(super) struct MachineConn {
     /// What each Claude setting last ran as there (`docs/model-version-spec.md` 6), from the last
     /// `/api/graphs` answer. `None`: an older backend, which doesn't tell, or no answer yet.
     pub(super) claude_models: Option<Vec<SeenModel>>,
+    /// Its Claude account's limits, from the last poll; `None` too from an older backend.
+    pub(super) claude_quota: Option<crate::quota::AccountQuota>,
     pub(super) unread: UnreadTracker,
     /// The graph last shown from this machine, to come back to it.
     pub(super) last_graph: Option<String>,
@@ -127,6 +129,7 @@ impl MachineConn {
             blocks: Vec::new(),
             sends_blocks: None,
             claude_models: None,
+            claude_quota: None,
             unread: UnreadTracker::default(),
             last_graph: None,
             reconnect: Reconnect::default(),
@@ -207,8 +210,9 @@ impl MachineConn {
         self.step = None;
         self.reconnect.connected();
         self.status_in_flight = None;
-        // Another backend may answer now: the old one's versions aren't its.
+        // Another backend may answer now: the old one's versions and account aren't its.
         self.claude_models = None;
+        self.claude_quota = None;
     }
 
     /// The user disconnected it: nothing of the connection stays.
@@ -219,6 +223,7 @@ impl MachineConn {
         self.backend = None;
         self.status_in_flight = None;
         self.claude_models = None;
+        self.claude_quota = None;
         self.reconnect.cancel();
         self.step = None;
         self.state = ConnState::Off;
@@ -268,6 +273,12 @@ pub(super) fn state_badge(state: &ConnState) -> (&'static str, u32, &'static str
 fn parse_claude_models(graphs: &serde_json::Value) -> Option<Vec<SeenModel>> {
     let rows = graphs["claude_models"].as_array()?;
     Some(rows.iter().filter_map(|row| serde_json::from_value(row.clone()).ok()).collect())
+}
+
+/// The `claude_quota` of a `/api/graphs` answer; `None` from an older backend, or while it knows
+/// none.
+fn parse_claude_quota(graphs: &serde_json::Value) -> Option<crate::quota::AccountQuota> {
+    serde_json::from_value(graphs["claude_quota"].clone()).ok()
 }
 
 /// The table of machine `id`, and only its own.
@@ -931,6 +942,7 @@ impl GraphEditor {
                 m.blocks = blocks.clone();
                 m.sends_blocks = Some(v.get("blocks").is_some());
                 m.claude_models = parse_claude_models(&v);
+                m.claude_quota = parse_claude_quota(&v);
                 // The inbox reads `/api/inbox` when this says it changed (ask-user spec 4).
                 let for_inbox = v.clone();
                 if active {
@@ -1763,6 +1775,7 @@ mod tests {
         assert_eq!(m.claude_models, None);
         m.claude_models = parse_claude_models(&graphs_with("claude-opus-5-5"));
         assert!(m.claude_models.is_some());
+        m.claude_quota = Some(Default::default());
         let backend = Backend {
             client: crate::remote::RemoteClient::new(1, "t".into()),
             remote_label: Some("w".into()),
@@ -1772,12 +1785,13 @@ mod tests {
         let info: ConnectInfo = serde_json::from_value(serde_json::json!({ "ok": true })).unwrap();
         m.accept(backend, Arc::new(SshTunnel::idle()), &info);
         assert!(m.connected());
-        assert_eq!(m.claude_models, None);
+        assert_eq!((&m.claude_models, &m.claude_quota), (&None, &None));
 
+        m.claude_quota = Some(Default::default());
         m.claude_models = parse_claude_models(&graphs_with("claude-opus-5-5"));
         let epoch = m.epoch;
         m.disconnect();
-        assert_eq!((m.claude_models.as_ref(), &m.state), (None, &ConnState::Off));
+        assert_eq!((m.claude_models.as_ref(), &m.claude_quota, &m.state), (None, &None, &ConnState::Off));
         assert!(m.backend.is_none() && m.tunnel.is_none());
         assert_ne!(m.epoch, epoch, "an answer still on its way is not taken in");
     }

@@ -1866,6 +1866,61 @@ mod tests {
         again.shutdown();
     }
 
+    /// Claude's limits come with the polls of an app's window, which have the backend look them up
+    /// without waiting for it. A status check or a backend swap asks for the same, but not for that.
+    #[test]
+    fn claudes_limits_are_looked_up_only_for_an_app_and_reach_every_place_that_shows_them() {
+        let report = json!({"usage_report": {"rate_limits": {"limits": [
+            {"kind": "session", "percent": 12, "resets_at": null}]}}});
+        let cli = crate::runtime::cli_jobs::fake::usage_cli("2.1.355 (Claude Code)", &format!("{report}\n"));
+        let sources = cli.sources("http://127.0.0.1:9/none".into());
+        let f = fixture_opened(0, |store| Hub::open_with(store, sources).unwrap()).0;
+        // The fake stands in for the other CLIs too.
+        let asked = || {
+            let calls = std::fs::read_to_string(cli.dir.join("calls")).unwrap_or_default();
+            calls.lines().filter(|l| l.contains("-p /usage")).count()
+        };
+        let get = |path: &str| client(&f).call("GET", path, None).unwrap();
+        let (log, turns) = {
+            let s = f.rt.lock();
+            (s.nodes[&f.node].log.len(), s.nodes[&f.node].turns)
+        };
+        for _ in 0..3 {
+            assert_eq!(get("/api/graphs")["claude_quota"], Value::Null);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(asked(), 0, "no app looks");
+
+        let app = crate::client::Backend {
+            client: client(&f),
+            remote_label: None,
+            info: Default::default(),
+            features: Default::default(),
+        };
+        let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+        let told = loop {
+            let told = app.graphs_status().unwrap()["claude_quota"].clone();
+            if !told.is_null() {
+                break told;
+            }
+            assert!(std::time::Instant::now() < deadline, "the lookup never showed");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            (&told["windows"][0]["label"], &told["windows"][0]["used_percent"]),
+            (&json!("5시간"), &json!(12.0))
+        );
+        // The same for the usage tab of this PC and of another one.
+        assert_eq!(get("/api/quota/claude"), told);
+        assert_eq!(get("/api/quota")["claude"]["Available"], told);
+        assert_eq!(get("/api/graphs")["claude_quota"], told);
+        assert_eq!(asked(), 1);
+        // It is no agent's turn.
+        let s = f.rt.lock();
+        let node = &s.nodes[&f.node];
+        assert_eq!((node.log.len(), node.turns, node.usage.has_usage, &node.session_id), (log, turns, false, &None));
+    }
+
     /// `docs/runtime-defaults-spec.md` 6, items 6, 19, 24–27: `/api/health` reads the CLIs'
     /// defaults again first, per machine and per agent's folder, with nothing else from the files.
     #[test]

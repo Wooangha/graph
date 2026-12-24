@@ -208,6 +208,17 @@ impl CliJobs {
         (self.sources.locate)(runtime)
     }
 
+    /// [`health::use_cli`] with this backend's lock files.
+    pub fn use_cli(&self, runtime: Runtime) -> Result<health::CliLock, health::Busy> {
+        health::use_cli_in(&self.sources.locks, runtime)
+    }
+
+    /// Held as by an install or update.
+    #[cfg(test)]
+    pub fn lock_cli_for_test(&self, runtime: Runtime) -> health::CliLock {
+        health::lock_cli(&self.sources.locks, runtime).unwrap()
+    }
+
     pub fn new(root: &Path, slots: Arc<RuntimeSlots>, sources: Sources) -> Arc<Self> {
         let jobs = Arc::new(Self { root: root.to_path_buf(), slots, sources, inner: Mutex::default() });
         // Written while a job runs and removed when it ends: what is still there was cut off.
@@ -710,6 +721,24 @@ pub(crate) mod fake {
                 )
             }
         }
+    }
+
+    /// `claude` for `/usage`: prints the file `report`, waits while `gate` exists and fails if
+    /// `fail` does. It notes the folder it runs in (`cwd`) and what it was asked (`calls`).
+    #[cfg(windows)]
+    const USAGE: &str = "@echo off\r\nif \"%1\"==\"--version\" goto version\r\ncd > \"%~dp0cwd\"\r\n\
+        cd /d \"%~dp0\"\r\necho %*>> calls\r\n:wait\r\nif exist gate (\r\n  ping -n 2 127.0.0.1 >nul\r\n  goto wait\r\n)\r\n\
+        type report\r\nif exist fail exit /b 3\r\nexit /b 0\r\n:version\r\ntype \"%~dp0version\"\r\n";
+    #[cfg(not(windows))]
+    const USAGE: &str = "#!/bin/sh\nhere=$(dirname \"$0\")\nif [ \"$1\" = --version ]; then cat \"$here/version\"; exit; fi\n\
+        pwd > \"$here/cwd\"\ncd \"$here\"\necho \"$*\" >> calls\nwhile [ -e gate ]; do sleep 0.1; done\ncat report\n\
+        if [ -e fail ]; then exit 3; fi\n";
+
+    pub(crate) fn usage_cli(version: &str, report: &str) -> FakeCli {
+        let cli = FakeCli::new(Some(version));
+        std::fs::write(cli.exe(), USAGE).unwrap();
+        cli.put("report", report);
+        cli
     }
 
     impl Drop for FakeCli {

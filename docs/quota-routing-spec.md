@@ -223,7 +223,7 @@ Request 30 is still open; don't answer it until the work is done.
 ### 2.5 실행 환경별 남은 양
 
 - 백엔드가 `GET /api/quota`로 세 실행 환경의 값을 준다. 출처는 실행 환경마다 다르다.
-  - Claude: 지금처럼 턴의 이벤트
+  - Claude: 턴의 이벤트와, 앱이 보고 있을 때 백엔드가 묻는 `claude -p "/usage"`(`usage_report`, 0토큰) 가운데 더 새로운 값. `/usage` 값은 보여 주기만 하고 재시도 시각을 정하는 데는 쓰지 않는다(`src/claude_usage.rs`)
   - Codex: `account/rateLimits/read`와 세션 파일
   - Antigravity: `agy usage --json`
 - 이 함수들(`fetch_codex_live`, `read_codex`, `read_agy`, `read_snapshot`, `claude_quota`)은 지금 `#[cfg(feature = "gui")]`에 묶여 있다. SSH 머신의 화면 없는 백엔드에서도 돌도록 이 조건을 풀고 `QuotaInfo`에 직렬화를 더한다.
@@ -442,8 +442,8 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 
 | | Claude | Codex | Antigravity |
 |---|---|---|---|
-| 한도를 아는 곳 | 턴마다 오는 `rate_limit_event`(저장소 폴더의 `claude-quota.json`), 거절의 `rate_limit_type`과 `resets_at` | `account/rateLimits/read`, 세션 파일의 `rate_limits`(primary 5시간, secondary 주간, `resets_at`), 실패 글의 시각 | `agy usage --json`(모델 묶음별 남은 비율과 초기화 시각). 실패 글에는 시각이 없을 수 있다 |
-| 미리 볼 수 있나 | 마지막 턴 기준만. 한동안 안 썼으면 오래된 값이다 | 언제든 | 언제든(모델 호출 없음) |
+| 한도를 아는 곳 | 턴마다 오는 `rate_limit_event`(저장소 폴더의 `claude-quota.json`), 거절의 `rate_limit_type`과 `resets_at` | `account/rateLimits/read`, 세션 파일의 `rate_limits`(primary 5시간, secondary 주간, `resets_at`), 실패 글의 시각 | `agy usage --json`(모델 묶음별 남은 비율이나 남은 개수와 초기화 시각). 실패 글에는 시각이 없을 수 있다 |
+| 미리 볼 수 있나 | 앱이 보고 있으면 약 10분 안의 값(`/usage`, 모델 호출 없음). 묻지 못하면 마지막 턴 기준 | 언제든 | 언제든(모델 호출 없음) |
 | 막힘 범위 | 계정, 주간 Opus·Sonnet은 계열 | 계정 | 기록하지 않음 |
 | 시각을 모를 때 | 백오프 | 백오프 | 백오프. 3단계에서 `agy usage`의 초기화 시각으로 메운다 [추정] |
 

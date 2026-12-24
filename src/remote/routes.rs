@@ -111,15 +111,21 @@ pub(super) fn route<'a>(
         (_, ["api", "phone", rest @ ..]) => return hub.phone.app_api(method, rest, query, body),
         (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
         (Get, ["api", "quota", "claude"]) => {
-            return Ok(serde_json::to_value(crate::quota::claude_quota_latest()).unwrap_or(Value::Null));
+            hub.claude_usage.watched(crate::quota::now_secs());
+            return Ok(serde_json::to_value(hub.claude_usage.latest()).unwrap_or(Value::Null));
         }
         (Post, ["api", "attachments"]) => return upload_attachment(body),
         (Get, ["api", "graphs"]) => {
+            // Only an app's window says so: a status check or a backend swap asks this too.
+            if query_get(query, "watching").is_some() {
+                hub.claude_usage.watched(crate::quota::now_secs());
+            }
             return Ok(json!({
                 "index": hub.index(),
                 "status": hub.graphs_status(),
                 "blocks": hub.blocks_status(),
                 "claude_models": hub.claude_models(),
+                "claude_quota": hub.claude_usage.latest(),
                 "inbox_rev": hub.inbox_rev(),
                 "started_ms": hub.started_ms,
             }));
@@ -179,7 +185,11 @@ pub(super) fn route<'a>(
         }
         // The CLIs' usage limits as this machine sees them (its accounts, not the app's PC).
         (Get, ["api", "quota"]) => {
-            let quotas = crate::quota::read_quotas(&|rt| hub.cli_jobs.locate(rt));
+            hub.claude_usage.watched(crate::quota::now_secs());
+            let mut quotas = crate::quota::read_quotas(&|rt| hub.cli_jobs.locate(rt));
+            if let Some(claude) = hub.claude_usage.latest() {
+                quotas.claude = crate::quota::QuotaInfo::Available(claude);
+            }
             return serde_json::to_value(quotas).map_err(|e| api_err(500, e.to_string()));
         }
         (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),

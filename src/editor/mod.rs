@@ -1383,6 +1383,13 @@ impl GraphEditor {
         self.account_quota.as_ref().filter(|q| q.machine == self.active_machine)
     }
 
+    /// Claude's account on the machine on screen: as its backend's last poll told, else (an older
+    /// backend, or none known yet) as the account check read it.
+    pub(super) fn shown_claude_quota(&self) -> Option<crate::quota::QuotaInfo> {
+        let polled = self.machine(&self.active_machine).and_then(|m| m.claude_quota.clone());
+        claude_shown(polled, self.shown_quota())
+    }
+
     /// Shows a message: severity falls back to keyword classification (`looks_like_error`).
     pub(super) fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
@@ -2413,6 +2420,13 @@ pub(super) struct QuotaView {
     pub this_pc: bool,
 }
 
+fn claude_shown(
+    polled: Option<crate::quota::AccountQuota>,
+    checked: Option<&QuotaView>,
+) -> Option<crate::quota::QuotaInfo> {
+    polled.map(crate::quota::QuotaInfo::Available).or_else(|| checked?.claude.clone())
+}
+
 /// Whether a remote backend's answer to `/api/quota` says it is too old to have it (404).
 fn quota_endpoint_missing(asked: &Option<anyhow::Result<serde_json::Value>>) -> bool {
     matches!(asked, Some(Err(e)) if e.downcast_ref::<crate::remote::RemoteApiError>().is_some_and(|a| a.status == 404))
@@ -2753,6 +2767,28 @@ mod tests {
         // This PC reads its own, as before.
         let v = quota_view(MachineId::Local, false, Some(Ok(theirs)), here);
         assert!(!v.this_pc && v.checked_at == 1);
+    }
+
+    #[test]
+    fn claudes_account_shows_the_backends_latest_over_an_earlier_check() {
+        use crate::quota::{AccountQuota, QuotaInfo};
+        let missing = || QuotaInfo::Missing("x".into());
+        let checked = QuotaView {
+            machine: MachineId::Remote("box".into()),
+            codex: missing(),
+            agy: missing(),
+            claude: Some(missing()),
+            checked_at: 1,
+            received_at: 1,
+            this_pc: false,
+        };
+        let polled = AccountQuota { observed_at: Some(5), ..Default::default() };
+        assert_eq!(claude_shown(Some(polled.clone()), Some(&checked)), Some(QuotaInfo::Available(polled.clone())));
+        // Before the first account check too.
+        assert_eq!(claude_shown(Some(polled.clone()), None), Some(QuotaInfo::Available(polled)));
+        // An older backend: as before.
+        assert_eq!(claude_shown(None, Some(&checked)), Some(missing()));
+        assert_eq!(claude_shown(None, None), None);
     }
 
     #[test]

@@ -116,8 +116,9 @@ impl Backend {
         self.client.call("POST", "/api/shutdown", Some(&json!({}))).map(drop)
     }
 
+    /// For a window that shows it: the backend keeps the Claude limits in it fresh meanwhile.
     pub fn graphs_status(&self) -> Result<Value> {
-        self.client.call("GET", "/api/graphs", None)
+        self.client.call("GET", "/api/graphs?watching=1", None)
     }
 
     /// Every graph's questions and recent replies; `None` from a backend older than the inbox.

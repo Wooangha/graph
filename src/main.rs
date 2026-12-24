@@ -4,6 +4,7 @@ mod app_update;
 mod attachments;
 mod backoff;
 mod capabilities;
+mod claude_usage;
 mod client;
 mod daemon;
 mod daemon_log;

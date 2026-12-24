@@ -223,6 +223,8 @@ pub struct Hub {
     models: Arc<crate::runtime::ModelsSeen>,
     /// Installs and updates of this machine's CLIs.
     pub cli_jobs: Arc<CliJobs>,
+    /// Claude's account limits to show.
+    pub claude_usage: Arc<crate::claude_usage::ClaudeUsage>,
     pub terminal: TerminalRunner,
     pub started_ms: i64,
     quit: AtomicBool,
@@ -268,6 +270,7 @@ impl Hub {
         let slots = Arc::<crate::runtime::RuntimeSlots>::default();
         slots.set_limits(settings.max_running);
         let cli_jobs = CliJobs::new(store.root(), slots.clone(), sources);
+        let claude_usage = crate::claude_usage::ClaudeUsage::new(store.root(), cli_jobs.clone());
         // Before any graph loads: its scheduler would otherwise start turns of a CLI that is blocked.
         let blocks = Arc::new(crate::runtime::RuntimeBlocks::open(
             store.root().join(crate::runtime::BLOCKS_FILE),
@@ -288,6 +291,7 @@ impl Hub {
             defaults: Arc::default(),
             models,
             cli_jobs,
+            claude_usage,
             terminal: TerminalRunner::new(cwd),
             started_ms: chrono::Utc::now().timestamp_millis(),
             quit: AtomicBool::new(false),
