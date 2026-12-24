@@ -37,7 +37,7 @@ function enter(r){
   if(was.screen==="questions"&&r.screen!=="questions")dropDoneCards();
   if(!S.phone&&r.screen==="questions"){S.tab="ask";r=lastRoute()||{screen:"graphs",graph:null,agent:null};}
   S.route=r;
-  if(r.graph!==was.graph){S.brief=null;S.tag="";S.closed=null;S.order=null;timeline=emptyTimeline();plan=emptyPlan();latest=new Map();tops.clear();archivedOpen=false;}
+  if(r.graph!==was.graph){S.brief=null;S.tag="";S.closed=null;S.order=null;timeline=emptyTimeline();plan=emptyPlan();tops.clear();archivedOpen=false;}
   if(r.screen==="agents"&&was.screen!=="agents")S.order=null;
   if(r.graph!==was.graph||r.agent!==was.agent)openChat();
   if(r.screen==="graphs")remember(null);

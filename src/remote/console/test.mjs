@@ -916,7 +916,7 @@ function twenty(){
       nodes:TWENTY.agents.map(([id,name])=>({id,name,runtime_label:"Claude",status:"idle",...(s.archived.includes(id)?{archived:true}:{}),...s.nodes[id]})),
       ...(id?{node:{id,log_next_seq:0,running_from:null,usage:{},draft:null,waiting:[],questions:[],retry_request:null}}:{})}};
     if(path.endsWith("/map")){s.asked++;if(s.fail)return s.fail();return {body:s.map};}
-    if(path.includes("/log?"))return {body:{entries:[],next_seq:0,older:false,reset:false,dropped_entries:0}};
+    if(path.includes("/log?"))return {body:{entries:s.said||[],next_seq:(s.said||[]).length,older:false,reset:false,dropped_entries:0}};
     if(path.includes("/requests?"))return {body:{requests:[],older:false}};
     return {body:{ok:true}};
   };
@@ -1029,10 +1029,16 @@ test("a new answer has its mark until its chat was seen (criterion 6)",async()=>
   b.nodes[1]={status:"running",now:"시험을 돌려요",queued:2};await p.look();
   same(marks(p),[1,4]);
   assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===1).textContent,"head대기열 2실행 중시험을 돌려요");
+  // Another graph in between changes nothing.
+  await goTo(p,"#/");await goTo(p,"#/g/g2");await goTo(p,"#/g/g1");
+  same(marks(p),[1,4]);
+  // What was read in its chat while it still worked was seen, though `brief` tells it later.
+  b.said=[{...line(0,"Assistant","중간 답"),ms:1e12+50000}];
   await goTo(p,"#/g/g1/a/1");await goTo(p,"#/g/g1");
   same(marks(p),[4]);
+  b.nodes[1]={last:"중간 답",line_ms:1e12+50000};await p.look();
+  same(marks(p),[4]);
   // Another page of this phone knows it too; one that is new here starts anew.
-  b.nodes[1]={last:"새 답",line_ms:1e12+30000};
   same(marks(await openPage({hash:"#/g/g1",answer:b.answer,local,clock})),[4]);
   same(marks(await openPage({hash:"#/g/g1",answer:b.answer,clock})),[]);
   assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===5).textContent,"dev-ui대기Claude");

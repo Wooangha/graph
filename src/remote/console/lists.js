@@ -97,7 +97,7 @@ function openAgent(graph,agent){
 }
 
 // ── new answers (mobile spec 11.5) ──
-// `latest`: when each agent of this graph last answered, as far as `brief` told; an agent at work
+// `latest`: for each graph when its agents last answered, as far as `brief` told; an agent at work
 // or asking something keeps what it had. `seen`: what is kept on this phone, or what would be if it
 // could.
 let latest=new Map(),seen=null;
@@ -110,13 +110,15 @@ function seenHere(){
 function keepSeen(){try{localStorage.setItem("wovi.seen",JSON.stringify(seen));}catch(e){}}
 function noteAnswers(){
   seenHere();
-  const was=latest;latest=new Map();
-  for(const n of S.brief.nodes){const ms=n.last!=null?n.line_ms:n.now!=null||n.asks!=null?was.get(n.id):0;if(ms)latest.set(n.id,ms);}
+  const was=latest.get(S.route.graph)||new Map(),now=new Map();latest.set(S.route.graph,now);
+  for(const n of S.brief.nodes){const ms=n.last!=null?n.line_ms:n.now!=null||n.asks!=null?was.get(n.id):0;if(ms)now.set(n.id,ms);}
 }
-function hasNews(n){const ms=latest.get(n.id);return !!ms&&isNewAnswer(seenHere(),S.route.graph,n.id,ms);}
-// The chat of `n` shows all it said. Agents that are gone are forgotten with it.
+function answeredAt(id){const of=latest.get(S.route.graph);return of&&of.get(id)||0;}
+function hasNews(n){const ms=answeredAt(n.id);return !!ms&&isNewAnswer(seenHere(),S.route.graph,n.id,ms);}
+// The chat of `n` shows all it said, also in a turn that still runs, of which `brief` tells no
+// answer. Agents that are gone are forgotten with it.
 function sawAnswers(n){
-  const graph=S.route.graph,ms=latest.get(n.id);
+  const graph=S.route.graph,said=log.entries.findLast(e=>e.kind==="ReplyOut"||e.kind==="Assistant"),ms=Math.max(answeredAt(n.id),said&&said.ms||0);
   if(!ms||!isNewAnswer(seenHere(),graph,n.id,ms))return;
   const of=seen.graphs[graph]||{},now={};
   for(const {id} of S.brief.nodes)if(of[id])now[id]=of[id];

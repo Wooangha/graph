@@ -535,7 +535,8 @@ fn a_map_has_the_places_the_app_draws_and_a_new_rev_when_they_change() {
     });
     assert_eq!(map(), first);
     let mut last = rev;
-    let steps: [(&str, &dyn Fn(&mut Graph)); 5] = [
+    type Step<'a> = (&'a str, &'a dyn Fn(&mut Graph));
+    let steps: [Step; 5] = [
         ("an edge", &|g| g.edges.truncate(1)),
         ("a place", &|g| g.node_mut(c).unwrap().x = 5.),
         ("an archived member's place", &|g| g.node_mut(a).unwrap().archived = true),

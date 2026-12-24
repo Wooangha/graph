@@ -858,6 +858,7 @@ fn log(v: &Value) -> Value {
     let line = [
         "seq",
         "time",
+        "ms",
         "kind",
         "text",
         "req_id",
