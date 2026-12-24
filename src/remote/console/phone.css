@@ -62,7 +62,8 @@
 .phone .p-job{display:flex;align-items:center;gap:12px;width:100%;border-radius:14px}
 .phone .p-job .p-t{font-size:16.5px;line-height:1.5;font-weight:650}
 .phone .p-do{padding-top:16px}
-.phone .p-wait{margin:40px 0;text-align:center;color:var(--muted)}
+.phone .p-wait{margin:40px 0;text-align:center;color:var(--muted);animation:p-late 1ms .4s backwards}
+@keyframes p-late{from{visibility:hidden}}
 .phone .p-first{display:flex;align-items:center;gap:10px;width:100%;min-height:52px;margin-top:10px;padding:14px 16px;border-radius:18px;background:var(--card)}
 .phone .p-first:first-child{margin-top:0}.phone .p-first .p-ico{color:var(--muted)}
 /* work, and the thread it hangs on */
