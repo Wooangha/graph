@@ -59,8 +59,14 @@ pub fn attach(root: &Path) {
 /// Logs one message of the daemon.
 pub fn line(message: &str) {
     let text = stamped(message);
-    eprintln!("{text}");
+    // Not `eprintln!`: it panics once the terminal is closed, which is one way to be stopped.
+    writeln!(std::io::stderr(), "{text}").ok();
     append(&with_newline(&text));
+}
+
+/// Shows `text` to whoever started the daemon in a terminal, if that is still there.
+pub fn show(text: &str) {
+    writeln!(std::io::stdout(), "{text}").ok();
 }
 
 fn with_newline(text: &str) -> String {

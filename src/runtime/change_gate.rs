@@ -46,11 +46,24 @@ impl ChangeGate {
         Some(Change(self.clone()))
     }
 
+    /// Lets no new change in; [`Self::close`] still waits for those running.
+    pub fn refuse_new(&self) {
+        self.lock().closed = true;
+        self.left.notify_all();
+    }
+
+    /// Waits up to `wait` for the stop to begin and says whether it has.
+    pub fn closes_within(&self, wait: Duration) -> bool {
+        let g = self.lock();
+        self.left.wait_timeout_while(g, wait, |g| !g.closed).unwrap_or_else(|e| e.into_inner()).0.closed
+    }
+
     /// Lets no new change in and waits up to `wait` for those running. `false`: some still run.
     pub fn close(&self, wait: Duration) -> bool {
         let until = Instant::now() + wait;
         let mut g = self.lock();
         g.closed = true;
+        self.left.notify_all();
         while g.running > 0 {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -62,7 +75,6 @@ impl ChangeGate {
         true
     }
 
-    #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         self.lock().closed
     }

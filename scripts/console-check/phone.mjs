@@ -82,7 +82,7 @@ async 8(){
   const one=await kept(p);assert.match(one.device.token,/^[0-9a-f]{64}$/);assert.ok(!one.session.includes(one.device.token));
   assert.deepEqual(f.api().slice(0,3).map(e=>[e.path,e.auth]),[["/api/pair",false],["/api/phone/hello",false],["/api/graphs",true]]);
   // Another code, in the tab that is open.
-  await p.js(h=>{location.hash=h;},"#pair=00000000");await p.shows("#connect","이미 연결되어 있어요");assert.deepEqual(await looks(p),[]);
+  await p.js(h=>{location.hash=h;},"#pair=00000000");await p.shows("#connect","앞서 연결한 기록이 있어요");assert.deepEqual(await looks(p),[]);
   assert.ok(!(await p.js(()=>location.hash)).includes("pair"));const n=f.api().length;await wait(700);
   await p.tap("#pairKeep");await p.shows("#v-graphs",NAME);assert.equal((await kept(p)).device.token,one.device.token);assert.ok(f.api().length>n);
   // By hand: a code that is none, a wrong one, the right one.

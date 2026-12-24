@@ -824,6 +824,7 @@ fn log(v: &Value) -> Value {
         "folded_into",
         "fold_kind",
         "cut",
+        "joined",
     ];
     within(&mut out, v, "entries", |entries| each(entries, |e| pick(e, &line)));
     out

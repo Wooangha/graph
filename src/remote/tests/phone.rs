@@ -224,20 +224,23 @@ fn read_reply(mut wire: TcpStream) -> Reply {
     let mut bytes = Vec::new();
     // Whatever came before a reset counts: the answer has to be in it.
     wire.read_to_end(&mut bytes).ok();
-    let text = String::from_utf8(bytes).unwrap();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no answer: {text:?}"));
+    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n");
+    let split = split.unwrap_or_else(|| panic!("no answer: {:?}", String::from_utf8_lossy(&bytes)));
+    let head = String::from_utf8(bytes[..split].to_vec()).unwrap();
+    let mut body = bytes[split + 4..].to_vec();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    let mut body = body.to_string();
+    // As bytes: a chunk may end inside a letter.
     if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        let (mut rest, mut whole) = (body.as_bytes(), Vec::new());
+        let (mut rest, mut whole) = (&body[..], Vec::new());
         while let Some(end) = rest.windows(2).position(|w| w == b"\r\n") {
             let size = usize::from_str_radix(std::str::from_utf8(&rest[..end]).unwrap(), 16).unwrap();
             whole.extend_from_slice(&rest[end + 2..end + 2 + size]);
             rest = &rest[(end + 4 + size).min(rest.len())..];
         }
-        body = String::from_utf8(whole).unwrap();
+        body = whole;
     }
-    Reply { status, head: head.to_string(), body }
+    let body = String::from_utf8(body).unwrap();
+    Reply { status, head, body }
 }
 
 fn long(content: &str) -> Value {

@@ -216,7 +216,8 @@ $("more").onclick=()=>{
 async function disconnect(){
   if(!await confirmBox("이 기기의 연결을 끊을까요? 다시 쓰려면 PC의 Wovi에서 새 코드를 만들어야 해요","연결 끊기"))return;
   const was=life;let told=true;
-  try{await api("DELETE","/api/phone/me");}catch(e){told=e.kind==="auth";}
+  try{await api("DELETE","/api/phone/me");}catch(e){told=e.kind==="auth"&&!e.unsent;}
+  // `unsent`: only `hello` said so, and that may be another program (mobile spec 4.6).
   // Known as disconnected already, here or in another tab: that has been said.
   if(was===life)forget(told?"이 기기의 연결을 끊었어요":LEFT_ON_PC);
 }

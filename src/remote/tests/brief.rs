@@ -253,15 +253,16 @@ fn a_limit_tells_its_reset_only_when_it_is_known() {
     set(&f, |st| st.status = Status::Running);
     assert!(boss(&f).get("limited").is_none(), "a turn runs");
     set(&f, |st| st.status = Status::Error);
-    // Another failure's next try is known.
+    // Another failure's next try is known. Still to come: a time that has passed is tried at once.
+    let next = now + hour;
     set(&f, |st| {
         st.quota_retry_at_ms = None;
         st.failure_kind = Some(FailureKind::Network);
-        st.retry = Some(RetryState { kind: FailureKind::Network, attempt: 1, at_ms: 77 });
+        st.retry = Some(RetryState { kind: FailureKind::Network, attempt: 1, at_ms: next });
     });
     let b = boss(&f);
     assert_eq!((&b["failure_kind"], &b["limited"]), (&json!("network"), &Value::Null));
-    assert_eq!(b["retry_at_ms"], 77);
+    assert_eq!(b["retry_at_ms"], next);
 }
 
 #[test]

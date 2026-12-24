@@ -430,6 +430,41 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
         }
         assert_eq!(phone, mine, "{path}: a field the page may use is missing");
     }
+    // A line with everything a line can have. Left out on purpose: what only the app shows.
+    let whole = LogEntry {
+        time: "10:00:00".into(),
+        ms: 1,
+        sent_time: Some("09:59:00".into()),
+        kind: LogKind::UserIn,
+        text: "words that joined".into(),
+        seq: 40,
+        req_id: Some(900),
+        peer: Some("boss".into()),
+        tool_name: Some("Bash".into()),
+        call_id: Some("call".into()),
+        note: Some("why".into()),
+        turn_id: Some(3),
+        turn_req: Some(900),
+        usage: Some(Default::default()),
+        // With `details` the app's line says it is cut, a phone's doesn't (see the test above).
+        details: None,
+        graph_edit: Some(1),
+        graph_edit_kind: Some(crate::runtime::GraphEditLine::Caller),
+        joined: true,
+    };
+    p.f.rt.lock().nodes.get_mut(&p.f.node).unwrap().log.push(whole);
+    let path = p.graph(&format!("node/{}/log?last=100&max_text=2000", p.f.node));
+    let (mut mine, phone) = (p.app("GET", &path, None), p.ask("GET", &path, Value::Null).json());
+    // Only the app counts the lines.
+    mine.as_object_mut().unwrap().remove("log_len");
+    for line in mine["entries"].as_array_mut().unwrap() {
+        let line = line.as_object_mut().unwrap();
+        for own in ["ms", "sent_time", "turn_id", "turn_req", "usage", "graph_edit", "graph_edit_kind"] {
+            line.remove(own);
+        }
+    }
+    assert_eq!(mine["entries"].as_array().unwrap().last().unwrap()["joined"], true);
+    assert_eq!(phone, mine, "log: a field the page may use is missing");
     let tag = p.ask("GET", &p.graph("brief"), Value::Null).json()["tag"].as_str().unwrap().to_string();
     let same = p.ask("GET", &p.graph(&format!("brief?tag={tag}")), Value::Null);
     assert_eq!(same.json(), json!({ "same": true }));

@@ -93,7 +93,7 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 .limited .pc-only{display:none!important}
 .connecting main,.connecting #subTabs,.connecting #bottom,.connecting header button,.connecting #titleBadge,.connecting #stats{display:none!important}
 #connect{display:flex}
-#connect .box{margin:auto;width:min(420px,100%);display:flex;flex-direction:column;gap:12px}
+#connect .box{word-break:keep-all;overflow-wrap:anywhere;margin:auto;width:min(420px,100%);display:flex;flex-direction:column;gap:12px}
 #connect h2{font-size:17px;margin:0}
 #connect p{margin:0;font-size:13px;color:var(--muted)}
 #connect .box>div{display:flex;flex-direction:column;gap:4px}

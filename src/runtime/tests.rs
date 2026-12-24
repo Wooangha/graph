@@ -2000,6 +2000,43 @@ fn stop_all_sets_kill_reason_for_running_node_without_process() {
     assert_eq!(rt.lock().nodes[&a].kill_reason, Some(KillReason::Stopped));
 }
 
+/// A logout ends the CLIs along with the backend: the last save still has the turn as running.
+#[test]
+fn a_cli_that_ends_while_the_backend_stops_is_not_a_failed_turn() {
+    let failed = || TurnOutcome { error: Some("프로세스 종료 코드 None".into()), ..Default::default() };
+    let running = |killed: Option<KillReason>| {
+        let mut g = Graph::default();
+        let a = g.add_agent(Runtime::ClaudeCli, 0., 0.);
+        let rt = offline(g);
+        let gate = std::sync::Arc::new(super::change_gate::ChangeGate::default());
+        rt.share_gate(gate.clone());
+        let mut s = rt.lock();
+        let n = s.nodes.get_mut(&a).unwrap();
+        n.status = Status::Running;
+        n.turn_seq = 1;
+        n.kill_reason = killed;
+        drop(s);
+        (rt, a, gate)
+    };
+    let status = |rt: &AgentRuntime, a| rt.lock().nodes[&a].status;
+
+    let (rt, a, gate) = running(None);
+    gate.refuse_new();
+    rt.finish_turn(a, 1, failed());
+    assert_eq!(status(&rt, a), Status::Running);
+    rt.finish_turn(a, 1, TurnOutcome { final_text: "done".into(), ..Default::default() });
+    assert_eq!(status(&rt, a), Status::Idle, "an answer in time counts");
+
+    let (rt, a, gate) = running(Some(KillReason::Stopped));
+    gate.refuse_new();
+    rt.finish_turn(a, 1, failed());
+    assert_ne!(status(&rt, a), Status::Running, "the user's stop ends it");
+
+    let (rt, a, _gate) = running(None);
+    rt.finish_turn(a, 1, failed());
+    assert_ne!(status(&rt, a), Status::Running, "a failure while nothing stops");
+}
+
 #[test]
 fn register_process_kills_orphan_for_deleted_node() {
     let mut g = Graph::default();

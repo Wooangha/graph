@@ -119,6 +119,8 @@ pub(super) struct TurnOutcome {
     pub(super) final_text: String,
     pub(super) error: Option<String>,
     pub(super) claude_rejection: Option<crate::quota::ClaudeRejection>,
+    /// Something outside ended the CLI ([`super::proc::ended_from_outside`]).
+    pub(super) cut_off: bool,
 }
 
 pub(super) enum Ev {
@@ -595,7 +597,7 @@ impl AgentRuntime {
     /// Attaches a spawned child process to `id`, killing it immediately if a stop/timeout already
     /// raced or if the node was deleted before the process finished starting.
     pub(super) fn register_process(&self, id: u64, seq: u64, child: Child) -> Arc<Mutex<ProcessTree>> {
-        let child = Arc::new(Mutex::new(ProcessTree::new(child)));
+        let child = Arc::new(Mutex::new(ProcessTree::for_turn(child)));
         let mut s = self.lock();
         match s.nodes.get_mut(&id) {
             // A turn that was already finished (forced after a stop) owns no process any more.
@@ -711,7 +713,20 @@ impl AgentRuntime {
     /// Ends turn `seq` of `id`. A turn ends once: a later call (the CLI exiting after the turn was
     /// already finished for it) and a call for an older turn change nothing.
     pub(super) fn finish_turn(&self, id: u64, seq: u64, out: TurnOutcome) {
+        // A logout ends the CLIs along with the backend, and maybe a moment before it.
+        if out.cut_off {
+            let gate = self.lock().gate.clone();
+            gate.closes_within(LOGOUT_SPREAD);
+        }
         let mut s = self.lock();
+        // That is not the turn's failure: it stays running in the last save, so the restart
+        // continues it.
+        let ended_with_us = out.error.is_some()
+            && s.gate.is_closed()
+            && s.nodes.get(&id).is_some_and(|n| n.turn_seq == seq && n.kill_reason.is_none());
+        if ended_with_us {
+            return;
+        }
         let changed = finish_turn_locked(&mut s, id, seq, out);
         drop(s);
         if changed {
@@ -719,6 +734,9 @@ impl AgentRuntime {
         }
     }
 }
+
+/// How long after a CLI was ended from outside the backend may still be told to stop.
+const LOGOUT_SPREAD: Duration = Duration::from_millis(500);
 
 /// Completes a turn while the caller holds the runtime state lock. Returns whether it changed.
 pub(super) fn finish_turn_locked(s: &mut State, id: u64, seq: u64, out: TurnOutcome) -> bool {

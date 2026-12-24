@@ -743,6 +743,14 @@ test("disconnecting from the phone",async()=>{
     const b=phonePort(),p=await openPhone(b);b.fail=fail;await leave(p);
     same([p.local.size,p.get("connectText").textContent],[0,"PC의 기기 목록에는 남아 있어요. PC에서도 끊어 주세요"]);
   }
+  // Only `hello` says it is disconnected, and that may be another program.
+  {
+    const b=phonePort(),p=await openPhone(b);
+    p.get("more").onclick();await p.settle();p.get("sheet").find("이 기기 연결 끊기").onclick();
+    b.fail=(m,path)=>path==="/api/phone/hello"?{status:401,body:{error:"몰라요",code:"disconnected"}}:null;p.clock.now+=15000;
+    p.get("confirmYes").onclick();await p.settle();
+    same([p.local.size,p.get("connectText").textContent],[0,"PC의 기기 목록에는 남아 있어요. PC에서도 끊어 주세요"]);
+  }
   // The wide console's page has no such thing.
   const w=await openPage({hash:"#/g/g1",answer:backend().answer});w.get("more").onclick();
   assert.equal(w.get("sheet").find("이 기기 연결 끊기"),null);

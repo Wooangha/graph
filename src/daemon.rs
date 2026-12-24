@@ -914,7 +914,7 @@ impl Hub {
 }
 
 /// `ai-graph daemon [addr] [--token T] [--workspace DIR]`: runs the backend in the foreground until it is asked to
-/// quit (`POST /api/shutdown`). Exits right away if a daemon for this store already answers.
+/// quit (`POST /api/shutdown`, or a signal: [`stop_signal`]). Exits right away if a daemon for this store already answers.
 pub fn run(args: &[String]) {
     let mut bind: Option<String> = None;
     let mut token: Option<String> = None;
@@ -962,6 +962,8 @@ pub fn run(args: &[String]) {
             std::process::exit(1);
         }
     };
+    // Before the API opens: from here on there is something to save.
+    let stop_signal = stop_signal::listen(hub.gate.clone());
     // `--workspace <dir>` starts an empty graph there, but only for a store that has none.
     if let Some(ws) = workspace.filter(|w| !w.trim().is_empty())
         && hub.index().graphs.is_empty()
@@ -999,19 +1001,21 @@ pub fn run(args: &[String]) {
     } else {
         make_private(&info_path(&root));
     }
-    println!("Wovi 백엔드 실행 중 — {} (pid {})", server.addr(), info.pid);
-    println!("  웹 콘솔  : http://{}/ (토큰은 앱 설정 또는 `ai-graph status`에서 확인)", server.addr());
-    println!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>"));
-    println!("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
+    crate::daemon_log::show(&format!("Wovi 백엔드 실행 중 — {} (pid {})", server.addr(), info.pid));
+    crate::daemon_log::show(&format!(
+        "  웹 콘솔  : http://{}/ (토큰은 앱 설정 또는 `ai-graph status`에서 확인)",
+        server.addr()
+    ));
+    crate::daemon_log::show(&format!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>")));
+    crate::daemon_log::show("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
 
     // After the app's port: while the port of before is still held, that one answers already.
     hub.phone.start(&hub);
-    while !hub.quit_requested() {
-        std::thread::sleep(Duration::from_millis(700));
+    while !hub.quit_requested() && !stop_signal.wait(Duration::from_millis(700)) {
         hub.save_changed();
     }
     // The phones' port first of all: the next backend needs the same one, and starts once
-    // daemon.json is gone.
+    // daemon.json is gone. It is only closed, not waited for: a signal leaves little time to save.
     hub.phone.end();
     // Remove daemon.json before slow shutdown work so a rapid reconnect does not attach to this dying process.
     if read_info(&root).is_some_and(|i| i.pid == std::process::id()) {
@@ -1019,7 +1023,7 @@ pub fn run(args: &[String]) {
     }
     hub.shutdown();
     server.stop();
-    println!("Wovi 백엔드를 종료했어요.");
+    crate::daemon_log::show("Wovi 백엔드를 종료했어요.");
 }
 
 mod inbox;
@@ -1027,6 +1031,7 @@ mod inbox;
 mod inbox_tests;
 #[cfg(test)]
 mod log_history_tests;
+mod stop_signal;
 
 #[cfg(test)]
 mod tests {
