@@ -380,7 +380,7 @@ const HOME_LINKS: &str = "<link rel=\"manifest\" href=\"/manifest.webmanifest\">
      <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n";
 
 /// The console's script, in the order it runs.
-const CONSOLE_SCRIPT: [&str; 10] = [
+const CONSOLE_SCRIPT: [&str; 11] = [
     include_str!("console/lib.js"),
     include_str!("console/work.js"),
     include_str!("console/net.js"),
@@ -390,6 +390,7 @@ const CONSOLE_SCRIPT: [&str; 10] = [
     include_str!("console/map.js"),
     include_str!("console/attach.js"),
     include_str!("console/chat.js"),
+    include_str!("console/home.js"),
     include_str!("console/app.js"),
 ];
 
@@ -494,18 +495,17 @@ mod tests {
         // Text goes in through `el` (textContent) or as text nodes only.
         let el = script().split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
         assert!(el.contains("e.textContent=text"));
-        // `localStorage` gets the last place, the tab chosen, what is being written, when each agent's last seen answer was
-        // made, and what `POST /api/pair` gave: a device's own token.
+        // `localStorage` gets the last place, what is being written, which answers were read, and
+        // what `POST /api/pair` gave: a device's own token.
         for line in script().lines().filter(|l| l.contains("localStorage") && l.contains("setItem")) {
             let place = line.contains(r#"localStorage.setItem("wovi.last",JSON.stringify(v))"#);
             let device = line.contains(r#"localStorage.setItem("wovi.device",JSON.stringify(d))"#);
-            let tab = line.contains(r#"localStorage.setItem("wovi.sub",sub)"#);
-            let seen = line.contains(r#"localStorage.setItem("wovi.seen",JSON.stringify(seen))"#);
+            let read = line.contains(r#"localStorage.setItem("wovi.read",JSON.stringify(opened.by))"#);
             // On the phones' port only, under no other name (mobile spec 11.3).
             let draft = line.contains(r#"localStorage.setItem("wovi.draft."+of,"#);
-            assert!(place || device || tab || seen || draft, "{line}");
+            assert!(place || device || read || draft, "{line}");
         }
-        assert_eq!(script().matches("localStorage.setItem").count(), 5);
+        assert_eq!(script().matches("localStorage.setItem").count(), 4);
         assert_eq!(script().matches("keepDevice(").count(), 2, "its definition and `pair`");
         assert!(script().contains("keepDevice({id:j.device,token:j.token})"));
         // No other way in: `localStorage.x=…`, or under another name.

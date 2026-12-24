@@ -5,7 +5,7 @@
 // the group's head).
 function emptyPlan(){return {map:null,failed:false,pick:null,drawn:null,layout:null,rows:new Map(),boxes:new Map(),lines:[],panel:null};}
 let plan=emptyPlan();
-function mapShown(){return S.phone&&S.route.screen==="agents"&&S.route.graph!==null&&S.sub==="map"&&!S.closed;}
+function mapShown(){return S.phone&&S.route.screen==="map"&&!S.closed;}
 // A failure here is the map's own: the screen still has its states, and the next look tries again.
 async function lookAtMap(){
   if(plan.map&&plan.map.rev===S.brief.map)return;
@@ -141,4 +141,3 @@ function renderPanel(){
   setText(line,said||"");line.hidden=!said;
 }
 $("mapScroll").onclick=e=>{if(plan.pick&&!(e.target.closest&&e.target.closest("button")))unpick();};
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&plan.pick&&mapShown()&&!$("sheet").open&&!$("confirm").open)unpick();});

@@ -4,24 +4,6 @@ function badge(n){const [cls,text]=agentBadge(n);return el("span","badge "+cls,t
 
 // ── graphs ──
 const NO_GRAPHS="아직 그래프가 없어요. PC의 Wovi에서 만들어 주세요";
-function renderGraphs(){
-  const box=$("v-graphs");
-  if(!S.graphs){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
-  const list=S.graphs.index.graphs;
-  const key=JSON.stringify(list.map(g=>[g.id,g.name,graphLine(S.graphs.status[g.id])]));
-  if(box.dataset.key===key)return;
-  box.dataset.key=key;box.replaceChildren();
-  if(!list.length){box.append(el("div","empty",NO_GRAPHS));return;}
-  for(const g of list){
-    const s=S.graphs.status[g.id];
-    const b=button("rowbtn",null,()=>go({screen:"agents",graph:g.id,agent:null}));
-    const t=el("div","nm");t.append(el("div","name",g.name),el("div","rt",graphLine(s)));
-    b.append(t);
-    if(s&&s.questions)b.append(el("span","badge interrupted","질문"));
-    else if(s&&s.errors)b.append(el("span","badge error","오류"));
-    b.append(el("span","go","›"));box.append(b);
-  }
-}
 function renderPick(){
   const p=$("graphPick");
   if(!S.graphs||document.activeElement===p)return;
@@ -31,12 +13,12 @@ function renderPick(){
   for(const g of list){const o=el("option",null,g.name+(S.graphs.status[g.id]?"":" (아직 열지 않음)"));o.value=g.id;p.append(o);}
   p.value=S.route.graph??"";
 }
-$("graphPick").onchange=()=>{const id=$("graphPick").value;$("graphPick").blur();go({screen:"agents",graph:id,agent:null});};
+$("graphPick").onchange=()=>{const id=$("graphPick").value;$("graphPick").blur();go({screen:"home",graph:id,agent:null});};
 
 // ── a graph that isn't open ──
 // Opening it can start work again, so only the button does.
 function renderClosed(){
-  const box=$("v-closed"),c=S.closed,key=c?JSON.stringify(c):"";
+  const box=$("v-closed"),c=S.phone?null:S.closed,key=c?JSON.stringify(c):"";
   if(box.dataset.key===key)return;
   box.dataset.key=key;box.replaceChildren();
   if(!c)return;
@@ -50,15 +32,11 @@ function renderClosed(){
 // ── agents ──
 let archivedOpen=false;
 function renderAgents(){
+  if(S.phone)return;
   const box=$("agents"),b=S.brief;
   if(!b&&limited()&&S.graphs&&!S.graphs.index.graphs.length){box.replaceChildren(el("div","empty",NO_GRAPHS));delete box.dataset.key;return;}
   if(!b){if(!S.closed&&S.route.graph!==null){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));}else{box.replaceChildren();delete box.dataset.key;}return;}
-  if(S.phone)S.order=keepOrder(S.order||agentOrder(b.nodes),b.nodes);
-  const by=new Map(b.nodes.map(n=>[n.id,n]));
-  const all=(S.phone?S.order:b.nodes.map(n=>n.id)).map(id=>by.get(id));
-  const news=S.phone?all.filter(hasNews).map(n=>n.id):[],now=Date.now();
-  const when=n=>S.phone&&n.line_ms&&n.status!=="running"?agoShort(n.line_ms,now):"";
-  const key=JSON.stringify([S.phone,S.route.agent,archivedOpen,all,news,all.map(when)]);
+  const key=JSON.stringify([S.route.agent,archivedOpen,b.nodes]);
   if(box.dataset.key===key)return;
   box.dataset.key=key;
   const focused=box.contains(document.activeElement)?document.activeElement.dataset.id:null;
@@ -67,22 +45,12 @@ function renderAgents(){
     const a=button("rowbtn agent"+(n.id===S.route.agent?" sel":"")+(n.archived?" archived":""),null,()=>openAgent(S.route.graph,n.id));
     a.dataset.id=n.id;
     const t=el("div","nm"),waits=n.queued?`대기열 ${n.queued}`:null;
-    if(!S.phone){
-      // The wide list keeps `now`, in the CLI's own words.
-      t.append(el("div","name",n.name),el("div","rt",[n.runtime_label,n.last!=null?null:n.asks!=null?agentLine(n):n.now,waits,n.turns?`${n.turns}턴`:null].filter(Boolean).join(" · ")));
-      a.append(t,badge(n));return a;
-    }
-    const top=el("div","l1"),low=el("div","l2");
-    if(news.includes(n.id)){const dot=el("span","new");dot.setAttribute("role","img");dot.setAttribute("aria-label","새 답");top.append(dot);}
-    top.append(el("span","name",n.name));
-    if(waits)top.append(el("span","rt",waits));
-    top.append(el("span","spacer"),badge(n));
-    low.append(el("span","rt line",agentLine(n)||n.runtime_label));
-    if(when(n))low.append(el("span","rt",when(n)));
-    t.append(top,low);a.append(t);return a;
+    // The wide list keeps `now`, in the CLI's own words.
+    t.append(el("div","name",n.name),el("div","rt",[n.runtime_label,n.last!=null?null:n.asks!=null?agentLine(n):n.now,waits,n.turns?`${n.turns}턴`:null].filter(Boolean).join(" · ")));
+    a.append(t,badge(n));return a;
   };
-  const live=all.filter(n=>!n.archived),kept=all.filter(n=>n.archived);
-  if(!all.length)box.append(el("div","empty","에이전트가 없어요"));
+  const live=b.nodes.filter(n=>!n.archived),kept=b.nodes.filter(n=>n.archived);
+  if(!b.nodes.length)box.append(el("div","empty","에이전트가 없어요"));
   box.append(...live.map(row));
   if(kept.length){
     const head=button("group",`보관 ${kept.length} ${archivedOpen?"▾":"▸"}`,()=>{archivedOpen=!archivedOpen;renderAgents();});
@@ -92,38 +60,10 @@ function renderAgents(){
   box.scrollTop=top;
   if(focused){const f=[...box.children].find(c=>c.dataset.id===focused);if(f)f.focus();}
 }
-function openAgent(graph,agent){
+// `at`: the request whose answer it opens at (phone).
+function openAgent(graph,agent,at){
   if(!S.phone)S.tab="log";
-  go({screen:"chat",graph,agent});
-}
-
-// ── new answers (mobile spec 11.5) ──
-// `latest`: for each graph when its agents last answered, as far as `brief` told; an agent at work
-// or asking something keeps what it had. `seen`: what is kept on this phone, or what would be if it
-// could.
-let latest=new Map(),seen=null;
-function seenHere(){
-  let kept=null;try{kept=readSeen(localStorage.getItem("wovi.seen"));}catch(e){}
-  if(kept)seen=kept;
-  else if(!seen){seen={since:Date.now(),graphs:{}};keepSeen();}
-  return seen;
-}
-function keepSeen(){try{localStorage.setItem("wovi.seen",JSON.stringify(seen));}catch(e){}}
-function noteAnswers(){
-  seenHere();
-  const was=latest.get(S.route.graph)||new Map(),now=new Map();latest.set(S.route.graph,now);
-  for(const n of S.brief.nodes){const ms=n.last!=null?n.line_ms:doingOf(n)!=null||n.asks!=null?was.get(n.id):0;if(ms)now.set(n.id,ms);}
-}
-function answeredAt(id){const of=latest.get(S.route.graph);return of&&of.get(id)||0;}
-function hasNews(n){const ms=answeredAt(n.id);return !!ms&&isNewAnswer(seenHere(),S.route.graph,n.id,ms);}
-// The chat of `n` shows all it said, also in a turn that still runs, of which `brief` tells no
-// answer. Agents that are gone are forgotten with it.
-function sawAnswers(n){
-  const graph=S.route.graph,said=log.entries.findLast(e=>e.kind==="ReplyOut"||e.kind==="Assistant"),ms=Math.max(answeredAt(n.id),said&&said.ms||0);
-  if(!ms||!isNewAnswer(seenHere(),graph,n.id,ms))return;
-  const of=seen.graphs[graph]||{},now={};
-  for(const {id} of S.brief.nodes)if(of[id])now[id]=of[id];
-  now[n.id]=ms;seen.graphs[graph]=now;keepSeen();
+  go({screen:"chat",graph,agent,...(at!=null?{at}:{})});
 }
 
 // ── timeline ──
@@ -265,4 +205,4 @@ function renderQuestions(list){
 }
 function openCards(){for(const c of cards.values())c.shut(limited()&&!!S.graphs&&!S.graphs.status[c.graph]);}
 function dropDoneCards(){for(const [k,c] of cards)if(c.dataset.answered||c.dataset.closed){c.remove();cards.delete(k);}}
-function showCount(n){for(const id of ["askCount","askCountPhone"])$(id).textContent=n?String(n):"";}
+function showCount(n){$("askCount").textContent=n?String(n):"";}

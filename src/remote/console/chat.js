@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:false,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
 // files}. `tried`: this went out and no answer came. `files`: see attach.js.
@@ -26,6 +26,7 @@ function openChat(back){
   const key=S.route.agent!==null?draftKey():null,was=back&&leftChats.get(key);
   if(!back||was)leftChats.delete(key);
   log=was||emptyLog();
+  if(!was)log.jump=S.phone&&S.route.at!=null;
   // Laid out anew where it shows, at what was read.
   if(was)logWidth=0;
   queueOpen=false;waiting=null;
@@ -257,7 +258,11 @@ function renderLog(keep){
   for(const e of [...box.childNodes])if(!stays.has(e))e.remove();
   log.shown=shown;
   for(const e of made)fitFolds(e);
-  if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
+  const goal=log.jump?shown.get("e"+answerAt(S.route.at)):null;
+  if(goal&&box.offsetWidth){
+    log.jump=false;box.scrollTop+=goal.e.getBoundingClientRect().top-box.getBoundingClientRect().top-10;
+    log.top=box.scrollTop;log.follow=atBottom();
+  }else if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
   else if(follow)toBottom();
   else if(came)$("newLines").hidden=false;
   if(!log.follow&&log.top!==null)noteReading();
@@ -283,9 +288,12 @@ function renderChatBand(){
   band($("chatBand"),b,()=>{
     if(b.kind==="paused")return goOn();
     const id=b.request;
-    if(!retryIds.has(id))retryIds.set(id,newId());
-    act("POST",graphPath(S.route.graph,`request/${id}/retry`),{client_id:retryIds.get(id)},"다시 보냈어요");
+    tryAgain(id);
   });
+}
+function tryAgain(id){
+  if(!retryIds.has(id))retryIds.set(id,newId());
+  act("POST",graphPath(S.route.graph,`request/${id}/retry`),{client_id:retryIds.get(id)},"다시 보냈어요");
 }
 function goOn(){act("POST",graphPath(S.route.graph,"continue"),{},"이어서 진행해요");}
 

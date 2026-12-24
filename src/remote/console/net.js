@@ -43,7 +43,11 @@ function button(cls,text,press){const b=el("button",cls,text);b.type="button";b.
 // a reason of its own.
 function needs(b,off){b.dataset.needs=off?"off":"on";b.disabled=!!off||!online();return b;}
 let toastT=null;
-function toast(m,ms=3500){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),ms);}
+function toast(m,ms=3500,more){
+  const t=$("toast");
+  if(S.phone)dressToast(t,m,more);else{t.style.bottom="";t.textContent=m;}
+  t.classList.remove("on");void t.offsetWidth;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),ms);
+}
 function askToken(m){
   $("tokMsg").textContent=m||"서버를 띄운 콘솔에 표시된 토큰을 입력하세요.";
   if(!$("tokModal").classList.contains("on")){$("tokModal").classList.add("on");$("tokIn").focus();}
@@ -273,14 +277,14 @@ function unanswered(e){
 function renderConn(){
   const box=$("connBand"),b=connBand(conn,Date.now(),PHONE_PORT);
   $("conn").className="dot "+(token&&!connect.on&&conn.okAt!==null&&online()?"on":"off");
-  document.body.classList.toggle("offline",!online());
+  document.body.classList.toggle("offline",!online());stillWhenAway();
   const key=b?JSON.stringify(b):"";
   if(box.dataset.key===key)return;
   noteScroll();box.dataset.key=key;
   box.className="band conn"+(b?" on":"")+(b&&b.thin?" thin":"");
   box.replaceChildren();
   for(const x of document.querySelectorAll("[data-needs]"))x.disabled=x.dataset.needs==="off"||!online();
-  if(b){const t=el("span","txt",b.text);if(b.old)t.append(el("span","old",` · ${b.old}`));box.append(t);if(b.button)box.append(button(null,b.button,()=>kick()));}
+  if(b){const t=el("span","txt",b.text);if(b.old)t.append(el("span","old",S.phone?b.old:` · ${b.old}`));box.append(t);if(b.button)box.append(button(null,b.button,()=>kick()));}
   renderChips();syncSend();keepEnd();
 }
 // The page is older than the backend: days on a home screen. Never reloads by itself. The phones'
@@ -326,7 +330,7 @@ async function look(){
   if(conn.since!==null){const left=conn.since+PATIENCE_MS-Date.now();if(left>0&&left<wait)setTimeout(renderConn,left+20);}
   timer=setTimeout(look,wait);
 }
-document.addEventListener("visibilitychange",()=>{distrust();if(document.hidden)clearTimeout(timer);else kick();});
+document.addEventListener("visibilitychange",()=>{distrust();stillWhenAway();if(document.hidden)clearTimeout(timer);else kick();});
 window.addEventListener("pageshow",e=>{if(e.persisted){distrust();kick();}});
 window.addEventListener("online",()=>kick());
 window.addEventListener("offline",()=>kick());

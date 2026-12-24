@@ -3,13 +3,13 @@
 // a finger, a selection, the focus and what moves stay as they are.
 
 // ── making and changing ──
-// An element: `props` are its attributes, and `on` (a press), `css`, `key` (whose it is among its
+// An element: `props` are its attributes, and `on` (a press), `keys` (one of the keyboard), `css`, `key` (whose it is among its
 // neighbours), `needs` (it asks the backend: `true`, or `"off"` for a reason of its own), `live`
 // (words that change with the time), `swap` (new words come in moving), `whole` (what is in it is
 // made by the function given, and again only when this changes). Words go in as text only.
 function h(tag,props,...kids){return dress(document.createElement(tag),tag,props,kids);}
 function s(tag,props,...kids){return dress(document.createElementNS("http://www.w3.org/2000/svg",tag),tag,props,kids);}
-const NOT_ATTR={on:1,css:1,key:1,needs:1,live:1,swap:1,whole:1};
+const NOT_ATTR={on:1,keys:1,css:1,key:1,needs:1,live:1,swap:1,whole:1};
 function dress(e,tag,props,kids){
   const p=props||{},made={tag,p,attrs:{},kids:null,text:null};e.made=made;
   for(const k in p)if(!NOT_ATTR[k]&&p[k]!=null&&p[k]!==false)made.attrs[k]=p[k]===true?"":String(p[k]);
@@ -29,6 +29,7 @@ const ticking=new Set();
 // What isn't an attribute: written again each time, as a press may know newer things.
 function lively(e,p){
   if(p.on)e.onclick=p.on;else if(e.onclick)e.onclick=null;
+  if(p.keys)e.onkeydown=p.keys;else if(e.onkeydown)e.onkeydown=null;
   for(const k in p.css)e.style.setProperty(k,p.css[k]);
   if(p.needs)needs(e,p.needs==="off");else if(e.dataset.needs){delete e.dataset.needs;e.disabled="disabled" in e.made.attrs;}
   if(p.live)ticking.add(e);else ticking.delete(e);
@@ -77,6 +78,7 @@ function show(box,...kids){
   want.made.kids=want.made.kids.slice(2);
   morphKids(box,box.made.kids,want.made);box.made={...box.made,kids:want.made.kids};
 }
+function wipe(box){box.replaceChildren();box.made=null;}
 // Each second the words that tell a time; while nobody looks, or the PC can't be reached, none.
 function tick(){
   if(document.hidden)return;
@@ -96,7 +98,7 @@ function pcNow(){return (online()?Date.now():conn.okAt??Date.now())-ahead;}
 // ── pictures ──
 const ICON={back:"M15 5l-7 7 7 7",more:"M5 12h.01M12 12h.01M19 12h.01",home:"M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z",
   graph:"M12 4.5v5M12 9.5L6 15M12 9.5l6 5.5M12 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM5.5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18.5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
-  up:"M12 19V6M6 11.5L12 5.5l6 6",plus:"M12 5v14M5 12h14",down:"M6 9l6 6 6-6",next:"M9 5l7 7-7 7",check:"M5 12.5l4.5 4.5L19 7.5",close:"M6 6l12 12M18 6L6 18"};
+  up:"M12 19V6M6 11.5L12 5.5l6 6",plus:"M12 5v14M5 12h14",down:"M6 9l6 6 6-6",next:"M9 5l7 7-7 7",check:"M5 12.5l4.5 4.5L19 7.5",into:"M7 17V7h10M7 7l10 10",less:"M6 15l6-6 6 6",close:"M6 6l12 12M18 6L6 18"};
 function icon(name,size=24,w=2){return s("svg",{class:"p-ico",viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:"currentColor","stroke-width":w,"stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"},s("path",{d:ICON[name]}));}
 // `docs/logo-ideas/wovi/mark.svg` in its colours for a dark ground.
 let marks=0;
@@ -126,8 +128,10 @@ function face(id,size,{state,asks}={}){
   const hue=gone?0:faceHue(faceBook.units.get(id)??id);
   const ring=state&&s("svg",{class:"p-ring p-"+state,viewBox:"0 0 50 50"},state==="run"&&s("circle",{class:"p-rail",cx:25,cy:25,r:23.4}),s("circle",{class:"p-arc",cx:25,cy:25,r:23.4}));
   return h("span",{class:"p-av"+(gone?" p-gone":"")+(wide?" p-wide":""),"aria-hidden":"true",css:{"--s":size+"px",...(gone?{}:{"--b":`hsl(${hue} 32% 27%)`,"--c":`hsl(${hue} 72% 84%)`})}},
-    h("b",null,gone?"–":letters),ring,asks&&h("i",{class:"p-tag"},"질문"));
+    h("b",null,gone?"–":letters),ring,asks&&h("i",{class:"p-tag",key:"tag"},"질문"));
 }
+// Somebody of another graph, of whom only the name is known.
+function strangeFace(name,size){return h("span",{class:"p-av","aria-hidden":"true",css:{"--s":size+"px"}},h("b",null,[...faceLetters([{id:1,name}]).values()][0]));}
 function nodeOf(id){return S.brief&&S.brief.nodes.find(n=>n.id===id)||null;}
 function nameOf(id){const n=nodeOf(id);return n?n.name:"지운 에이전트";}
 function faceOf(id,size,quiet){const n=nodeOf(id);return face(id,size,quiet?{}:{state:faceState(n),asks:!!n&&!!n.waiting_for_user});}
@@ -155,64 +159,116 @@ function workRows(rows,lines=1){
         !over&&(held?h("span",{class:"p-by "+(state==="error"?"p-bad":"p-warn")},held):r.doing&&h("span",{class:"p-by "+(lines>1?"p-two":"p-one"),swap:true},r.doing))));
   }));
 }
-// `r`: {key, who, name, text, when, ask, fresh, on}: an answer, with what was asked.
+// `r`: {key, who or face, name, text, when, ask, fresh, on}: an answer, with what was asked. Without
+// `on` there is nothing to press.
 function answerRow(r){
-  return h("button",{class:"p-item p-press",key:r.key,on:r.on},face(r.who,38),
+  return h(r.on?"button":"div",{class:"p-item"+(r.on?" p-press":""),key:r.key,on:r.on},r.face||face(r.who,38),
     h("span",{class:"p-grow"},h("span",{class:"p-said p-two"+(r.fresh?" p-b":"")},r.text),h("span",{class:"p-by p-one"},`${r.name} · `,h("span",{live:r.when}),r.ask&&` · “${r.ask}”`)),
     r.fresh&&h("i",{class:"p-news",role:"img","aria-label":"새 답"}));
 }
-// An agent in a list: its last words, or what it does.
-function personRow(n,on){
-  const state=faceState(n),held=heldWords(n,pcNow()),said=n.asks!=null?`질문: ${n.asks}`:held||(state==="run"?doing(n):n.last)||n.runtime_label;
-  return h("button",{class:"p-pal p-press",key:n.id,on},faceOf(n.id,38),
+// An agent in a list: its last words, or what it does; or `line`, and `side` at its end.
+function personRow(n,on,{line,side}={}){
+  const state=faceState(n),held=heldWords(n,pcNow()),said=line||(n.asks!=null?`질문: ${n.asks}`:held||(state==="run"?doingOf(n):n.last)||n.runtime_label);
+  return h("button",{class:"p-pal p-press",key:n.id,on},face(n.id,38,{state}),
     h("span",{class:"p-grow"},h("span",{class:"p-b p-one"},n.name),h("span",{class:"p-by p-one"+(n.asks!=null||state==="held"?" p-warn":state==="error"?" p-bad":""),swap:state==="run"},said)),
-    n.line_ms!=null&&state!=="run"&&h("span",{class:"p-by p-none",live:()=>pastWords(n.line_ms,pcNow())}),icon("next",15,2.2));
+    line?side:[n.line_ms!=null&&state!=="run"&&h("span",{class:"p-by p-none",live:()=>pastWords(n.line_ms,pcNow())}),icon("next",15,2.2)]);
 }
-// One of a question's choices: a pill.
-function pill(text,on,best,press){return h("button",{class:"p-pill p-press",key:text,"aria-pressed":String(on),on:press},h("span",null,text),best&&h("span",{class:"p-best"},"추천"));}
+// One of a question's choices: a pill. `into`: whether `Tab` comes to it.
+function pill(text,on,best,press,into){return h("button",{class:"p-pill p-press",key:text,"aria-pressed":String(on),tabindex:into?"0":"-1",needs:true,on:press},h("span",null,text),best&&h("span",{class:"p-best"},"추천"));}
 // The one thing to do on a screen. `why`: what is missing until it can be done.
 function bigButton(text,press,{why,bad,key}={}){return h("button",{class:"p-big"+(bad?" p-bad":""),key:key||"big",needs:why?"off":true,on:press},why||text);}
 function unfold(on,...kids){return h("div",{class:"p-unfold"+(on?" p-on":""),...(on?{}:{inert:true})},h("div",null,...kids));}
 
 // ── head and floor ──
-function topHome(name,press,more){
-  return h("div",{class:"p-top",key:"home"},h("button",{class:"p-where p-press","aria-label":`그래프 바꾸기, 지금은 ${name}`,on:press},logo(27),h("span",{class:"p-one"},name),icon("down",16,2.4)),h("span",{class:"p-grow"}),moreButton(more));
+function mark(size){return h("span",{class:"p-logo",key:"logo",whole:size},()=>logo(size));}
+// `news`: how many answers of other graphs weren't read.
+function topHome(name,press,more,news){
+  return h("div",{class:"p-top",key:"home"},
+    press?h("button",{class:"p-where p-press","aria-label":`그래프 바꾸기, 지금은 ${name}`+(news?`, 다른 그래프에 새 답 ${news}개`:""),on:press},mark(27),h("span",{class:"p-one"},name),icon("down",16,2.4),news>0&&h("span",{class:"p-count p-num",key:"news"},String(news))):h("span",{class:"p-where"},mark(27),h("span",{class:"p-one"},name)),
+    h("span",{class:"p-grow"}),moreButton(more));
 }
 function moreButton(more){return more&&h("button",{class:"p-icon p-press",id:"moreGo",key:"more","aria-label":"더 보기",on:more},icon("more",24,3));}
-// `who`: an agent's number; `sub`: the line under the name.
-function topInside({who,name,sub,more,key}){
-  return h("div",{class:"p-top p-in",key:key||"in"},h("button",{class:"p-icon p-press",id:"backGo","aria-label":"뒤로",on:back},icon("back",25,2.3)),who!=null&&faceOf(who,36),
-    h("div",{class:"p-who"},h("h1",{class:"p-n p-one"},name),sub&&h("div",{class:"p-s p-one",role:"status"},sub)),moreButton(more));
+// A screen that was gone into. `who`: an agent's number, or a face; `sub`: the line under the name;
+// `now`: words that are told as they come; `side`: what stands before `⋯`; `quiet`: the screen has a
+// heading of its own.
+function topInside({who,name,sub,now,side,more,press,key,quiet}){
+  const words=[h(quiet?"p":"h1",{class:"p-n p-one",...(quiet?{}:{tabindex:"-1"})},name),h("span",{class:"p-s p-one"},now?null:sub),h("span",{class:"p-s p-one",role:"status"},now||null)];
+  return h("div",{class:"p-top p-in",key:key||"in"},h("button",{class:"p-icon p-press",id:"backGo","aria-label":"뒤로",on:back},icon("back",25,2.3)),
+    who!=null&&(typeof who==="number"?face(who,36,{state:faceState(nodeOf(who))}):who),
+    press?h("button",{class:"p-who p-press",key:"who",on:press},words):h("div",{class:"p-who",key:"who"},words),side,moreButton(more));
 }
-// `talk`: whom the middle leads to; `null`: nobody yet.
+// `talk`: whom the middle leads to, `null`: nobody. `open(where)`: `home`, `map`, `talk`, `who`.
 function dock(at,talk,open){
   const tab=(id,name,text)=>h("button",{class:"p-tab2 p-press",key:id,"data-to":id,"aria-current":at===id?"page":null,on:()=>open(id)},icon(name,23,at===id?2.3:1.9),h("span",null,text));
-  return [tab("home","home","홈"),h("button",{class:"p-talk p-press",key:"talk",disabled:talk===null,on:()=>open("talk")},talk!==null&&face(talk,34),h("span",{class:"p-one"},talk===null?"에이전트가 없어요":`${nameOf(talk)}에게 말하기`)),tab("map","graph","그래프")];
+  return [tab("home","home","홈"),
+    talk===null?h("span",{class:"p-grow",key:"nobody"}):h("div",{class:"p-talk",key:"talk"},
+      h("button",{class:"p-whom p-press","aria-label":`말할 상대 바꾸기, 지금은 ${nameOf(talk)}`,on:()=>open("who")},faceOf(talk,32,true),icon("down",13,2.6)),
+      h("button",{class:"p-say p-press p-one",id:"talkGo",on:()=>open("talk")},`${nameOf(talk)}에게 말하기`)),
+    tab("map","graph","그래프")];
 }
 function buzz(pattern){if(navigator.vibrate)try{navigator.vibrate(pattern);}catch(e){}}
 
 // ── the sheet (3.4) ──
 // A step of the history, so that the phone's own back closes it. `render` makes what is in it, and
-// again while it is open when something changed.
-const sheet={render:null,left:false};
-function openSheet(label,render){
-  const d=$("sheet"),open=sheet.render!==null;
-  sheet.render=render;
-  d.setAttribute("aria-label",label);
-  if(open){d.made=null;renderSheet();d.scrollTop=0;return;}
-  sheet.left=false;history.pushState({...history.state,d:depth()+1,sheet:true},"");
-  d.made=null;renderSheet();d.showModal();
-  const first=d.querySelector(".p-in button:not(:disabled)");if(first)first.focus({preventScroll:true});
+// again while it is open when something changed; `over` is called once it is closed and the history
+// is where it was.
+const sheet={render:null,over:null,stepping:false};
+function openSheet(label,render,over){
+  const d=$("sheet"),open=sheet.render!==null,was=sheet.over;
+  sheet.render=render;sheet.over=over||null;if(was)was();
+  d.setAttribute("aria-label",label);wipe(d);
+  if(!open)history.pushState({...history.state,d:depth()+1,sheet:true},"");
+  renderSheet();
+  if(open)d.scrollTop=0;else d.showModal();
+  d.focus({preventScroll:true});
 }
 function renderSheet(){
-  if(!sheet.render)return;
-  show($("sheet"),h("button",{class:"p-grab","aria-label":"닫기",on:()=>closeSheet()}),h("div",{class:"p-in"},sheet.render()));
+  if(sheet.render===null)return;
+  show($("sheet"),h("button",{class:"p-grab",key:"grab","aria-label":"닫기",on:closeSheet}),h("div",{class:"p-in",key:"in"},sheet.render()));
 }
 function depth(){return history.state&&history.state.d||0;}
-// `stay`: the history has moved already, or is about to.
-function closeSheet(stay){
+function closeSheet(){
   if(sheet.render===null)return;
-  sheet.render=null;sheet.left=true;
-  const d=$("sheet");d.style.transform="";if(d.open)d.close();
-  if(!stay&&history.state&&history.state.sheet)history.back();
+  hideSheet();
+  if(history.state&&history.state.sheet){sheet.stepping=true;history.back();}else sheetOver();
+}
+// The history is moved by whoever calls this.
+function hideSheet(){sheet.render=null;const d=$("sheet");d.style.transform="";if(d.open)d.close();}
+function sheetOver(){const over=sheet.over;sheet.over=null;if(over)over();}
+// The history moved: whether that was the sheet's own step.
+function sheetStep(){
+  if(sheet.render!==null){hideSheet();sheetOver();return true;}
+  if(sheet.stepping){sheet.stepping=false;sheetOver();return true;}
+  // Forward into one that was closed, or a page opened anew on one.
+  if(history.state&&history.state.sheet){sheet.stepping=true;history.back();return true;}
+  return false;
+}
+// Closed by the browser: Esc, or the back of a phone that closes dialogs by itself.
+$("sheet").addEventListener("cancel",e=>{if(sheet.render!==null){e.preventDefault();closeSheet();}});
+$("sheet").addEventListener("close",()=>closeSheet());
+$("sheet").addEventListener("click",e=>{if(e.target===$("sheet"))closeSheet();});
+// Pulled down by its handle; a press on the handle closes it as well.
+let pull=null;
+$("sheet").addEventListener("pointerdown",e=>{const grab=e.target.closest(".p-grab");if(!grab)return;pull={y:e.clientY,by:0,grab};grab.setPointerCapture(e.pointerId);});
+$("sheet").addEventListener("pointermove",e=>{if(!pull)return;pull.by=Math.max(pull.by,Math.abs(e.clientY-pull.y));$("sheet").style.transform=`translateY(${Math.max(0,e.clientY-pull.y)}px)`;});
+$("sheet").addEventListener("pointerup",e=>{
+  if(!pull)return;
+  const {y,by,grab}=pull;pull=null;
+  if(e.clientY-y>70){closeSheet();return;}
+  $("sheet").style.transform="";
+  // The press that ends a short pull means nothing.
+  if(by>6)grab.addEventListener("click",c=>{c.stopImmediatePropagation();},{capture:true,once:true});
+});
+$("sheet").addEventListener("pointercancel",()=>{pull=null;$("sheet").style.transform="";});
+// A question before something that can't be taken back: Promise(whether it was pressed). `given`:
+// the words that were handed over, `null` while they come; `job`, their title.
+function askSheet({title,job,given,text,yes,no}){
+  let sure=false,all=false;
+  return new Promise(done=>openSheet(title,()=>[h("h2",{key:"title"},title),
+    given!==undefined&&h("div",{class:"p-given",key:"given"},job&&h("p",{class:"p-b"},job),
+      h("p",{class:"p-by p-whole"+(all?"":" p-cut")},given().text??given().fail??"받는 중…"),
+      !all&&given().long&&h("button",{class:"p-all p-press",on:()=>{all=true;renderSheet();}},"모두 보기",icon("down",14,2.4))),
+    text&&h("p",{key:"text"},text),
+    bigButton(yes,()=>{sure=true;closeSheet();},{bad:true}),
+    h("button",{class:"p-plain p-press",key:"no",on:closeSheet},no||"취소")],()=>done(sure)));
 }

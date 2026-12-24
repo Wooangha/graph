@@ -11,28 +11,35 @@ const PATIENCE_MS=15000;
 const TRUST_MS=15000;
 
 // ── routes ──
-// `#/`, `#/questions`, `#/g/{graph}`, `#/g/{graph}/a/{agent}`; anything else is the graph list.
+// `#/`, `#/questions` (the wide page's), `#/g/{graph}` and under it `a/{agent}` (`?r=` the request
+// whose answer it opens at), `map`, `requests`, `q/{question}`; anything else is `#/`.
 function parseRoute(hash){
-  const p=String(hash||"").replace(/^#\/?/,"").split("/").filter(Boolean);
+  const [path,also]=String(hash||"").replace(/^#\/?/,"").split("?"),p=path.split("/").filter(Boolean);
   const text=s=>{try{return decodeURIComponent(s);}catch(e){return null;}};
   if(p[0]==="questions"&&p.length===1)return {screen:"questions",graph:null,agent:null};
   if(p[0]==="g"&&p[1]){
     const graph=text(p[1]);
     if(graph===null)return {screen:"graphs",graph:null,agent:null};
-    if(p[2]==="a"&&/^\d+$/.test(p[3]||""))return {screen:"chat",graph,agent:Number(p[3])};
-    return {screen:"agents",graph,agent:null};
+    if(p[2]==="a"&&/^\d+$/.test(p[3]||"")){
+      const at=/(?:^|&)r=(\d{1,15})(?:&|$)/.exec(also||"");
+      return {screen:"chat",graph,agent:Number(p[3]),...(at?{at:Number(at[1])}:{})};
+    }
+    if(p[2]==="map"||p[2]==="requests")return {screen:p[2],graph,agent:null};
+    if(p[2]==="q"&&/^\d{1,15}$/.test(p[3]||""))return {screen:"ask",graph,agent:null,ask:Number(p[3])};
+    return {screen:"home",graph,agent:null};
   }
   return {screen:"graphs",graph:null,agent:null};
 }
 function routeHash(r){
   if(r.screen==="questions")return "#/questions";
-  if(r.screen==="chat")return `#/g/${encodeURIComponent(r.graph)}/a/${r.agent}`;
-  if(r.screen==="agents")return `#/g/${encodeURIComponent(r.graph)}`;
+  if(r.screen==="chat")return `#/g/${encodeURIComponent(r.graph)}/a/${r.agent}${r.at!=null?`?r=${r.at}`:""}`;
+  if(r.screen==="ask")return `#/g/${encodeURIComponent(r.graph)}/q/${r.ask}`;
+  if(r.graph!==null)return `#/g/${encodeURIComponent(r.graph)}${r.screen==="home"?"":"/"+r.screen}`;
   return "#/";
 }
 // One step up from a screen: what `‹` goes to, however the page was entered.
 function parentRoute(r){
-  if(r.screen==="chat")return {screen:"agents",graph:r.graph,agent:null};
+  if(r.graph!==null&&r.screen!=="home")return {screen:"home",graph:r.graph,agent:null};
   return {screen:"graphs",graph:null,agent:null};
 }
 
@@ -61,18 +68,6 @@ function agentBadge(n){
 // The connection failed and it tries again by itself in a moment.
 function retrying(n){return !n.limited&&n.retry_at_ms!=null&&n.status!=="running";}
 function failed(n){return n.status==="error"&&!n.limited&&!retrying(n);}
-// Questions, then errors, then running, then the rest, each in the graph's order. The list is
-// ordered when the screen is entered and keeps that order while it is looked at.
-function agentOrder(nodes){
-  const rank=n=>n.waiting_for_user?0:failed(n)?1:n.status==="running"?2:3;
-  return nodes.map((n,i)=>[rank(n),i,n.id]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(x=>x[2]);
-}
-// `order` for the agents there are now: gone ones out, new ones at the end.
-function keepOrder(order,nodes){
-  const ids=nodes.map(n=>n.id),have=new Set(ids);
-  const kept=order.filter(id=>have.has(id)),known=new Set(kept);
-  return kept.concat(ids.filter(id=>!known.has(id)));
-}
 
 // ── the chat's band ──
 // `15:40`, with the day when that isn't today: a weekly limit resets days from now.
@@ -320,22 +315,24 @@ function requestsToRead(cards){
 }
 
 // ── the graph and the list (mobile spec 11.2, 11.5) ──
-// `14분`: how long ago, for the end of a line.
-function agoShort(ms,now){const said=agoMin(ms,now);return said===null?"방금":said.replace(" 전","");}
 // What an agent does now: what it said last in its turn, else what it uses. A phone's port tells
 // `says` and `does` (phone-screens spec 2.3); `now` is all that a backend before them has.
 function doingOf(n){return n.says??n.does??n.now??null;}
-// What a phone's list says about an agent: its question, else what it does, else what it said last.
+// What the graph says about an agent: its question, else what it does, else what it said last.
 function agentLine(n){return n.asks!=null?`질문: ${n.asks}`:doingOf(n)??n.last??null;}
-// Which answers this phone has seen (`wovi.seen`): for each agent when the last one was made that
-// its chat showed. `since`: when this was first opened here; nothing from before it is new.
-function readSeen(text){
+// Which answers were read on this phone (`wovi.read`, phone screens spec 8.3): for each graph
+// `since`, when it was first seen here, before which nothing is new, and the `ids` of those read.
+function readMarks(text){
   let v=null;try{v=JSON.parse(text);}catch(e){}
-  return v&&Number.isFinite(v.since)&&v.graphs&&typeof v.graphs==="object"?{since:v.since,graphs:v.graphs}:null;
+  const out={};
+  if(v&&typeof v==="object"&&!Array.isArray(v))for(const [g,of] of Object.entries(v))if(of&&Number.isFinite(of.since))out[g]={since:of.since,ids:Array.isArray(of.ids)?of.ids.filter(Number.isInteger):[]};
+  return out;
 }
-function isNewAnswer(seen,graph,agent,ms){
-  const of=seen.graphs[graph]||{};
-  return ms>(Number.isFinite(of[agent])?of[agent]:seen.since);
+function isUnread(marks,r){const of=marks[r.graph];return !!of&&r.kind!=="default"&&r.finished_ms>of.since&&!of.ids.includes(r.id);}
+// The line of the log an answer begins with: the last said by the time the request was closed.
+function answerLine(entries,r){
+  const said=entries.filter(e=>(e.kind==="Assistant"||e.kind==="ReplyOut")&&e.ms&&e.ms<=r.finished_ms+1500&&e.ms>=r.created_ms&&e.folded_into==null);
+  return said.length?said[said.length-1].seq:null;
 }
 // Where everything of the graph goes on a screen this wide. A box is a group, or an agent in none;
 // `here` has the agents that aren't archived. The PC's left to right is top to bottom here: boxes

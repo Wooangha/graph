@@ -12,23 +12,18 @@
 </head>
 <body class="wide">
 <div id="app">
-<header>
-  <button type="button" id="back" aria-label="뒤로" hidden>‹</button>
+<header class="wide-only">
   <div class="dot" id="conn"></div>
-  <div id="head"><h1 id="title">Wovi <span>원격</span></h1><span id="titleBadge"></span><span id="steering" role="status" hidden>덧붙인 말로 바꾸는 중…</span></div>
+  <h1 id="title">Wovi <span>원격</span></h1>
   <span class="stat" id="stats"></span>
   <div class="spacer"></div>
   <button type="button" class="danger" id="stopAll">■ 모두 중지</button>
-  <button type="button" class="danger" id="stopOne" hidden>■ 중지</button>
   <button type="button" id="more" aria-label="더 보기" hidden>⋯</button>
 </header>
+<div id="screen">
+<div id="topbar" hidden></div>
 <div class="band" id="newBand" role="status"></div>
 <div class="band conn" id="connBand" role="status"></div>
-<div id="subTabs" hidden>
-  <button type="button" data-sub="agents">목록</button>
-  <button type="button" data-sub="map">그래프</button>
-  <button type="button" data-sub="timeline">타임라인</button>
-</div>
 <div class="scroll" id="connect" hidden><div class="box">
   <h2 id="connectText"></h2>
   <p id="connectNote" hidden>이 휴대폰에 앞서 연결한 기록이 있어요. 새로 연결하면 그 대신 써요</p>
@@ -43,7 +38,7 @@
   <button type="button" id="pairKeep" hidden>앞의 연결 그대로 쓰기</button>
 </div></div>
 <main>
-  <div class="scroll" id="v-graphs" hidden></div>
+  <div class="p-page" id="page" hidden></div>
   <section id="v-map" hidden>
     <div class="band" id="mapBand"></div>
     <div id="mapScroll"><div id="mapBox"></div></div>
@@ -53,7 +48,6 @@
     <h2 class="wide-only">그래프</h2>
     <select class="wide-only" id="graphPick" aria-label="그래프"></select>
     <h2 class="wide-only">에이전트</h2>
-    <div class="band" id="pausedBand"></div>
     <div id="agents"></div>
     <div class="newagent wide-only pc-only">
       <select id="newRt" aria-label="실행 환경"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select>
@@ -107,10 +101,8 @@
     </div>
   </section>
 </main>
-<nav id="bottom" hidden>
-  <button type="button" data-to="graphs">홈</button>
-  <button type="button" data-to="questions">질문<span class="n" id="askCountPhone"></span></button>
-</nav>
+<nav id="bottom" aria-label="화면" hidden></nav>
+</div>
 </div>
 <dialog id="confirm"><p id="confirmText"></p><div class="acts"><button type="button" id="confirmNo">취소</button><button type="button" class="danger" id="confirmYes"></button></div></dialog>
 <dialog id="sheet"></dialog>

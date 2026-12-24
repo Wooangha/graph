@@ -65,7 +65,7 @@ export class FakePort{
     catch(e){const m=/ (\d{3}) (\{.*)$/s.exec(e.message);if(!m)throw e;return [+m[1],{code:"refused",...JSON.parse(m[2])}];}
     if(p==="/api/ping")j={...only(j,["ok","started_ms","build_id","app_version"]),access:"phone"};
     if(p==="/api/graphs")j={index:{graphs:j.index.graphs.map(g=>only(g,["id","name"]))},status:Object.fromEntries(Object.entries(j.status).filter(([id])=>!this.unopened.has(id)).map(([id,s])=>[id,only(s,STATUS)])),inbox_rev:j.inbox_rev,started_ms:j.started_ms};
-    if(p==="/api/inbox")j={questions:j.questions};
+    if(p==="/api/inbox")j={questions:j.questions,replies:(j.replies||[]).map(r=>only(r,["graph","graph_name","id","node","name","kind","finished_ms","created_ms","title","first","jobs","agents","who"]))};
     return [200,j];
   }
 }

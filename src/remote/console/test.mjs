@@ -23,9 +23,16 @@ test("a screen's address leads back to it, and up",()=>{
   for(const [hash,want] of [
     ["",{screen:"graphs",graph:null,agent:null}],
     ["#/questions",{screen:"questions",graph:null,agent:null}],
-    ["#/g/g1",{screen:"agents",graph:"g1",agent:null}],
+    ["#/g/g1",{screen:"home",graph:"g1",agent:null}],
+    ["#/g/g1/map",{screen:"map",graph:"g1",agent:null}],
+    ["#/g/g1/requests",{screen:"requests",graph:"g1",agent:null}],
+    ["#/g/a%2Fb/q/31",{screen:"ask",graph:"a/b",agent:null,ask:31}],
+    ["#/g/g1/q/x",{screen:"home",graph:"g1",agent:null}],
+    ["#/g/g1/a/7?r=536",{screen:"chat",graph:"g1",agent:7,at:536}],
+    ["#/g/g1/a/7?r=x",{screen:"chat",graph:"g1",agent:7}],
+    ["#/g/g1/r/536",{screen:"home",graph:"g1",agent:null}],
     ["#/g/a%2Fb/a/7",{screen:"chat",graph:"a/b",agent:7}],
-    ["#/g/g1/a/x",{screen:"agents",graph:"g1",agent:null}],
+    ["#/g/g1/a/x",{screen:"home",graph:"g1",agent:null}],
     ["#/g/%E0%A4%A",{screen:"graphs",graph:null,agent:null}],
     ["#/what",{screen:"graphs",graph:null,agent:null}],
   ]){
@@ -45,15 +52,6 @@ test("a graph's line says what there is, and only that",()=>{
   assert.equal(lib.graphLine({retrying:3,limited:2}),"재시도 1 · 한도 2");
   assert.equal(lib.graphLine({retrying:1,limited:2}),"한도 2");
   assert.equal(lib.graphLine(undefined),"아직 열지 않음");
-});
-
-test("agents are ordered once, then only come and go",()=>{
-  const n=(id,status,more)=>({id,status,...more});
-  const nodes=[n(1,"idle"),n(2,"running"),n(3,"error"),n(4,"waiting",{waiting_for_user:true}),n(5,"running"),n(6,"error",{retry_at_ms:9}),n(7,"error",{limited:true})];
-  const order=lib.agentOrder(nodes);
-  same(order,[4,3,2,5,1,6,7]);
-  same(nodes.map(x=>lib.agentBadge(x)[1]),["대기","실행 중","오류","질문 대기","실행 중","재시도 대기","한도 대기"]);
-  same(lib.keepOrder(order,[n(1,"error"),n(2,"idle"),n(5,"idle"),n(6,"idle"),n(9,"error"),n(4,"idle")]),[4,2,5,1,6,9]);
 });
 
 test("the chat has one band: paused, then the limit, then the error",()=>{
@@ -479,6 +477,8 @@ class FakeElement{
   remove(){if(this.parent){this.parent.childNodes=this.parent.childNodes.filter(c=>c!==this);this.parent=null;}}
   replaceWith(e){this.parent.insertBefore(e,this);this.remove();}
   get isConnected(){return true;}
+  getBoundingClientRect(){return this.rect||{left:0,top:0,right:0,bottom:0,width:0,height:0};}
+  closest(){return null;} scrollTo(at){this.scrollTop=at.top;}
   contains(){return false;}
   querySelector(){return null;}
   querySelectorAll(){return [];}
@@ -489,6 +489,8 @@ class FakeElement{
   close(v){this.open=false;this.returnValue=v;if(this.onclose)this.onclose();}
   find(text){return this.childNodes.map(c=>c.tag==="button"&&c.textContent===text?c:c.find(text)).find(Boolean)||null;}
 }
+// What a backend says that has nothing more to say.
+const PLAIN={graphs:{index:{graphs:[{id:"g1",name:"그래프"},{id:"g2",name:"또 하나"}]},status:{g1:{},g2:{}},started_ms:5,inbox_rev:1},inbox:{questions:[],replies:[]},map:{rev:"m",groups:[],edges:[],places:[]}};
 // A page at `hash` whose backend is `answer(method, path, body)`: {status, body} or a throw.
 // `port`: the page of the phones' port; `local`: its `localStorage`, shared by a browser's tabs.
 async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(),clock={now:1e12},port=false}){
@@ -498,16 +500,22 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
   const storage=m=>({get length(){return m.size;},key:i=>[...m.keys()][i]??null,getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>m.set(k,v),removeItem:k=>m.delete(k)});
   if(!port)session.set("wovi.token",'"t"');
   class FakeDate extends Date{constructor(...a){a.length?super(...a):super(clock.now);}static now(){return clock.now;}}
+  // The browser's own: a stack of addresses, each with its state; a step back comes a moment later.
+  const at=h=>h.slice(h.includes("#")?h.indexOf("#"):h.length);
+  const past={all:[{state:null,hash:null}],now:0,get state(){return this.all[this.now].state;},
+    replaceState(s,_,h){this.all[this.now].state=s;went.push(h);if(h!=null)world.location.hash=at(h);},
+    pushState(s,_,h){this.all[this.now].hash=world.location.hash;this.all.splice(++this.now,99,{state:s,hash:null});if(h)world.location.hash=at(h);},
+    back(){Promise.resolve().then(()=>{if(!this.now)return;this.all[this.now].hash=world.location.hash;world.location.hash=this.all[--this.now].hash;for(const f of heard.popstate||[])f({});});}};
   const world={
-    console,URL,AbortController,Map,Set,JSON,Date:FakeDate,performance:{now:()=>clock.now},TextEncoder,
+    console,URL,Intl,innerHeight:844,AbortController,Map,Set,JSON,Date:FakeDate,performance:{now:()=>clock.now},TextEncoder,
     crypto:{randomUUID:()=>webcrypto.randomUUID(),getRandomValues:a=>webcrypto.getRandomValues(a),subtle:webcrypto.subtle},
-    location:{href:"http://x/"+hash,pathname:"/",search:"",hash:hash.slice(Math.max(hash.indexOf("#"),0))},history:{state:null,replaceState(s,_,h){this.state=s;went.push(h);if(h!=null)world.location.hash=h.slice(h.includes("#")?h.indexOf("#"):h.length);},pushState(s,_,h){this.state=s;world.location.hash=h;},back(){}},
+    location:{href:"http://x/"+hash,pathname:"/",search:"",hash:hash.slice(Math.max(hash.indexOf("#"),0))},history:past,
     sessionStorage:storage(session),localStorage:storage(local),navigator:{onLine:true,userAgent:"Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0",maxTouchPoints:0},innerWidth:390,
     setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length;},clearTimeout:t=>{if(timers[t-1])timers[t-1][0]=null;},
     matchMedia:q=>({matches:q.includes("max-width")?phone:false,addEventListener(){}}),
-    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),createElementNS:(_,t)=>new FakeElement(t),querySelectorAll:()=>[],addEventListener:listen},
+    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),createElementNS:(_,t)=>new FakeElement(t),querySelector:()=>null,querySelectorAll:()=>[],addEventListener:listen},
     addEventListener:listen,
-    fetch:async(url,o)=>{const body=typeof o.body==="string"?JSON.parse(o.body):o.body;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});const a=await answer(o.method,url,body,o.headers.Authorization);return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
+    fetch:async(url,o)=>{const body=typeof o.body==="string"?JSON.parse(o.body):o.body;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});let a;try{a=await answer(o.method,url,body,o.headers.Authorization);}catch(e){if(!/^unexpected/.test(e.message)||!PLAIN[url.replace(/^.*\//,"")])throw e;a={body:PLAIN[url.replace(/^.*\//,"")]};}return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
   };
   world.window=world;
   vm.createContext(world);
@@ -528,7 +536,7 @@ const QUESTION={id:31,text:"첫 화면에 무엇을?"};
 function backend(state={}){
   const s=Object.assign({questions:[],started:5,status:"waiting",message:()=>({body:{ok:true,request_id:9}})},state);
   return Object.assign(s,{answer(method,path,body){
-    if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:s.build||"b1",started_ms:s.started,name:"그래프",paused:false,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,nodes:[{id:7,name:"dev",runtime_label:"Claude",status:s.status,archived:false,queued:0,turns:1}],node:{id:7,log_next_seq:2,running_from:null,usage:{},draft:"",waiting:[],questions:s.questions,retry_request:null}}};
+    if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:s.build||"b1",started_ms:s.started,name:s.called||"그래프",paused:false,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,nodes:[{id:7,name:"dev",runtime_label:"Claude",status:s.status,archived:false,queued:0,turns:1}],node:{id:7,log_next_seq:2,running_from:null,usage:{},draft:"",waiting:[],questions:s.questions,retry_request:null}}};
     if(path.includes("/log?"))return {body:{entries:[line(1,"UserIn","안녕")],next_seq:2,older:false,reset:false,dropped_entries:0}};
     if(path.endsWith("/message"))return s.message(body);
     if(path==="/api/ping")return {body:{started_ms:s.started}};
@@ -618,9 +626,9 @@ test("a graph that isn't open is only shown, on every way in",async()=>{
   for(const hash of ["#/g/g1","#/g/g1/a/7"]){
     const p=await openPage({hash,answer});await p.look();
     same(p.posts(),[]);
-    assert.match(p.get("v-closed").textContent,/아직 열지 않은 그래프예요열면 남은 작업이 이어져요/);
-    assert.ok(p.get("v-closed").find("열기"));
-    assert.ok(p.calls.every(c=>c.path.includes("/brief")));
+    assert.match(p.get("page").textContent,/아직 열지 않은 그래프예요열면 남은 작업이 이어져요/);
+    assert.ok(p.get("page").find("열기"));
+    assert.ok(p.calls.every(c=>c.path.includes("/brief")||["/api/graphs","/api/inbox"].includes(c.path)));
   }
 });
 
@@ -672,8 +680,7 @@ test("a card opened in full shows what came to it since (review 511)",async()=>{
   const b=twoAgents();
   const card={id:4,from_name:"user",to:7,to_name:"a7",status:"Open",created_at:"10:00:00",created_ms:1,content:"긴 요청",content_cut:true,added:["첫째"],added_from:[null]};
   b.requests=[card];b.whole={content:"긴 요청 전부",reply:null,added:["첫째"]};
-  const p=await openPage({hash:"#/g/g1",answer:b.answer});
-  vm.runInContext('S.sub="timeline"',p.world);await p.look();
+  const p=await openPage({hash:"#/g/g1/requests",answer:b.answer});
   await p.get("timeline").find("전체 보기 ▾").onclick();await p.settle();
   assert.match(p.get("timeline").textContent,/긴 요청 전부/);
   assert.equal(p.get("timeline").find("전체 보기 ▾"),null);
@@ -791,7 +798,7 @@ const connected=(d=DEVICE)=>new Map([["wovi.device",JSON.stringify(d)]]);
 // The backend behind the phones' port; `devices` it knows, `codes` that work. `other`: another
 // program has the port and answers everything alike.
 function phonePort(state={}){
-  const s=Object.assign(backend(state),{devices:{[DEVICE.id]:DEVICE.token},codes:{K7QM3XWD:{id:"fedcba9876543210",token:"cd".repeat(32)}},other:null,fail:null,open:{g1:{}},inbox:[]},state),chat=s.answer;
+  const s=Object.assign(backend(state),{devices:{[DEVICE.id]:DEVICE.token},codes:{K7QM3XWD:{id:"fedcba9876543210",token:"cd".repeat(32)}},other:null,fail:null,open:{g1:{}},inbox:[],called:"상점"},state),chat=s.answer;
   s.answer=async(method,path,body,auth)=>{
     if(s.other)return s.other(method,path);
     if(s.fail){const f=s.fail(method,path);if(f)return f;}
@@ -803,7 +810,7 @@ function phonePort(state={}){
     if(path==="/api/phone/me"){delete s.devices[id];return {body:{ok:true}};}
     if(path==="/api/ping")return {body:{ok:true,started_ms:s.started,build_id:s.build||"p1",app_version:"0.9.0",access:"phone"}};
     if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g1",name:"상점"},{id:"g2",name:"쉬는 그래프"}]},status:s.open,started_ms:s.started,inbox_rev:1}};
-    if(path==="/api/inbox")return {body:{questions:s.inbox}};
+    if(path==="/api/inbox")return {body:{questions:s.inbox,replies:s.replies||[]}};
     if(path.endsWith("/open")){s.open[path.split("/")[3]]={};return {body:{ok:true}};}
     if(path.endsWith("/answer"))return s.open[path.split("/")[3]]?{body:{ok:true}}:{status:409,body:{error:"아직 열지 않은 그래프예요",code:"graph_closed"}};
     return chat(method,path,body);
@@ -816,7 +823,7 @@ const sentToken=(p,from=0)=>p.calls.slice(from).some(c=>c.auth);
 const covered=p=>!p.get("connect").hidden;
 const LOST="이 기기의 연결이 끊겼어요. PC의 Wovi에서 새 코드를 만들어 다시 연결해 주세요";
 // Everything the page holds of the graphs, in its boxes and in what it keeps.
-const holds=(p,text)=>["title","v-graphs","agents","log","questions","timeline","nodeBar","chatBand","askBand","queue","msg"].some(id=>(p.get(id).textContent+p.get(id).value).includes(text))||[...p.session.values(),...p.local.values()].some(v=>v.includes(text));
+const holds=(p,text)=>["title","topbar","page","bottom","sheet","agents","log","questions","timeline","nodeBar","chatBand","askBand","queue","msg"].some(id=>(p.get(id).textContent+p.get(id).value).includes(text))||[...p.session.values(),...p.local.values()].some(v=>v.includes(text));
 
 test("a code in the address is gone at once, and nothing goes out before the press (criterion 8)",async()=>{
   const b=phonePort(),p=await openPhone(b,{hash:"#pair=k7qm-3xwd",local:new Map()});
@@ -831,7 +838,7 @@ test("a code in the address is gone at once, and nothing goes out before the pre
   p.get("deviceName").value="  내 폰 ";await p.press("pairGo");
   same([p.calls[0].path,p.calls[0].body,p.calls[0].auth],["/api/pair",{code:"K7QM3XWD",name:"내 폰"},null]);
   assert.equal(covered(p),false);
-  assert.match(p.get("v-graphs").textContent,/상점/);
+  assert.match(p.get("topbar").textContent,/^상점/);
   same(JSON.parse(p.local.get("wovi.device")),{id:"fedcba9876543210",token:"cd".repeat(32)});
   // The server showed who it is before it got the new token.
   same(paths(p).slice(0,3),["/api/pair","/api/phone/hello","/api/graphs"]);
@@ -921,7 +928,7 @@ test("another program on the port never gets the token (criterion 13)",async()=>
       "after a request that failed":async(p,b)=>{b.fail=()=>{throw new TypeError("network");};await p.look();b.fail=null;b.other=other;const from=p.calls.length;await p.look();return from;},
       "shown again":async(p,b)=>{await p.hide(true);b.other=other;const from=p.calls.length;await p.hide(false);return from;},
       "a text sent 15 s after the last answer":async(p,b)=>{await p.write("비밀 이야기");b.other=other;p.clock.now+=15000;const from=p.calls.length;await p.press("send");return from;},
-      "disconnecting":async(p,b)=>{b.other=other;p.clock.now+=15000;const from=p.calls.length;const over=vm.runInContext("disconnect()",p.world);p.get("confirmYes").onclick();await over;await p.settle();return from;},
+      "disconnecting":async(p,b)=>{b.other=other;p.clock.now+=15000;const from=p.calls.length;const over=vm.runInContext("disconnect()",p.world);p.get("sheet").find("연결 끊기").onclick();await over;await p.settle();return from;},
     };
     for(const [when,run] of Object.entries(cases)){
       const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
@@ -1013,13 +1020,13 @@ test("a late 401 of the token before erases nothing of the new one",async()=>{
 });
 
 test("the home screen is offered in `⋯` only, where the browser can (mobile spec 11.6)",async()=>{
-  const line=p=>{p.get("more").onclick();return p.get("sheet").find("홈 화면에 추가");};
+  const line=p=>{vm.runInContext("openMore()",p.world);return p.get("sheet").find("홈 화면에 추가");};
   const b=phonePort(),p=await openPhone(b);
   assert.equal(line(p),null);
   let asked=0,kept=0;const offer={preventDefault(){kept++;},prompt(){asked++;}};
   await p.hear("beforeinstallprompt",offer);
   same([kept,asked,p.get("toast").textContent],[1,0,""],"nothing by itself");
-  line(p).onclick();
+  line(p).onclick();await p.settle();
   same([asked,p.get("sheet").open,line(p)],[1,false,null],"once, as the browser has it");
   await p.hear("beforeinstallprompt",offer);await p.hear("appinstalled");
   assert.equal(line(p),null);
@@ -1030,9 +1037,12 @@ test("the home screen is offered in `⋯` only, where the browser can (mobile sp
 
 test("a question and what it is about have their marks",async()=>{
   const b=phonePort({inbox:[{graph:"g1",graph_name:"상점",node:7,id:3,name:"dev",created_ms:1,blocking:true,path:{},ask:{question:"**어느** 쪽?\n- 하나",context:"`a.rs` [글](https://a.com)",options:[]}}]});
-  const p=await openPhone(b,{hash:"#/questions"}),all=everyOne(p.get("questions"));
+  const p=await openPhone(b,{hash:"#/g/g1/q/3"}),all=everyOne(p.get("page"));
   same(["b","code","a"].map(tag=>all.filter(x=>x.tag===tag).map(x=>x.textContent)),[["어느"],["a.rs"],["글"]]);
-  assert.match(p.get("questions").textContent,/에이전트의 질문어느 쪽\?•하나a\.rs 글/);
+  assert.match(p.get("page").textContent,/^어느 쪽\?•하나a\.rs 글/);
+  assert.match((await openPhone(b)).get("page").textContent,/어느 쪽\?/);
+  const w=await openPhone(b,{phone:false});vm.runInContext('S.tab="ask"',w.world);await w.look();
+  assert.match(w.get("questions").textContent,/에이전트의 질문어느 쪽\?•하나a\.rs 글/);
 });
 
 test("another tab disconnects, or connects",async()=>{
@@ -1042,7 +1052,7 @@ test("another tab disconnects, or connects",async()=>{
   assert.equal(p.get("connectText").textContent,LOST);
   assert.equal(holds(p,"쓰던 글"),false);
   p.local.set("wovi.device",JSON.stringify(DEVICE));await p.hear("storage",{key:"wovi.device"});
-  assert.equal(covered(p),false);assert.match(p.get("v-graphs").textContent,/상점/);
+  assert.equal(covered(p),false);assert.match(p.get("topbar").textContent,/^상점/);
   // Asleep, it heard nothing: it looks for itself.
   p.local.clear();const from=p.calls.length;await p.look();
   assert.equal(covered(p),true);assert.equal(p.calls.length,from);
@@ -1059,8 +1069,9 @@ test("an answer that comes after everything was erased brings nothing back",asyn
 
 test("disconnecting from the phone",async()=>{
   const leave=async(p,yes=true)=>{
-    p.get("more").onclick();await p.settle();p.get("sheet").find("이 기기 연결 끊기").onclick();
-    p.get(yes?"confirmYes":"confirmNo").onclick();await p.settle();};
+    vm.runInContext("openMore()",p.world);await p.settle();p.get("sheet").find("이 기기 연결 끊기").onclick();
+    assert.match(p.get("sheet").textContent,/^이 기기의 연결을 끊을까요\?다시 쓰려면/);
+    p.get("sheet").find(yes?"연결 끊기":"취소").onclick();await p.settle();};
   const b=phonePort(),p=await openPhone(b);
   await leave(p,false);assert.ok(b.devices[DEVICE.id]&&p.local.has("wovi.device"));
   await leave(p);
@@ -1073,13 +1084,13 @@ test("disconnecting from the phone",async()=>{
   // Only `hello` says it is disconnected, and that may be another program.
   {
     const b=phonePort(),p=await openPhone(b);
-    p.get("more").onclick();await p.settle();p.get("sheet").find("이 기기 연결 끊기").onclick();
+    vm.runInContext("openMore()",p.world);await p.settle();p.get("sheet").find("이 기기 연결 끊기").onclick();
     b.fail=(m,path)=>path==="/api/phone/hello"?{status:401,body:{error:"몰라요",code:"disconnected"}}:null;p.clock.now+=15000;
-    p.get("confirmYes").onclick();await p.settle();
+    p.get("sheet").find("연결 끊기").onclick();await p.settle();
     same([p.local.size,p.get("connectText").textContent],[0,"PC의 기기 목록에는 남아 있어요. PC에서도 끊어 주세요"]);
   }
   // The wide console's page has no such thing.
-  const w=await openPage({hash:"#/g/g1",answer:backend().answer});w.get("more").onclick();
+  const w=await openPage({hash:"#/g/g1",answer:backend().answer});vm.runInContext("openMore()",w.world);
   assert.equal(w.get("sheet").find("이 기기 연결 끊기"),null);
 });
 
@@ -1108,20 +1119,23 @@ test("a text that may have gone keeps its id through a check that fails",async()
 
 const ask=(graph,id)=>({graph,graph_name:"그래프 "+graph,id,node:7,name:"qa",created_ms:1e12,blocking:true,path:{},ask:{question:"무엇을?",options:[]}});
 test("a question of a graph that isn't open is opened first, and what was written stays (criterion 8)",async()=>{
-  const b=phonePort({inbox:[ask("g1",1),ask("g2",2)]}),p=await openPhone(b,{hash:"#/questions"});
-  const card=g=>p.get("questions").childNodes.find(c=>c.dataset.key?.startsWith(g+"/"));
-  const parts=c=>{const [acts,shut]=c.childNodes.filter(x=>x.className.startsWith("acts"));return [acts.hidden,shut.hidden];};
-  same([parts(card("g1")),parts(card("g2"))],[[false,true],[true,false]]);
-  assert.match(card("g2").textContent,/아직 열지 않은 그래프예요열기/);
-  const box=card("g2").childNodes.find(c=>c.tag==="textarea");box.value="장바구니";box.oninput();
-  await card("g2").find("열기").onclick();await p.settle();
-  same(parts(card("g2")),[false,true]);assert.equal(box.value,"장바구니");
+  const b=phonePort({inbox:[ask("g1",1),ask("g2",2)]}),p=await openPhone(b);
+  assert.match(p.get("page").textContent,/^정해 주실 것이 2개 있어요/);
+  const there=text=>[!!p.get("page").find(text),!!p.get("bottom").find(text)];
+  same([there("답하기"),there("열기")],[[true,false],[false,false]]);
+  await goTo(p,"#/g/g2/q/2");
+  same([there("열기"),there("보내기")],[[false,true],[false,false]]);
+  const box=()=>everyOne(p.get("page")).find(c=>c.tag==="textarea"),shown=box();shown.value="장바구니";shown.oninput();
+  const open=async()=>{await p.get("bottom").find("열기").onclick();await p.settle();};
+  await open();same(there("보내기"),[false,true]);assert.equal(box(),shown);
   // Closed again on the PC before the answer: the same look comes back.
-  b.open={g1:{}};card("g2").find("보내기").onclick();await p.settle();
-  same(parts(card("g2")),[true,false]);assert.equal(box.value,"장바구니");
-  await card("g2").find("열기").onclick();await p.settle();
-  card("g2").find("보내기").onclick();await p.settle();
-  assert.match(card("g2").textContent,/✓ 답했어요: 장바구니/);
+  b.open={g1:{}};await p.get("bottom").find("보내기").onclick();await p.settle();
+  same(there("열기"),[false,true]);assert.equal(shown.value,"장바구니");
+  await open();await p.get("bottom").find("보내기").onclick();await p.settle();
+  same(p.posts().filter(c=>c.path.endsWith("/answer")).map(c=>[c.path,c.body.text]),Array(2).fill(["/api/g/g2/question/2/answer","장바구니"]));
+  assert.match(p.get("toast").textContent,/답을 보냈어요장바구니/);
+  // On to the next that somebody waits for.
+  assert.equal(p.world.location.hash,"#/g/g1/q/1");
 });
 
 test("the wide page of the phones' port has nothing of what a phone may not do (2.8)",async()=>{
@@ -1139,7 +1153,7 @@ test("the wide page of the phones' port has nothing of what a phone may not do (
 });
 
 test("the phones' page knows a newer version by the first build it was told",async()=>{
-  const b=phonePort(),p=await openPhone(b);
+  const b=phonePort({build:"p1"}),p=await openPhone(b);
   assert.equal(p.get("newBand").textContent,"");
   b.started=6;await p.look();assert.equal(p.get("newBand").textContent,"");
   b.started=7;b.build="p2";await p.look();
@@ -1533,23 +1547,26 @@ test("boxes with no edge, turning edges, nine in a layer, nobody (criterion 1)",
   assert.notEqual(some.title,null);
 });
 
-test("one line about an agent, and how long ago",()=>{
+test("one line about an agent, and what was seen of it",()=>{
   for(const [n,line] of [[{asks:"바꿀까요?"},"질문: 바꿀까요?"],[{now:"시험을 돌려요"},"시험을 돌려요"],[{does:"명령 실행 중",now:"Bash",last:"통과"},"명령 실행 중"],
     [{says:"시험부터 봅니다",does:"명령 실행 중"},"시험부터 봅니다"],[{asks:"바꿀까요?",says:"x",does:"y"},"질문: 바꿀까요?"],[{last:"통과"},"통과"],[{},null]])assert.equal(lib.agentLine(n),line);
-  const now=1e12,min=60000;
-  same([0,59e3,-5000,14*min,59*min,60*min,47*60*min/2,48*60*min].map(ms=>lib.agoShort(now-ms,now)),["방금","방금","방금","14분","59분","1시간","23시간","2일"]);
-  for(const bad of [null,"","x","1","{}",'{"since":"x","graphs":{}}','{"since":1}'])assert.equal(lib.readSeen(bad),null,bad);
-  const seen=lib.readSeen('{"since":100,"graphs":{"g1":{"7":200}}}');
-  same([["g1",7,200],["g1",7,201],["g1",8,100],["g1",8,101],["g2",7,150]].map(a=>lib.isNewAnswer(seen,...a)),[false,true,false,true,true]);
+  for(const bad of [null,"","x","1","{}","[]",'{"g1":1}','{"g1":{"since":"x"}}'])same(lib.readMarks(bad),{},bad);
+  const marks=lib.readMarks('{"g1":{"since":100,"ids":[7,"x"]},"g2":{"since":5}}');same(marks,{g1:{since:100,ids:[7]},g2:{since:5,ids:[]}});
+  const r=(graph,id,finished_ms,kind="reply")=>({graph,id,finished_ms,kind});
+  same([r("g1",7,200),r("g1",8,100),r("g1",8,101),r("g1",9,101,"default"),r("g2",7,6),r("g3",1,900)].map(r=>lib.isUnread(marks,r)),[false,false,true,false,true,false]);
+  // Its answer is the last it said before the request was closed.
+  const said=[[1,"Assistant",10],[2,"Tool",20],[3,"Assistant",30],[4,"UserIn",50],[5,"Assistant",60]].map(([seq,kind,ms])=>({seq,kind,ms:ms*1000}));
+  same([[9000,31000],[40000,90000],[70000,90000]].map(([created_ms,finished_ms])=>lib.answerLine(said,{created_ms,finished_ms})),[3,5,null]);
 });
 
 // The graph of 20 in `brief` and `map`; `nodes`: what is so of some agent now.
 function twenty(){
-  const s={map:mapOf(TWENTY),nodes:{},live:undefined,paused:false,fail:null,asked:0,archived:[]};
+  const s={map:mapOf(TWENTY),replies:[],questions:[],inbox:1,nodes:{},live:undefined,paused:false,fail:null,asked:0,archived:[]};
   s.answer=async(method,path)=>{
-    if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g1",name:"g1"},{id:"g2",name:"g2"}],active_graph:"g1"},status:{g1:{},g2:{}},started_ms:5,inbox_rev:1}};
+    if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g1",name:"g1"},{id:"g2",name:"g2"}],active_graph:"g1"},status:{g1:{},g2:{}},started_ms:5,inbox_rev:s.inbox}};
+    if(path==="/api/inbox")return {body:{questions:s.questions,replies:s.replies}};
     const id=Number((path.match(/node=(\d+)/)||[])[1]);
-    if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:"b1",started_ms:5,name:"그래프",paused:s.paused,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,map:s.map.rev,live:s.live,
+    if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:"b1",started_ms:5,name:"그래프",paused:s.paused,total_turns:1,max_total_turns:9,questions:0,inbox_rev:s.inbox,map:s.map.rev,live:s.live,jobs:s.jobs,talk:s.talk,
       nodes:TWENTY.agents.map(([id,name])=>({id,name,runtime_label:"Claude",status:"idle",...(s.archived.includes(id)?{archived:true}:{}),...s.nodes[id]})),
       ...(id?{node:{id,log_next_seq:0,running_from:null,usage:{},draft:null,waiting:[],questions:[],retry_request:null}}:{})}};
     if(path.endsWith("/map")){s.asked++;if(s.fail)return s.fail();return {body:s.map};}
@@ -1560,8 +1577,8 @@ function twenty(){
   return s;
 }
 const inMap=(p,name)=>p.get("mapBox").buttons().find(b=>(b.attrs["aria-label"]||"").startsWith(name+","));
-async function openMap(b,local=new Map([["wovi.sub","map"]])){
-  const p=await openPage({hash:"#/g/g1",answer:b.answer,local});
+async function openMap(b){
+  const p=await openPage({hash:"#/g/g1/map",answer:b.answer});
   p.get("mapBox").clientWidth=390;p.get("mapScroll").clientHeight=600;await p.look();return p;
 }
 
@@ -1608,12 +1625,12 @@ test("choosing in the graph, and going from one to the next",async()=>{
   // The chat, and back to the same.
   inMap(p,"claude-2").onclick();panel.find("채팅 열기").onclick();await p.settle();
   assert.equal(p.world.location.hash,"#/g/g1/a/23");
-  await goTo(p,"#/g/g1");
+  await goTo(p,"#/g/g1/map");
   assert.equal(p.get("v-map").hidden,false);same(pressed(),["claude-2, 대기"]);
   // The chat's own `⋯` says what runs it.
-  await goTo(p,"#/g/g1/a/23");await p.press("more");
-  assert.equal(p.get("more").hidden,false);assert.match(p.get("sheet").textContent,/^claude-2실행 환경: Claude터미널/);
-  await goTo(p,"#/g/g1");
+  await goTo(p,"#/g/g1/a/23");vm.runInContext("openMore()",p.world);await p.settle();
+  assert.match(p.get("sheet").textContent,/claude-2.*그래프에서 보기실행 환경: Claude$/);
+  await goTo(p,"#/g/g1/map");
   // It is gone: so is the panel.
   b.archived=[23];await p.look();
   assert.equal(panel.hidden,true);
@@ -1637,48 +1654,34 @@ test("the graph while it can't be had",async()=>{
   assert.equal(box.textContent,"에이전트가 없어요");
 });
 
-test("the tab chosen last is the one every graph opens with",async()=>{
-  const b=twenty(),local=new Map(),p=await openPage({hash:"#/g/g1",answer:b.answer,local});
-  assert.equal(p.get("side").hidden,false);assert.equal(p.get("v-map").hidden,true);
-  assert.equal(b.asked,0,"only for who looks at it");
-  vm.runInContext('chooseSub("timeline")',p.world);
-  await goTo(p,"#/");await goTo(p,"#/g/g2");
-  assert.equal(p.get("side").hidden,true);assert.equal(p.get("v-timeline").hidden,false);
-  const again=await openPage({hash:"#/g/g1",answer:b.answer,local});
-  assert.equal(again.get("v-timeline").hidden,false);
-  local.set("wovi.sub","none");
-  assert.equal((await openPage({hash:"#/g/g1",answer:b.answer,local})).get("side").hidden,false);
-  assert.equal((await openPage({hash:"#/g/g1",answer:b.answer,local:new Map([["wovi.sub","map"]]),phone:false})).get("v-map").hidden,true,"not on a wide page");
-});
-
 test("a new answer has its mark until its chat was seen (criterion 6)",async()=>{
   const b=twenty(),local=new Map(),clock={now:1e12};
-  const marks=p=>p.get("agents").buttons().filter(r=>r.childNodes[0].childNodes[0].childNodes[0].className==="new").map(r=>r.dataset.id);
-  b.nodes={1:{last:"옛 답",line_ms:1e12-5},3:{last:"때를 모르는 답"}};
+  const reply=(id,node,name,at)=>({graph:"g1",graph_name:"그래프",id,node,name,kind:"reply",created_ms:1e12-60000,finished_ms:1e12+at,title:"물은 말 "+id,first:"답 "+id});
+  const marks=p=>everyOne(p.get("page")).filter(e=>e.tag==="button"&&everyOne(e).some(x=>x.attrs["aria-label"]==="새 답")).map(e=>e.textContent);
+  b.replies=[reply(5,1,"head",-5)];
   const p=await openPage({hash:"#/g/g1",answer:b.answer,local,clock});
-  same(marks(p),[]);
-  clock.now+=60000;b.nodes={1:{last:"새 답",line_ms:1e12+30000},3:{last:"때를 모르는 답"},4:{last:"다른 답",line_ms:1e12+40000}};await p.look();
-  same(marks(p),[1,4]);
-  const row=p.get("agents").buttons().find(r=>r.dataset.id===1);
-  assert.equal(row.childNodes[0].childNodes[0].childNodes[0].attrs["aria-label"],"새 답");
-  assert.equal(row.textContent,"head대기새 답방금");
-  // At work again: what it said before is still not seen.
-  b.nodes[1]={status:"running",does:"명령 실행 중",says:"시험을 돌려요",queued:2};await p.look();
-  same(marks(p),[1,4]);
-  assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===1).textContent,"head대기열 2실행 중시험을 돌려요");
-  // Another graph in between changes nothing.
-  await goTo(p,"#/");await goTo(p,"#/g/g2");await goTo(p,"#/g/g1");
-  same(marks(p),[1,4]);
-  // What was read in its chat while it still worked was seen, though `brief` tells it later.
-  b.said=[{...line(0,"Assistant","중간 답"),ms:1e12+50000}];
-  await goTo(p,"#/g/g1/a/1");await goTo(p,"#/g/g1");
-  same(marks(p),[4]);
-  b.nodes[1]={last:"중간 답",line_ms:1e12+50000};await p.look();
-  same(marks(p),[4]);
+  same(marks(p),[]);assert.match(p.get("page").textContent,/^지금은 모두 쉬고 있어요마지막 일은 방금에 끝났어요지난 답H답 5/);
+  clock.now+=60000;b.replies=[reply(7,4,"dev-core",40000),reply(6,1,"head",30000),...b.replies];b.inbox++;await p.look();
+  same(marks(p),["DC답 7dev-core · 방금 · “물은 말 7”","H답 6head · 방금 · “물은 말 6”"]);
+  assert.match(p.get("page").textContent,/^다 됐어요새 답이 2개 있어요/);
+  // Another graph in between changes nothing, and its own head tells of them.
+  await goTo(p,"#/g/g2");same(marks(p),[]);
+  assert.match(p.get("topbar").buttons()[0].attrs["aria-label"],/다른 그래프에 새 답 2개$/);
+  await goTo(p,"#/g/g1");assert.equal(marks(p).length,2);
+  // It is read once its first line was in sight for a second, though it was done a moment after.
+  b.said=[{...line(0,"Assistant","답 6"),ms:1e12+29000}];
+  const glance=async ms=>{clock.now+=ms;for(const t of p.timers.filter(t=>t[1]===300))if(t[0]){const f=t[0];t[0]=null;f();}await p.settle();};
+  p.get("log").rect={top:-900,bottom:-100,height:800};
+  await goTo(p,"#/g/g1/a/1");await glance(5000);await goTo(p,"#/g/g1");assert.equal(marks(p).length,2);
+  p.get("log").rect={top:0,bottom:800,height:800};
+  await goTo(p,"#/g/g1/a/1?r=6");await glance(600);await goTo(p,"#/g/g1");assert.equal(marks(p).length,2);
+  await goTo(p,"#/g/g1/a/1?r=6");await glance(600);await glance(600);await goTo(p,"#/g/g1");
+  same(marks(p).map(m=>m.slice(0,5)),["DC답 7"]);
+  // It leaves nothing behind of answers that are no longer told of.
+  assert.deepEqual(JSON.parse(local.get("wovi.read")).g1.ids,[6]);
   // Another page of this phone knows it too; one that is new here starts anew.
-  same(marks(await openPage({hash:"#/g/g1",answer:b.answer,local,clock})),[4]);
+  assert.equal(marks(await openPage({hash:"#/g/g1",answer:b.answer,local,clock})).length,1);
   same(marks(await openPage({hash:"#/g/g1",answer:b.answer,clock})),[]);
-  assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===5).textContent,"dev-ui대기Claude");
 });
 
 // ── the parts of the phone's screens (phone screens spec 3, 4) ──
@@ -1687,7 +1690,7 @@ const named=names=>names.map((name,i)=>({id:i+1,name}));
 test("each agent has letters of its own, the same whoever comes after (3.7.1)",()=>{
   const twenty=["head","dev-lead","dev-core","dev-ui","design-lead","design-spec","qa-lead","qa-test","release","claude-2","moderator","idea-claude","idea-codex","idea-gemini","critic","finance-crew","scout","b-lead","b-dev","b-review"];
   assert.equal(letters(named(twenty)).join(" "),"H DL DC DU DS DE QL QT R C2 M IC IO IG C FC S BL BD BR");
-  same(letters(named(["agent-10","디자인 검토","디자인","가","가","123","🙂","🙂","","é"])),["A10","디검","디자","가","가2","12","🙂","🙂2","?","É"]);
+  same(letters(named(["agent-10","디자인 검토","디자인","가","가","123","🙂","🙂","","é"])),["A10","디검","디","가","가2","1","🙂","🙂2","?","É"]);
   const many=Array.from({length:60},(_,i)=>["agent","dev-lead","디자인","테스트 담당","7","🚀","x"][i%7]+(i%4===3?`-${i}`:""));
   const all=named(many),was=lib.faceLetters(all);
   assert.equal(new Set([...was.values()].map(x=>x.toUpperCase())).size,60);
@@ -1738,9 +1741,14 @@ test("whoever is at the work is shown, however many hands it went through (4)",(
   same(see(group).cards,[[1,"1명의 답을 기다려요",["4 0","10 4"],0]]);
   // ⑥ three of the user's, the newest not begun: two cards, the second of one line.
   const three=work(people,[[1,1,"waiting"],[2,7,"running",{up:1,from:1}],[3,23,"running",{up:1,from:1}],[4,3,"running"],[5,1,"queued"]]);
-  same(see(three),{cards:[[5,"앞의 일이 끝나면 시작해요",[],0],[4,"일하는 중",[],0]],other:null,rest:1});
+  same(see(three),{cards:[[4,"일하는 중",[],0],[1,"2명의 답을 기다려요",["7 0 보고 있어요","23 0 명령 실행 중"],0]],other:null,rest:1});
   const two=work(people,[[1,1,"waiting"],[2,7,"running",{up:1,from:1}],[3,23,"running",{up:1,from:1}],[5,1,"queued"]]);
-  same(see(two).cards[1],[1,"2명의 답을 기다려요",["7 0 보고 있어요"],1]);
+  same(see(two).cards,[[1,"2명의 답을 기다려요",["7 0 보고 있어요","23 0 명령 실행 중"],0],[5,"앞의 일이 끝나면 시작해요",[],0]]);
+  const full=work(people,[[1,1,"waiting"],[2,7,"running",{up:1,from:1}],[3,23,"running",{up:1,from:1}],[4,3,"waiting"],[5,10,"running",{up:4,from:3}],[6,4,"running",{up:4,from:3}]]);
+  same(see(full).cards.map(c=>[c[0],c[2].length,c[3]]),[[4,2,0],[1,1,1]]);
+  // One a limit or an error holds up is told of after those at work.
+  const stuck=work([[1,"head","waiting"],[2,"a","waiting",{limited:true}],[3,"b","error"],[4,"c","running"],[5,"d","waiting"]],[[1,1,"waiting"],[2,2,"waiting",{up:1,from:1}],[3,3,"waiting",{up:1,from:1}],[4,4,"running",{up:1,from:1}],[5,5,"waiting",{up:1,from:1}]]);
+  same(see(stuck).cards[0][2].map(r=>+r.split(" ")[0]),[4,2,3]);
   // ⑦ nobody's request of the user's over it.
   const loose=work(people,[[8,3,"waiting",{from:7}],[9,10,"running",{up:8,from:3}],[10,4,"running",{from:1}]]);
   same(see(loose),{cards:[],other:[[10,4],0],rest:0});
@@ -1758,7 +1766,6 @@ test("what a request of the user's waits for (4)",()=>{
   const at=new Date(2026,11,24,23,50).getTime();
   assert.equal(lib.heldWords({limited:true,retry_at_ms:at},at-60000),"한도를 다 썼어요. 오후 11:50에 이어서 해요");
   same([{status:"error"},{status:"error",retry_at_ms:NOW},{status:"running"},null].map(n=>[lib.faceState(n),lib.heldWords(n,NOW)]),[["error","오류로 멈췄어요"],["held","곧 다시 시도해요"],["run",null],[null,null]]);
-  same([["a"],["a","b","c"],[]].map(n=>lib.busyWords(n)),["a","a 외 2명",null]);
 });
 
 test("a screen drawn again changes only what differs (3.5)",async()=>{
