@@ -274,6 +274,9 @@ The phone opens Wovi in its browser. Nothing of Wovi is put on the public intern
 
 **A connected phone can run commands on the PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
 
+- **Sending files:** **＋** next to the message box takes a photo, or attaches photos and files: up to 10 in a message, 20 MB each and 50 MB together. Large photos are made smaller first; **파일 고르기** sends them as they are. They go to the PC in small pieces while you write, and go on after the connection was lost. The phone can't open files of the PC: attachments show by name only.
+- **Passing words on now:** while the agent works, **지금 전하기** above the message box adds what you wrote to the running work, as in the app. **보내기** makes it wait until the work is done.
+- **What you were writing** stays on the phone for a week, also when you close the page. Disconnecting deletes it.
 - **Disconnecting:** **끊기** next to the phone on the card works at once. On the phone it is **⋯ → 이 기기 연결 끊기**. What the phone already did stays done, and messages it left waiting still run. A phone that isn't used for 30 days is disconnected.
 - **Lost phone:** the card's **도움말** has the steps.
 - **Turning it off:** **끄기** closes the port. Run the command that the card then shows, too: otherwise the way stays open in your Tailscale network for whatever program uses that port next.
@@ -341,6 +344,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 휴대폰에서 보기 · 휴대폰 연결 · 끊기 | See it on your phone (the card) · connect a phone · disconnect it |
 | 홈 · 목록 · 그래프 (phone) | The list of graphs · a graph's agents as a list · the same as boxes and lines |
 | 연결하기 · 이 기기 연결 끊기 | On the phone: connect · disconnect this device |
+| 사진 찍기 · 사진 고르기 · 파일 고르기 | On the phone (＋): take a photo · choose photos · choose files |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 | 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |
 

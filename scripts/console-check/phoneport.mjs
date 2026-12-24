@@ -82,7 +82,9 @@ export const OTHERS={
   "404":(q,s)=>{s.writeHead(404,{"Content-Type":"application/json"});s.end('{"error":"not found"}');},
 };
 export class Front{
-  constructor(port){this.to=port;this.log=[];this.strange=[];}
+  // `meddle(q)` may answer what becomes of a request: `lose` (done, but its answer never comes),
+  // `cut` (it never arrives), or a number: it is held up that many ms.
+  constructor(port){this.to=port;this.log=[];this.strange=[];this.meddle=()=>null;}
   async start(){this.server=http.createServer((q,s)=>this.pass(q,s));this.port=await listen(this.server,this.port||0);this.url=`http://127.0.0.1:${this.port}/`;}
   stop(){const s=this.server;this.server=null;return s?shut(s):null;}
   // Another program takes the port. All it is told is kept, as it came.
@@ -93,10 +95,16 @@ export class Front{
   }
   async back(){await this.stop();await this.start();}
   api(since=0){return this.log.slice(since).filter(e=>e.path.startsWith("/api/"));}
-  pass(q,s){
+  async pass(q,s){
+    const how=this.meddle(q);
+    if(how==="cut"){q.socket.destroy();return;}
+    if(typeof how==="number")await new Promise(r=>setTimeout(r,how));
     this.log.push({at:Date.now(),method:q.method,path:q.url,auth:!!q.headers.authorization});
     const [host,port]=(this.to.upstream||this.to.host).split(":");
-    const up=http.request({host,port,method:q.method,path:q.url,headers:{...q.headers,host:this.to.host},agent:false},u=>{s.writeHead(u.statusCode,u.headers);u.pipe(s);});
+    const up=http.request({host,port,method:q.method,path:q.url,headers:{...q.headers,host:this.to.host},agent:false},u=>{
+      // Cut off within the answer: a connection closed before it makes Firefox send it again by itself.
+      if(how==="lose"){s.writeHead(u.statusCode,{"Content-Type":"application/json","Content-Length":999});s.write("{");u.resume();setTimeout(()=>q.socket.destroy(),30);return;}
+      s.writeHead(u.statusCode,u.headers);u.pipe(s);});
     up.on("error",()=>q.socket.destroy());q.pipe(up);
   }
 }

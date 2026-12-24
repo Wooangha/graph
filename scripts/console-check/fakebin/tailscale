@@ -1,0 +1,8 @@
+#!/bin/sh
+# A stand-in for the Tailscale CLI: its way leads to the port written in `$HOME/serve-port`.
+port=$(cat "$HOME/serve-port" 2>/dev/null || echo 1)
+if [ "$1" = status ]; then
+  echo '{"BackendState":"Running","Self":{"DNSName":"pc.tail1.ts.net."},"CertDomains":["pc.tail1.ts.net"]}'
+else
+  echo '{"Web":{"pc.tail1.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:'"$port"'"}}}}}'
+fi
