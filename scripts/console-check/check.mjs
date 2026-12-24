@@ -126,7 +126,7 @@ async 5(g){
   // See: 0 how many run, 1 what each does, 2 the log.
   await say(g.shop,2,"천천히 14 해 주세요");
   await p.shows("#v-graphs","실행 중 1",9000);assert.equal(taps,0);
-  await tap("#v-graphs button","웹 상점");await p.shows("#agents","번째 파일을 살펴봐요",9000);assert.equal(taps,1);
+  await tap("#v-graphs button","웹 상점");await p.shows("#agents","명령 실행 중",9000);assert.equal(taps,1);
   await tap("#agents button","dev");await p.shows("#log",/작업 \d+단계/);assert.equal(taps,2);
   await p.size(320,640);assert.deepEqual(await looks(p),[]);await p.shot("320-실행-중-채팅");await p.size(390,844);
   // Talk: graph, agent, the box, send.

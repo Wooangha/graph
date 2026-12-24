@@ -59,13 +59,13 @@ let keys=Promise.resolve();
 const parts={
 async 4(g){
   await Promise.all([say(g.team,4,"물어봐 주세요"),say(g.team,139,"오류 내 주세요"),say(g.team,1,"천천히 400 해 주세요"),say(g.team,138,"천천히 400 해 주세요")]);
-  await until("상태",async()=>{const s=(await b.call("GET",`/api/g/${g.team}/brief`)).nodes,of=id=>s.find(n=>n.id===id);return of(4).asks&&of(139).status==="error"&&of(1).now&&of(138).now;});
+  await until("상태",async()=>{const s=(await b.call("GET",`/api/g/${g.team}/brief`)).nodes,of=id=>s.find(n=>n.id===id);return of(4).asks&&of(139).status==="error"&&of(1).does&&of(138).does;});
   await say(g.team,1,"기다리는 말");
   await Promise.all(SIZES.map(async([w,h])=>{
     const p=await enter(w,h,`#/g/${g.team}`),size=`${w}x${h}`;
     await p.shows("#agents","dev-lead");assert.deepEqual(await looks(p),[]);await p.shot(`${size}-목록`);
     const list=await p.text("#agents");
-    for(const said of ["질문: 첫 화면에 무엇을","번째 파일을 살펴봐요","대기열 1","결론: 통과","14분","3시간","2일","코드"])assert.ok(list.includes(said),`${said}: ${list}`);
+    for(const said of ["질문: 첫 화면에 무엇을","명령 실행 중","대기열 1","결론: 통과","14분","3시간","2일","코드"])assert.ok(list.includes(said),`${said}: ${list}`);
     await p.tap("#subTabs button","그래프");await p.shows("#mapBox","moderator");
     assert.deepEqual(await looks(p),[]);await p.shot(`${size}-그래프`);
     assert.equal((await places(p)).length,14);assert.equal(await p.js(()=>document.querySelectorAll(".edge.live").length),1);
@@ -135,7 +135,7 @@ async 5(g){
   // Work, a question, an error and their ends: every one is written into the boxes that are there.
   await p.js(()=>{window.boxes=[...document.querySelectorAll(".mbox")];});
   await say(g.calm,1,"천천히 16 해 주세요");await say(g.calm,3,"물어봐 주세요");await say(g.calm,30,"오류 내 주세요");
-  await p.shows(named("head"),"실행 중",9000);await p.shows(named("head"),"파일을 살펴봐요",9000);await p.shows(named("dev-lead"),"질문 대기",9000);await p.shows(named("idea-codex"),"오류",9000);await p.shows(named("head"),"대기",15000);
+  await p.shows(named("head"),"실행 중",9000);await p.shows(named("head"),"명령 실행 중",9000);await p.shows(named("dev-lead"),"질문 대기",9000);await p.shows(named("idea-codex"),"오류",9000);await p.shows(named("head"),"대기",15000);
   assert.deepEqual(await places(p),was);assert.ok(await p.js(()=>window.boxes.every(e=>e.isConnected)));assert.equal(asked(),1);
   await p.close();
   // Ten minutes of looks, one every 5 seconds, without the seconds between them.
