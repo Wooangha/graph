@@ -282,7 +282,7 @@ impl PhonePort {
             std::thread::spawn(move || match turn {
                 Some(turn) => me.handle(req, &hub, turn),
                 None => {
-                    let page = is_page(req.method(), path_of(&req));
+                    let page = Fixed::of(req.method(), path_of(&req)) == Some(Fixed::Page);
                     req.reject(refusal(&No::BUSY, page)).ok();
                 }
             });
@@ -294,11 +294,12 @@ impl PhonePort {
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let (method, query) = (req.method().clone(), parse_query(query));
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let page = is_page(&method, path);
+        let fixed = Fixed::of(&method, path);
+        let page = fixed == Some(Fixed::Page);
         let mut turn = Some(turn);
         // Every refusal here comes before the body, or in place of it, and ends the connection.
         let admitted = self.admit(&req, &method, path, &segs).and_then(|(asked, device)| {
-            if page {
+            if fixed.is_some() {
                 return Ok((asked, device, Body::Json(Value::Null)));
             }
             // Whoever has no token and is slow with the body takes nobody's place meanwhile.
@@ -325,10 +326,10 @@ impl PhonePort {
                 return drop(req.reject(refusal(&no, page)));
             }
         };
-        if page {
+        if let Some(fixed) = fixed {
             // Anybody may have it, however slowly: it is there already, and needs no place.
             drop(turn);
-            return drop(req.respond(console_response(&PHONE_CONSOLE)));
+            return drop(req.respond(fixed.reply()));
         }
         // Until the answer is sent: the backend saves and stops only after that.
         let change = if asked.changes() { hub.gate.enter() } else { None };
@@ -375,8 +376,8 @@ impl PhonePort {
         if !host.is_some_and(|host| self.link.host_allowed(host)) {
             return Err(No::new(421, "host", "이 주소로는 열 수 없어요. PC의 Wovi에 보이는 주소로 열어 주세요"));
         }
-        if is_page(method, path) {
-            return Ok((Asked::Page, None));
+        if Fixed::of(method, path).is_some() {
+            return Ok((Asked::Fixed, None));
         }
         let open = match (method, segs) {
             (tiny_http::Method::Post, ["api", "pair"]) => Some(Asked::Pair),
@@ -419,7 +420,7 @@ impl PhonePort {
             (_, None) => return Err(Refusal::Disconnected.into()),
         };
         match *asked {
-            Asked::Page | Asked::Pair | Asked::Hello => Err(No::missing()),
+            Asked::Fixed | Asked::Pair | Asked::Hello => Err(No::missing()),
             Asked::Ping => Ok(json!({
                 "ok": true,
                 "started_ms": hub.started_ms,
@@ -603,7 +604,8 @@ impl Drop for Turn {
 /// All that a phone can ask for (spec 4.4). Whatever isn't named here is a 403, a new route too.
 #[derive(Clone, Copy)]
 enum Asked<'a> {
-    Page,
+    /// [`Fixed`], which needs no token.
+    Fixed,
     Pair,
     Hello,
     Ping,
@@ -742,9 +744,39 @@ impl From<(u16, String)> for No {
     }
 }
 
-/// The page itself, exactly: `//` or `/index.html` isn't it.
-fn is_page(method: &tiny_http::Method, path: &str) -> bool {
-    *method == tiny_http::Method::Get && path == "/"
+/// What anybody gets who is let in, without a token: always the same, and nothing about this PC.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fixed {
+    Page,
+    /// What a browser needs to put the page on the home screen (spec 11.6).
+    Home(&'static str, &'static [u8]),
+}
+
+impl Fixed {
+    /// Letter by letter: `//`, `/index.html` or `/icon-192.png/` are none of them.
+    fn of(method: &tiny_http::Method, path: &str) -> Option<Self> {
+        const PNG: &str = "image/png";
+        if *method != tiny_http::Method::Get {
+            return None;
+        }
+        Some(match path {
+            "/" => Self::Page,
+            "/manifest.webmanifest" => {
+                Self::Home("application/manifest+json", include_bytes!("console/home/manifest.webmanifest"))
+            }
+            "/icon-192.png" => Self::Home(PNG, include_bytes!("console/home/icon-192.png")),
+            "/icon-512.png" => Self::Home(PNG, include_bytes!("console/home/icon-512.png")),
+            "/apple-touch-icon.png" => Self::Home(PNG, include_bytes!("console/home/apple-touch-icon.png")),
+            _ => return None,
+        })
+    }
+
+    fn reply(self) -> Reply {
+        match self {
+            Self::Page => console_response(&PHONE_CONSOLE),
+            Self::Home(kind, body) => response(200, body.to_vec(), Some(kind)),
+        }
+    }
 }
 
 fn path_of(req: &tiny_http::Request) -> &str {
@@ -1029,6 +1061,7 @@ fn log(v: &Value) -> Value {
         "fold_kind",
         "cut",
         "joined",
+        "turn_id",
     ];
     within(&mut out, v, "entries", |entries| each(entries, |e| pick(e, &line)));
     out

@@ -251,3 +251,48 @@ dialog .acts{display:flex;gap:8px;justify-content:flex-end}
 #mapPanel .lbl{flex:none;min-width:58px;font-size:13px;color:var(--muted)}
 #mapPanel .chip{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #mapPanel .primary{width:100%;margin-top:6px}
+/* An answer with its marks (docs/mobile-spec.md 11.5): only code and tables go sideways, in their own boxes. */
+.md{min-width:0}
+.md>*{margin:0 0 8px}
+.md>:last-child{margin-bottom:0}
+.md .h{font-weight:700;line-height:1.4;overflow-wrap:anywhere;white-space:pre-wrap}
+.md>.h:not(:first-child){margin-top:14px}
+.md .h1{font-size:17px}.md .h2{font-size:16px}.md .h3{font-size:15px}
+.md .li{display:flex;gap:8px;margin-bottom:4px}
+.md .li .mk{flex:none;color:var(--muted);min-width:10px}
+.md .li .txt{flex:1;min-width:0}
+.md .i1{margin-left:18px}.md .i2{margin-left:36px}.md .i3{margin-left:54px}
+.md .quoted{border-left:3px solid var(--line);padding-left:10px;color:#c9c3ba}
+.md hr{border:0;border-top:1px solid var(--line);margin:12px 0}
+.md a{color:var(--blue);text-underline-offset:2px;unicode-bidi:isolate}
+.md .note,.md .unit{font-size:12px;color:var(--muted)}
+.md code,.md pre{font-family:ui-monospace,Consolas,monospace;font-size:.88em}
+.md code{background:#302e2b;border-radius:4px;padding:1px 4px}
+.md .strong{font-weight:700}
+.md .code,.md .card,.md .chart{border:1px solid var(--line);border-radius:8px;background:#151413}
+.md .top{display:flex;align-items:center;gap:8px;padding:2px 4px 2px 10px}
+.md .code .top{min-height:32px;border-bottom:1px solid var(--line)}
+.md .lang{flex:1;min-width:0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.md pre{margin:0;padding:8px 10px;overflow-x:auto;white-space:pre;tab-size:4;line-height:1.5}
+.md button.more{margin:0 10px}
+.md .card .top .more{margin:0 6px;flex:none}
+.md .card .unit{padding:0 10px 8px}
+.md .card .code,.md .chart .code{border-width:1px 0 0;border-radius:0}
+.md .chart{padding-top:8px}.md .chart>.h,.md .chart>.unit{padding:0 10px}
+.md .wide{overflow-x:auto}
+.md table{border-collapse:collapse;width:max-content;font-size:13px;margin:0}
+.md th,.md td{border:1px solid var(--line);padding:5px 9px;text-align:left;vertical-align:top;max-width:240px;white-space:pre-wrap;overflow-wrap:anywhere}
+.md th{background:var(--card)}
+.md .chart table{margin:8px 10px 4px}
+button.copy{flex:none;border:0;background:none;color:var(--muted);font-size:12px;padding:4px 8px}
+/* The chat's quieter lines (docs/mobile-spec.md 11.5). */
+.msg.answer .head{display:flex;align-items:center;gap:8px}
+.msg .at{flex:none;margin-right:auto;font-size:12px;color:var(--muted)}
+.msg button.at,.msg button.head{border:0;background:none;padding:0;text-align:left}
+.msg button.at{text-decoration:underline dotted;text-underline-offset:3px}
+.msg button.head{color:var(--blue);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg.steps.one{margin:0}
+.msg.one button.group{align-items:center;font-size:12px}
+.msg.one button.group .now{flex:0 1 auto}
+.phone .msg.answer .head button,.phone .msg button.head,.phone .md .code .top button{margin-block:-9px}
+.phone .msg.answer .head{min-height:26px}

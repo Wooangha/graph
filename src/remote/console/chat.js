@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
 // files}. `tried`: this went out and no answer came. `files`: see attach.js.
@@ -10,8 +10,25 @@ let sending=null,queueOpen=false;
 const canceled=new Set();
 function draftKey(){return `${S.route.graph}/${S.route.agent}`;}
 function saveDraft(){if(S.route.agent!==null)keepDraft(draftKey(),draft);}
-function openChat(){
-  log=emptyLog();queueOpen=false;waiting=null;
+// Chats left for that of an agent named in them, to come back to as they were (mobile spec 11.5).
+const leftChats=new Map();
+function goToPeer(agent){
+  noteScroll();log.loadingOlder=false;leftChats.set(draftKey(),log);
+  go({screen:"chat",graph:S.route.graph,agent});
+}
+// The one agent of that name; `null`: none, or it can't be told which.
+function peerAgent(name){
+  const named=(S.brief?S.brief.nodes:[]).filter(n=>n.name===name);
+  return named.length===1&&named[0].id!==S.route.agent?named[0].id:null;
+}
+// `back`: with the browser's own way back.
+function openChat(back){
+  const key=S.route.agent!==null?draftKey():null,was=back&&leftChats.get(key);
+  if(!back||was)leftChats.delete(key);
+  log=was||emptyLog();
+  // Laid out anew where it shows, at what was read.
+  if(was)logWidth=0;
+  queueOpen=false;waiting=null;
   draft=S.route.agent!==null?draftAt(draftKey()):{text:"",files:[]};
   $("log").replaceChildren();$("newLines").hidden=true;
   $("msg").value=draft.text;
@@ -107,25 +124,31 @@ function layAgain(){
 function keepEnd(){if(log.follow)toBottom();}
 // Text of `e`, folded to `lines` until it is opened. Folded ones that turn out to fit lose
 // their button (`fitFolds`), so this doesn't guess at the width.
-function foldable(e,cls,text,lines){
+// `whole`: what shows once all of it does, if that isn't the text as it is.
+function foldable(e,cls,text,lines,whole){
   const open=log.open.has(e.seq);
-  const box=el("div","fold-box"),shown=el("div",cls+(open?"":` clamp c${lines}`));
-  if(PLAIN[e.kind])shown.append(text);else withFiles(shown,text,e.cut);
-  box.append(shown);
+  const box=el("div","fold-box"),part=el("div",cls+(open?"":` clamp c${lines}`));
+  if(open&&whole)box.append(whole());
+  else{if(PLAIN[e.kind])part.append(text);else withFiles(part,text,e.cut,e.kind==="UserIn");box.append(part);}
   const b=button("more",open?"접기 ▴":"전체 보기 ▾",()=>open?closeLine(e):openLine(e));
   b.setAttribute("aria-expanded",String(open));
-  if(!open&&!e.cut)b.dataset.fit="1";
+  if(!open&&!e.cut){b.dataset.fit="1";b.whole=whole;}
   if(!open&&e.cut)needs(b);
   box.append(b);
   return box;
 }
 // `text` into `box`, its attachments by their names only: the page can't open the PC's files.
-function withFiles(box,text,cut){
-  attachmentParts(text,cut).forEach((p,i,all)=>box.append(typeof p!=="string"?el("span","file",`${p.image?"▣":"▤"} ${p.file}`):all[i+1]?oneBreak(p):p));
+// `links`: with its addresses to press.
+function withFiles(box,text,cut,links){
+  attachmentParts(text,cut).forEach((p,i,all)=>{
+    if(typeof p!=="string"){box.append(el("span","file",`${p.image?"▣":"▤"} ${p.file}`));return;}
+    const said=all[i+1]?oneBreak(p):p;
+    box.append(...(links?mdWords(said):[said]));
+  });
   return box;
 }
 function fitFolds(root){
-  for(const b of root.querySelectorAll("button.more[data-fit]")){const t=b.previousSibling;if(t.clientHeight&&t.scrollHeight<=t.clientHeight+1)b.remove();}
+  for(const b of root.querySelectorAll("button.more[data-fit]")){const t=b.previousSibling;if(t.clientHeight&&t.scrollHeight<=t.clientHeight+1){if(b.whole)t.replaceWith(b.whole());b.remove();}}
 }
 const PLAIN={Thinking:1,Tool:1,ToolResult:1,System:1,Error:1};
 const STEP_NAME={Thinking:"생각",Tool:"도구",ToolResult:"결과",System:"알림"};
@@ -138,42 +161,67 @@ function stepRow(e,lines){
   d.append(el("span","k",`${e.time} ${STEP_NAME[e.kind]||e.kind}`),foldable(e,"txt",stepText(e),lines));
   return d;
 }
-function blockElement(b){
-  const e=b.entry;
-  if(b.type==="steps"){
-    if(b.count<=1){const d=el("div","msg steps");for(const s of b.steps)d.append(stepRow(s,2));return d;}
-    const open=b.steps.some(s=>log.groups.has(s.seq));
-    const d=el("div","msg steps"+(b.live?" live":""));
-    const head=button("group",null,()=>{if(open)for(const s of b.steps)log.groups.delete(s.seq);else for(const s of b.steps)log.groups.add(s.seq);renderLog();});
-    head.setAttribute("aria-expanded",String(open));
+// A change of what is open in the lines: what is read stays where it is.
+function around(change){
+  noteScroll();change();
+  const b=$("log");if(b.offsetWidth){log.top=b.scrollTop;log.follow=atBottom();if(log.follow)$("newLines").hidden=true;else noteReading();}
+}
+// `text` of the line `e` with its marks.
+function marked(e,text,part){return mdElement(text,{open:log.parts,key:e.seq+(part||""),around});}
+function toggled(set,seqs,open){for(const seq of seqs)if(open)set.delete(seq);else set.add(seq);renderLog();}
+// `14:20` of `14:20:31`.
+function minute(e){return e.time.split(":").slice(0,2).join(":");}
+function stepsElement(b){
+  const seqs=b.steps.map(s=>s.seq),open=seqs.some(seq=>log.groups.has(seq)),single=b.count<=1;
+  const d=el("div","msg steps"+(b.live?" live":"")+(single?" one":""));
+  const head=button("group",null,()=>toggled(log.groups,seqs,open));
+  head.setAttribute("aria-expanded",String(open));
+  if(single)head.append(el("span","n",minute(b.steps[0])),el("span","now",b.line),el("span","n",open?"▾":"▸"));
+  else{
     head.append(el("span","n",`작업 ${b.count}단계 ${open?"▾":"▸"}`));
     if(b.live)head.append(el("span","now",b.line));
-    d.append(head);
-    if(open)for(const s of b.steps)d.append(stepRow(s,12));
-    return d;
   }
-  const d=el("div","msg "+b.type);d.dataset.seq=e.seq;
+  d.append(head);
+  if(open){
+    for(const s of b.steps)d.append(stepRow(s,12));
+    if(b.ended)d.append(el("div","mark",b.ended));
+  }
+  return d;
+}
+function answerElement(b,d){
+  const e=b.entry,head=el("div","head"),open=log.ends.has(e.seq);
+  const to=b.to&&b.to!=="user"&&b.to!=="사용자"?`→ ${b.to}에게 답장 · `:"";
+  if(b.ended){
+    const when=button("at",to+minute(e),()=>toggled(log.ends,[e.seq],open));
+    when.setAttribute("aria-expanded",String(open));head.append(when);
+  }else head.append(el("span","at",to+minute(e)));
+  head.append(copyButton(b.text));d.append(head);
+  if(b.ended&&open)d.append(el("div","mark",b.ended));
+  d.append(marked(e,b.text));
+}
+function blockElement(b){
+  if(b.type==="steps")return stepsElement(b);
+  const e=b.entry,d=el("div","msg "+b.type);d.dataset.seq=e.seq;
   if(b.type==="user"){
     const bubble=el("div","bubble");bubble.append(foldable(e,"txt",b.text,12));
-    d.append(bubble,el("div","when",e.time+(e.joined?" · 작업 중에 덧붙임":"")));
+    d.append(bubble,el("div","when",minute(e)+(e.joined?" · 작업 중에 덧붙임":"")));
   }else if(b.type==="peer"){
-    d.append(el("div","head",`${b.head} · ${e.time}`),foldable(e,"txt",b.text,2));
+    const to=peerAgent(e.peer),head=`${b.head} · ${minute(e)}`;
+    d.append(to!==null?button("head",head,()=>goToPeer(to)):el("div","head",head),foldable(e,"txt",log.open.has(e.seq)?b.text:mdBare(b.text),2,()=>marked(e,b.text)));
   }else if(b.type==="error"){
-    d.append(el("div","head",`오류 · ${e.time}`),foldable(e,"txt",b.text,12));
-  }else{
-    d.append(el("div","head",(b.to&&b.to!=="user"&&b.to!=="사용자"?`→ ${b.to}에게 답장 · `:"")+e.time),el("div","txt",b.text));
-  }
+    d.append(el("div","head",`오류 · ${minute(e)}`),foldable(e,"txt",b.text,12));
+  }else answerElement(b,d);
   for(const f of b.folds||[]){
     if(f.fold_kind==="delivered"){d.append(el("div","mark",f.req_id!=null?`답장 보냄 · req ${f.req_id}`:"답장 보냄"));continue;}
-    const c=el("details","closing");c.append(el("summary",null,"마무리 글 보기"),el("div","txt",f.text));d.append(c);
+    const c=el("details","closing");c.append(el("summary",null,"마무리 글 보기"),marked(f,f.text,"closing"));d.append(c);
   }
   return d;
 }
 // Everything a block's element shows: the element is made again only when this changes.
 function blockLook(b){
   const line=e=>[e.seq,e.cut?1:0,e.text.length,log.open.has(e.seq)?1:0];
-  if(b.type!=="steps")return JSON.stringify([b.type,line(b.entry),(b.folds||[]).map(f=>[f.seq,f.fold_kind])]);
-  return JSON.stringify([b.count,b.live?b.line:null,b.steps.some(s=>log.groups.has(s.seq)),b.steps.map(line)]);
+  if(b.type!=="steps")return JSON.stringify([b.type,line(b.entry),(b.folds||[]).map(f=>[f.seq,f.fold_kind]),b.ended||"",log.ends.has(b.entry.seq),b.type==="peer"?peerAgent(b.entry.peer):null]);
+  return JSON.stringify([b.count,b.live?1:0,b.live||b.count<=1?b.line:null,b.ended||"",b.steps.some(s=>log.groups.has(s.seq)),b.steps.map(line)]);
 }
 // `keep`: older lines came in above; what is being read stays where it is.
 function renderLog(keep){
@@ -181,7 +229,7 @@ function renderLog(keep){
   if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
   // Steps unfolded, or a line in full, make the log longer too: that is nothing new.
-  const end=log.entries.length?log.entries[log.entries.length-1].seq:-1,came=end>log.end;log.end=end;
+  const last=log.entries.findLast(e=>turnEnd(e)===null),end=last?last.seq:-1,came=end>log.end;log.end=end;
   noteScroll();const follow=log.follow;
   const height=box.scrollHeight,top=box.scrollTop;
   const agent=agentShown();

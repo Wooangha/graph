@@ -70,6 +70,210 @@ test("the chat has one band: paused, then the limit, then the error",()=>{
   assert.equal(band(false,{status:"running"},4),null);
 });
 
+// ── an answer's marks (`md.js`, mobile spec 11.5, criteria 1 and 2 of its third unit) ──
+const md=vm.createContext({URL});
+vm.runInContext(read("lib.js")+read("md.js"),md);
+// A run in short: `글`, `<bold 글>`, `<글 → https://…>`, `<code 글 → https://…>`.
+const run=r=>r.as||r.url?`<${[r.as,r.text].filter(Boolean).join(" ")}${r.url?` → ${r.url}`:""}>`:r.text;
+const runs=rs=>rs.map(run).join("");
+// The blocks of `text` in short, as in the app's own tests.
+const shapes=text=>md.mdBlocks(text).map(b=>({
+  heading:()=>`#${b.level} ${runs(b.text)}`,text:()=>`p ${runs(b.text)}`,quote:()=>`> ${runs(b.text)}`,
+  item:()=>`${b.indent} ${b.marker} ${runs(b.text)}`,rule:()=>"rule",plain:()=>"plain",
+  code:()=>`code ${b.lang} ${JSON.stringify(b.code)}${b.closed?"":" open"}${b.item?" in item":""}`,
+  table:()=>["table",b.head,...b.rows].map(r=>typeof r==="string"?r:r.map(runs).join("|")).join(" / "),
+}[b.type]()));
+const reads=table=>{for(const [text,...want] of table)same(shapes(text),want,JSON.stringify(text));};
+
+test("an answer's blocks are the app's (`markdown.rs`)",()=>reads([
+  ["### 요약\n일반 **굵은** 문장과 `inline_code` 포함.\n\n- 첫 번째 항목\n  - 중첩 항목\n- [x] 완료된 작업\n1. 순서 목록\n\n> 인용문 테스트\n\n```rust\nfn hello() {\n    println!(\"hi\");\n}\n```\n---\n",
+    "#3 요약","p 일반 <bold 굵은> 문장과 <code inline_code> 포함.","0 • 첫 번째 항목","1 ◦ 중첩 항목","0 ☑ 완료된 작업","0 1. 순서 목록","> 인용문 테스트",'code rust "fn hello() {\\n    println!(\\"hi\\");\\n}"',"rule"],
+  ["| 항목 | 상태 |\n| --- | --- |\n| UI | 완료 |\n\n```ts\nconst x = 1;\n","table / 항목|상태 / UI|완료",'code ts "const x = 1;" open'],
+  ["| A | B | C |\n| --- | --- | --- |\n| 1 |\n| 1 | 2 | 3 | 4 |\n","table / A|B|C / 1|| / 1|2|3"],
+  ["a | b\n:-|-:\n1 | 2\n끝","table / a|b / 1|2","p 끝"],
+  ["# 하나 #\n####### 일곱\n#없음\n######","#1 하나","p ####### 일곱\n#없음","#6 "],
+  ["* 하나\n+ 둘\n        - 깊은 것\n12) 셋\n12345. 문단","0 • 하나","0 • 둘","3 ◦ 깊은 것","0 12. 셋","p 12345. 문단"],
+  ["* * *\n___\n-*-\n--","rule","rule","p -*-\n--"],
+  ["> 하나\n>둘\n  > 셋\n뒤","> 하나\n둘\n셋","p 뒤"],
+  ["앞\n둘째 줄  \r\n\r\n뒤","p 앞\n둘째 줄","p 뒤"],
+  ["<b>굵게</b>\n<!-- 말 -->","p <b>굵게</b>\n<!-- 말 -->"],
+]));
+
+test("code blocks open and close as in the app (`fence.rs`)",()=>{
+  reads([
+    ["   ```rust\n   a\n     b\n   ```\n뒤",'code rust "a\\n  b"',"p 뒤"],
+    ["- 하나\n    ```rust\n    a\n      b\n    ```\n- 둘","0 • 하나",'code rust "a\\n  b"',"0 • 둘"],
+    ["1. 하나\n\n\t```\n\ta\n\t\tb\n\t```\n2. 둘","0 1. 하나",'code  "a\\n\\tb"',"0 2. 둘"],
+    ["            ```\n            a\n            ```",'code  "a"'],
+    ["             ```\n             a\n             ```","p              ```\n             a\n             ```"],
+    ["             ```\na\n```\nb","p              ```\na",'code  "b" open'],
+    ["앞 글\n      ~~~\n      a\n      ~~~\n뒤 글","p 앞 글",'code  "a"',"p 뒤 글"],
+    ["  ```\r\n  a\r\n  ```\r\n뒤",'code  "a"',"p 뒤"],
+    ["1. ```rust\n   a\n     b\n   ```\n2. ~~~\n   c\n   ~~~","0 1. ",'code rust "a\\n  b" in item',"0 2. ",'code  "c" in item'],
+    ["- [ ] ```py\n  def f():\n      return 1\n  ```","0 ☐ ",'code py "def f():\\n    return 1" in item'],
+    ["    ```py\ndef f():\n    return 1\n```",'code py "def f():\\n    return 1"'],
+    ["- ```a``` 뒤\n- 둘","0 • <code a> 뒤","0 • 둘"],
+    ["````text\n```chart\n{}\n```\n````\n뒤",'code text "```chart\\n{}\\n```"',"p 뒤"],
+    ["> ```chart\n> {}\n> ```\n뒤","> ```chart\n{}\n```","p 뒤"],
+  ]);
+  for(const [item,shown] of [["- ","0 • "],["* ","0 • "],["  - ","1 ◦ "],["- [ ] ","0 ☐ "],["- [x] ","0 ☑ "],["1. ","0 1. "],["1) ","0 1. "],["-   ","0 • "],["1. [ ] ","0 1. [ ]"]])
+    same(shapes(`${item}\`\`\`chart\n{}\n\`\`\`\n- 다음`),[shown,'code chart "{}" in item',"0 • 다음"],item);
+  const opens=line=>md.mdBlocks(line+"\n\n글")[0].type==="code"||md.mdBlocks(line+"\n\n글").some(b=>b.type==="code");
+  for(const [indent,yes] of [["",1],["            ",1],["             ",0],["\t\t\t",1],["\t\t\t ",0],[" \t",1],["  \t   \t",0],["        \t",1],["         \t",0]])
+    for(const mark of ["```","~~~","- ```","1. ~~~","- [ ] ```"])assert.equal(opens(indent+mark),!!yes,JSON.stringify(indent+mark));
+  for(const [line,lang] of [["```  Chart  title=1 ","Chart"],["~~~~ mermaid","mermaid"],["~~~ a`b","a`b"],["~~~a~~~","a~~~"]])assert.equal(md.mdBlocks(line)[0].lang,lang);
+  for(const line of ["``","~~","```a```","``` a ` b","글 ```","-```","1.```","12345. ```","- - ```","- 1. ```","- [y] ```","- [ ]```","-\t```"])assert.equal(opens(line),false,line);
+  for(const [last,yes] of [["```",1],["`````",1],["```  ",1],["                    ```",1],["``",0],["~~~",0],["```rust",0],["``` .",0],["- ```",0]])
+    assert.equal(md.mdBlocks("```\na\n"+last+"\n뒤")[0].closed,!!yes,last);
+  for(const [text,want] of [["    ```\n  a\n\n \n     \n    b\n    ```",["a","","","   ","  b"]],["  ```\n\ta\n \tb\n  \tc\n  ```",["  a","   b","\tc"]],["      ```\n\t\ta\n\t  b\n      ```",["  a","b"]]])
+    same(md.mdBlocks(text)[0].code.split("\n"),want,text);
+});
+
+test("marks inside a line are the app's",()=>reads([
+  ["정상 __강조__ 와 (__굵게__) 그리고 한**글**강조","p 정상 <bold 강조> 와 (<bold 굵게>) 그리고 한<bold 글>강조"],
+  ["도구 mcp__graph__send_message 와 foo__bar__baz 호출","p 도구 mcp__graph__send_message 와 foo__bar__baz 호출"],
+  ["앞 __foo__bar 뒤 **열림 ~~열림 *열림 `열림","p 앞 __foo__bar 뒤 **열림 ~~열림 *열림 `열림"],
+  ["한글 *기울임* ~~취소~~ 2 * 3 * 4","p 한글 <italic 기울임> <strike 취소> 2 * 3 * 4"],
+  ["``a`b`` ` c ` \\*별\\* **`코드`**","p <code a`b> <code  c > *별* <bold code 코드>"],
+  ["앞 https://a.com/b. 뒤","p 앞 <https://a.com/b → https://a.com/b>. 뒤"],
+  ["https://a.com/a\\_b","p <https://a.com/a_b → https://a.com/a_b>"],
+  ["[글](<https://a.com> \"제목\") [글](https://a.com \"닫는 ) 제목\")","p <글 → https://a.com/> <글 → https://a.com/>"],
+  ["<https://a.com/한국어>","p <https://a.com/한국어 → https://a.com/%ED%95%9C%EA%B5%AD%EC%96%B4>"],
+  ["**[글](https://a.com)** *[글](https://a.com)* ~~https://a.com~~","p <bold 글 → https://a.com/> <italic 글 → https://a.com/> <strike https://a.com → https://a.com/>"],
+  ["`curl https://a.com/x`","p <code curl ><code https://a.com/x → https://a.com/x>"],
+  ["| 앞 https://a.com/b |\n| --- |","table / 앞 <https://a.com/b → https://a.com/b>"],
+  ["수정: [editor.rs](file:///C:/p/src/editor.rs#L10-L20) 및 file:///C:/p/text_input.rs","p 수정: <file editor.rs> 및 <file text_input.rs>"],
+  ["[C:/U/src/theme.rs](file:///C:/U/src/theme.rs#L42)","p <file theme.rs:L42>"],
+  ["보기: [보고서 \\[1\\].pdf](<file:///tmp/%EB%B3%B4%20%5B1%5D.pdf>) 끝","p 보기: <file 보고서 [1].pdf> 끝"],
+  ["[1798022771422-0-메모.txt](<file:///h/x-attachments/2026-12/1798022771422-0-%EB%A9%94.txt>)","p <file 메모.txt>"],
+  ["[1798022771422-0-메모.txt](<file:///h/x/1798022771422-0-%EB%A9%94.txt>)","p <file 1798022771422-0-메모.txt>"],
+  // The web's pictures are links, the PC's are names: neither is asked for.
+  ["![그림 [1]](https://a.com/x.png)","p <그림: 그림 [1] → https://a.com/x.png>"],
+  ["앞 ![](https://a.com/y.png) ![a](file:///tmp/a%20b.png)","p 앞 <그림 → https://a.com/y.png> <picture a>"],
+  ["![](/tmp/a%20b.png)","p <picture a b.png>"],
+]));
+
+test("addresses are found as in the app (`links.rs`)",()=>{
+  for(const [text,want] of [
+    ["https://a.com/b.","https://a.com/b"],["(https://a.com/b)","https://a.com/b"],["https://en.wikipedia.org/wiki/Rust_(language)","https://en.wikipedia.org/wiki/Rust_(language)"],
+    ["https://a.com/b를 보세요","https://a.com/b"],["https://a.com에서","https://a.com/"],["https://github.com/o/r/pull/12입니다.","https://github.com/o/r/pull/12"],
+    ["https://a.com/wiki/도로","https://a.com/wiki/%EB%8F%84%EB%A1%9C"],["https://a.com/를","https://a.com/"],["https://a.com/a_b__c__d","https://a.com/a_b__c__d"],
+    ["https://github.com/o/r/pull/12(머지됨)","https://github.com/o/r/pull/12"],["https://a.com/b/에서는","https://a.com/b/"],["https://a.com/{id}",null],["https://a.com/${id}",null],["https://a.com/<id>",null],
+    ["https://a.com<br>","https://a.com/"],["https://www.gіthub.com",null],["https://a.com/café/menu",null],["http://서버:3000/",null],["https://한글.kr",null],["https://a.com.한국",null],
+    ["https://a.com/very-lo…",null],["https://a.com/very-lo...",null],["https://",null],["\"https://a.com/b\"","https://a.com/b"],["HTTPS://A.com/B","https://a.com/B"],
+    ["xhttps://a.com",null],["3https://a.com",null],["주소는https://a.com","https://a.com/"],["https://a.com/b.,;:!?'*","https://a.com/b"],["https://a.com/b...)",null],
+    ["https://a.com/compare/a...b","https://a.com/compare/a...b"],["https://a.com/b]","https://a.com/b"],["https://a.com/b[","https://a.com/b"],
+  ])same(md.mdBlocks(text).flatMap(b=>b.text).filter(r=>r.url).map(r=>r.url),want?[want]:[],text);
+  const note=(label,url)=>md.mdHostNote(label,new URL(url));
+  for(const [label,url,yes] of [["github.com","https://evil.com/",1],["github.com:443","https://evil.com/",1],["→ github.com","https://evil.com/",1],["gіthub.com","https://evil.com/",1],["git\u200bhub.com","https://evil.com/",1],["github。com","https://evil.com/",1],["github.com.","https://evil.com/",1],
+    ["github.com","https://docs.github.com/",0],["README.md","https://github.com/",0],["여기","https://evil.com/",0],["WWW.GITHUB.COM","https://github.com/",0],["docs.github.com","https://github.com/",1],["github.com → evil.com","https://github.com/",1],["https://","https://evil.com/",1],["example.me","https://evil.com/",0]])
+    assert.equal(note(label,url),yes?`(${new URL(url).hostname})`:null,label);
+  reads([
+    ["[https://github.com](https://evil.com)","p <https://github.com → https://evil.com/><note  (evil.com)>"],
+    ["[git\u200bhub.com](https://evil.com)","p <github.com → https://evil.com/><note  (evil.com)>"],
+    ["<https://gіthub.com/x>","p <https://gіthub.com/x → https://xn--gthub-n2e.com/x><note  (xn--gthub-n2e.com)>"],
+    // Only the PC itself could open these.
+    ["http://localhost:3000/a 와 [앱](http://127.0.0.1:1)","p http://localhost:3000/a<note  (PC에서만 열려요)> 와 앱 (http://127.0.0.1:1)<note  (PC에서만 열려요)>"],
+    ["`http://localhost:3000` `curl http://localhost:3000`","p <code http://localhost:3000><note  (PC에서만 열려요)> <code curl http://localhost:3000>"],
+  ]);
+  for(const at of ["http://localhost:3000","https://app.localhost","http://127.2.3.4","http://0.0.0.0","http://[::1]:3000","http://0x7f000001","http://localhost.:3000/","http://[::ffff:127.2.3.4]/"])assert.equal(md.mdIsLocal(at),true,at);
+  for(const at of ["https://localhost.evil.com","http://128.0.0.1","http://[::2]","https://example.com","http://[::ffff:128.0.0.1]/"])assert.equal(md.mdIsLocal(at),false,at);
+  const many=md.mdBlocks("[글](https://a.com/) ".repeat(501))[0].text.filter(r=>r.url);
+  assert.equal(many.length,500);
+});
+
+test("what isn't a safe address of the web never leads anywhere",()=>{
+  const long="https://a.com/"+"a".repeat(2048);
+  const bad=["javascript:alert(1)","JavaScript:alert(1)","data:text/html,<script>1</script>","vbscript:x","mailto:a@b.com","//a.com","/api/ping","#/questions","blob:x","https:a.com","https://","https://a@b.com","https://user:pass@a.com","https://@a.com","https://github.com@evil.com",
+    "https://a.com\\b","https://a.com/a b","https://a.com/\tb","https://a.com/\u0085b","https://a.com/\u200b","https://a.com/\u202egnp.exe","https://a\u00ad.com","https://a.com/\u2066x","https://[broken/",long];
+  for(const to of bad){
+    assert.equal(md.mdAddress(to),null,to);
+    for(const text of [`[글](${to})`,`[글](<${to}>)`,`![글](${to})`,`<${to}>`,to,`**[글](${to})**`,`\`${to}\``]){
+      // At most the start of it, where that is an address of its own and all that is seen.
+      for(const r of md.mdBlocks(text).flatMap(b=>b.text).filter(r=>r.url))assert.ok(to.startsWith(r.text)&&new URL(r.text).href===r.url,`${text} → ${r.text} ${r.url}`);
+    }
+  }
+  same(shapes("[글](javascript:alert(1)) [글](https://github.com@evil.com)"),["p 글 (javascript:alert(1)) 글 (https://github.com@evil.com)"]);
+});
+
+test("any text is read in time that goes with its length",()=>{
+  const bits=["*","**a ","__a","**","_",".__a","~~","[","[a](","[](","[a]","![","!","(","`","`a``b","`` ` ","|","||\n","a|b\n-|-\n","|-","<","<http://","https://","https://a.com/a ","https://a.com/가","- ","  - ","> ","#","# a\n","\t"," ","\n","\\","```\n","~~~a\n","1. ","\u200b","가 ","file:///a "];
+  const texts=bits.flatMap(b=>["","]`**__~~)>\n|-|"].map(end=>b.repeat(Math.ceil(100000/b.length))+end));
+  texts.push(Array.from({length:100},(_,i)=>">".repeat(i+1)+" 글").join("\n"),Array.from({length:100},(_,i)=>"  ".repeat(i)+"- 글").join("\n"),"|".repeat(400)+"\n"+"-|".repeat(400)+"\n"+"|\n".repeat(90000),Array.from({length:440},(_,i)=>"`".repeat(440-i)).join(" "));
+  for(const text of texts){
+    const from=performance.now(),blocks=md.mdBlocks(text),ms=performance.now()-from;
+    assert.ok(ms<500,`${ms} ms: ${text.slice(0,20)}`);
+    assert.ok(blocks.length<=2000&&blocks.reduce((n,b)=>n+(b.type==="table"?(b.rows.length+1)*b.head.length:1),0)<=20000,text.slice(0,20));
+  }
+  same([shapes("가".repeat(200001)),shapes("a\n\n".repeat(2001)),shapes("a\n\n".repeat(2000)).length],[["plain"],["plain"],2000]);
+  // A few odd lines don't cost the rest its marks.
+  same(shapes("[".repeat(3000)+"\n\n**굵게** [글](https://a.com)").slice(1),["p <bold 굵게> <글 → https://a.com/>"]);
+});
+
+test("a chart is read as one, or not at all",()=>{
+  const chart=more=>JSON.stringify({type:"bar",title:"시간",unit:"초",x:["가","나"],series:[{name:"앞",values:[1234.5,null]}],...more});
+  same(md.mdChart(chart()),{title:"시간",unit:"초",x:["가","나"],series:[{name:"앞",values:[1234.5,null]}]});
+  assert.ok(md.mdChart(chart({unit:undefined,type:"line"})));
+  for(const more of [{type:"pie"},{type:undefined},{title:""},{title:3},{unit:null},{x:[]},{x:["가"]},{x:["가",1]},{x:"가나"},{series:[]},{series:{}},{series:[null]},{series:[{name:"앞"}]},{series:[{name:"앞",values:[1,"2"]}]},{series:[{values:[1,2]}]}])
+    assert.equal(md.mdChart(chart(more)),null,JSON.stringify(more));
+  for(const code of ["","{","null","[]","3",'{"type":"bar"',chart({title:"가".repeat(17000)}),chart().replace("1234.5","1e999")])assert.equal(md.mdChart(code),null,code.slice(0,20));
+  same([0,-0,1234567.25,-1000,999,0.5,1e21,null].map(v=>md.mdNumber(v)),["0","0","1,234,567.25","-1,000","999","0.5","1e+21","–"]);
+  same(md.mdBare("## 제목\n**굵게** `코드` mcp__a__b"),"제목\n굵게 코드 mcp__a__b");
+});
+
+// Every element in `e`, itself first.
+const everyOne=e=>[e,...e.childNodes.flatMap(everyOne)];
+const shown=async(text,more="")=>{const p=await openPage({hash:"#/",answer:backend().answer});p.world.text=text;return [vm.runInContext(`mdElement(text${more})`,p.world),p];};
+test("an answer goes on the page as text, and its links open apart",async()=>{
+  const [e]=await shown('<script>alert(1)</script> <img src=x onerror=1> [a](javascript:x) [b](data:x) [c](https://a@b)\n\n<iframe>\n\n# 제목\n- [ ] 할 일\n> **인용** [글](https://a.com "t")\n\n| a | b |\n|--|--|\n| <b>x</b> | 2 |');
+  const all=everyOne(e);
+  same([...new Set(all.map(x=>x.tag))].sort(),["#text","a","b","div","span","table","tbody","td","th","thead","tr"]);
+  assert.match(e.textContent,/^<script>alert\(1\)<\/script> <img src=x onerror=1> a \(javascript:x\) b \(data:x\) c \(https:\/\/a@b\)<iframe>제목☐할 일/);
+  same(all.filter(x=>x.tag==="a").map(a=>[a.textContent,a.href,a.target,a.rel]),[["글","https://a.com/","_blank","noopener noreferrer"]]);
+});
+
+test("long code and tables open to all of it, and code is copied without its frame",async()=>{
+  const lines=n=>Array.from({length:n},(_,i)=>`줄 ${i}`),code=lines(30).join("\n");
+  const [e,p]=await shown(`\`\`\`rust\n${code}\n\`\`\`\n\n|n|\n|-|\n${lines(25).join("|\n")}|\n\n\`\`\`\n${lines(20).join("\n")}\n\`\`\``);
+  const pre=()=>everyOne(e).filter(x=>x.tag==="pre").map(x=>x.textContent.split("\n").length),rows=()=>everyOne(e).filter(x=>x.tag==="td").length;
+  same([pre(),rows()],[[12,20],12]);
+  const more=e.buttons().filter(b=>b.textContent==="전체 보기 ▾");
+  assert.equal(more.length,2);more.forEach(b=>b.onclick());
+  same([pre(),rows(),more[0].textContent,more[0].attrs["aria-expanded"]],[[30,20],25,"접기 ▴","true"]);
+  const copy=e.find("복사");let got=null;
+  p.world.navigator.clipboard={writeText:async t=>{got=t;}};
+  await copy.onclick();assert.equal(got,code);assert.equal(copy.textContent,"복사했어요");
+  p.world.navigator.clipboard={writeText:async()=>{throw new Error("no");}};
+  for(let i=0;i<2;i++){
+    const other=e.buttons().filter(b=>b.textContent==="복사")[0];await other.onclick();
+    assert.equal(p.get("toast").textContent,"복사하지 못했어요. 글을 길게 눌러 골라 주세요");assert.equal(other.textContent,"복사");
+    p.get("toast").textContent="";delete p.world.navigator.clipboard;
+  }
+});
+
+test("a chart is a table, and what isn't drawn is a line that opens (criterion 4)",async()=>{
+  const chart='{"type":"line","title":"시간","unit":"초","x":["가","나"],"series":[{"name":"앞","values":[1200,null]},{"name":"뒤","values":[3,4]}]}';
+  const text=["```Chart",chart,"```","```chart",'{"type":"pie",',"}","```","```mermaid","flowchart TD","a-->b","```","- ```mermaid","  a","  ```"].join("\n");
+  const [e]=await shown(text),rows=()=>everyOne(e).filter(x=>x.tag==="tr").map(r=>r.childNodes.map(c=>c.textContent));
+  same(rows(),[["","앞","뒤"],["가","1,200","3"],["나","–","4"]]);
+  assert.match(e.textContent,/^시간단위: 초/);
+  assert.match(e.textContent,/차트 · 2줄원문 보기.*순서도 · 2줄원문 보기그림은 PC의 Wovi에서 볼 수 있어요•mermaid복사a$/);
+  const source=e.buttons().filter(b=>b.textContent==="원문 보기");
+  assert.equal(source.length,3);source.forEach(b=>b.onclick());
+  same(everyOne(e).filter(x=>x.tag==="pre").map(x=>x.textContent),[chart,'{"type":"pie",\n}',"flowchart TD\na-->b","a"]);
+  source[2].onclick();assert.equal(everyOne(e).filter(x=>x.tag==="pre").length,3);
+});
+
+test("what was opened in a text stays open when it is shown anew",async()=>{
+  const p=await openPage({hash:"#/",answer:backend().answer});p.world.text="```mermaid\na\n```\n\n```\n"+"줄\n".repeat(30)+"```";
+  const make=()=>vm.runInContext("mdElement(text,view)",p.world),state=e=>e.buttons().map(b=>b.textContent);
+  vm.runInContext("var turns=0,view={open:new Set(),key:'7',around:f=>{turns++;f();}}",p.world);
+  const e=make();e.buttons().filter(b=>b.className==="more").forEach(b=>b.onclick());
+  same(state(e),["원문 접기","복사","복사","접기 ▴"]);
+  same(state(make()),state(e));assert.equal(p.world.turns,2);
+  vm.runInContext("view={...view,key:'8'}",p.world);same(state(make()),["원문 보기","복사","전체 보기 ▾"]);
+});
+
 const line=(seq,kind,text,more)=>({seq,kind,text,time:"10:00:00",...more});
 test("steps are one block, a tool and its result one step",()=>{
   const entries=[
@@ -91,7 +295,7 @@ test("steps are one block, a tool and its result one step",()=>{
   assert.equal(lib.logBlocks(entries,false)[4].live,undefined);
   assert.equal(lib.logBlocks(entries.slice(0,5),true)[1].line,"$ cargo test");
   // A page that starts between a tool and its result.
-  same(lib.logBlocks(entries.slice(3,4),false).map(b=>[b.count,b.line]),[[0,""]]);
+  same(lib.logBlocks(entries.slice(3,4),false).map(b=>[b.count,b.line]),[[0,"x"]]);
 });
 
 test("folded lines go under theirs, or show by themselves when it isn't here",()=>{
@@ -105,6 +309,28 @@ test("folded lines go under theirs, or show by themselves when it isn't here",()
   const blocks=lib.logBlocks(entries,false);
   same(blocks.map(b=>[b.entry.seq,(b.folds||[]).map(f=>f.seq)]),[[1,[2]],[3,[4]]]);
   same(lib.logBlocks(entries.slice(3),false).map(b=>b.entry.seq),[4,5]);
+});
+
+test("how a turn ended goes with its answer, and no other line is missing (criterion 4)",()=>{
+  let seq=0;const e=(kind,text,turn,more)=>line(++seq,kind,text,{...(turn!=null?{turn_id:turn}:{}),...more});
+  const brief=(entries,running)=>lib.logBlocks(entries,running).map(b=>[b.type,b.entry?b.text:b.steps.map(s=>s.text).join("+"),...(b.ended!=null?[b.ended]:[])]);
+  const end=(turn,cost="비용 $0.01")=>e("System",`턴 종료 · ${cost}`,turn);
+  // The user wrote on before the turn was over: that waits for a turn of its own.
+  same(brief([e("UserIn","하나",1),e("Tool","ls",1),e("Assistant","중간",1),e("Tool","cat",1),e("Assistant","답",1),e("UserIn","둘"),end(1,"Opus 5.6 · 비용 $0.0123"),e("Assistant","답 둘",2),end(2)]),
+    [["user","하나"],["steps","ls"],["answer","중간"],["steps","cat"],["answer","답","Opus 5.6 · 비용 $0.0123"],["user","둘"],["answer","답 둘","비용 $0.01"]]);
+  // No answer: with the steps. Those of the next turn join them, and are counted alone.
+  const steps=[e("RequestIn","← lead (req 1): 해 줘",3,{peer:"lead"}),e("Tool","ls",3),end(3),e("System","알림 · qa: 끝",4)];
+  same(brief(steps),[["peer","해 줘"],["steps","ls+알림 · qa: 끝","비용 $0.01"]]);
+  assert.equal(lib.logBlocks(steps).at(-1).count,2);
+  // Nothing of its turn is here: the first line of a page, and a turn that said nothing.
+  same(brief([end(4),e("UserIn","셋",5),end(5)]),[["user","셋"]]);
+  same(brief([e("Assistant","앞의 답",6),e("UserIn","넷",7),end(7)]),[["answer","앞의 답"],["user","넷"]]);
+  // A turn that runs has no such line yet; one that was stopped says so.
+  same(brief([e("Tool","ls",8),e("System","■ 중지됨",8),e("Error","턴 종료 · 오류",8),e("System","알림 · lead: 턴 종료 · 아님",8)],true),[["steps","ls+■ 중지됨"],["error","턴 종료 · 오류"],["steps","알림 · lead: 턴 종료 · 아님"]]);
+  // Logs from before turns had numbers.
+  same(brief([e("UserIn","가"),e("Assistant","답 가"),end(),e("UserIn","나"),end(),e("Tool","ls"),end()]),[["user","가"],["answer","답 가","비용 $0.01"],["user","나"],["steps","ls","비용 $0.01"]]);
+  // Words that joined the work don't begin a turn.
+  same(brief([e("Assistant","답 가"),e("UserIn","덧",null,{joined:true}),end()]),[["answer","답 가","비용 $0.01"],["user","덧"]]);
 });
 
 test("an edited waiting message shows once, a joined one apart",()=>{
@@ -276,7 +502,7 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
   };
   world.window=world;
   vm.createContext(world);
-  vm.runInContext(["lib.js","net.js","lists.js","map.js","attach.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
+  vm.runInContext(["lib.js","net.js","md.js","lists.js","map.js","attach.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
   // `subtle` answers from another thread.
   const settle=async()=>{for(let k=0;k<(port?12:1);k++){for(let i=0;i<60;i++)await null;await new Promise(r=>port?setTimeout(r,1):setImmediate(r));}};
   await settle();
@@ -481,6 +707,65 @@ test("steps unfolded aren't new lines; a line that came is",async()=>{
   assert.equal(p.get("newLines").hidden,true);
   lines.push(line(5,"Assistant","또"));await p.look();
   assert.equal(p.get("newLines").hidden,false);
+});
+
+// Agents that talk: `logs` are their lines, by number.
+function talking(logs,names={7:"lead",8:"qa",9:"둘",10:"둘"}){
+  const s={logs,asked:[]};
+  s.answer=async(method,path)=>{
+    const id=Number((path.match(/node[=/](\d+)/)||[])[1]);s.asked.push(path);
+    if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:"b1",started_ms:5,name:"그래프",paused:false,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,nodes:Object.entries(names).map(([n,name])=>({id:Number(n),name,runtime_label:"Claude",status:"idle"})),
+      ...(id?{node:{id,log_next_seq:(logs[id]||[]).length+1,running_from:null,usage:{},draft:"",waiting:[],questions:[]}}:{})}};
+    if(path.includes("/log?"))return {body:{entries:logs[id]||[],next_seq:(logs[id]||[]).length+1,older:false,reset:false,dropped_entries:0}};
+    throw new Error("unexpected "+path);
+  };
+  return s;
+}
+test("an answer has its marks, its text to copy, and how its turn ended (criterion 4)",async()=>{
+  const text="# 다 했어요\n**세 곳**을 고쳤어요\n```rust\nfn a(){}\n```";
+  const b=talking({7:[line(1,"UserIn","**이대로** [글](https://a.com/x) http://localhost:1",{turn_id:1}),line(2,"Tool","ls",{turn_id:1,note:"파일 보기"}),line(3,"ReplyOut",`→ qa (req 5): ${text}`,{turn_id:1,peer:"qa",req_id:5}),line(4,"System","턴 종료 · Opus 5.6 · 비용 $0.0123",{turn_id:1}),line(5,"System","■ 중지됨",{turn_id:2})]});
+  const p=await openPage({hash:"#/g/g1/a/7",answer:b.answer}),box=p.get("log"),rows=()=>box.childNodes.map(c=>c.textContent);
+  same(rows(),["**이대로** [글](https://a.com/x) http://localhost:1전체 보기 ▾10:00","10:00파일 보기▸","→ qa에게 답장 · 10:00복사다 했어요세 곳을 고쳤어요rust복사fn a(){}","10:00■ 중지됨▸"]);
+  same(everyOne(box.childNodes[0]).filter(x=>x.tag==="a").map(a=>[a.textContent,a.href,a.rel]),[["https://a.com/x","https://a.com/x","noopener noreferrer"]]);
+  let got=[];p.world.navigator.clipboard={writeText:async t=>{got.push(t);}};
+  const answer=()=>box.childNodes[2],copies=answer().buttons().filter(x=>x.textContent==="복사");
+  for(const c of copies)await c.onclick();
+  same(got,[text,"fn a(){}"]);
+  const when=()=>answer().buttons()[0];
+  assert.equal(when().attrs["aria-expanded"],"false");when().onclick();
+  assert.match(answer().textContent,/^→ qa에게 답장 · 10:00복사(했어요)?Opus 5\.6 · 비용 \$0\.0123다 했어요/);
+  assert.equal(when().attrs["aria-expanded"],"true");when().onclick();
+  assert.doesNotMatch(answer().textContent,/비용/);
+  // A lone step opens to all of it, and new lines leave what is open.
+  box.childNodes[1].buttons()[0].onclick();
+  assert.match(rows()[1],/^10:00파일 보기▾10:00:00 도구파일 보기\nls/);
+  const kept=box.childNodes[2];
+  b.logs[7].push(line(6,"Assistant","또",{turn_id:3}));await p.look();
+  assert.equal(box.childNodes[2],kept);assert.match(rows()[1],/▾/);assert.equal(rows().length,5);
+});
+
+test("another agent's words lead to its chat, and back to the place",async()=>{
+  const long="## 봐 주세요\n**꼭** `a.rs`\n- 하나";
+  const b=talking({7:[line(1,"SendOut",`→ qa (req 5): ${long}`,{peer:"qa",req_id:5}),line(2,"RequestIn","← 둘 (req 6): 이름이 겹쳐요",{peer:"둘",req_id:6}),line(3,"ReplyIn","← 없음 (req 7): 지운 에이전트",{peer:"없음",req_id:7})],8:[line(1,"Assistant","qa의 말")]});
+  const p=await openPage({hash:"#/g/g1",answer:b.answer});await goTo(p,"#/g/g1/a/7");
+  const box=p.get("log"),at=i=>box.childNodes[i];
+  // Folded without marks, opened with them.
+  assert.equal(at(0).textContent,"→ qa · 10:00봐 주세요\n꼭 a.rs\n- 하나전체 보기 ▾");
+  at(0).find("전체 보기 ▾").onclick();await p.settle();
+  same(everyOne(at(0)).filter(x=>["b","code"].includes(x.tag)).map(x=>x.textContent),["꼭","a.rs"]);
+  same([0,1,2].map(i=>at(i).childNodes[0].tag),["button","div","div"],"only the one of that name");
+  vm.runInContext("log.follow=false;log.reading={key:'e1',below:0,above:.5};",p.world);
+  const was=vm.runInContext("log",p.world);
+  at(0).childNodes[0].onclick();await p.settle();
+  assert.equal(p.world.location.hash,"#/g/g1/a/8");assert.equal(box.textContent,"10:00복사qa의 말");
+  // The browser's own way back.
+  p.world.location.hash="#/g/g1/a/7";await p.hear("popstate");
+  assert.equal(vm.runInContext("log",p.world),was);
+  assert.match(at(0).textContent,/접기 ▴/);assert.equal(was.follow,false);
+  // Any other way it opens at its end.
+  at(0).childNodes[0].onclick();await p.settle();await goTo(p,"#/g/g1/a/7");
+  assert.notEqual(vm.runInContext("log",p.world),was);
+  assert.equal(vm.runInContext("leftChats.size",p.world),0);
 });
 
 // ── the phones' port (mobile spec 4) ──
@@ -708,6 +993,29 @@ test("a late 401 of the token before erases nothing of the new one",async()=>{
     const from=p.calls.length;await p.look();
     assert.ok(p.calls.slice(from).some(c=>c.auth==="Bearer "+next.token),how);
   }
+});
+
+test("the home screen is offered in `⋯` only, where the browser can (mobile spec 11.6)",async()=>{
+  const line=p=>{p.get("more").onclick();return p.get("sheet").find("홈 화면에 추가");};
+  const b=phonePort(),p=await openPhone(b);
+  assert.equal(line(p),null);
+  let asked=0,kept=0;const offer={preventDefault(){kept++;},prompt(){asked++;}};
+  await p.hear("beforeinstallprompt",offer);
+  same([kept,asked,p.get("toast").textContent],[1,0,""],"nothing by itself");
+  line(p).onclick();
+  same([asked,p.get("sheet").open,line(p)],[1,false,null],"once, as the browser has it");
+  await p.hear("beforeinstallprompt",offer);await p.hear("appinstalled");
+  assert.equal(line(p),null);
+  // The wide console isn't at an address of its own.
+  const w=await openPage({hash:"#/g/g1",answer:backend().answer});await w.hear("beforeinstallprompt",offer);
+  assert.equal(line(w),null);
+});
+
+test("a question and what it is about have their marks",async()=>{
+  const b=phonePort({inbox:[{graph:"g1",graph_name:"상점",node:7,id:3,name:"dev",created_ms:1,blocking:true,path:{},ask:{question:"**어느** 쪽?\n- 하나",context:"`a.rs` [글](https://a.com)",options:[]}}]});
+  const p=await openPhone(b,{hash:"#/questions"}),all=everyOne(p.get("questions"));
+  same(["b","code","a"].map(tag=>all.filter(x=>x.tag===tag).map(x=>x.textContent)),[["어느"],["a.rs"],["글"]]);
+  assert.match(p.get("questions").textContent,/에이전트의 질문어느 쪽\?•하나a\.rs 글/);
 });
 
 test("another tab disconnects, or connects",async()=>{

@@ -8,11 +8,11 @@ import path from "node:path";
 const source=path.join(import.meta.dirname,"../../src/remote/console");
 const read=n=>fs.readFileSync(path.join(source,n),"utf8");
 export function phonePage(){
-  const script="\n"+["lib.js","net.js","lists.js","map.js","attach.js","chat.js","app.js"].map(read).join("").replaceAll("__UNLIMITED__","4294967295").replaceAll("__PHONE_PORT__","true").replaceAll("__BUILD__","");
+  const script="\n"+["lib.js","net.js","md.js","lists.js","map.js","attach.js","chat.js","app.js"].map(read).join("").replaceAll("__UNLIMITED__","4294967295").replaceAll("__PHONE_PORT__","true").replaceAll("__BUILD__","");
   // As text: a `$` in the script means nothing.
   const html=read("page.html").replace("/*STYLE*/\n",()=>read("style.css")).replace("\n/*SCRIPT*/\n",()=>script);
   const hash=createHash("sha256").update(script).digest("base64");
-  return {html,policy:`default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`};
+  return {html,policy:`default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`};
 }
 const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/]];
 const STATUS=["running","questions","errors","retrying","limited","paused"];

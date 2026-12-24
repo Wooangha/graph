@@ -121,6 +121,25 @@ function messageBody(e){
   const at=rest.indexOf(": ");
   return at>=0?rest.slice(at+2):rest;
 }
+// The line that ends a turn, as the app knows it; `null`: another one. Its words go with the turn's
+// answer (mobile spec 11.5).
+function turnEnd(e){return e.kind==="System"&&e.text.startsWith("턴 종료 ·")?e.text.slice(6).trim():null;}
+// The block that says how `turn` ended: its last answer, or else its last steps; `null`: neither is
+// here. In logs from before turns had numbers a turn begins at the message that started it.
+function endedBlock(blocks,turn){
+  let steps=null;
+  for(let i=blocks.length-1;i>=0;i--){
+    const b=blocks[i],e=b.entry||b.steps[b.steps.length-1];
+    if(turn!=null){
+      // One that waits for its own turn has no number yet.
+      if(e.turn_id==null)continue;
+      if(e.turn_id!==turn)break;
+    }else if(b.ended!=null||b.type==="user"&&!e.joined||b.type==="peer"&&e.kind!=="SendOut")break;
+    if(b.type==="answer")return b;
+    if(!steps&&b.type==="steps")steps=b;
+  }
+  return steps;
+}
 function firstLine(s){return String(s||"").trim().split("\n")[0];}
 // The one line a step is known by.
 function stepLine(e){
@@ -130,7 +149,7 @@ function stepLine(e){
 }
 // The log as the chat shows it: messages, and runs of steps as one block each. `folded_into`
 // (reply-rules spec 5.2) puts a line under the one it goes with if that one is here; else it
-// shows as a line of its own, so nothing goes missing.
+// shows as a line of its own, so nothing goes missing. How a turn ended is `ended` of its answer.
 function logBlocks(entries,running){
   const here=new Set(entries.map(e=>e.seq));
   const folds=new Map(),lastEdit=new Map();
@@ -146,6 +165,12 @@ function logBlocks(entries,running){
       if(e.fold_kind==="same")continue;
       if(!folds.has(e.folded_into))folds.set(e.folded_into,[]);
       folds.get(e.folded_into).push(e);
+      continue;
+    }
+    const end=turnEnd(e);
+    if(end!==null){
+      const b=endedBlock(blocks,e.turn_id);
+      if(b)b.ended=end;
       continue;
     }
     if(STEP[e.kind]){
@@ -165,7 +190,7 @@ function logBlocks(entries,running){
       // A tool and its result are one step.
       const own=b.steps.filter(e=>e.kind!=="ToolResult");
       b.count=own.length;
-      b.line=own.length?stepLine(own[own.length-1]):"";
+      b.line=own.length?stepLine(own[own.length-1]):firstLine(b.steps[0].text);
     }
   }
   const last=blocks[blocks.length-1];

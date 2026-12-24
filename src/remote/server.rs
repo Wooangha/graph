@@ -363,20 +363,27 @@ impl Page {
             .replace("__BUILD__", &build);
         let html = include_str!("console/page.html")
             .replace("/*STYLE*/\n", include_str!("console/style.css"))
+            .replace("<!--HOME-->\n", if phone { HOME_LINKS } else { "" })
             .replace("\n/*SCRIPT*/\n", &script);
         let hash = encode_base64(&<sha2::Sha256 as sha2::Digest>::digest(script.as_bytes()));
         let policy = format!(
             "Content-Security-Policy: default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; \
-             connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+             connect-src 'self'; img-src 'self' data:; {}base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            if phone { "manifest-src 'self'; " } else { "" }
         );
         Self { html, policy }
     }
 }
 
+/// Only the phones' port has these files (mobile spec 11.6).
+const HOME_LINKS: &str = "<link rel=\"manifest\" href=\"/manifest.webmanifest\">\n\
+     <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n";
+
 /// The console's script, in the order it runs.
-const CONSOLE_SCRIPT: [&str; 7] = [
+const CONSOLE_SCRIPT: [&str; 8] = [
     include_str!("console/lib.js"),
     include_str!("console/net.js"),
+    include_str!("console/md.js"),
     include_str!("console/lists.js"),
     include_str!("console/map.js"),
     include_str!("console/attach.js"),
@@ -399,7 +406,7 @@ mod tests {
     #[test]
     fn the_console_page_has_its_style_and_whole_script() {
         for page in [&*CONSOLE, &*PHONE_CONSOLE] {
-            for marker in ["/*STYLE*/", "/*SCRIPT*/", "__UNLIMITED__", "__BUILD__", "__PHONE_PORT__"] {
+            for marker in ["/*STYLE*/", "/*SCRIPT*/", "<!--HOME-->", "__UNLIMITED__", "__BUILD__", "__PHONE_PORT__"] {
                 assert!(!page.html.contains(marker), "{marker}");
             }
             assert!(page.html.contains("<style>\n:root{"));
@@ -439,6 +446,24 @@ mod tests {
             // Handlers in the page's tags wouldn't run.
             let tags = page.html.split_once("<body").unwrap().1.split_once("<script>").unwrap().0;
             assert!(!tags.split_whitespace().any(|word| word.starts_with("on") && word.contains('=')));
+        }
+    }
+
+    /// What an agent writes becomes a link in one place, which checks where it leads (mobile spec 11.5).
+    #[test]
+    fn links_are_made_in_one_place() {
+        let set = |script: &str| {
+            let after = script.split(".href").skip(1).map(str::trim_start);
+            after.filter(|rest| rest.starts_with('=') && !rest.starts_with("==")).count()
+        };
+        assert_eq!(set("a.href=x;a.href = y;a.href===z;b=a.href"), 2);
+        assert_eq!(set(script()), 1);
+        let link = script().split_once("function mdLink(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert_eq!(set(link), 1);
+        assert!(link.starts_with("text,url){\n  const u=mdAddress(url);if(!u)return text;"), "{link}");
+        assert!(link.contains(r#"a.target="_blank";a.rel="noopener noreferrer""#));
+        for other in ["\"href\"", "'href'", "xlink", "window.open", "location.assign", "location.replace", ".action="] {
+            assert!(!script().contains(other), "{other}");
         }
     }
 

@@ -29,9 +29,10 @@ window.addEventListener("popstate",()=>{
   // Another code opened in this tab: only the address changed.
   const pair=PHONE_PORT?takePair():null;
   if(pair){history.replaceState(null,"",routeHash(S.route));showConnect({code:pair.code});return;}
-  enter(parseRoute(location.hash));
+  enter(parseRoute(location.hash),true);
 });
-function enter(r){
+// `back`: the browser went there, not a press here.
+function enter(r,back){
   const was=S.route;
   if(was.agent!==null)saveDraft();
   if(was.screen==="questions"&&r.screen!=="questions")dropDoneCards();
@@ -39,7 +40,7 @@ function enter(r){
   S.route=r;
   if(r.graph!==was.graph){S.brief=null;S.tag="";S.closed=null;S.order=null;timeline=emptyTimeline();plan=emptyPlan();tops.clear();archivedOpen=false;}
   if(r.screen==="agents"&&was.screen!=="agents")S.order=null;
-  if(r.graph!==was.graph||r.agent!==was.agent)openChat();
+  if(r.graph!==was.graph||r.agent!==was.agent)openChat(back);
   if(r.screen==="graphs")remember(null);
   else if(r.graph!==null)remember({graph:r.graph,agent:r.agent});
   // Measured where it shows: only now is the screen the one it is on.
@@ -86,7 +87,7 @@ async function lookAtBrief(){
   S.closed=j.open===false?{name:j.name,auto_resume:!!j.auto_resume}:null;
   if(S.closed){S.brief=null;S.tag="";return true;}
   // The backend was started again: its log is read from the start.
-  if(S.startedMs!==null&&j.started_ms!==S.startedMs){log.loaded=false;log.entries=[];timeline.loaded=false;}
+  if(S.startedMs!==null&&j.started_ms!==S.startedMs){log.loaded=false;log.entries=[];leftChats.clear();timeline.loaded=false;}
   S.brief=j;S.tag=j.tag;noteAnswers();S.startedMs=j.started_ms;S.asks=j.questions;checkBuild(j.build);
   if(agent!==null&&!j.node){toast("없어진 에이전트예요");go({screen:"agents",graph,agent:null},true);return false;}
   return true;
@@ -123,7 +124,7 @@ function clearScreen(){
   closeDialogs();
   S.route={screen:"graphs",graph:null,agent:null};history.replaceState(null,"","#/");
   Object.assign(S,{tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0,asks:0});
-  timeline=emptyTimeline();plan=emptyPlan();latest=new Map();seen=null;tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();steerIds.clear();written.clear();
+  timeline=emptyTimeline();plan=emptyPlan();latest=new Map();seen=null;tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();steerIds.clear();written.clear();leftChats.clear();
   openChat();
   for(const id of ["askBand","steerBand","chatBand","mapBand"])band($(id),null);
   for(const id of ["questions","v-graphs","graphPick","v-closed","agents","timeline","mapBox","mapPanel","nodeBar","queue","sheet","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
@@ -225,12 +226,20 @@ $("stopOne").onclick=async()=>{
   const {graph,agent}=S.route;
   if(await confirmBox("지금 턴과 대기 중인 요청, 하위 에이전트가 모두 멈춰요. 중지할까요?","중지"))act("POST",graphPath(graph,`node/${agent}/stop`),{},"중지했어요");
 };
+// A browser that can put the page on the home screen says so (mobile spec 11.6): kept for `⋯`, so
+// that nothing offers it by itself.
+let installer=null;
+if(PHONE_PORT){
+  window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();installer=e;});
+  window.addEventListener("appinstalled",()=>{installer=null;});
+}
 $("more").onclick=()=>{
   const d=$("sheet"),n=agentShown();d.replaceChildren();
   // What the list has no room for (mobile spec 11.5).
   if(S.phone&&S.route.screen==="chat"&&n)d.append(el("b",null,n.name),el("p",null,`실행 환경: ${n.runtime_label}`));
   if(S.phone&&S.route.screen==="agents"&&!S.closed)d.append(needs(button("danger","■ 모두 중지",()=>{d.close();stopAll();})));
   d.append(el("p",null,"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"));
+  if(installer)d.append(button(null,"홈 화면에 추가",()=>{const e=installer;installer=null;d.close();e.prompt();}));
   // Also while the PC can't be reached: then only this phone forgets.
   if(PHONE_PORT)d.append(button("danger","이 기기 연결 끊기",()=>{d.close();disconnect();}));
   const v=el("p","rt","");d.append(v,button(null,"닫기",()=>d.close()));

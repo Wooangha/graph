@@ -239,7 +239,8 @@ pub(super) fn read_reply(mut wire: TcpStream) -> Reply {
         }
         body = whole;
     }
-    let body = String::from_utf8(body).unwrap();
+    // A picture's as far as it goes.
+    let body = String::from_utf8_lossy(&body).into_owned();
     Reply { status, head, body }
 }
 
@@ -460,10 +461,103 @@ fn the_page_says_nothing_about_this_pc() {
         assert!(!page.body.contains(told) && !page.head.contains(told), "{told}");
     }
     // Nothing else is there without a token.
-    for path in ["/index.html", "//", "/favicon.ico", "/manifest.webmanifest", "/api", "/api/pair", "/api/phone/hello"]
-    {
+    for path in ["/index.html", "//", "/favicon.ico", "/api", "/api/pair", "/api/phone/hello"] {
         assert_eq!(p.json("", "GET", path, &Value::Null).status, 401, "{path}");
     }
+}
+
+// ───── 11.6: the home screen ─────
+
+const HOME_FILES: [(&str, &str, &[u8]); 4] = [
+    ("/manifest.webmanifest", "application/manifest+json", include_bytes!("../console/home/manifest.webmanifest")),
+    ("/icon-192.png", "image/png", include_bytes!("../console/home/icon-192.png")),
+    ("/icon-512.png", "image/png", include_bytes!("../console/home/icon-512.png")),
+    ("/apple-touch-icon.png", "image/png", include_bytes!("../console/home/apple-touch-icon.png")),
+];
+
+#[test]
+fn the_files_of_the_home_screen_need_no_token_and_say_nothing_about_this_pc() {
+    let p = phones();
+    for (path, kind, body) in HOME_FILES {
+        let got = p.raw("GET", path, &format!("Host: {HOST}\r\n"), "");
+        assert_eq!((got.status, got.body), (200, String::from_utf8_lossy(body).into_owned()), "{path}");
+        assert!(got.head.contains(&format!("Content-Type: {kind}\r\n")), "{}", got.head);
+        assert!(got.head.contains("X-Content-Type-Options: nosniff"), "{}", got.head);
+        for told in [env!("CARGO_PKG_VERSION"), &crate::client::build_id(), HOST, "closed one", p.f.server.token()] {
+            assert!(!got.head.contains(told), "{told}");
+            assert!(!body.windows(told.len()).any(|part| part == told.as_bytes()), "{path}: {told}");
+        }
+    }
+    let manifest: Value = serde_json::from_slice(HOME_FILES[0].2).unwrap();
+    for (key, value) in [
+        ("name", "Wovi"),
+        ("short_name", "Wovi"),
+        ("start_url", "/"),
+        ("id", "/"),
+        ("display", "standalone"),
+        ("background_color", "#1a1918"),
+        ("theme_color", "#1a1918"),
+    ] {
+        assert_eq!(manifest[key], value, "{key}");
+    }
+    let icons = manifest["icons"].as_array().unwrap();
+    assert_eq!(icons.len(), 2);
+    let side = |png: &[u8]| u32::from_be_bytes(png[16..20].try_into().unwrap());
+    for icon in icons {
+        let (_, kind, png) = HOME_FILES.into_iter().find(|(path, ..)| icon["src"] == *path).unwrap();
+        assert_eq!((&icon["type"], &icon["sizes"]), (&json!(kind), &json!(format!("{0}x{0}", side(png)))));
+    }
+    assert_eq!(side(HOME_FILES[3].2), 180);
+    // The page says where they are, and lets the browser have them; the other port has neither.
+    let page = p.raw("GET", "/", &heads(""), "");
+    assert!(page.head.contains("; img-src 'self' data:; manifest-src 'self'; "), "{}", page.head);
+    assert!(page.body.contains("<link rel=\"manifest\" href=\"/manifest.webmanifest\">"));
+    assert!(page.body.contains("<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">"));
+    // Nothing that is only like them, whoever asks.
+    for path in [
+        "/icon-192.png/",
+        "//icon-192.png",
+        "/icon-192.PNG",
+        "/icon-192.png%00",
+        "/icon-180.png",
+        "/home/icon-192.png",
+        "/icons/../phone.json",
+        "/icon-192.png/../phone.json",
+        "/phone.json",
+        "/manifest.json",
+    ] {
+        assert_eq!(p.json("", "GET", path, &Value::Null).status, 401, "{path}");
+        assert_eq!(p.ask("GET", path, Value::Null).status, 403, "{path}");
+    }
+    for method in ["POST", "HEAD", "PUT", "OPTIONS"] {
+        assert_eq!(p.json("", method, "/icon-192.png", &Value::Null).status, 401, "{method}");
+    }
+}
+
+/// From the internet, from another host, stopped or not ready yet: what the page says, in one line.
+#[test]
+fn the_files_of_the_home_screen_are_refused_as_the_page_is() {
+    let p = off_phones();
+    let slow = p.tailscale.slow.lock().unwrap();
+    p.turn(true);
+    wait_until("the port", || p.f.hub.phone.number().is_some());
+    let all = |heads: &str| {
+        let page = p.raw("GET", "/", heads, "").status;
+        for (path, ..) in HOME_FILES {
+            let no = p.raw("GET", path, heads, "");
+            assert_eq!(no.status, page, "{path}");
+            assert!(no.json()["error"].is_string() && !no.body.contains('\n'), "{}", no.body);
+        }
+        page
+    };
+    assert_eq!(all(&heads("")), 503);
+    drop(slow);
+    p.ready();
+    assert_eq!(all("Host: evil\r\n"), 421);
+    assert_eq!(all(""), 421);
+    p.tailscale.public.store(true, Ordering::Relaxed);
+    assert_eq!(all(&format!("{}Tailscale-Funnel-Request: ?1\r\n", heads(""))), 403);
+    assert_eq!(all(&heads("")), 403);
 }
 
 // ───── 2a.12, 4.2: stopped, preparing ─────

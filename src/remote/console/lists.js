@@ -195,8 +195,8 @@ function questionCard(q){
   const p=q.path||{};const steps=[];if(p.first_line)steps.push(`"${p.first_line}"`);for(const a of p.agents||[])steps.push(a);
   if(steps.length>1)c.append(el("div","path",steps.join(" › ")));
   if(q.upstream_closed)c.append(el("div","gone","맡긴 요청은 이미 끝났어요. 답하면 이 에이전트만 이어서 일해요"));
-  const quote=el("div","quote");quote.append(el("div","lbl","에이전트의 질문"),el("div","txt",q.ask.question));
-  if(q.ask.context)quote.append(el("div","ctx",q.ask.context));
+  const quote=el("div","quote");quote.append(el("div","lbl","에이전트의 질문"),mdElement(q.ask.question));
+  if(q.ask.context){const ctx=el("div","ctx");ctx.append(mdElement(q.ask.context));quote.append(ctx);}
   c.append(quote);
   if(!q.blocking&&q.ask.default!=null)c.append(el("div","gone",`기본값으로 진행 중: ${q.ask.default}`));
   let choice=null;
