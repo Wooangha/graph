@@ -62,7 +62,7 @@ const parts={
       const p=await on(fx,name);
       await p.js(()=>{const s=document.createElement("style");s.textContent=".phone .p-name{font-size:25px}.phone .p-course1 text{font-size:24px}.phone .p-names>div{font-size:25px}";document.head.append(s);});await p.look();same((await looks(p)).filter(x=>/겹침|벗어남|페이지/.test(x)),[],name);
       if(name==="base"){
-        await p.shot("390-지도-글자-200");await p.js(()=>openFlow(536));await p.shows("#page","맡긴 일 12개");await wait(300);
+        await p.shot("390-지도-글자-200");await p.js(()=>flowTo(536)());await p.shows("#page","맡긴 일 12개");await wait(300);
         same(await p.js(()=>{const t=[...document.querySelectorAll(".p-course1 text")].map(e=>e.getBoundingClientRect());return t.some((a,i)=>a.right>innerWidth||t.some((b,j)=>j>i&&a.left<b.right&&b.left<a.right&&a.top<b.bottom-10&&b.top<a.bottom-10));}),false);await p.shot("390-흐름-글자-200");
       }
       await p.end();
