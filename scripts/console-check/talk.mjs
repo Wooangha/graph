@@ -147,6 +147,9 @@ const parts={
       const p=await on(fx,"quiet","#/g/g1",{height:600+(more?left+more:0)});await ask(p,text);await p.press("#page .p-item","결제를 두 단계로");await reach(p,HEAD+"?r=571");await near(()=>from(p,"결제를 두 단계로"),12);
       left=await end(p);if(more){same(left,-more);await kick(p);await wait(300);await near(()=>from(p,"결제를 두 단계로"),12);}else assert.ok(left>60,`${left}`);await p.end();
     }
+    // Away and back, with no box to write in on either side: where it was.
+    const a=await on(fx,"quiet","#/g/g1");await ask(a,"짧은 답이에요.");for(const id of [1,20])a.s.shop.set(id,{archived:true});await go(a,HEAD+"?r=571");await a.shows("#log","짧은 답이에요.");await wait(200);
+    const place=await where(a);assert.ok(place>100,`${place}`);await go(a,"#/g/g1/a/20");await a.shows("#putAway","보관한 에이전트예요");await back(a);await a.shows("#log","짧은 답이에요.");await wait(200);same(await where(a),place);await a.end();
     // Its answer and the next request at once: what is written then is followed as ever.
     const q=await on(fx,"busy",HEAD),shop=q.s.shop;await until("맨 아래",async()=>await end(q)<3);shop.finish(1,553,"짧은 답이에요.");
     const id=shop.sayTo("g1",1,"다음 것도 해 줘");shop.jobs=[shop.job(id,id,null,null,1,"다음 것도 해 줘",0,"running")];shop.set(1,{status:"running",does:"답을 쓰는 중"});await q.js(()=>{kick();});await q.shows("#log","짧은 답이에요.");await q.shows("#log","다음 것도 해 줘");

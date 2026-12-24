@@ -128,7 +128,7 @@ function noteReading(){
 // Folded text is measured, so at another width all of it is made again. What was read stays.
 function layAgain(){
   const b=$("log"),more=$("newLines").hidden,was=log.reading;
-  log.top=null;log.shown=new Map();b.replaceChildren();renderLog();
+  log.top=null;log.landed=false;log.shown=new Map();b.replaceChildren();renderLog();
   if(log.follow)return;
   if(!S.phone)$("newLines").hidden=more;
   const at=was&&log.shown.get(was.key);
