@@ -66,20 +66,22 @@ pub fn read_info(root: &std::path::Path) -> Option<DaemonInfo> {
     serde_json::from_slice(&std::fs::read(info_path(root)).ok()?).ok()
 }
 
-/// The persistent token, created on first use.
-pub fn persistent_token(root: &std::path::Path) -> String {
+/// The persistent token, created on first use from the system's random numbers. Without those there
+/// is none: nothing weaker takes its place (docs/mobile-spec.md 4.5).
+pub fn persistent_token(root: &std::path::Path) -> Result<String> {
     let path = root.join("daemon-token");
     if let Ok(t) = std::fs::read_to_string(&path) {
         let t = t.trim().to_string();
         if t.len() >= 16 {
-            return t;
+            return Ok(t);
         }
     }
-    let t = crate::remote::random_token();
+    let t = crate::phone::new_token().map_err(|e| anyhow!("no random numbers: {e}"))?;
     std::fs::create_dir_all(root).ok();
-    std::fs::write(&path, &t).ok();
-    make_private(&path);
-    t
+    if let Err(e) = store::write_atomic_private(&path, t.as_bytes()) {
+        crate::daemon_log::line(&format!("daemon-token 을 쓰지 못했어요: {e:#}"));
+    }
+    Ok(t)
 }
 
 /// Only this user may read `path` (Unix: 0600 for a file, 0700 for a folder). Windows keeps a
@@ -232,6 +234,8 @@ pub struct Hub {
     save_errors: Mutex<HashMap<String, String>>,
     /// Every graph's questions and recent replies (`GET /api/inbox`).
     inbox: Mutex<inbox::InboxCache>,
+    /// The phones' way in (docs/mobile-spec.md 4): off until the user turns it on.
+    pub phone: Arc<crate::remote::PhonePort>,
 }
 
 impl Hub {
@@ -243,6 +247,12 @@ impl Hub {
 
     /// `sources`: where the CLIs and their installers are (tests use fake ones).
     pub fn open_with(store: Store, sources: Sources) -> Result<Arc<Self>> {
+        let phone = crate::phone::PhoneLink::open(store.root());
+        Self::open_with_phone(store, sources, phone)
+    }
+
+    /// `phone`: tests give one with a Tailscale of their own.
+    pub fn open_with_phone(store: Store, sources: Sources, phone: crate::phone::PhoneLink) -> Result<Arc<Self>> {
         // Turn files (MCP config with its token) live in this store, not a shared temp folder.
         // First: the health scan checks that Codex keeps read-only agents out of this store.
         crate::runtime::set_turn_files_root(store.root());
@@ -284,6 +294,7 @@ impl Hub {
             quitting: Mutex::new(()),
             save_errors: Mutex::new(HashMap::new()),
             inbox: Mutex::default(),
+            phone: crate::remote::PhonePort::new(phone),
         });
         for meta in hub.index().graphs {
             let id = meta.id;
@@ -605,6 +616,7 @@ impl Hub {
     /// Takes no more changes, saves everything, then stops all running turns without failing
     /// their requests, so the next start can continue them.
     pub fn shutdown(&self) {
+        self.phone.end();
         // No install or update may start any more. One that runs goes on by itself.
         self.cli_jobs.close().ok();
         self.quit.store(true, Ordering::Relaxed);
@@ -936,7 +948,13 @@ pub fn run(args: &[String]) {
     crate::model::warm_agy_models();
     // A crashed daemon may have left turn files behind.
     crate::runtime::clean_stale_turn_files(&root);
-    let token = token.unwrap_or_else(|| persistent_token(&root));
+    let token = match token.map_or_else(|| persistent_token(&root), Ok) {
+        Ok(token) => token,
+        Err(e) => {
+            crate::daemon_log::line(&format!("접속 토큰을 만들지 못했어요: {e:#}"));
+            std::process::exit(1);
+        }
+    };
     let hub = match Hub::open(store) {
         Ok(h) => h,
         Err(e) => {
@@ -986,10 +1004,15 @@ pub fn run(args: &[String]) {
     println!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>"));
     println!("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
 
+    // After the app's port: while the port of before is still held, that one answers already.
+    hub.phone.start(&hub);
     while !hub.quit_requested() {
         std::thread::sleep(Duration::from_millis(700));
         hub.save_changed();
     }
+    // The phones' port first of all: the next backend needs the same one, and starts once
+    // daemon.json is gone.
+    hub.phone.end();
     // Remove daemon.json before slow shutdown work so a rapid reconnect does not attach to this dying process.
     if read_info(&root).is_some_and(|i| i.pid == std::process::id()) {
         std::fs::remove_file(info_path(&root)).ok();

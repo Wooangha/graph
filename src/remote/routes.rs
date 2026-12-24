@@ -22,7 +22,8 @@ pub(super) fn changes_state(method: &tiny_http::Method, segs: &[&str]) -> bool {
     let polls = matches!(segs, ["api", "mirror"] | ["api", "g", _, "mirror"]);
     // Nothing of these is in the last save: the stop itself, the CLIs and their check, the
     // terminal, and files that are on the disk when the call answers.
-    let not_saved = matches!(segs, ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments", ..]);
+    let not_saved =
+        matches!(segs, ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments" | "phone", ..]);
     !polls && !not_saved
 }
 
@@ -50,6 +51,8 @@ pub(super) fn route<'a>(
         (Get, ["api", "ping"]) => {
             return Ok(json!({
                 "ok": true,
+                // A phone gets less, and on its own port (mobile spec 4.4).
+                "access": "full",
                 "pid": std::process::id(),
                 "started_ms": hub.started_ms,
                 "proto": crate::daemon::PROTOCOL_VERSION,
@@ -90,6 +93,8 @@ pub(super) fn route<'a>(
         }
         (Get, ["api", "fs", "list"]) => return list_directory(query),
         (Post, ["api", "fs", "mkdir"]) => return make_directory(body),
+        // The app's phone card (mobile spec 4.7).
+        (_, ["api", "phone", rest @ ..]) => return hub.phone.app_api(method, rest, query, body),
         (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
         (Get, ["api", "quota", "claude"]) => {
             return Ok(serde_json::to_value(crate::quota::claude_quota_latest()).unwrap_or(Value::Null));
@@ -229,16 +234,10 @@ pub(super) fn route<'a>(
         }
         (Post, ["api", "request", id, "retry"]) => {
             let id = parse_id(id)?;
-            loaded.once.run(&rest.join("/"), body, |_| {
-                let receipt = rt.retry_request(id).map_err(|e| api_err(409, e.to_string()))?;
-                Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
-            })
+            loaded.once.run(&rest.join("/"), body, |_| retry_request(rt, id))
         }
         (Post, ["api", "node", id, action]) => node_action(rt, parse_id(id)?, action, body),
-        (Post, ["api", "request", id, "cancel"]) => {
-            rt.cancel_queued(parse_id(id)?).map_err(|e| api_err(409, e.to_string()))?;
-            Ok(json!({ "ok": true }))
-        }
+        (Post, ["api", "request", id, "cancel"]) => cancel_request(rt, parse_id(id)?),
         (Post, ["api", "request", id, "edit"]) => {
             let content = body["content"].as_str().unwrap_or_default().to_string();
             rt.edit_queued(parse_id(id)?, content).map_err(|e| api_err(409, e.to_string()))?;
@@ -795,6 +794,8 @@ pub(super) struct LogQuery {
     max_text: Option<usize>,
     /// Something but `since` was asked for; else the answer is what it was before there was more.
     paged: bool,
+    /// Never marks a line `cut` for its `details`: who asks doesn't get them at all.
+    without_details: bool,
 }
 
 impl LogQuery {
@@ -805,7 +806,7 @@ impl LogQuery {
         let has = |key: &str| query_get(query, key).is_some();
         if !["last", "before", "limit", "only", "max_text"].into_iter().any(has) {
             let since = query_get(query, "since").and_then(|s| s.parse().ok()).unwrap_or(0);
-            return Ok(Self { part: LogPart::Since(since), max_text: None, paged: false });
+            return Ok(Self { part: LogPart::Since(since), max_text: None, paged: false, without_details: false });
         }
         if ["since", "last", "before", "only"].into_iter().filter(|key| has(key)).count() > 1 {
             return Err(api_err(400, "only one of `since`, `last`, `before` and `only` can be asked for"));
@@ -824,12 +825,17 @@ impl LogQuery {
             LogPart::Since(query_number(query, "since")?.unwrap_or(0))
         };
         let max_text = query_number(query, "max_text")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-        Ok(Self { part, max_text, paged: true })
+        Ok(Self { part, max_text, paged: true, without_details: false })
+    }
+
+    /// For a phone (spec 3.2), which leaves the `details` out of the answer.
+    pub(super) fn without_details(self) -> Self {
+        Self { without_details: true, ..self }
     }
 }
 
 /// `e` with its text within `max` characters and without `details`, and whether that left
-/// something out. The user's words and answers stay whole.
+/// something of the text out. The user's words and answers stay whole.
 fn cut_entry(e: &LogEntry, max: usize) -> (Cow<'_, LogEntry>, bool) {
     let from_user = || e.peer.as_deref() == Some(crate::runtime::USER_NAME);
     let cuts = match e.kind {
@@ -843,7 +849,7 @@ fn cut_entry(e: &LogEntry, max: usize) -> (Cow<'_, LogEntry>, bool) {
     if !text_cut && e.details.is_none() {
         return (Cow::Borrowed(e), false);
     }
-    (Cow::Owned(LogEntry { text: text.to_string(), details: None, ..e.clone() }), true)
+    (Cow::Owned(LogEntry { text: text.to_string(), details: None, ..e.clone() }), text_cut)
 }
 
 /// The first line of the turn running now.
@@ -874,7 +880,8 @@ pub(super) fn node_log(rt: &AgentRuntime, id: u64, asked: &LogQuery) -> ApiResul
         .iter()
         .map(|e| {
             let mark = marks.get(&e.seq);
-            let (entry, cut) = asked.max_text.map_or((Cow::Borrowed(*e), false), |max| cut_entry(e, max));
+            let (entry, text_cut) = asked.max_text.map_or((Cow::Borrowed(*e), false), |max| cut_entry(e, max));
+            let cut = text_cut || (asked.max_text.is_some() && e.details.is_some() && !asked.without_details);
             ShownEntry { entry, folded_into: mark.map(|m| m.into), fold_kind: mark.map(|m| m.kind), cut }
         })
         .collect();
@@ -902,6 +909,16 @@ pub(super) fn node_log(rt: &AgentRuntime, id: u64, asked: &LogQuery) -> ApiResul
         out["running_from"] = seq.into();
     }
     Ok(out)
+}
+
+pub(super) fn retry_request(rt: &AgentRuntime, id: u64) -> ApiResult {
+    let receipt = rt.retry_request(id).map_err(|e| api_err(409, e.to_string()))?;
+    Ok(json!({ "ok": true, "request_id": receipt.request_id, "queued": receipt.queued }))
+}
+
+pub(super) fn cancel_request(rt: &AgentRuntime, id: u64) -> ApiResult {
+    rt.cancel_queued(id).map_err(|e| api_err(409, e.to_string()))?;
+    Ok(json!({ "ok": true }))
 }
 
 pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value) -> ApiResult {
@@ -989,7 +1006,7 @@ pub(super) fn node_action(rt: &AgentRuntime, id: u64, action: &str, body: &Value
 
 /// `POST /question/{id}/answer`: `{choice?, text?}` or `{delegate: true}`. A question closed
 /// already is 409 with why and how; the same answer again succeeds.
-fn answer_question(rt: &AgentRuntime, question: u64, body: &Value) -> ApiResult {
+pub(super) fn answer_question(rt: &AgentRuntime, question: u64, body: &Value) -> ApiResult {
     let answer: UserAnswer =
         serde_json::from_value(body.clone()).map_err(|e| api_err(400, format!("invalid answer: {e}")))?;
     match rt.answer_question(question, answer) {

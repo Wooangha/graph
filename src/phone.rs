@@ -13,11 +13,8 @@ mod timing;
 
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)] // the HTTP side takes these three
 pub use limits::limits;
-#[allow(unused_imports)]
-pub use link::{CodeError, HelloError, NotSaved, PairError, Paired, PhoneLink, Refusal, new_token};
-#[allow(unused_imports)]
+pub use link::{CodeError, HelloError, PairError, PhoneLink, Refusal, new_token};
 pub use timing::PortStep;
 
 /// What `/api/phone` answers (spec 4.7), and what the app's card shows. Every call that changes

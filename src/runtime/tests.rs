@@ -2566,7 +2566,7 @@ fn daemon_secrets_are_private_on_unix() {
     let root = std::env::temp_dir().join(format!("aig-private-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let token = crate::daemon::persistent_token(&root);
+    let token = crate::daemon::persistent_token(&root).unwrap();
     assert!(!token.is_empty());
     crate::daemon::make_private(&root);
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
