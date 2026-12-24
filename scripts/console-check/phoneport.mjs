@@ -16,7 +16,7 @@ export function phonePage(){
   const hash=createHash("sha256").update(script).digest("base64");
   return {html,policy:`default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`};
 }
-const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/]];
+const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+(\/flow)?|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|steer|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/]];
 const STATUS=["running","questions","errors","retrying","limited","paused"];
 const only=(o,keys)=>Object.fromEntries(keys.filter(k=>k in o).map(k=>[k,o[k]]));
 const listen=(server,port)=>new Promise((ok,no)=>{server.once("error",no);server.listen(port,"127.0.0.1",()=>ok(server.address().port));});

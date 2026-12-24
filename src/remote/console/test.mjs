@@ -6,6 +6,7 @@ import {createHash,createHmac,webcrypto} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import {Shop} from "../../../scripts/console-check/shop.mjs";
 
 const here=path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/,"$1"));
 const read=(n,port=false)=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__",port?"":"b1").replaceAll("__PHONE_PORT__",String(port));
@@ -1768,6 +1769,12 @@ test("what a request of the user's waits for (4)",()=>{
   same([{status:"error"},{status:"error",retry_at_ms:NOW},{status:"running"},null].map(n=>[lib.faceState(n),lib.heldWords(n,NOW)]),[["error","오류로 멈췄어요"],["held","곧 다시 시도해요"],["run",null],[null,null]]);
 });
 
+test("every picture that is asked for is there",()=>{
+  const names=["parts.js","home.js","chat.js","app.js","net.js","lists.js","attach.js"].flatMap(f=>[...read(f).matchAll(/\bicon\("(\w+)"/g)].map(m=>m[1]));
+  const have=new Set([...read("parts.js").split("const ICON={")[1].split("};")[0].matchAll(/(\w+):"M/g)].map(m=>m[1]));
+  assert.ok(names.length>5);same(names.filter(n=>!have.has(n)),[]);
+});
+
 test("a screen drawn again changes only what differs (3.5)",async()=>{
   const p=await openPage({hash:"#/",answer:backend().answer}),box=p.world.box=new FakeElement("div");
   const draw=code=>{vm.runInContext(`show(box,${code})`,p.world);return box.childNodes;};
@@ -1799,6 +1806,93 @@ test("the time is the PC's, and stands still while it can't be reached (3.6)",as
   const said=()=>p.world.box.textContent,was=said();
   clock.now+=2*864e5;vm.runInContext("tick()",p.world);assert.notEqual(said(),was);
   vm.runInContext("conn.since=Date.now()",p.world);const stood=pc();clock.now+=60000;assert.equal(pc(),stood);
+});
+
+test("one sentence says how the graph is, and one name has its particle (8.9.1)",()=>{
+  const at=new Date(2026,11,24,22,24).getTime(),MIN=60000,free={id:1,name:"head",status:"idle"},busy=(id,name)=>({id,name,status:"running"}),bad=(id,name)=>({id,name,status:"error"}),held=(id,name,more)=>({id,name,status:"waiting",limited:true,...more});
+  const says=(nodes,o={},b={})=>[...lib.headline({nodes,...b},{news:0,asks:0,last:null,now:at,links:false,...o})],open={jobs:[{id:1,to:1,state:"queued"}]};
+  // The one above goes before those under it.
+  same(says([busy(3,"docs"),bad(4,"qa")],{asks:1,news:1},{paused:true}),["정해 주실 것이 하나 있어요","docs가 일하고 있어요 · 새 답이 하나 있어요"]);
+  same(says([free],{asks:3}),["정해 주실 것이 3개 있어요",""]);
+  same(says([free,bad(4,"qa")],{news:2},{paused:true}),["그래프가 멈춰 있어요","새 답이 2개 있어요"]);
+  same(says([bad(1,"head"),busy(3,"docs"),busy(4,"qa")],{news:1}),["head가 오류로 멈췄어요","두 명이 일하고 있어요 · 새 답이 하나 있어요"]);
+  same(says([bad(1,"head"),bad(4,"qa")]),["2명이 오류로 멈췄어요",""]);
+  same(says([free],{news:1}),["다 됐어요","새 답이 하나 있어요"]);
+  same(says([busy(3,"docs")],{news:1}),["새 답이 왔어요","docs가 일하고 있어요"]);
+  same(says([free],{news:2},open),["새 답이 2개 왔어요",""]);
+  same(says([busy(3,"docs"),busy(4,"qa")]),["두 명이 일하고 있어요",""]);
+  same(says([busy(3,"docs"),held(5,"back-lead")]),["docs가 일하고 있어요","back-lead는 한도가 풀리면 이어서 해요"]);
+  same(says([held(5,"back-lead",{retry_at_ms:at+86*MIN})]),["한도가 풀리면 이어서 해요","오후 11:50쯤"]);
+  same(says([held(5,"back-lead")]),["한도가 풀리면 이어서 해요",""]);
+  same(says([free],{},open),["곧 이어서 해요",""]);
+  same(says([free],{last:at-15*MIN}),["지금은 모두 쉬고 있어요","마지막 일은 15분 전에 끝났어요"]);
+  same(says([free]),["무엇을 맡겨 볼까요?","할 일을 적으면 바로 시작해요"]);
+  same(says([free],{links:true}),["무엇을 맡겨 볼까요?","할 일을 적으면 이어진 에이전트와 나눠서 해요"]);
+  // Nobody archived counts.
+  same(says([{...bad(4,"qa"),archived:true}]),["무엇을 맡겨 볼까요?","할 일을 적으면 바로 시작해요"]);
+  same(["head","design-lead","김","개발팀","agent-1"].map(n=>[lib.subject(n),lib.topic(n)]),[["head가","head는"],["design-lead가","design-lead는"],["김이","김은"],["개발팀이","개발팀은"],["agent-1이","agent-1은"]]);
+});
+
+test("whom the middle of the floor speaks to (8.9.2)",()=>{
+  const all=(...ids)=>ids.map(id=>({id,name:"a"+id,status:"idle"})),map=(edges,groups=[])=>({edges,groups});
+  assert.equal(lib.talkTo({nodes:all(1,2,3),talk:3},map([[1,2],[1,3]])),3,"spoken to last");
+  assert.equal(lib.talkTo({nodes:all(1,2,3),talk:9},map([[2,1],[2,3]])),2,"gone: the middle");
+  assert.equal(lib.talkTo({nodes:[...all(1,2),{id:3,name:"x",status:"idle",archived:true}],talk:3},map([[1,2]])),1,"archived");
+  assert.equal(lib.talkTo({nodes:all(1,2,3)},map([[3,1],[1,2]])),3,"a line begins with it");
+  assert.equal(lib.talkTo({nodes:all(1,2,3)},map([])),1,"joined to nothing");
+  assert.equal(lib.talkTo({nodes:all(1,2,3,4)},map([[4,1],[4,2],[4,3]])),4,"not one of the ends");
+  assert.equal(lib.talkTo({nodes:all(4,2)},null),2);assert.equal(lib.talkTo({nodes:[]},map([])),null);
+  // A group is spoken to through its head.
+  assert.equal(lib.talkTo({nodes:all(1,2,3,4,5)},map([[9,1],[9,2]],[{id:9,members:[5,3,4]}])),5);
+});
+
+// The invented shop, asked as the page asks: `mark` keeps which answers were read.
+async function openShop(state,hash="#/g/g1",local=new Map([["wovi.read",JSON.stringify({g1:{since:0,ids:[536,530]},g2:{since:0,ids:[31]},g3:{since:0,ids:[12]}})]])){
+  const shop=new Shop(state),p=await openPage({hash,local,clock:{now:shop.now},answer:async(method,path,body)=>{
+    try{return {body:await shop.call(method,path,body)};}catch(e){const no=/ (\d{3}) (\{.*)$/s.exec(e.message);if(!no)throw e;return {status:Number(no[1]),body:JSON.parse(no[2])};}}});
+  p.shop=shop;p.page=()=>p.get("page").textContent;p.hash=()=>p.world.location.hash;
+  p.push=async(text,where="page")=>{const e=everyOne(p.get(where)).find(e=>e.onclick&&!e.disabled&&e.textContent.includes(text));assert.ok(e,text+" in "+p.get(where).textContent);await e.onclick({target:e,currentTarget:e,preventDefault(){}});await p.settle();await p.settle();};
+  await p.look();return p;
+}
+test("a question is answered from the home, or on its own page, and the next one comes (8.4, 8.6)",async()=>{
+  const p=await openShop("many"),sent=()=>p.shop.posts;
+  assert.match(p.page(),/정해 주실 것이 3개 있어요/);
+  await p.push("지금처럼 가입 먼저");same(sent(),[]);
+  p.shop.set(7,{says:"딴 말"});await p.look();
+  await p.push("보내기");same(sent().map(x=>[x.graph,x.path,x.body.choice]),[["g1","question/554/answer","지금처럼 가입 먼저"]]);
+  assert.match(p.get("toast").textContent,/답을 보냈어요지금처럼 가입 먼저/);
+  assert.match(p.page(),/정해 주실 것이 2개 있어요/);assert.doesNotMatch(p.page(),/회원이 아닌 손님도/);
+  await goTo(p,"#/g/g2/q/31");await p.push("이주일");await p.push("보내기","bottom");
+  same([sent()[1].graph,sent()[1].body.choice,p.hash()],["g2","이주일","#/g/g1/q/565"]);
+  // Refused, or lost: said where it was sent from, and what was chosen stays.
+  await goTo(p,"#/g/g1/q/566");await p.push("만들지 않기");p.shop.call=async()=>{throw new TypeError("network");};
+  await p.push("보내기","bottom");assert.match(p.get("bottom").textContent,/보내지 못했어요. 다시 보내 주세요/);
+  assert.ok(everyOne(p.get("page")).some(e=>e.attrs["aria-checked"]==="true"&&e.textContent.includes("만들지 않기")));
+});
+
+test("words for a question that was closed meanwhile go to the chat (8.6)",async()=>{
+  const p=await openShop("base","#/g/g1/q/554"),text=()=>everyOne(p.get("page")).find(e=>e.tag==="textarea");
+  text().value="전화로도 받아요";text().oninput({target:text()});await p.settle();
+  p.shop.asks=[];await p.push("보내기","bottom");
+  assert.match(p.get("bottom").textContent,/질문이 이미 닫혔어요대화로 보내기/);assert.equal(text().value,"전화로도 받아요");
+  await p.push("대화로 보내기","bottom");same([p.hash(),p.get("msg").value],["#/g/g1/a/1","전화로도 받아요"]);
+  same(p.shop.posts.filter(x=>!/answer$/.test(x.path)),[]);
+});
+
+test("what stops something asks first, in a sheet (8.8)",async()=>{
+  const p=await openShop("busy","#/g/g1/a/7"),paths=()=>p.shop.posts.map(x=>x.path);
+  vm.runInContext("stopAgent(nodeOf(7))",p.world);await p.settle();
+  assert.match(p.get("sheet").textContent,/design-lead의 일을 중지할까요\?/);same(paths(),[]);
+  await p.push("계속하기","sheet");same(paths(),[]);
+  vm.runInContext("stopAgent(nodeOf(7))",p.world);await p.settle();await p.push("중지","sheet");same(paths(),["node/7/stop"]);
+});
+
+test("an answer read is no news, also for a page opened later (8.3)",async()=>{
+  const old=new Shop("fresh").replies.filter(r=>r.graph==="g1"&&r.id!==536).map(r=>r.id),read={g1:{since:0,ids:old},g2:{since:0,ids:[31]},g3:{since:0,ids:[12]}},local=new Map([["wovi.read",JSON.stringify(read)]]),p=await openShop("fresh","#/g/g1",local);
+  assert.match(p.page(),/^다 됐어요새 답이 하나 있어요/);
+  // One that never saw this graph has none.
+  const q=await openShop("fresh","#/g/g1",new Map());assert.match(q.page(),/^지금은 모두 쉬고 있어요/);
+  local.set("wovi.read",JSON.stringify({...read,g1:{since:0,ids:[...old,536]}}));await p.look();assert.match(p.page(),/^지금은 모두 쉬고 있어요/,"read in another tab");
 });
 
 test("the phone's style is for the phone's sizes only, and no two files name the same (3.7.5)",()=>{

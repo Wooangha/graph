@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import {FakePort} from "./phoneport.mjs";
 import {Shop} from "./shop.mjs";
 const DEVICE={id:"0123456789abcdef",token:"ab".repeat(32)};
+export const KEPT=JSON.stringify(DEVICE);
 export class Stage{
   constructor(state){this.shop=new Shop(state);this.port=new FakePort(this.shop);this.port.devices.set(DEVICE.id,{name:"시험",key:createHash("sha256").update(DEVICE.token).digest()});this.down=false;}
   async start(){

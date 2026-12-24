@@ -121,14 +121,14 @@ function boxLinks(map,here){
   return near;
 }
 // The agent the middle of the floor leads to: whom the user spoke to last, else the one in the
-// middle of the graph: joined to most of those that are joined to others themselves; of a graph in
-// one line, the one it begins with.
+// middle of the graph (10.2): joined to most of those that are joined to others themselves, and never
+// an end while there is another; of a graph in one line, the one it begins with.
 function talkTo(brief,map){
   const here=brief.nodes.filter(n=>!n.archived).map(n=>n.id);
   if(brief.talk!=null&&here.includes(brief.talk))return brief.talk;
   if(!map||!here.length)return here.length?Math.min(...here):null;
   const near=boxLinks(map,here),into=new Set(map.edges.map(e=>e[1]));
-  const rank=id=>{const n=[...near.get(id)];return [n.filter(x=>near.get(x).size>1).length,n.length,into.has(id)?0:1,-id];};
+  const rank=id=>{const n=[...near.get(id)];return [n.length<2?-1:n.filter(x=>near.get(x).size>1).length,n.length,into.has(id)?0:1,-id];};
   let best=[...near.keys()].sort((a,b)=>{const x=rank(a),y=rank(b),i=x.findIndex((v,k)=>v!==y[k]);return i<0?0:y[i]-x[i];})[0];
   const ends=[...near.keys()].filter(id=>near.get(id).size===1),joints=[...near.values()].reduce((n,x)=>n+x.size,0)/2;
   if(near.size>2&&ends.length===2&&joints===near.size-1&&[...near.values()].every(n=>n.size===1||n.size===2))best=ends.find(id=>!into.has(id))??best;

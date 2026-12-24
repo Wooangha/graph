@@ -55,8 +55,8 @@ function repliesHere(){return (S.inbox?S.inbox.replies:[]).filter(r=>r.graph===S
 let opened={text:null,by:{}};
 // Another tab of this phone may have written there.
 function marksHere(){
-  let text=opened.text;try{text=localStorage.getItem("wovi.read");}catch(e){}
-  if(text!==opened.text&&text!==null)opened={text,by:readMarks(text)};
+  let text="";try{text=String(localStorage.getItem("wovi.read")||"");}catch(e){}
+  if(text&&text!==opened.text)opened={text,by:readMarks(text)};
   return opened.by;
 }
 function keepMarks(){opened.text=JSON.stringify(opened.by);try{localStorage.setItem("wovi.read",JSON.stringify(opened.by));}catch(e){}}
@@ -437,9 +437,16 @@ function atPlace(r,back){$("page").scrollTop=back&&places.get(routeHash(r))||0;}
 
 // ── what is said for a moment (3.4) ──
 // On a phone: over the floor, or over what one writes in. `more`: {face, sub, on}.
+// Over the floor, and over what stands on it (a band over the box, what the graph says of the one
+// chosen): the buttons there stay in reach.
+function seatToast(){
+  if(!S.phone)return;
+  const tops=["mapPanel","queue","askBand","steerBand","sendFail","chips","composer","bottom"].map(id=>$(id).getBoundingClientRect()).filter(r=>r.height).map(r=>r.top);
+  $("toast").style.bottom=(tops.length?Math.max(0,innerHeight-Math.min(...tops)):0)+10+"px";
+}
 function dressToast(t,text,more){
-  const {face:who,sub,on}=more||{},floor=[$("bottom"),$("composer")].map(e=>e.getBoundingClientRect()).find(r=>r.height);
-  t.style.bottom=(floor?Math.max(0,innerHeight-floor.top):0)+10+"px";
+  const {face:who,sub,on}=more||{};
+  seatToast();
   t.replaceChildren(h(on?"button":"div",{class:"p-toast"+(on?" p-press":""),on:on&&(()=>{t.classList.remove("on");on();})},who,h("span",{class:"p-grow"},h("span",{class:"p-b"+(sub?" p-one":"")},text),sub&&h("span",{class:"p-by p-one"},sub))));
 }
 // What ended while something else was looked at. `was`: the replies known before.

@@ -184,6 +184,7 @@ function render(){
   renderMap();backToPlace();
   if(!S.phone)renderNodeBar();
   if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();keepEnd();}
+  seatToast();
   watchAnswers();
 }
 // Where each of a graph's tabs was scrolled to: one that isn't shown loses that.

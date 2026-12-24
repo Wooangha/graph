@@ -69,9 +69,11 @@ export class Proxy{
 export class Browser{
   // A tab hides the one opened before it; pages used side by side need a `window` each.
   kind="tab";
+  // More of Firefox's own settings, before `start`.
+  prefs={};
   async start(){
     this.dir=fs.mkdtempSync(path.join(root,"fx-"));
-    fs.writeFileSync(path.join(this.dir,"user.js"),'user_pref("browser.shell.checkDefaultBrowser",false);user_pref("datareporting.policy.dataSubmissionEnabled",false);user_pref("app.update.enabled",false);user_pref("browser.startup.page",0);user_pref("network.captive-portal-service.enabled",false);user_pref("network.connectivity-service.enabled",false);user_pref("browser.tabs.unloadOnLowMemory",false);\n');
+    fs.writeFileSync(path.join(this.dir,"user.js"),'user_pref("browser.shell.checkDefaultBrowser",false);user_pref("datareporting.policy.dataSubmissionEnabled",false);user_pref("app.update.enabled",false);user_pref("browser.startup.page",0);user_pref("network.captive-portal-service.enabled",false);user_pref("network.connectivity-service.enabled",false);user_pref("browser.tabs.unloadOnLowMemory",false);\n'+Object.entries(this.prefs).map(([k,v])=>`user_pref(${JSON.stringify(k)},${JSON.stringify(v)});\n`).join(""));
     this.child=spawn("/usr/bin/firefox",["--headless","--no-remote","--profile",this.dir,"--remote-debugging-port=0"],{env:{...process.env,HOME:this.dir,MOZ_HEADLESS:"1"},stdio:["ignore","pipe","pipe"]});
     const url=await new Promise((ok,no)=>{let t="";const see=d=>{t+=d;const m=t.match(/WebDriver BiDi listening on (ws:\S+)/);if(m)ok(m[1]);};this.child.stderr.on("data",see);this.child.stdout.on("data",see);setTimeout(()=>no(new Error("Firefox가 안 켜졌어요 "+t)),40000);});
     this.ws=new WebSocket(url+"/session");await new Promise((ok,no)=>{this.ws.onopen=ok;this.ws.onerror=no;});

@@ -350,6 +350,7 @@ function renderComposer(){
   band($("steerBand"),steer,()=>send("steer"));
   renderChips();syncSend();
   if($("msg").offsetWidth!==msgWidth)growComposer();
+  seatToast();
 }
 function hasWords(){return !!$("msg").value.trim()||filesOf(draft).length>0;}
 function canSend(){return online()&&S.route.agent!==null&&S.brief!==null;}
