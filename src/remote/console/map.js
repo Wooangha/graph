@@ -73,7 +73,7 @@ function writeRows(by){
     const on=!!plan.pick&&plan.pick.box===r.box.id&&plan.pick.agent===r.agent;
     r.row.setAttribute("aria-pressed",String(on));
     if(r.agent===null)continue;
-    const n=by.get(r.agent),[cls,text]=agentBadge(n),now=n.status==="running"&&n.now||"";
+    const n=by.get(r.agent),[cls,text]=agentBadge(n),now=n.status==="running"&&doingOf(n)||"";
     setText(r.name,(r.box.leader===r.agent?"★ ":"")+n.name);setText(r.state,text);r.state.className="st "+cls;
     setText(r.now,now);r.now.hidden=!now;
     r.row.setAttribute("aria-label",[n.name,text,r.box.name!==null?r.box.name+" 그룹":null].filter(Boolean).join(", "));

@@ -168,9 +168,8 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                         Some(_) => Err("list_peers `include_archived` must be a boolean".to_string()),
                     },
                     "send_message" => match (args["target"].as_str().or(args["to"].as_str()), content) {
-                        (Some(t), Some(c)) => {
-                            for_request(args, "send_message").and_then(|r| rt.tool_send_for(node, t, c, r))
-                        }
+                        (Some(t), Some(c)) => for_request(args, "send_message")
+                            .and_then(|r| rt.tool_send_for(node, t, c, r, args["title"].as_str())),
                         _ => Err("send_message needs `target` and `content`".to_string()),
                     },
                     "notify" => match (args["target"].as_str().or(args["to"].as_str()), content) {
@@ -229,7 +228,9 @@ fn handle(rt: &AgentRuntime, node: u64, msg: Value) -> Option<Value> {
                                     Err("post_group `ttl_min` needs `fyi: true`".to_string())
                                 }
                                 None | Some(Value::Null | Value::Bool(false)) => for_request(args, "post_group")
-                                    .and_then(|r| rt.tool_post_group_for(node, c, &mentions, r)),
+                                    .and_then(|r| {
+                                        rt.tool_post_group_for(node, c, &mentions, r, args["title"].as_str())
+                                    }),
                                 Some(Value::Bool(true)) if !args["for_request"].is_null() => {
                                     Err("post_group `for_request` is for requests, not with `fyi: true`".to_string())
                                 }
@@ -380,6 +381,7 @@ pub(crate) fn tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "Peer name or id (see list_peers)." },
+                    "title": { "type": "string", "description": "Always give one. What you ask for, in a few words: the user sees it as the name of this work. Name the work and what it is about, in the user's language, up to 30 characters, like \"첨부 올리기 검토\" or \"Fix the login test\". No request ids, paths, greetings or markdown. The peer doesn't see it, so say everything in `content` too." },
                     "content": { "type": "string", "description": "The request. Include all context the peer needs." },
                     "for_request": { "type": "integer", "description": "Optional. An open request sent to you that this one is for. Defaults to the request of this turn." }
                 },
@@ -464,6 +466,7 @@ pub(crate) fn tool_defs() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "title": { "type": "string", "description": "Always give one, but not with `fyi`. What you ask for, in a few words, as the user will see it (see send_message)." },
                     "content": { "type": "string", "description": "The request, with all context the members need." },
                     "mentions": { "type": "array", "items": { "type": "string" }, "description": "Member names to address. Omit for the whole group." },
                     "fyi": { "type": "boolean", "default": false, "description": "Leave a notice instead of sending requests: no turn, no reply." },
@@ -764,6 +767,53 @@ mod tests {
                 .unwrap()
                 .contains(&json!(""))
         );
+    }
+
+    /// Phone-screens spec 2.7, 1: whatever stands in `title`, the request is made; the agent it
+    /// goes to isn't told the title.
+    #[test]
+    fn a_request_takes_the_title_its_sender_gives() {
+        let mut graph = Graph::default();
+        let gid = graph.add_group(crate::model::GroupKind::Array, 2, Runtime::ClaudeCli, 0., 0.);
+        let members = graph.group(gid).unwrap().members.clone();
+        let rt = AgentRuntime::inert();
+        rt.sync_graph(&graph);
+        let to = graph.node(members[1]).unwrap().name.clone();
+        let long = "가".repeat(41);
+        for (given, kept) in [
+            (json!("첨부 올리기 검토"), Some("첨부 올리기 검토".to_string())),
+            (json!(long), Some(format!("{}…", "가".repeat(39)))),
+            (json!("Fix the\nlogin test"), Some("Fix the login test".into())),
+            (json!("숨은\u{200B}\u{202E} 문자"), Some("숨은 문자".into())),
+            (json!("**"), Some("**".into())),
+            (json!("\u{3164}"), None),
+            (json!(""), None),
+            (json!(7), None),
+            (json!(["x"]), None),
+            (Value::Null, None),
+        ] {
+            let mut args = json!({ "target": to, "content": "로그인 시험을 고쳐 주세요.", "title": given });
+            let sent = success(&rt, members[0], "send_message", args.clone())["request_id"].as_u64().unwrap();
+            args.as_object_mut().unwrap().remove("target");
+            let posted = success(&rt, members[0], "post_group", args)["sent"][0]["request_id"].as_u64().unwrap();
+            let s = rt.lock();
+            assert_eq!((&s.requests[&sent].title, &s.requests[&posted].title), (&kept, &kept), "{given}");
+        }
+        for args in [json!({ "target": to, "content": "x" }), json!({ "to": to, "message": "x" })] {
+            let id = success(&rt, members[0], "send_message", args)["request_id"].as_u64().unwrap();
+            assert_eq!(rt.lock().requests[&id].title, None);
+        }
+        // A notice has none, and is no worse for one.
+        let before = rt.lock().requests.len();
+        success(&rt, members[0], "post_group", json!({ "content": "x", "fyi": true, "title": "소식" }));
+        assert_eq!(rt.lock().requests.len(), before);
+        // Asked for in words only: a CLI that checks calls would refuse one without it.
+        let defs = tool_defs();
+        for (tool, required) in [("send_message", json!(["target", "content"])), ("post_group", json!(["content"]))] {
+            let schema = &defs.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"];
+            assert_eq!(schema["required"], required);
+            assert!(schema["properties"]["title"]["description"].as_str().unwrap().starts_with("Always give one"));
+        }
     }
 
     /// For every agent, also one that may only read; as text, not as a quoted string.

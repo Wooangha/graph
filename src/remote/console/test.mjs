@@ -1530,7 +1530,8 @@ test("boxes with no edge, turning edges, nine in a layer, nobody (criterion 1)",
 });
 
 test("one line about an agent, and how long ago",()=>{
-  for(const [n,line] of [[{asks:"바꿀까요?"},"질문: 바꿀까요?"],[{now:"시험을 돌려요"},"시험을 돌려요"],[{last:"통과"},"통과"],[{},null]])assert.equal(lib.agentLine(n),line);
+  for(const [n,line] of [[{asks:"바꿀까요?"},"질문: 바꿀까요?"],[{now:"시험을 돌려요"},"시험을 돌려요"],[{does:"명령 실행 중",now:"Bash",last:"통과"},"명령 실행 중"],
+    [{says:"시험부터 봅니다",does:"명령 실행 중"},"시험부터 봅니다"],[{asks:"바꿀까요?",says:"x",does:"y"},"질문: 바꿀까요?"],[{last:"통과"},"통과"],[{},null]])assert.equal(lib.agentLine(n),line);
   const now=1e12,min=60000;
   same([0,59e3,-5000,14*min,59*min,60*min,47*60*min/2,48*60*min].map(ms=>lib.agoShort(now-ms,now)),["방금","방금","방금","14분","59분","1시간","23시간","2일"]);
   for(const bad of [null,"","x","1","{}",'{"since":"x","graphs":{}}','{"since":1}'])assert.equal(lib.readSeen(bad),null,bad);
@@ -1566,10 +1567,10 @@ test("the graph is asked for once, and a state moves nothing (criterion 5)",asyn
   same(p.get("mapBox").buttons().map(x=>x.attrs["aria-label"]).slice(0,3),["moderator, 대기","head, 대기","idea-claude, 대기"]);
   const head=inMap(p,"head"),core=inMap(p,"dev-core"),places=()=>JSON.stringify(p.get("mapBox").childNodes.map(c=>({...c.style})));
   const was=places();
-  b.nodes={1:{status:"running",now:"답을 쓰는 중"},4:{status:"waiting",waiting_for_user:true,asks:"바꿀까요?"}};b.live=[[1,2]];
+  b.nodes={1:{status:"running",does:"답 쓰는 중"},4:{status:"waiting",waiting_for_user:true,asks:"바꿀까요?"}};b.live=[[1,2]];
   for(let i=0;i<5;i++)await p.look();
   assert.equal(b.asked,1);assert.equal(places(),was);
-  assert.equal(inMap(p,"head"),head);assert.equal(head.textContent,"head실행 중답을 쓰는 중");
+  assert.equal(inMap(p,"head"),head);assert.equal(head.textContent,"head실행 중답 쓰는 중");
   assert.equal(core.attrs["aria-label"],"dev-core, 질문 대기, dev 그룹");
   assert.equal(inMap(p,"dev-lead").childNodes[0].childNodes[0].textContent,"★ dev-lead");
   const lines=()=>p.get("mapBox").childNodes[0].childNodes.map(g=>g.className);
@@ -1658,7 +1659,7 @@ test("a new answer has its mark until its chat was seen (criterion 6)",async()=>
   assert.equal(row.childNodes[0].childNodes[0].childNodes[0].attrs["aria-label"],"새 답");
   assert.equal(row.textContent,"head대기새 답방금");
   // At work again: what it said before is still not seen.
-  b.nodes[1]={status:"running",now:"시험을 돌려요",queued:2};await p.look();
+  b.nodes[1]={status:"running",does:"명령 실행 중",says:"시험을 돌려요",queued:2};await p.look();
   same(marks(p),[1,4]);
   assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===1).textContent,"head대기열 2실행 중시험을 돌려요");
   // Another graph in between changes nothing.

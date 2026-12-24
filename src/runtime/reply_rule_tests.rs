@@ -638,7 +638,17 @@ fn a_reply_for_a_parent_that_ran_out_of_time_keeps_its_text() {
 // Stage 2: `for_request` (spec 2.4).
 
 fn send_for(t: &Team, to: &str, for_request: Option<u64>) -> Result<u64, String> {
-    t.rt.tool_send_for(t.lead, to, "part", for_request).map(|out| out["request_id"].as_u64().unwrap())
+    t.rt.tool_send_for(t.lead, to, "part", for_request, None).map(|out| out["request_id"].as_u64().unwrap())
+}
+
+/// Phone-screens spec 2.7, 1: the title is for the user; who gets the request reads only its words.
+#[test]
+fn the_receiver_is_not_told_the_title_of_a_request() {
+    let t = team();
+    t.rt.tool_send_for(t.boss, "lead", "build the page", None, Some("TITLE of the work")).unwrap();
+    let job = only(t.tick(0), t.lead);
+    assert!(job.prompt.contains("build the page") && !job.prompt.contains("TITLE"), "{}", job.prompt);
+    assert!(t.log(t.lead).iter().chain(&t.log(t.boss)).all(|e| !e.text.contains("TITLE")));
 }
 
 /// Test 14: a request sent in request 2's turn belongs to 2, or to 1 with `for_request: 1`; then
@@ -719,7 +729,7 @@ fn for_request_must_be_an_open_request_the_sender_has_read() {
     let before = rt.lock().requests.len();
     for bad in [done, others, unread, 999] {
         assert_eq!(
-            rt.tool_post_group_for(m[0], "split it", &[], Some(bad)).unwrap_err(),
+            rt.tool_post_group_for(m[0], "split it", &[], Some(bad), None).unwrap_err(),
             format!("for_request {bad} must be an open request sent to you that you have started")
         );
     }

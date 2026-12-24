@@ -39,6 +39,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     (r#"Get ["api", "graphs"]"#, &["GET graphs"]),
     (r#"Get ["api", "inbox"]"#, &["GET inbox"]),
     (r#"Get ["api", "g", gid, "request", id]"#, &["GET request/900"]),
+    (r#"Get ["api", "g", gid, "request", id, "flow"]"#, &["GET request/900/flow"]),
     (r#"Get ["api", "g", gid, "brief"]"#, &["GET brief?node={node}"]),
     (r#"Get ["api", "g", gid, "map"]"#, &["GET map"]),
     (r#"Post ["api", "g", gid, "open"]"#, &["POST open"]),
@@ -127,6 +128,7 @@ const ALLOWED: &[&str] = &[
     "GET /api/g/{g}/map",
     "GET /api/g/{g}/requests",
     "GET /api/g/{g}/request/900",
+    "GET /api/g/{g}/request/900/flow",
     "GET /api/g/{g}/node/{node}/log",
     "POST /api/g/{g}/node/{node}/message",
     "POST /api/g/{g}/node/{node}/steer",
@@ -417,9 +419,9 @@ fn what_a_phone_gets_has_nothing_private_in_it() {
     // An error is told by its state, never in its words.
     let brief = of("GET /api/g/{g}/brief?node={node}");
     assert_eq!(brief["nodes"][1]["status"], "error");
-    assert!(["asks", "now", "last"].iter().all(|line| brief["nodes"][1].get(line).is_none()), "{brief}");
+    assert!(["asks", "now", "says", "last"].iter().all(|line| brief["nodes"][1].get(line).is_none()), "{brief}");
     let inbox = of("GET /api/inbox");
-    assert_eq!(keys(&inbox), ["questions"]);
+    assert_eq!(keys(&inbox), ["questions", "replies"]);
     assert_eq!(
         (&inbox["questions"][0]["id"], &inbox["questions"][0]["ask"]["options"][1]),
         (&json!(901), &json!({ "label": "no" }))
@@ -471,7 +473,8 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
     p.f.rt.steer(p.f.node, "words".into(), None, Some(900)).unwrap();
     let b = p.app("GET", &p.graph("brief"), None);
     assert!(b["nodes"][0]["asks"].is_string() && b["nodes"][1]["last"] == "done" && b["live"].is_array(), "{b}");
-    for path in ["brief", "map", &format!("brief?node={}", p.f.node), "requests", "request/900"] {
+    assert!(b["jobs"].is_array() && b["talk"] == p.f.node && b["nodes"][0]["does"].is_string(), "{b}");
+    for path in ["brief", "map", &format!("brief?node={}", p.f.node), "requests", "request/900", "request/900/flow"] {
         let (mine, phone) = (p.app("GET", &p.graph(path), None), p.ask("GET", &p.graph(path), Value::Null).json());
         let (mut mine, mut phone) = (mine, phone);
         // The questions in full have more in the app: which question it is asked to, and how it ended.
@@ -479,6 +482,10 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
             if let Some(ask) = v.get_mut("ask").and_then(Value::as_object_mut) {
                 ask.remove("to_user");
             }
+        }
+        // The only field of a brief that phones don't get (phone-screens spec 2.6).
+        for n in mine.get_mut("nodes").and_then(Value::as_array_mut).into_iter().flatten() {
+            n.as_object_mut().unwrap().remove("now");
         }
         assert_eq!(phone, mine, "{path}: a field the page may use is missing");
     }
@@ -533,6 +540,7 @@ fn a_closed_graph_is_opened_by_its_button_only() {
         ("GET", "map"),
         ("GET", "requests"),
         ("GET", "request/1"),
+        ("GET", "request/1/flow"),
         ("GET", "node/1/log"),
         ("POST", "node/1/message"),
         ("POST", "node/1/steer"),

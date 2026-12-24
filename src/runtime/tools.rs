@@ -124,22 +124,24 @@ impl AgentRuntime {
     /// For the request of this turn; tests send this way.
     #[cfg(test)]
     pub fn tool_send(&self, node: u64, target: &str, content: &str) -> Result<Value, String> {
-        self.tool_send_for(node, target, content, None)
+        self.tool_send_for(node, target, content, None, None)
     }
 
     /// `send_message`, for the open request `for_request` of `node`'s (reply-rules spec 2.4), or
-    /// for the request of its turn.
+    /// for the request of its turn. `title`: what the user's screens call it.
     pub fn tool_send_for(
         &self,
         node: u64,
         target: &str,
         content: &str,
         for_request: Option<ReqId>,
+        title: Option<&str>,
     ) -> Result<Value, String> {
         let mut s = self.lock();
         let to = reachable(&s, node, target)?;
         let parent = parent_for(&mut s, node, for_request)?;
         let id = s.new_request(Party::Node(node), to, content.to_string(), parent);
+        name_request(&mut s, id, title);
         let to_name = s.name(to);
         let warning = limit_warning(&mut s, to, id);
         let line = format!("→ {to_name} (req {id}): {content}");
@@ -553,7 +555,7 @@ impl AgentRuntime {
     /// For the request of this turn; tests send this way.
     #[cfg(test)]
     pub fn tool_post_group(&self, caller: u64, content: &str, mentions: &[String]) -> Result<Value, String> {
-        self.tool_post_group_for(caller, content, mentions, None)
+        self.tool_post_group_for(caller, content, mentions, None, None)
     }
 
     /// `post_group`: sends the same request to group mates (all, or the mentioned ones).
@@ -566,6 +568,7 @@ impl AgentRuntime {
         content: &str,
         mentions: &[String],
         for_request: Option<ReqId>,
+        title: Option<&str>,
     ) -> Result<Value, String> {
         let mut s = self.lock();
         let (targets, peer) = group_post_targets(&s, caller, mentions)?;
@@ -574,6 +577,7 @@ impl AgentRuntime {
         let mut warnings = Vec::new();
         for &t in &targets {
             let id = s.new_request(Party::Node(caller), t, content.to_string(), parent);
+            name_request(&mut s, id, title);
             ids.push(json!({ "to": s.name(t), "request_id": id }));
             warnings.extend(limit_warning(&mut s, t, id));
         }
@@ -605,6 +609,14 @@ impl AgentRuntime {
         drop(s);
         self.bump();
         Ok(json!({ "ok": true, "archived": target_name }))
+    }
+}
+
+/// Gives `request` the title its sender wrote, if something of it can be read. A bad one is no
+/// reason to turn the request down (phone-screens spec 2.1).
+fn name_request(s: &mut State, request: ReqId, title: Option<&str>) {
+    if let Some(r) = s.requests.get_mut(&request) {
+        r.title = title.and_then(super::given_title);
     }
 }
 

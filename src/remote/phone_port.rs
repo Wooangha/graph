@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, MutexGuard, PoisonError, Weak};
 
@@ -431,7 +432,10 @@ impl PhonePort {
             Asked::Graphs => Ok(graphs(hub)),
             Asked::Inbox => {
                 let inbox = serde_json::to_value(hub.inbox()).map_err(|e| No::failed(&e))?;
-                Ok(json!({ "questions": each(&inbox["questions"], question) }))
+                Ok(json!({
+                    "questions": each(&inbox["questions"], question),
+                    "replies": replies(&inbox["replies"]),
+                }))
             }
             Asked::Me => {
                 self.disconnect(device);
@@ -457,6 +461,11 @@ impl PhonePort {
                 loaded(hub, graph)?;
                 let whole = hub.request_text(graph, number(id)?).ok_or_else(No::missing)?;
                 Ok(whole_request(&serde_json::to_value(whole).map_err(|e| No::failed(&e))?))
+            }
+            Asked::Flow(graph, id) => {
+                let id = number(id)?;
+                let flow = flow(&loaded(hub, graph)?.rt.lock(), id);
+                Ok(flow_of(&flow.ok_or_else(No::missing)?))
             }
             Asked::Log(graph, node) => {
                 let asked = LogQuery::parse(query)?.without_details();
@@ -617,6 +626,7 @@ enum Asked<'a> {
     Map(&'a str),
     Requests(&'a str),
     Request(&'a str, &'a str),
+    Flow(&'a str, &'a str),
     Log(&'a str, &'a str),
     Do(&'a str, Act<'a>),
     NewUpload,
@@ -651,6 +661,7 @@ impl<'a> Asked<'a> {
             (Get, ["api", "g", graph, "map"]) => Self::Map(graph),
             (Get, ["api", "g", graph, "requests"]) => Self::Requests(graph),
             (Get, ["api", "g", graph, "request", id]) => Self::Request(graph, id),
+            (Get, ["api", "g", graph, "request", id, "flow"]) => Self::Flow(graph, id),
             (Get, ["api", "g", graph, "node", id, "log"]) => Self::Log(graph, id),
             (Post, ["api", "g", graph, "node", id, "message"]) => Self::Do(graph, Act::Message(id)),
             (Post, ["api", "g", graph, "node", id, "steer"]) => Self::Do(graph, Act::Steer(id)),
@@ -939,6 +950,45 @@ fn ask(ask: &Value) -> Value {
     out
 }
 
+/// The newest of each graph, with no more of an answer than its first line: also of a graph that
+/// isn't open (phone-screens spec 2.5).
+fn replies(list: &Value) -> Value {
+    const OF_A_GRAPH: usize = 10;
+    let fields = [
+        "graph",
+        "graph_name",
+        "id",
+        "node",
+        "name",
+        "kind",
+        "finished_ms",
+        "created_ms",
+        "title",
+        "first",
+        "jobs",
+        "agents",
+        "who",
+    ];
+    let mut given: HashMap<&str, usize> = HashMap::new();
+    let list = list.as_array().into_iter().flatten().filter(|r| {
+        let of = given.entry(r["graph"].as_str().unwrap_or_default()).or_default();
+        *of += 1;
+        *of <= OF_A_GRAPH
+    });
+    list.map(|r| pick(r, &fields)).collect()
+}
+
+/// A request as the home screen and its flow show it (phone-screens spec 2.3).
+fn job(j: &Value) -> Value {
+    pick(j, &["id", "root", "up", "from", "to", "title", "ms", "state", "end", "done"])
+}
+
+fn flow_of(v: &Value) -> Value {
+    let mut out = pick(v, &["id", "more"]);
+    within(&mut out, v, "jobs", |jobs| each(jobs, job));
+    out
+}
+
 fn brief_of(v: &Value) -> Value {
     let mut out = pick(
         v,
@@ -957,8 +1007,11 @@ fn brief_of(v: &Value) -> Value {
             "inbox_rev",
             "map",
             "live",
+            "talk",
+            "more_jobs",
         ],
     );
+    within(&mut out, v, "jobs", |jobs| each(jobs, job));
     let row = [
         "id",
         "name",
@@ -971,7 +1024,8 @@ fn brief_of(v: &Value) -> Value {
         "limited",
         "retry_at_ms",
         "turns",
-        "now",
+        "does",
+        "says",
         "asks",
         "last",
         "line_ms",
@@ -1025,6 +1079,8 @@ fn card(r: &Value) -> Value {
             "created_ms",
             "finished_ms",
             "joined_into",
+            "title",
+            "parent",
             "content",
             "content_cut",
             "reply",
@@ -1038,7 +1094,7 @@ fn card(r: &Value) -> Value {
 }
 
 fn whole_request(r: &Value) -> Value {
-    let mut out = pick(r, &["id", "content", "reply", "added"]);
+    let mut out = pick(r, &["id", "title", "content", "reply", "added"]);
     within(&mut out, r, "ask", ask);
     out
 }

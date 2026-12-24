@@ -346,7 +346,11 @@ struct Piece {
 /// A line as the glance has it (spec 4.5 step 2); `None` for a line that is left out. `cut`: the
 /// preview was cut at its end, so a mark it leaves open goes (spec 4.5 step 5).
 fn line_piece(line: &str, cut: bool) -> Option<Piece> {
-    let t = line.trim();
+    let mut t = line.trim();
+    // As many as there are, without calling itself: a line can be full of them.
+    while let Some(rest) = t.strip_prefix('>') {
+        t = rest.trim_start();
+    }
     if t.is_empty() || is_rule(t) {
         return None;
     }
@@ -363,9 +367,6 @@ fn line_piece(line: &str, cut: bool) -> Option<Piece> {
             .filter(|c| !c.trim().is_empty())
             .collect();
         return Some(Piece { text: cells.join(" · "), list: false, code: false });
-    }
-    if let Some(rest) = t.strip_prefix('>') {
-        return line_piece(rest, cut);
     }
     let hashes = t.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && (t.len() == hashes || t[hashes..].starts_with(' ')) {
@@ -441,6 +442,8 @@ fn scan(chars: &[char], cut: bool) -> Vec<Tok> {
     let literal = |s: &str| s.chars().map(|c| Tok { c, literal: true }).collect::<Vec<_>>();
     let mut out = Vec::new();
     let mut i = 0;
+    // Without one there is no link, and no need to look for its end from every `[`.
+    let links = chars.windows(2).any(|pair| pair == [']', '(']);
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' && chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()) {
@@ -483,7 +486,8 @@ fn scan(chars: &[char], cut: bool) -> Vec<Tok> {
             }
             continue;
         }
-        if c == '!'
+        if links
+            && c == '!'
             && chars.get(i + 1) == Some(&'[')
             && let Some((_, end)) = link_at(chars, i + 1)
         {
@@ -491,7 +495,8 @@ fn scan(chars: &[char], cut: bool) -> Vec<Tok> {
             i = end + 1;
             continue;
         }
-        if c == '['
+        if links
+            && c == '['
             && let Some((text_end, end)) = link_at(chars, i)
         {
             out.extend(scan(&chars[i + 1..text_end], false));

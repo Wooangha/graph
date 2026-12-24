@@ -320,6 +320,21 @@ pub struct Request {
     /// already, where they were passed on, so this request writes no message line of its own.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub words_logged: bool,
+    /// What its sender called it in `send_message` or `post_group`, for the user's screens
+    /// (docs/phone-screens-spec.md 2.1): the agent it goes to isn't told. Never of the user's own
+    /// request. Read it with [`super::title_of`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Chosen once from its texts, as that takes long; on no disk and in no answer.
+    #[serde(skip)]
+    pub kept: KeptLines,
+}
+
+/// Lines made of a request's texts (phone-screens spec 2): dropped when `content` changes.
+#[derive(Clone, Debug, Default)]
+pub struct KeptLines {
+    pub(super) title: std::sync::OnceLock<Option<String>>,
+    pub(super) first: std::sync::OnceLock<Option<String>>,
 }
 
 impl Request {
