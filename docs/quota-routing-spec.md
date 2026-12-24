@@ -229,6 +229,79 @@ Request 30 is still open; don't answer it until the work is done.
 - 이 함수들(`fetch_codex_live`, `read_codex`, `read_agy`, `read_snapshot`, `claude_quota`)은 지금 `#[cfg(feature = "gui")]`에 묶여 있다. SSH 머신의 화면 없는 백엔드에서도 돌도록 이 조건을 풀고 `QuotaInfo`에 직렬화를 더한다.
 - 지금 앱은 SSH 머신을 볼 때도 Codex와 Antigravity의 한도를 이 PC의 것으로 읽는다(`refresh_quota`의 `read_snapshot`). 계정은 머신마다 다르므로 그 머신 백엔드의 값을 쓴다. 옛 백엔드에는 지금 방식을 쓰고 `이 PC의 값이에요`라고 적는다.
 - 3단계에서 예상 소진을 더한다(6절).
+- Codex가 지금 되는지와 남은 한도 초기화는 2.6절.
+
+### 2.6 Codex를 지금 쓸 수 있나, 한도를 다시 채울 수 있나
+
+사용량 탭의 계정 한도 카드에서 Codex 칸에만 더한다. 새 화면, 칩, 버튼은 없다. **보일 것이 없으면 줄을 만들지 않는다.**
+
+**받는 값** (`account/rateLimits/read`. 뜻은 codex-cli 0.179.0의 스키마 설명과 OpenAI 도움말로 확인했다. 13절)
+
+| 값 | 뜻 |
+|---|---|
+| `ordinaryUsageAllowed` | 요금제에 든 보통의 사용을 서버가 지금 허락하는지. `null`은 알 수 없음. 비율이나 초기화 시각으로 "이제 풀렸다"고 짐작하면 안 된다(스키마의 말) |
+| `rateLimitResetCredits.availableCount` | 쓸 수 있는 한도 초기화의 수. 한 번 쓰면 해당하는 창이 100%로 돌아온다. 어느 창인지는 요금제마다 다르다 |
+| `rateLimitResetCredits.credits[]` | 하나하나의 내용. `null`이면 수만 안다. 서버가 줄여서 줄 수 있어 `availableCount`보다 적을 수 있다. 쓰는 것은 `status`와 `expiresAt`(초, `null`이면 끝이 없음)뿐이다 |
+
+**낱말.** 화면에서는 `한도 초기화`라고 한다. `크레딧`은 쓰지 않는다. 돈으로 산 사용량인 `크레딧 잔액`(`credits.balance`)이 같은 칸에 나오고, 둘은 다른 것이다.
+
+**자리.** 위에서 아래로: 창의 막대 → 경고(6절) → **상태 줄**(지금 `note`의 자리) → **한도 초기화 줄** → 쓰는 방법. 상태 줄은 지금처럼 주황, 나머지 둘은 흐린 글씨(`FAINT`)이고 크기는 모두 `text_xs`다. 좁은 폭에서는 줄을 바꾸고 자르지 않는다.
+
+#### 상태 줄
+
+`다 쓴 창`은 `primary`나 `secondary`의 `usedPercent`가 100 이상인 것이다. 위에서부터 먼저 맞는 것 하나다.
+
+| `ordinaryUsageAllowed` | 다 쓴 창 | `rateLimitReachedType` | 상태 줄 |
+|---|---|---|---|
+| `true` | 있음 | 무엇이든 | `다 쓴 것으로 나오지만 지금 쓸 수 있어요` |
+| `true` | 없음 | 무엇이든 | 없음 |
+| `false`, `null`, 없음 | 무엇이든 | `workspace_owner_credits_depleted`, `workspace_member_credits_depleted` | `워크스페이스 크레딧을 다 썼어요` |
+| `false`, `null`, 없음 | 무엇이든 | `workspace_owner_usage_limit_reached`, `workspace_member_usage_limit_reached` | `워크스페이스 사용 한도에 닿았어요` |
+| `false` | 있음 | 그 밖 | 없음. 막대의 `0%`와 경고 `다 썼어요 (초기화 목요일 02:24)`가 이미 말한다 |
+| `false` | 없음 | 그 밖 | `남은 양이 있지만 지금은 쓸 수 없어요` |
+| `null`, 없음(옛 CLI, 세션 파일) | 있음 | 그 밖 | 없음. 까닭은 위와 같다 |
+| `null`, 없음 | 없음 | `null`, 없음 | 없음 |
+| `null`, 없음 | 없음 | 그 밖의 값 | `한도에 닿았어요` |
+
+- **비율과 허락이 어긋나면 허락을 믿는다.** 비율은 그대로 보이고 이 줄이 어긋난 것을 먼저 말한다. 까닭은 서버가 주지 않으므로 짐작해서 쓰지 않는다.
+- **크레딧 잔액**(`credits.hasCredits`)이 있으면 상태 줄 뒤에 ` · 크레딧 잔액 12`를 붙이고, 상태 줄이 없으면 지금처럼 그것만 보인다. 이때 `남은 양이 있지만 지금은 쓸 수 없어요`는 `요금제 사용량은 지금 쓸 수 없어요`로 바꾼다. 막힌 것은 요금제에 든 사용량이고, 크레딧으로는 될 수도 있다.
+- 지금의 `한도 도달 (rate_limit_reached)`처럼 서버의 낱말을 그대로 보이는 글은 없앤다.
+- 이 값도 물어본 때의 것이다. 칸 머리의 `12분 전 기준`이 함께 말한다. 시간이 지났다고 앱이 줄을 지우거나 바꾸지 않는다.
+
+#### 한도 초기화 줄
+
+| `rateLimitResetCredits` | 줄 |
+|---|---|
+| 1 이상, 끝나는 때를 모르거나 없음 | `한도 초기화 1번 남음` |
+| 1, 끝나는 때를 앎 | `한도 초기화 1번 남음 · 12월 31일 02:24까지` |
+| 2 이상, 끝나는 때를 앎 | `한도 초기화 3번 남음 · 1번은 12월 31일 02:24까지` |
+| 0 | 없음 |
+| `null`, 없음(옛 CLI, 세션 파일), 음수나 수가 아님 | 없음 |
+
+- 수는 늘 `availableCount`다. `credits`의 개수로 세지 않는다. `credits`가 `null`이거나 비어도 수는 보인다.
+- 끝나는 때는 `status`가 `available`이고 `expiresAt`이 물어본 때보다 뒤인 것 가운데 가장 이른 것이다. 보고 있는 PC의 시간대로 쓴다. 보는 동안 그때가 지나면 `·`부터 뒤를 뺀다.
+- 0과 "모름"을 화면에서 가르지 않는다. 둘 다 지금 할 수 있는 것이 없다.
+- `title`과 `description`은 서버가 보내는 영어 글이라 보이지 않는다. `id`는 읽지 않는다.
+
+#### 쓰는 방법
+
+앱은 초기화를 쓰지 않는다. `account/rateLimitResetCredit/consume`을 부르지 않고 버튼도 없다. 계정의 것을 쓰는 일이고 되돌릴 수 없다. 방법만 알린다.
+
+- **다 쓴 창이 있고 한도 초기화 줄이 있을 때만** 그 아래 한 줄: `터미널에서 codex를 열고 /usage로 써요`. 여유가 있을 때는 권하지 않는다.
+- 한도 초기화 줄에 마우스를 올리면(늘): `다 쓴 한도를 한 번 다시 채워요. 어느 한도인지는 요금제마다 달라요. Codex의 /usage나 ChatGPT의 사용량 설정에서 써요. 쓴 뒤에는 한도를 기다리는 에이전트 하나에서 지금 재시도를 눌러 주세요.` 앱은 초기화한 것을 모르므로, 누르기 전까지 적어 둔 시각을 기다린다. 하나가 성공하면 막힘이 지워져 나머지도 이어진다(1.2절).
+
+#### 카드 맨 아래의 글
+
+`CLI의 로컬 기록만 읽어요 · 모델 호출이나 한도 소모 없음`을 `CLI가 알려 준 값이에요 · 모델 호출이나 한도 소모 없음`으로 바꾼다. 셋 다 CLI에 묻고, 답이 없으면 CLI가 남긴 기록이나 마지막 턴의 값을 쓴다(2.5절). "알려 준 값"은 두 경우에 모두 맞는다.
+
+#### 자료
+
+- 상태 줄은 백엔드가 `parse_codex_live_rate_limits`에서 정해 지금의 `note`에 넣는다. `parse_codex_rate_limits`(세션 파일)도 같은 함수를 쓰고 `ordinaryUsageAllowed`는 없음으로 준다. 옛 앱도 새 글을 보게 된다.
+- `AccountQuota`에 `resets: { "left": 3, "first_expires_at": 1798651440 }`를 더한다. `left`가 1 이상일 때만 있고, 때를 모르면 `first_expires_at`이 없다. 없는 칸은 기본값으로 읽는다. 옛 백엔드면 줄이 없다.
+- 요청은 지금 그대로다. `excludeResetCreditDetails`를 주지 않아야 끝나는 때가 온다.
+- 물어서 얻은 값에만 있다. 세션 파일로 물러섰을 때 앞서 읽은 수를 이어서 보이지 않는다.
+- `list_peers`, 막힘 기록, 재시도 시각, 대신 실행, 6절의 경고와 칩은 이 값을 쓰지 않는다. 휴대폰 화면에도 넣지 않는다.
+- 구현하는 커밋에서 README의 Glossary에 `한도 초기화`(Codex usage-limit resets saved to the account)를 더한다.
 
 ## 3. `cancel_request`
 
@@ -558,6 +631,15 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 2. 자: `runtimes`의 사용량과 `runs_out_before_reset`, 오래된 값의 `as_of`.
 3. 손: 위 막대 칩이 바닥날 것 같을 때만 나오고, 누르면 사용량 탭이 열린다.
 
+### 사이드바의 Codex 값 (2.6절)
+
+1. 자: 상태 줄. 2.6절 표의 줄마다 하나, 그리고 `workspace_*` 네 값, 모르는 `rateLimitReachedType`, 크레딧 잔액이 함께 있을 때(상태 줄 있음, 없음, `남은 양이…`가 바뀜)의 글이 맞는다. `한도 도달 (`이 어디에도 나오지 않는다.
+2. 자: 한도 초기화. 수 0·1·3·음수·없음·`null`, `credits`가 `null`·빈 목록·`availableCount`보다 적음, `expiresAt`이 `null`·지난 것·여럿, `status`가 `redeeming`·`unknown`인 것을 읽는다. `resets`의 칸이 맞고, 보는 동안 때가 지나면 날짜만 빠진다.
+3. 자: 두 값이 없는 옛 CLI의 답과 세션 파일의 `rate_limits`에서, 다 쓴 창과 `rate_limit_reached`가 없으면 결과가 지금과 같다. `resets`가 없는 JSON과 모르는 칸이 있는 JSON을 모두 읽는다.
+4. 자: `runtime_usage`(`list_peers`)와 재시도 시각의 결과가 두 값이 있을 때와 없을 때 같다. 코드에 `rateLimitResetCredit/consume`이 없다.
+5. 손(사이드바 폭 380과 520): 가장 긴 글(다 쓴 창 둘, 상태 줄과 크레딧 잔액, `한도 초기화 12번 남음 · 1번은 12월 31일 02:24까지`, 쓰는 방법)이 잘리거나 겹치지 않는다. 보일 것이 없으면 빈 줄이나 틈이 없다.
+6. 손: 카드 맨 아래의 새 글이 보이고, 앞의 글은 코드에 남아 있지 않다.
+
 ## 12. 남은 위험
 
 - **계정이 둘인 경우:** 한 백엔드에서 같은 CLI가 다른 계정을 쓰는 경우(에이전트마다 다른 `CODEX_HOME`)는 지금 없다. 생기면 막힘 공유가 틀린다 [추정].
@@ -571,6 +653,10 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 - **옛 백엔드로 되돌리면:** 상태 알림이 답장처럼 보이고, 막힘 공유가 사라진다.
 
 ## 13. 확인 기록
+
+- head 요청 614(2026-12-25, main 6d5d8c1): 2.6절과 11장의 "사이드바의 Codex 값"을 더했다. 구현 전이다.
+  - 확인한 것: codex-cli 0.179.0의 `codex app-server generate-json-schema`(모델을 부르지 않음)에서 두 값의 모양과 설명, `account/rateLimitResetCredit/consume`과 `excludeResetCreditDetails`를 읽었다. 그 CLI의 실행 파일에 `/usage`에서 한도 초기화를 쓴다는 안내 글이 있다. OpenAI 도움말 [How resets work in Codex](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)에서 한 번 쓰는 것, 요금제마다 다른 창, 끝나는 때, 쓰는 자리를 읽었다.
+  - 확인하지 못한 것: 계정에 물어보지 않아서 실제 답에 두 값이 어떻게 오는지, 비율과 허락이 어긋나는 일이 실제로 있는지는 모른다. 공식 앱 서버 문서에서는 `ordinaryUsageAllowed`의 설명을 찾지 못해 스키마의 설명만 근거다. 두 값이 몇 버전의 CLI부터 있는지, `workspace_owner_*`와 `workspace_member_*`가 어떻게 다른지도 모른다(그래서 글이 같다).
 
 - head 요청 380(2026-12-19, main 0e0e39c): 5.5절 `held[].standin`의 뜻을 실제 백엔드에 맞췄다(대신 실행 중 상태가 아니라 누르면 쓸 실행 환경, 대신 실행 중인 에이전트는 `held`에서 빠짐). 다른 그래프에서 대신 일하는 에이전트를 보이려고 `blocks[].standing[]`을 더하기로 정했다(B팀 구현). 5.1절에 모르는 실행 환경 이름도 그 칸만 기본값으로 읽는다고 적었다(dev가 고침). `daemon.rs`(`blocks_status`), `outside.rs`(`held_agents`), `standin.rs`(`standin_offer`), `attention.rs`(`HeldAgent`, `LimitBlock`), `standin_ui.rs`(`standing_lines`, 배지 판정)를 읽고 맞췄다. 11장 시험 7a, 7b를 더했다.
 
