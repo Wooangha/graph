@@ -14,8 +14,7 @@
 <header>
   <button type="button" id="back" aria-label="뒤로" hidden>‹</button>
   <div class="dot" id="conn"></div>
-  <h1 id="title">Wovi <span>원격</span></h1>
-  <span id="titleBadge"></span>
+  <div id="head"><h1 id="title">Wovi <span>원격</span></h1><span id="titleBadge"></span><span id="steering" role="status" hidden>덧붙인 말로 바꾸는 중…</span></div>
   <span class="stat" id="stats"></span>
   <div class="spacer"></div>
   <button type="button" class="danger" id="stopAll">■ 모두 중지</button>
@@ -78,8 +77,14 @@
       </div>
       <div id="queue" hidden></div>
       <div class="band ask" id="askBand"></div>
+      <div class="band ask" id="steerBand"></div>
       <div class="band fail" id="sendFail" role="status"></div>
+      <div id="chips" hidden></div>
       <div class="composer" id="composer">
+        <button type="button" id="attach" aria-label="첨부" hidden>＋</button>
+        <input type="file" id="fromCamera" accept="image/*" capture="environment" hidden>
+        <input type="file" id="fromPhotos" accept="image/*" multiple hidden>
+        <input type="file" id="fromFiles" multiple hidden>
         <textarea id="msg" rows="1" placeholder="메시지 보내기…" aria-label="메시지"></textarea>
         <button type="button" class="primary" id="send">보내기</button>
       </div>

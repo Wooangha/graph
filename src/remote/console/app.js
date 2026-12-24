@@ -123,9 +123,9 @@ function clearScreen(){
   closeDialogs();
   S.route={screen:"graphs",graph:null,agent:null};history.replaceState(null,"","#/");
   Object.assign(S,{tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0,asks:0});
-  timeline=emptyTimeline();plan=emptyPlan();latest=new Map();seen=null;tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();
+  timeline=emptyTimeline();plan=emptyPlan();latest=new Map();seen=null;tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();steerIds.clear();written.clear();
   openChat();
-  for(const id of ["askBand","chatBand","mapBand"])band($(id),null);
+  for(const id of ["askBand","steerBand","chatBand","mapBand"])band($(id),null);
   for(const id of ["questions","v-graphs","graphPick","v-closed","agents","timeline","mapBox","mapPanel","nodeBar","queue","sheet","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
   render();
 }
@@ -138,6 +138,7 @@ function setHead(){
   const key=JSON.stringify([S.phone,text]);
   if(title.dataset.key!==key){title.dataset.key=key;if(text===null)title.replaceChildren("Wovi ",el("span",null,S.phone?"":"원격"));else title.replaceChildren(text);}
   $("titleBadge").replaceChildren(...(S.phone&&r.screen==="chat"&&n?[badge(n)]:[]));
+  $("steering").hidden=!(n&&nodeShown()&&nodeShown().steering&&S.phone&&r.screen==="chat");
   $("back").hidden=!S.phone||r.screen==="graphs"||r.screen==="questions";
   $("more").hidden=S.phone?r.screen==="questions":!limited();
   $("stopOne").hidden=!(S.phone&&r.screen==="chat"&&n&&n.status==="running");
@@ -165,6 +166,8 @@ function render(){
   document.body.className=(S.phone?"phone":"wide")+(online()?"":" offline")+(limited()?" limited":"")+(connect.on?" connecting":"");
   $("connect").hidden=!connect.on;
   setHead();showViews();showCount(S.asks);
+  // It isn't looked at any more: nothing goes by itself.
+  if(!chatShown())stopWaiting();
   if(S.phone&&S.route.screen==="graphs")renderGraphs();
   if(!S.phone)renderPick();
   if(questionsShown())openCards();
@@ -188,11 +191,12 @@ function backToPlace(){
 function renderNodeBar(){
   const bar=$("nodeBar"),n=agentShown(),node=nodeShown();
   const usage=node&&node.usage&&node.usage.has_usage?node.usage:null;
-  const key=JSON.stringify(n?[n.id,n.name,n.status,n.waiting_for_user,n.archived,n.limited,n.retry_at_ms,usage]:null);
+  const key=JSON.stringify(n?[n.id,n.name,n.status,n.waiting_for_user,n.archived,n.limited,n.retry_at_ms,usage,node&&node.steering]:null);
   if(bar.dataset.key===key)return;
   bar.dataset.key=key;bar.replaceChildren();
   if(!n){bar.append(el("span","stat","왼쪽에서 에이전트를 선택하세요"));return;}
   bar.append(el("span","title",n.name),badge(n));
+  if(node&&node.steering)bar.append(el("span","stat",$("steering").textContent));
   if(usage)bar.append(el("span","stat",`토큰 ${usage.input_tokens}/${usage.output_tokens}`+(usage.has_cost?` · $${usage.cost_usd.toFixed(3)}`:"")));
   const path=rest=>graphPath(S.route.graph,`node/${n.id}/${rest}`);
   bar.append(el("span","spacer"),
@@ -313,7 +317,7 @@ function fitKeyboard(){
 if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);visualViewport.addEventListener("scroll",fitKeyboard);fitKeyboard();}
 
 (function start(){
-  S.phone=PHONE.matches;S.sub=lastSub();
+  S.phone=PHONE.matches;S.sub=lastSub();drafts.tidy();
   // What an earlier connection left in this tab isn't for the next one.
   if(PHONE_PORT&&!device)forget(null);
   if(openedWith)showConnect({code:openedWith.code});

@@ -1,19 +1,24 @@
 // The chat: an agent's log, what waits, the bands and the composer.
 function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
-// What is written for the agent shown, kept per agent for as long as the tab lives:
-// {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
-let draft={text:""};
+// What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
+// files}. `tried`: this went out and no answer came. `files`: see attach.js.
+let draft={text:"",files:[]};
 let sending=false,queueOpen=false;
 // By graph and request: each graph counts its requests by itself.
 const canceled=new Set();
-function draftKey(){return `wovi.draft.${S.route.graph}/${S.route.agent}`;}
-function saveDraft(){if(S.route.agent!==null)store.set(draftKey(),draft.text||draft.tried?draft:null);}
+function draftKey(){return `${S.route.graph}/${S.route.agent}`;}
+function saveDraft(){if(S.route.agent!==null)keepDraft(draftKey(),draft);}
 function openChat(){
-  log=emptyLog();queueOpen=false;
-  draft=(S.route.agent!==null&&store.get(draftKey()))||{text:""};
+  log=emptyLog();queueOpen=false;waiting=null;
+  draft=S.route.agent!==null?draftAt(draftKey()):{text:"",files:[]};
   $("log").replaceChildren();$("newLines").hidden=true;
-  $("msg").value=draft.text;fail(null);growComposer();
+  $("msg").value=draft.text;
+  // Once: what a page thrown away lost, or why a file didn't get there.
+  const said=draft.said||(filesOf(draft).find(f=>f.state==="failed"&&f.why)||{}).why;
+  fail(said?{text:said}:null);
+  if(draft.said){draft.said=null;saveDraft();}
+  renderChips();growComposer();
 }
 function logPath(rest){return graphPath(S.route.graph,`node/${S.route.agent}/log?${rest}`);}
 async function lookAtLog(node){
@@ -103,8 +108,9 @@ function keepEnd(){if(log.follow)toBottom();}
 // their button (`fitFolds`), so this doesn't guess at the width.
 function foldable(e,cls,text,lines){
   const open=log.open.has(e.seq);
-  const box=el("div","fold-box");
-  box.append(el("div",cls+(open?"":` clamp c${lines}`),text));
+  const box=el("div","fold-box"),shown=el("div",cls+(open?"":` clamp c${lines}`));
+  if(PLAIN[e.kind])shown.append(text);else withFiles(shown,text,e.cut);
+  box.append(shown);
   const b=button("more",open?"접기 ▴":"전체 보기 ▾",()=>open?closeLine(e):openLine(e));
   b.setAttribute("aria-expanded",String(open));
   if(!open&&!e.cut)b.dataset.fit="1";
@@ -112,9 +118,15 @@ function foldable(e,cls,text,lines){
   box.append(b);
   return box;
 }
+// `text` into `box`, its attachments by their names only: the page can't open the PC's files.
+function withFiles(box,text,cut){
+  for(const p of attachmentParts(text,cut))box.append(typeof p==="string"?p:el("span","file",`${p.image?"▣":"▤"} ${p.file}`));
+  return box;
+}
 function fitFolds(root){
   for(const b of root.querySelectorAll("button.more[data-fit]")){const t=b.previousSibling;if(t.clientHeight&&t.scrollHeight<=t.clientHeight+1)b.remove();}
 }
+const PLAIN={Thinking:1,Tool:1,ToolResult:1,System:1,Error:1};
 const STEP_NAME={Thinking:"생각",Tool:"도구",ToolResult:"결과",System:"알림"};
 function stepText(e){
   const text=e.kind==="Tool"&&e.note?`${e.note}\n${e.text}`:e.text||e.tool_name||"";
@@ -230,7 +242,8 @@ function goOn(){act("POST",graphPath(S.route.graph,"continue"),{},"이어서 진
 function renderQueue(){
   const box=$("queue"),node=nodeShown(),graph=S.route.graph;
   const waiting=(node&&node.waiting||[]).filter(w=>!canceled.has(`${graph}/${w.id}`));
-  const key=JSON.stringify([graph,queueOpen,waiting]);
+  const steer=PHONE_PORT&&node&&node.steer==="ready"?node.working_on:null;
+  const key=JSON.stringify([graph,queueOpen,waiting,steer]);
   if(box.dataset.key===key)return;
   noteScroll();box.dataset.key=key;box.hidden=!waiting.length;box.replaceChildren();
   if(!waiting.length){queueOpen=false;keepEnd();return;}
@@ -241,9 +254,23 @@ function renderQueue(){
   for(const w of waiting){
     const row=el("div","row");
     const b=needs(button(null,"취소",async()=>{needs(b,true);if(await act("POST",graphPath(graph,`request/${w.id}/cancel`),{},"취소했어요")){canceled.add(`${graph}/${w.id}`);renderQueue();}else needs(b);}));
-    row.append(el("div","txt clamp c2",w.text),b);box.append(row);
+    row.append(withFiles(el("div","txt clamp c2"),w.text,[...w.text].length>=200));
+    if(steer!=null)row.append(needs(button(null,"지금 전하기",e=>steerWaiting(e.currentTarget,graph,w.id,steer))));
+    row.append(b);box.append(row);
   }
   keepEnd();
+}
+
+// A waiting message joins what the agent works on. The same id for the same press: an answer that
+// was lost is asked for again.
+const steerIds=new Map();
+async function steerWaiting(b,graph,request,onto){
+  const key=`${graph}/${request}/${onto}`,agent=S.route.agent;
+  if(!steerIds.has(key))steerIds.set(key,newId());
+  needs(b,true);
+  const j=await act("POST",graphPath(graph,`node/${agent}/steer`),{request,working_on:onto,client_id:steerIds.get(key)});
+  if(j){toast(steered(j),3000);if(j.joined!=null){canceled.add(`${graph}/${request}`);renderQueue();}}
+  needs(b);
 }
 
 // ── the composer ──
@@ -258,14 +285,20 @@ function renderComposer(){
     if(b.act==="send"){draft.closed=false;draft.asNew=true;draft.tried=null;send();return;}
     draft.asNew=b.act==="new";draft.tried=null;saveDraft();renderComposer();
   });
-  syncSend();
+  const steer=PHONE_PORT?steerBand(nodeShown(),hasWords(),!!b):null;
+  // While it goes, or waits for its files, there is one thing to press: `보내기` says how far it is.
+  if(steer&&(waiting||sending))steer.button=null;
+  band($("steerBand"),steer,()=>send("steer"));
+  renderChips();syncSend();
   if($("msg").offsetWidth!==msgWidth)growComposer();
 }
+function hasWords(){return !!$("msg").value.trim()||filesOf(draft).length>0;}
 function canSend(){return online()&&S.route.agent!==null&&S.brief!==null;}
 function syncSend(){
   const b=$("send");
-  b.disabled=sending||!canSend()||!$("msg").value.trim();
-  b.textContent=sending?"보내는 중…":"보내기";
+  b.disabled=!waiting&&(sending||!canSend()||!hasWords());
+  b.textContent=waiting?`올리는 중 ${uploadPercent(filesOf(draft))}%`:sending?"보내는 중…":"보내기";
+  $("msg").readOnly=!!waiting;
   $("composer").hidden=S.route.agent===null;
 }
 // Out of sight it can't be measured: `renderComposer` does it once it is back, or has another width.
@@ -282,50 +315,68 @@ $("msg").oninput=()=>{
 };
 // Enter sends only with a keyboard of its own: on a phone it is the only way to a new line.
 function enterSends(){return !S.phone&&!matchMedia("(pointer: coarse)").matches;}
-$("msg").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&enterSends()){e.preventDefault();send();}};
-$("send").onclick=()=>send();
-async function send(anyway){
-  const text=$("msg").value;
-  if(!text.trim()||sending||!canSend())return;
+$("msg").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&enterSends()){e.preventDefault();if(!waiting)send();}};
+$("send").onclick=()=>{if(waiting)stopWaiting();else send();};
+// `how`: `message`, or `steer` into the request `onto`, which is the one shown when it is pressed.
+async function send(how="message",anyway,onto){
+  const text=$("msg").value,files=filesOf(draft);
+  if(!hasWords()||sending||waiting||!canSend())return;
+  if(how==="steer"&&onto===undefined){const node=nodeShown();if(!node||node.working_on==null)return;onto=node.working_on;}
+  if(hasFailed(draft)){fail({text:"올리지 못한 첨부가 있어요. 다시 올리거나 빼 주세요"});return;}
+  if(unfinished(draft)){waiting={mine:draft,how,onto,anyway};fail(null);renderComposer();pump();return;}
   const {graph,agent}=S.route,key=draftKey(),mine=draft,was=life;
   if(anyway)mine.tried=null;
   let started=S.startedMs;
   if(mine.tried){
     // It may have been started again since the last look: then it has forgotten the id.
-    sending=true;fail(null);syncSend();
+    sending=true;fail(null);renderComposer();
     let error=null;
     try{started=(await api("GET","/api/ping")).started_ms;}catch(e){error=e;}
-    sending=false;syncSend();
-    if(draft!==mine||mine.text!==text)return;
+    sending=false;renderComposer();
+    if(draft!==mine||mine.text!==text||!mine.tried)return;
     if(error){if(error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});kick();return;}
   }
-  const plan=sendPlan(mine.tried,messageFor(text,questionsHere(),!!mine.asNew),Date.now(),started,newId);
-  if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(true));return;}
+  const body=how==="steer"?{text,working_on:onto}:messageFor(text,questionsHere(),!!mine.asNew);
+  if(files.length)body.attachments=files.map(f=>f.id);
+  const plan=sendPlan(mine.tried,body,Date.now(),started,newId,how);
+  if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(how,true));return;}
   const before=mine.tried;
-  mine.tried=plan.tried;store.set(key,mine);
-  sending=true;fail(null);syncSend();
-  let error=null;
-  try{await api("POST",graphPath(graph,`node/${agent}/message`),{...mine.tried.body,client_id:mine.tried.client_id});}
+  mine.tried=plan.tried;keepDraft(key,mine);
+  sending=true;fail(null);renderComposer();
+  let error=null,done=null;
+  try{done=await api("POST",graphPath(graph,`node/${agent}/${how}`),{...mine.tried.body,client_id:mine.tried.client_id});}
   catch(e){error=e;}
   sending=false;
   // Disconnected meanwhile, and everything erased: it stays so.
-  if(was!==life){syncSend();return;}
+  if(was!==life){renderComposer();return;}
   // The chat may have been left, and come back to, meanwhile: what counts is what is written for
   // the agent now.
-  const here=S.route.agent!==null&&draftKey()===key,now=here?draft:store.get(key)||mine;
+  const here=S.route.agent!==null&&draftKey()===key,now=here?draft:draftAt(key);
   const ours=!now.tried||now.tried.client_id===mine.tried.client_id;
+  const went=new Set(files.map(f=>f.id));
+  let why=null;
   if(!error){
     // Written on while it went out: that stays.
     if(now.text===text){now.text="";if(here)$("msg").value="";}
+    now.files=filesOf(now).filter(f=>!went.has(f.id));
     now.asNew=false;now.closed=false;if(ours)now.tried=null;
+    if(how==="steer")toast(steered(done),3000);
+  }else if(error.code==="upload_gone"){
+    if(ours)now.tried=null;
+    const gone=filesOf(now).filter(f=>(error.uploads||[]).includes(f.id));
+    // They went with the message whose answer was lost, or that is how it looks.
+    why=gone.some(f=>f.maybe)?"이미 갔을 수 있어요. 대화를 확인해 주세요":error.message;
+    for(const f of gone)Object.assign(f,{state:"failed",id:null,maybe:false,why:null});
   }else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요")){now.closed=true;now.tried=null;}
   else if(neverDone(error)){if(ours)now.tried=before;}
-  else if(!maybeDone(error)&&ours)now.tried=null;
-  store.set(key,now.text||now.tried?now:null);
+  else if(maybeDone(error)){for(const f of filesOf(now))if(went.has(f.id))f.maybe=true;}
+  else if(ours)now.tried=null;
+  keepDraft(key,now);
   if(here){
-    if(error&&!now.closed&&error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});
+    if(error&&!now.closed&&error.kind!=="auth")fail({text:why||(how==="steer"&&error.kind==="refused"?error.message:`보내지 못했어요. 다시 보내 주세요: ${error.message}`)});
     if(!error)toBottom();
-    growComposer();renderComposer();
-  }else syncSend();
+    growComposer();
+  }
+  renderComposer();
   kick();
 }

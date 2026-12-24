@@ -190,12 +190,13 @@ function questionBand(questions,asNew,closed){
   const text=questions.length>1?`질문 ${questions.length}개에 한 번에 답해요`:`질문에 답해요: ${firstLine(questions[0].text)}`;
   return {text,button:"새 요청으로 보내기",act:"new"};
 }
-// A press of `보내기`. `tried`: this text was sent before and no answer came. The backend knows
-// its `client_id` for ten minutes and until it restarts; then only the user can tell whether it
-// arrived (mobile spec 2.4, 3.4).
-function sendPlan(tried,body,now,startedMs,newId){
-  if(!tried)return {tried:{client_id:newId(),body,first_ms:now,started_ms:startedMs}};
-  if(tried.started_ms!==startedMs||now-tried.first_ms>=RESEND_MS)return {unsure:true};
+// A press of `보내기`, or with `how` `steer` of `지금 전하기`. `tried`: this text was sent before and
+// no answer came. The backend knows its `client_id` for ten minutes and until it restarts; then,
+// and when it went the other way before, only the user can tell whether it arrived (mobile spec
+// 2.4, 3.4, 11.4).
+function sendPlan(tried,body,now,startedMs,newId,how="message"){
+  if(!tried)return {tried:{client_id:newId(),body,first_ms:now,started_ms:startedMs,how}};
+  if(tried.started_ms!==startedMs||now-tried.first_ms>=RESEND_MS||(tried.how||"message")!==how)return {unsure:true};
   return {tried};
 }
 // Whether a failed change may have been done all the same: no answer, a gateway's, or the
@@ -364,3 +365,81 @@ function edgeLine(a,b,two){
   const start=from+(two?d*n:0),end=to-d*n;
   return {line:`M${mid(a)} ${start}C${mid(a)} ${start+bend} ${mid(b)} ${end-bend} ${mid(b)} ${end}`,heads:head(mid(b),to,0,d)+(two?head(mid(a),from,0,-d):"")};
 }
+
+// ── attachments (mobile spec 4.8, 11.3) ──
+const KB=1024,MB=KB*KB;
+const MAX_FILE=20*MB,MAX_FILES=10,MAX_TOTAL=50*MB;
+const PIECE=256*KB,LEAST_PIECE=32*KB;
+const MAX_SIDE=2560,LARGE_PHOTO=3*MB;
+function fileSize(n){return n<KB?`${n} B`:n<MB?`${Math.max(1,Math.min(1023,Math.round(n/KB)))} KB`:`${(n/MB).toFixed(1)} MB`;}
+// Why `file` can't join those there are; `null`: it can. `count`: its size isn't known yet.
+function fileRefusal(have,file,count){
+  if(count)return have.length>=MAX_FILES?"한 번에 10개까지 첨부할 수 있어요":null;
+  if(file.size>MAX_FILE)return `${file.name}은(는) 20MB보다 커서 첨부할 수 없어요`;
+  if(have.reduce((sum,f)=>sum+f.size,file.size)>MAX_TOTAL)return "첨부한 파일이 모두 50MB를 넘어요";
+  return null;
+}
+// What a photo is made smaller to; `null`: it stays as it is.
+function smallerSize(width,height,bytes){
+  const side=Math.max(width,height);
+  if(side<=MAX_SIDE&&bytes<=LARGE_PHOTO)return null;
+  const by=Math.min(1,MAX_SIDE/side);
+  return {width:Math.max(1,Math.round(width*by)),height:Math.max(1,Math.round(height*by))};
+}
+// How much of these is on the PC, in whole percent; 100 only when all is.
+function uploadPercent(files){
+  const all=files.reduce((sum,f)=>sum+f.size,0),there=files.reduce((sum,f)=>sum+(f.state==="done"?f.size:f.offset),0);
+  return files.every(f=>f.state==="done")?100:Math.min(99,all?Math.floor(100*there/all):0);
+}
+function fileState(f,online){
+  if(f.state==="failed")return f.file?"올리지 못했어요":"다시 붙여 주세요";
+  if(f.state==="done")return fileSize(f.size);
+  if(!online)return "연결되면 이어서 올려요";
+  return f.state==="up"?`올리는 중 ${uploadPercent([f])}%`:"기다리는 중";
+}
+// What to do about a piece that failed: `again` from the start, as the PC doesn't know the file;
+// `later` on from where it was; `no`: it won't have it.
+function uploadFailure(e){
+  if(e.status===404)return "again";
+  return maybeDone(e)||neverDone(e)||e.status===408||e.status>=500?"later":"no";
+}
+// A user's text with the attachments at its end as `{file, image}` instead of their addresses, as
+// `compose_message` writes them; the rest as text. Only the PC's copies, and pictures of its disk:
+// other links are the user's own words. `cut`: the text may end in the middle of one.
+function attachmentParts(text,cut){
+  const parts=[];let at=0;
+  const say=t=>{if(t)parts.push(t);};
+  for(const m of text.matchAll(/(!?)\[((?:\\.|[^\\[\]\n])*)\]\(<([^<>\r\n]*)>\)/g)){
+    const image=!!m[1],copy=isCopy(m[3]);
+    if(!(copy||image&&/^file:/i.test(m[3])))continue;
+    say(text.slice(at,m.index));at=m.index+m[0].length;
+    const name=m[2].replace(/\\(.)/g,"$1");
+    parts.push({file:copy?name.replace(/^\d{13}-\d+-(?=.)/,""):name,image});
+  }
+  let rest=text.slice(at);
+  if(cut){
+    // Each has a line of its own.
+    const line=rest.lastIndexOf("\n")+1,end=rest.slice(line).replace(/…$/,"");
+    if(/^!?\[(\d{0,13}|\d{13}-\d*|\d{13}-\d+-(\\.|[^\\[\]])*(\\|\](\(?|\(<[^<>]*>?))?)$/.test(end)){say(rest.slice(0,line));parts.push({file:"첨부",image:false});rest="";}
+  }
+  say(rest);
+  return parts;
+}
+// `…-attachments/YYYY-MM/<file>` on some PC (attachments spec 5b).
+function isCopy(url){
+  if(!/^file:\/\//i.test(url))return false;
+  let path;try{path=decodeURIComponent(url.slice(7).split(/[?#]/)[0]);}catch(e){return false;}
+  const at=path.split(/[\\/]/),n=at.length;
+  return n>=3&&!at.includes("..")&&at[n-1]!==""&&/^\d{4}-(0[1-9]|1[0-2])$/.test(at[n-2])&&/.-attachments$/.test(at[n-3]);
+}
+
+// ── `지금 전하기` (mobile spec 11.4, steer spec 2·3) ──
+// The band over the composer while the agent works; `null`: none. `any`: there is something to
+// send. `asking`: the band of a question is there.
+function steerBand(node,any,asking){
+  if(!node||!node.steer||!any||asking)return null;
+  if(node.steer==="standin")return {text:"대신 실행 중이라 끝난 뒤에 읽어요"};
+  return {text:`${node.working_for?node.working_for+"의 일을 하는":"일하는"} 중이라 끝난 뒤에 읽어요`,button:"지금 전하기"};
+}
+// What a steer answered, for the user.
+function steered(j){return j.queued!=null?`작업이 막 끝나서 새 요청 #${j.queued}으로 보냈어요`:"하던 단계를 멈추고 전했어요";}

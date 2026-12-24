@@ -161,9 +161,9 @@ function requestCard(r){
   const state=asking?el("span","badge interrupted","답 기다림"):el("span","badge "+String(r.status).toLowerCase(),r.joined_into?`#${r.joined_into}에 덧붙임`:TL_LABEL[r.status]||r.status);
   hd.append(el("b",null,`#${r.id}`),el("span","who",`${r.from_name} → ${r.to_name}`),state,el("span","spacer"),el("span",null,r.created_at+(r.finished_ms&&r.created_ms?` · ${((r.finished_ms-r.created_ms)/1000).toFixed(1)}s`:"")));
   const cut=(text,was)=>text+(was?"…":"");
-  c.append(hd,el("div","c",full&&full.content!=null?full.content:cut(r.content,r.content_cut)));
+  c.append(hd,full&&full.content!=null?withFiles(el("div","c"),full.content):withFiles(el("div","c"),cut(r.content,r.content_cut),r.content_cut));
   const added=full&&full.added||r.added||[];
-  added.forEach((t,i)=>{const from=(r.added_from||[])[i];c.append(el("div","a",`덧붙임${from!=null?` #${from}`:""} · ${t}`));});
+  added.forEach((t,i)=>{const from=(r.added_from||[])[i];c.append(withFiles(el("div","a",`덧붙임${from!=null?` #${from}`:""} · `),t,!full&&r.added_cut));});
   if(r.reply)c.append(el("div","r",full&&full.reply!=null?full.reply:cut(r.reply,r.reply_cut)));
   if((r.content_cut||r.reply_cut||r.added_cut)&&!full)c.append(needs(button("more","전체 보기 ▾",()=>wholeRequest(r.id,look))));
   return c;

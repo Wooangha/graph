@@ -144,7 +144,7 @@ test("a text answers the questions its band showed, or is a new request",()=>{
 test("a text sent again keeps its id while the backend remembers it",()=>{
   let n=0;const id=()=>"id"+(++n),body={content:"a",new_request:true};
   const first=lib.sendPlan(null,body,1000,7,id).tried;
-  same(first,{client_id:"id1",body,first_ms:1000,started_ms:7});
+  same(first,{client_id:"id1",body,first_ms:1000,started_ms:7,how:"message"});
   assert.equal(lib.sendPlan(first,{content:"a",answer_to:[1]},2000,7,id).tried,first);
   same(lib.sendPlan(first,body,1000+10*60*1000,7,id),{unsure:true});
   same(lib.sendPlan(first,body,2000,8,id),{unsure:true});
@@ -239,7 +239,7 @@ class FakeElement{
   get previousSibling(){return this.parent.childNodes[this.parent.childNodes.indexOf(this)-1]||null;}
   get textContent(){return this.own??this.childNodes.map(c=>c.textContent).join("");}
   set textContent(t){this.childNodes=[];this.own=String(t);}
-  insertBefore(e,at){e.remove();const i=at?this.childNodes.indexOf(at):this.childNodes.length;this.childNodes.splice(i,0,e);e.parent=this;}
+  insertBefore(e,at){if(this.own!==null&&this.tag!=="#text"){const own=this.own;this.own=null;this.append(own);}e.remove();const i=at?this.childNodes.indexOf(at):this.childNodes.length;this.childNodes.splice(i,0,e);e.parent=this;}
   append(...all){for(const e of all)this.insertBefore(typeof e==="string"?Object.assign(new FakeElement("#text"),{own:e}):e,null);}
   prepend(e){this.insertBefore(e,this.firstChild);}
   replaceChildren(...all){this.childNodes=[];this.own=null;this.append(...all);}
@@ -247,7 +247,7 @@ class FakeElement{
   contains(){return false;}
   querySelector(){return null;}
   querySelectorAll(){return [];}
-  setAttribute(k,v){if(k==="class")this.className=v;else this.attrs={...this.attrs,[k]:v};} removeAttribute(){} addEventListener(){} focus(){} blur(){}
+  click(){} setAttribute(k,v){if(k==="class")this.className=v;else this.attrs={...this.attrs,[k]:v};} removeAttribute(){} addEventListener(){} focus(){} blur(){}
   // Every button in it, in the order Tab goes.
   buttons(){return this.childNodes.flatMap(c=>c.tag==="button"?[c]:c.buttons());}
   showModal(){this.open=true;}
@@ -272,15 +272,15 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
     matchMedia:q=>({matches:q.includes("max-width")?phone:false,addEventListener(){}}),
     document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),createElementNS:(_,t)=>new FakeElement(t),querySelectorAll:()=>[],addEventListener:listen},
     addEventListener:listen,
-    fetch:async(url,o)=>{const body=o.body?JSON.parse(o.body):undefined;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});const a=await answer(o.method,url,body,o.headers.Authorization);return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
+    fetch:async(url,o)=>{const body=typeof o.body==="string"?JSON.parse(o.body):o.body;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});const a=await answer(o.method,url,body,o.headers.Authorization);return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
   };
   world.window=world;
   vm.createContext(world);
-  vm.runInContext(["lib.js","net.js","lists.js","map.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
+  vm.runInContext(["lib.js","net.js","lists.js","map.js","attach.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
   // `subtle` answers from another thread.
   const settle=async()=>{for(let k=0;k<(port?12:1);k++){for(let i=0;i<60;i++)await null;await new Promise(r=>port?setTimeout(r,1):setImmediate(r));}};
   await settle();
-  return {get,calls,settle,world,session,local,clock,went,
+  return {get,calls,timers,settle,world,session,local,clock,went,
     async hear(what,event={}){for(const f of heard[what]||[])f(event);await settle();},
     async hide(yes){world.document.hidden=yes;await this.hear("visibilitychange");},
     posts:()=>calls.filter(c=>c.method==="POST"),
@@ -763,7 +763,7 @@ test("stopped, or getting ready: said as it is, and the token stays",async()=>{
     const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
     // Turned away at the request itself: it wasn't done, so the text is a new one.
     await p.write("해 주세요");b.fail=(m,path)=>path.endsWith("/message")?{status,body:{error,code}}:null;await p.press("send");
-    assert.equal(JSON.parse(p.session.get("wovi.draft.g1/7")).tried,null);
+    assert.equal(JSON.parse(p.local.get("wovi.draft.g1/7")).tried,undefined);
     b.fail=()=>({status,body:{error,code}});await p.look();p.clock.now+=15000;await p.look();
     assert.ok(p.get("connBand").textContent.startsWith(error));
     same([covered(p),p.local.has("wovi.device"),p.get("msg").value,p.get("send").disabled],[false,true,"해 주세요",true]);
@@ -774,9 +774,9 @@ test("a text that may have gone keeps its id through a check that fails",async()
   const b=phonePort(),p=await openPhone(b,{hash:"#/g/g1/a/7"});
   await p.write("해 주세요");b.fail=(m,path)=>{if(path.endsWith("/message"))throw new TypeError("network");return null;};await p.press("send");
   const id=p.posts().find(c=>c.path.endsWith("/message")).body.client_id;
-  assert.equal(JSON.parse(p.session.get("wovi.draft.g1/7")).tried.client_id,id);
+  assert.equal(JSON.parse(p.local.get("wovi.draft.g1/7")).tried.client_id,id);
   b.fail=(m,path)=>({status:503,body:{error:"준비",code:"preparing"}});vm.runInContext("answered()",p.world);await p.press("send");
-  assert.equal(JSON.parse(p.session.get("wovi.draft.g1/7")).tried.client_id,id);
+  assert.equal(JSON.parse(p.local.get("wovi.draft.g1/7")).tried.client_id,id);
   b.fail=null;await p.look();await p.press("send");
   same(p.posts().filter(c=>c.path.endsWith("/message")).map(c=>c.body.client_id),[id,id]);
 });
@@ -819,6 +819,279 @@ test("the phones' page knows a newer version by the first build it was told",asy
   b.started=6;await p.look();assert.equal(p.get("newBand").textContent,"");
   b.started=7;b.build="p2";await p.look();
   assert.match(p.get("newBand").textContent,/새 버전이 있어요새로고침/);
+});
+
+// ── attachments and `지금 전하기` (mobile spec 11.3, 11.4) ──
+const MB=1024*1024;
+test("attachments show by their names, wherever the text was cut",()=>{
+  const at=".ai-graph-attachments/2026-12/1700000000000-0-",link=(n,name,mark="")=>`${mark}[1700000000000-${n}-${name}](<file:///home/me/.ai-graph-attachments/2026-12/1700000000000-${n}-${encodeURIComponent(name)}>)`;
+  const all=`이거 봐 줘\n\n${link(0,"사진.jpg","!")}\n${link(12,"보고서 (최종).pdf")}`;
+  same(lib.attachmentParts(all),["이거 봐 줘\n\n",{file:"사진.jpg",image:true},"\n",{file:"보고서 (최종).pdf",image:false}]);
+  same(lib.attachmentParts("[1700000000000-0-a\\[1\\]\\\\.txt](<file:///C:/Users/u/ai-graph-attachments/2026-12/x>)"),[{file:"a[1]\\.txt",image:false}]);
+  // The user's own words: a link elsewhere, one that isn't a file, a name of digits.
+  for(const text of ["[a](<file:///etc/passwd>)","[a](<https://x.y/a>)","![a](<https://x.y/a.png>)","[a](file:///x)","a [b] c","[a](<file:///x-attachments/2026-13/a>)","[a](<file:///x-attachments/2026-12/../../a>)"])same(lib.attachmentParts(text,true),[text],text);
+  same(lib.attachmentParts("![내 그림](<file:///home/me/a.png>)"),[{file:"내 그림",image:true}]);
+  // Cut anywhere in the last one.
+  const from=all.lastIndexOf("\n")+1;
+  for(let n=from+1;n<all.length;n++){
+    const parts=JSON.parse(JSON.stringify(lib.attachmentParts(all.slice(0,n),true)));
+    same(parts.slice(-1),[{file:"첨부",image:false}],all.slice(from,n));
+    assert.equal(parts.length,4);
+  }
+  same(lib.attachmentParts(all.slice(0,from+20)+"…",true).slice(-1),[{file:"첨부",image:false}]);
+  same(lib.attachmentParts("목록\n[ ] 할 일",true),["목록\n[ ] 할 일"]);
+  // Nothing in it takes long.
+  const began=Date.now();
+  for(const text of ["[".repeat(1e5),"\\".repeat(1e5),"[a](<".repeat(2e4),"![".repeat(5e4)])lib.attachmentParts(text,true);
+  assert.ok(Date.now()-began<1000);
+});
+
+test("what may be attached, and how a photo gets smaller",()=>{
+  const have=n=>Array.from({length:n},()=>({size:MB}));
+  assert.equal(lib.fileRefusal(have(9),{name:"a"},true),null);
+  assert.equal(lib.fileRefusal(have(10),{name:"a"},true),"한 번에 10개까지 첨부할 수 있어요");
+  assert.equal(lib.fileRefusal([],{name:"a.mp4",size:20*MB}),null);
+  assert.equal(lib.fileRefusal([],{name:"a.mp4",size:20*MB+1}),"a.mp4은(는) 20MB보다 커서 첨부할 수 없어요");
+  assert.equal(lib.fileRefusal([{size:20*MB},{size:20*MB}],{name:"a",size:10*MB+1}),"첨부한 파일이 모두 50MB를 넘어요");
+  same([[4000,3000,MB],[2560,100,3*MB],[1000,5000,MB],[2000,1000,3*MB+1]].map(a=>lib.smallerSize(...a)),[{width:2560,height:1920},null,{width:512,height:2560},{width:2000,height:1000}]);
+  same([0,1023,1024,640*1024,MB-1,MB,1.25*MB].map(lib.fileSize),["0 B","1023 B","1 KB","640 KB","1023 KB","1.0 MB","1.3 MB"]);
+  const f=(state,offset,more)=>({state,offset,size:100,...more});
+  same([f("wait",0),f("up",42),f("done",100),f("failed",5,{file:{}}),f("failed",0)].map(x=>lib.fileState(x,true)),["기다리는 중","올리는 중 42%","100 B","올리지 못했어요","다시 붙여 주세요"]);
+  same([f("wait",0),f("up",42),f("done",100)].map(x=>lib.fileState(x,false)),["연결되면 이어서 올려요","연결되면 이어서 올려요","100 B"]);
+  assert.equal(lib.uploadPercent([f("done",100),f("up",40)]),70);
+  assert.equal(lib.uploadPercent([f("done",100),{state:"wait",offset:0,size:0}]),99);
+  same([{status:404},{kind:"none"},{kind:"stopping",status:503},{status:408,kind:"refused"},{status:500,kind:"refused"},{status:409,kind:"refused"},{status:413,kind:"refused"}].map(lib.uploadFailure),["again","later","later","later","later","no","no"]);
+});
+
+test("the band of `지금 전하기` says when the words are read",()=>{
+  const node={steer:"ready",working_on:3};
+  same(lib.steerBand(node,true,false),{text:"일하는 중이라 끝난 뒤에 읽어요",button:"지금 전하기"});
+  assert.equal(lib.steerBand({...node,working_for:"head"},true,false).text,"head의 일을 하는 중이라 끝난 뒤에 읽어요");
+  same(lib.steerBand({steer:"standin"},true,false),{text:"대신 실행 중이라 끝난 뒤에 읽어요"});
+  for(const [n,any,asking] of [[node,false,false],[node,true,true],[{working_on:3},true,false],[null,true,false]])assert.equal(lib.steerBand(n,any,asking),null);
+  let n=0;const id=()=>"id"+(++n),first=lib.sendPlan(null,{text:"a"},1000,7,id,"steer").tried;
+  assert.equal(lib.sendPlan(first,{},2000,7,id,"steer").tried,first);
+  same(lib.sendPlan(first,{},2000,7,id),{unsure:true});
+  const {how,...old}=lib.sendPlan(null,{},1000,7,id).tried;
+  same([how,lib.sendPlan(old,{},2000,7,id).tried],["message",old]);
+});
+
+// A backend that takes uploads: `s.up` by number, `s.piece` may answer in its place.
+function uploading(state={}){
+  const s=phonePort({up:new Map(),sent:[],...state}),chat=s.answer;let n=0;
+  s.answer=async(method,path,body,auth)=>{
+    const [,id]=/^\/api\/uploads\/(\w+)/.exec(path)||[];
+    if(path.startsWith("/api/uploads")||/\/(message|steer)$/.test(path)){
+      if(s.other||s.fail&&s.fail(method,path))return chat(method,path,body,auth);
+      const no=s.piece&&await s.piece(method,path,body);if(no)return no;
+    }
+    if(path==="/api/uploads"){for(const [id,u] of s.up)if(u.client===body.client_id)return {body:{upload:id,offset:u.bytes.length,size:u.size}};const id="u"+(++n);s.up.set(id,{client:body.client_id,name:body.name,size:body.size,bytes:[]});return {body:{upload:id,offset:0,size:body.size}};}
+    if(id){
+      const u=s.up.get(id);if(!u)return {status:404,body:{error:"찾을 수 없어요",code:"missing"}};
+      if(method==="DELETE"){s.up.delete(id);return {body:{ok:true}};}
+      if(Number(/at=(\d+)/.exec(path)[1])===u.bytes.length)for(const x of body)u.bytes.push(x);
+      return {body:{offset:u.bytes.length}};
+    }
+    if(/\/(message|steer)$/.test(path)){
+      const gone=(body.attachments||[]).filter(id=>!s.up.has(id));
+      if(gone.length)return {status:409,body:{error:"첨부한 파일이 PC에 없어요. 다시 붙여 주세요",code:"upload_gone",uploads:gone}};
+      for(const id of body.attachments||[])s.up.delete(id);
+      s.sent.push({path,...body});if(s.after)return s.after(body);
+      return path.endsWith("/steer")?{body:s.steered||{joined:3}}:{body:{ok:true,request_id:9}};
+    }
+    return chat(method,path,body,auth);
+  };
+  return s;
+}
+const file=(name,size=3,type="")=>({name,size,type,slice:(a,b)=>({arrayBuffer:async()=>new Uint8Array(Math.min(b,size)-Math.min(a,size)).fill(7).buffer})});
+const attach=async(p,...files)=>{p.world.picked=files;vm.runInContext("addFiles(draftKey(),draft,picked,false)",p.world);await still(p);};
+// Until nothing more is asked: a file in many pieces takes many turns.
+const still=async p=>{for(let n=-1;n!==p.calls.length;){n=p.calls.length;await p.settle();await p.settle();}};
+const chipsOf=p=>p.get("chips").childNodes.map(c=>c.childNodes.filter(x=>!x.hidden).map(x=>x.textContent).join("|"));
+const inChat={hash:"#/g/g1/a/7"};
+const wait=async(p,ms=1)=>{for(const t of p.timers.splice(0))if(t[0]&&t[1]>=ms)t[0]();await still(p);};
+
+test("a file goes up in pieces as soon as it is chosen, and its message by its number (나.5)",async()=>{
+  const b=uploading(),p=await openPhone(b,inChat);
+  assert.equal(p.get("attach").hidden,false);
+  await attach(p,file("보고서.pdf",600*1024),file("a.txt"));
+  same(chipsOf(p),["▤|보고서.pdf|×|600 KB","▤|a.txt|×|3 B"]);
+  same(p.calls.filter(c=>c.method==="PUT").map(c=>[c.path,c.body.length]),[["/api/uploads/u1?at=0",262144],["/api/uploads/u1?at=262144",262144],["/api/uploads/u1?at=524288",90112],["/api/uploads/u2?at=0",3]]);
+  // Without a word.
+  assert.equal(p.get("send").disabled,false);
+  await p.press("send");
+  same(b.sent.map(m=>[m.content,m.attachments,m.new_request]),[["",["u1","u2"],true]]);
+  same([chipsOf(p),p.local.has("wovi.draft.g1/7"),p.get("send").disabled,p.get("chips").hidden],[[],false,true,true]);
+});
+
+test("a file taken out goes from the PC, too, and makes another message",async()=>{
+  const b=uploading({after:()=>{throw new Error("lost");}}),p=await openPhone(b,inChat);
+  await attach(p,file("a.txt"),file("b.txt"));
+  await p.write("글");await p.press("send");
+  const first=b.sent[0];b.up.set("u2",{bytes:[1,2,3],size:3});b.after=null;
+  await p.get("chips").childNodes[0].find("×").onclick();await p.settle();
+  same([chipsOf(p),p.calls.at(-1).method],[["▤|b.txt|×|3 B"],"DELETE"]);
+  await p.press("send");
+  assert.notEqual(b.sent[1].client_id,first.client_id);
+  same(b.sent[1].attachments,["u2"]);
+});
+
+test("what is too large or too many is left out, and said",async()=>{
+  const b=uploading(),p=await openPhone(b,inChat);
+  await attach(p,file("큰.mp4",20*MB+1),...Array.from({length:10},(_,i)=>file(`${i}`,0)));
+  assert.equal(chipsOf(p).length,9);
+  assert.equal(p.get("sendFail").textContent,"한 번에 10개까지 첨부할 수 있어요. 큰.mp4은(는) 20MB보다 커서 첨부할 수 없어요");
+});
+
+test("pressed too early, it goes by itself when all is there, unless one looks away (나.9)",async()=>{
+  for(const away of ["stays","another screen","dark","pressed again"]){
+    let go=null;const b=uploading({piece:async(m)=>{if(m==="PUT")await new Promise(r=>go=r);return null;}}),p=await openPhone(b,inChat);
+    await p.write("봐 줘");await attach(p,file("a.txt",100));
+    same(chipsOf(p),["▤|a.txt|×|올리는 중 0%"]);
+    await p.press("send");
+    same([p.get("send").textContent,p.get("send").disabled,p.get("msg").readOnly,p.get("attach").disabled],["올리는 중 0%",false,true,true]);
+    if(away==="another screen"){await goTo(p,"#/g/g1");await goTo(p,"#/g/g1/a/7");}
+    if(away==="dark"){await p.hide(true);await p.hide(false);}
+    if(away==="pressed again")await p.press("send");
+    if(away!=="stays")same([p.get("send").textContent,p.get("msg").readOnly,p.get("msg").value],["보내기",false,"봐 줘"],away);
+    go();await p.settle();
+    assert.equal(b.sent.length,away==="stays"?1:0,away);
+    if(away!=="stays"){same(chipsOf(p),["▤|a.txt|×|100 B"],away);await p.press("send");same(b.sent.map(m=>[m.content,m.attachments]),[["봐 줘",["u1"]]],away);}
+  }
+});
+
+test("a piece that fails is tried again from where it was, in smaller ones (11.3)",async()=>{
+  let fails=3;const b=uploading({piece:m=>{if(m==="PUT"&&fails-->0)throw new Error("lost");return null;}}),p=await openPhone(b,inChat);
+  await attach(p,file("a.bin",300*1024));
+  for(let i=0;i<3;i++)await wait(p,1000);
+  const sizes=p.calls.filter(c=>c.method==="PUT").map(c=>c.body.length/1024);
+  same(sizes,[256,128,64,32,64,128,76]);
+  same(chipsOf(p),["▤|a.bin|×|300 KB"]);
+  // Five in a row, while the PC does answer: it gives up, until it is told to go on.
+  fails=99;await attach(p,file("b.bin"));
+  for(let i=0;i<4;i++)await wait(p,1000);
+  same(chipsOf(p)[1],"▤|b.bin|×|올리지 못했어요|다시");
+  await p.press("send");
+  assert.equal(p.get("sendFail").textContent,"올리지 못한 첨부가 있어요. 다시 올리거나 빼 주세요");
+  assert.equal(b.sent.length,0);
+  fails=0;await p.get("chips").childNodes[1].find("다시").onclick();await p.settle();
+  same(chipsOf(p)[1],"▤|b.bin|×|3 B");
+  assert.equal(b.up.size,2);
+});
+
+test("while the PC can't be reached a file waits, and goes on after (나.9)",async()=>{
+  let gone=false;const b=uploading({piece:m=>{if(gone)throw new Error("lost");return null;}}),answer=b.answer;
+  b.answer=async(...a)=>{if(gone)throw new Error("lost");return answer(...a);};
+  const p=await openPhone(b,inChat);
+  gone=true;await p.look();await attach(p,file("a.txt"));
+  same(chipsOf(p),["▤|a.txt|×|연결되면 이어서 올려요"]);
+  gone=false;await p.look();
+  same(chipsOf(p),["▤|a.txt|×|3 B"]);
+  // The PC was started again: it knows the half of it no more.
+  let pieces=0;b.piece=(m)=>{if(m==="PUT"&&++pieces===2)b.up.clear();return null;};
+  await attach(p,file("b.bin",600*1024));
+  same(chipsOf(p)[1],"▤|b.bin|×|600 KB");
+  assert.equal([...b.up.values()].at(-1).bytes.length,600*1024);
+  // And again: that is enough.
+  b.piece=m=>{if(m==="PUT")b.up.clear();return null;};
+  await attach(p,file("c.bin",100));
+  same(chipsOf(p)[2],"▤|c.bin|×|올리지 못했어요|다시");
+});
+
+test("why the PC won't have a file is said",async()=>{
+  const b=uploading({piece:m=>m==="POST"?{status:409,body:{error:"보내지 않은 첨부가 많아요",code:"upload_full"}}:null}),p=await openPhone(b,inChat);
+  await attach(p,file("a.txt"));
+  same([chipsOf(p),p.get("sendFail").textContent],[["▤|a.txt|×|올리지 못했어요|다시"],"보내지 않은 첨부가 많아요"]);
+  b.piece=null;p.world.picked=[{...file("b.txt"),slice:()=>({arrayBuffer:async()=>{throw new Error("gone");}})}];
+  vm.runInContext("addFiles(draftKey(),draft,picked,false)",p.world);await p.settle();
+  assert.equal(p.get("sendFail").textContent,"b.txt을(를) 읽지 못했어요");
+});
+
+test("only the answer was lost, or the message was: told apart after the text changed (나.9)",async()=>{
+  for(const arrived of [true,false]){
+    const b=uploading(),p=await openPhone(b,inChat);
+    await attach(p,file("a.txt"));await p.write("첫 글");
+    b.piece=arrived?null:(m,path)=>{if(path.endsWith("/message"))throw new Error("lost");return null;};
+    b.after=()=>{throw new Error("lost");};
+    await p.press("send");assert.match(p.get("sendFail").textContent,/^보내지 못했어요/);
+    b.piece=b.after=null;await p.write("고친 글");await p.press("send");
+    if(arrived){
+      assert.equal(p.get("sendFail").textContent,"이미 갔을 수 있어요. 대화를 확인해 주세요");
+      assert.equal(p.get("sendFail").find("그래도 보내기"),null);
+      same(chipsOf(p),["▤|a.txt|×|올리지 못했어요|다시"]);
+      assert.equal(b.sent.length,1);
+    }else same(b.sent.map(m=>[m.content,m.attachments]),[["고친 글",["u1"]]]);
+  }
+});
+
+test("the text and what is all there come back with a new page (나.9)",async()=>{
+  let stuck=false;const b=uploading({piece:async m=>{if(m==="PUT"&&stuck)await new Promise(()=>{});return null;}}),p=await openPhone(b,inChat);
+  await p.write("쓰던 글");await attach(p,file("a.txt"));stuck=true;await attach(p,file("b.txt"));stuck=false;
+  const clock={now:p.clock.now},again=await openPhone(b,{...inChat,local:p.local,clock});
+  same([again.get("msg").value,chipsOf(again),again.get("sendFail").textContent],["쓰던 글",["▤|a.txt|×|3 B"],"올리다 만 첨부 1개가 빠졌어요. 다시 붙여 주세요"]);
+  // Said once.
+  const third=await openPhone(b,{...inChat,local:p.local,clock});
+  assert.equal(third.get("sendFail").textContent,"");
+  // Gone on the PC since: without the file it can only be attached again.
+  b.up.clear();await third.press("send");
+  same([chipsOf(third),third.get("sendFail").textContent],[["▤|a.txt|×|다시 붙여 주세요"],"첨부한 파일이 PC에 없어요. 다시 붙여 주세요"]);
+  await third.get("chips").childNodes[0].find("×").onclick();await third.press("send");
+  same(b.sent.map(m=>[m.content,"attachments" in m]),[["쓰던 글",false]]);
+  // Thrown away while the camera was open.
+  await third.write("사진과 함께");vm.runInContext("openInput('fromCamera')",third.world);
+  const back=await openPhone(b,{...inChat,local:p.local,clock});
+  same([back.get("msg").value,back.get("sendFail").textContent],["사진과 함께","사진을 받지 못했어요. 다시 찍어 주세요"]);
+  // A week later it is forgotten.
+  clock.now+=7*864e5;const late=await openPhone(b,{...inChat,local:p.local,clock});
+  same([late.get("msg").value,[...p.local.keys()].filter(k=>k.includes("draft"))],["",[]]);
+});
+
+test("disconnected, the files and texts are gone, and nothing goes on (criterion 8)",async()=>{
+  let go=null;const b=uploading({piece:async m=>{if(m==="PUT")await new Promise(r=>go=r);return null;}}),p=await openPhone(b,inChat);
+  await p.write("쓰던 글");await attach(p,file("a.txt",600*1024));await p.press("send");
+  delete b.devices[DEVICE.id];await p.look();
+  same([p.local.size,chipsOf(p)],[0,[]]);
+  const from=p.calls.length;go();await p.settle();await wait(p);
+  same([p.calls.length,p.local.size,b.sent.length],[from,0,0]);
+});
+
+test("`지금 전하기` goes into the request that was seen, once (11.4)",async()=>{
+  const b=uploading({status:"running"}),chat=b.answer;let node={steer:"ready",working_on:3};
+  b.answer=async(...a)=>{const r=await chat(...a);if(a[1].includes("/brief")&&r.body.node)Object.assign(r.body.node,{waiting:[{id:5,text:"표로 해 줘"}]},node);return r;};
+  const p=await openPhone(b,inChat);
+  assert.equal(p.get("steerBand").textContent,"");
+  await p.write("표부터 고쳐");
+  assert.equal(p.get("steerBand").textContent,"일하는 중이라 끝난 뒤에 읽어요지금 전하기");
+  b.after=()=>{throw new Error("lost");};
+  await p.get("steerBand").find("지금 전하기").onclick();await p.settle();
+  // The other button asks first; the same one is the same call.
+  await p.press("send");
+  assert.equal(p.get("sendFail").textContent,"이미 갔을 수 있어요. 대화를 확인해 주세요그래도 보내기");
+  b.after=null;node={steer:"ready",working_on:8};await p.look();
+  await p.get("steerBand").find("지금 전하기").onclick();await p.settle();
+  same(b.sent.map(m=>[m.path,m.text,m.working_on]),[["/api/g/g1/node/7/steer","표부터 고쳐",3],["/api/g/g1/node/7/steer","표부터 고쳐",3]]);
+  assert.equal(b.sent[0].client_id,b.sent[1].client_id);
+  same([p.get("toast").textContent,p.get("msg").value,p.get("steerBand").textContent],["하던 단계를 멈추고 전했어요","",""]);
+  // Of a waiting message.
+  p.get("queue").childNodes[0].onclick();
+  const row=p.get("queue").childNodes[1];
+  same(row.childNodes.map(x=>x.textContent),["표로 해 줘","지금 전하기","취소"]);
+  b.steered={queued:5};row.childNodes[1].onclick({currentTarget:row.childNodes[1]});await p.settle();
+  same([b.sent[2].request,b.sent[2].working_on,"text" in b.sent[2],p.get("toast").textContent],[5,8,false,"작업이 막 끝나서 새 요청 #5으로 보냈어요"]);
+  // Refused: the text stays, and it says why.
+  await p.write("또");b.after=()=>({status:409,body:{error:"작업을 멈추는 중이에요",code:"conflict"}});
+  await p.get("steerBand").find("지금 전하기").onclick();await p.settle();
+  same([p.get("msg").value,p.get("sendFail").textContent],["또","작업을 멈추는 중이에요"]);
+  node={steer:"standin",working_on:8};await p.look();
+  same([p.get("steerBand").textContent,p.get("queue").childNodes[1].childNodes.length],["대신 실행 중이라 끝난 뒤에 읽어요",2]);
+  node={steering:true,working_on:8};await p.look();
+  assert.equal(p.get("steering").hidden,false);
+});
+
+test("the console of the other port has no attachments, and keeps texts for the tab",async()=>{
+  const p=await openPage({hash:"#/g/g1/a/7",answer:backend().answer});
+  await p.write("글");
+  same([p.get("attach").hidden,p.session.has("wovi.draft.g1/7"),p.local.has("wovi.draft.g1/7")],[true,true,false]);
 });
 
 test("the master token is never kept for longer than the tab, nor read on the phones' port",async()=>{

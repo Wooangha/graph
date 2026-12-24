@@ -8,6 +8,23 @@ const store={
   get(k){try{return JSON.parse(sessionStorage.getItem(k));}catch(e){return null;}},
   set(k,v){try{if(v==null)sessionStorage.removeItem(k);else sessionStorage.setItem(k,JSON.stringify(v));}catch(e){}},
 };
+// What is being written, by graph and agent (`draftKey`). A phone's page forgets its tab when it is swiped away, so
+// there it is kept for a week (mobile spec 11.3).
+const DRAFT_MS=7*864e5;
+const drafts={
+  get(of){if(!PHONE_PORT)return store.get("wovi.draft."+of);try{return JSON.parse(localStorage.getItem("wovi.draft."+of));}catch(e){return null;}},
+  set(of,v){
+    if(!PHONE_PORT)return store.set("wovi.draft."+of,v);
+    try{if(v==null)localStorage.removeItem("wovi.draft."+of);else localStorage.setItem("wovi.draft."+of,JSON.stringify({...v,at:Date.now()}));}catch(e){}
+  },
+  tidy(){
+    if(!PHONE_PORT)return;
+    try{
+      const all=[];for(let i=0;i<localStorage.length;i++)all.push(localStorage.key(i));
+      for(const k of all.filter(k=>k.startsWith("wovi.draft."))){const v=drafts.get(k.slice(11)),age=v?Date.now()-v.at:NaN;if(!(age<DRAFT_MS))localStorage.removeItem(k);}
+    }catch(e){}
+  },
+};
 // Who the backend knows this page as. The master token lives as long as the tab: never in
 // `localStorage`. A device's token (mobile spec 4.5) stays there, with the device's number, and
 // belongs to every tab: `device` is what this one last read.
@@ -26,7 +43,7 @@ function button(cls,text,press){const b=el("button",cls,text);b.type="button";b.
 // a reason of its own.
 function needs(b,off){b.dataset.needs=off?"off":"on";b.disabled=!!off||!online();return b;}
 let toastT=null;
-function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),3500);}
+function toast(m,ms=3500){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("on"),ms);}
 function askToken(m){
   $("tokMsg").textContent=m||"서버를 띄운 콘솔에 표시된 토큰을 입력하세요.";
   if(!$("tokModal").classList.contains("on")){$("tokModal").classList.add("on");$("tokIn").focus();}
@@ -41,12 +58,14 @@ class CallError extends Error{constructor(kind,message,status,code){super(messag
 // One request as it is, for `api`, `hello` and `pair` only: every other goes through `api`.
 async function call(method,path,body,headers){
   const h={...headers};
-  if(body!==undefined)h["Content-Type"]="application/json";
+  // A piece of a file, or what JSON says.
+  const bytes=ArrayBuffer.isView(body);
+  if(body!==undefined)h["Content-Type"]=bytes?"application/octet-stream":"application/json";
   const stop=new AbortController();
   const timer=setTimeout(()=>stop.abort(),method==="GET"||path==="/api/phone/hello"?READ_MS:WRITE_MS);
   let r,text;
   try{
-    r=await fetch(path,{method,headers:h,body:body!==undefined?JSON.stringify(body):undefined,cache:"no-store",redirect:PHONE_PORT?"error":"follow",signal:stop.signal});
+    r=await fetch(path,{method,headers:h,body:body===undefined||bytes?body:JSON.stringify(body),cache:"no-store",redirect:PHONE_PORT?"error":"follow",signal:stop.signal});
     text=await r.text();
   }catch(e){throw navigator.onLine===false?new CallError("offline","휴대폰이 인터넷에 연결되어 있지 않아요"):new CallError("none","PC에서 답이 없어요");}
   finally{clearTimeout(timer);}
@@ -87,7 +106,9 @@ async function api(method,path,body){
   }
   if(r.status===401&&r.json&&r.json.code==="disconnected"){forget(DISCONNECTED);throw new CallError("auth","401",401);}
   if(r.json===null&&r.ok||r.status===401)throw new CallError("other",OTHER_SERVER);
-  const e=failureOf(r);if(e)throw e;
+  const e=failureOf(r);
+  // `upload_gone` says which attachments.
+  if(e){if(Array.isArray(r.json&&r.json.uploads))e.uploads=r.json.uploads;throw e;}
   if(look===trust.look)trust.ok=sent;
   return r.json;
 }
@@ -238,7 +259,12 @@ async function act(method,path,body,ok){
 // ── the connection ──
 const conn={since:null,kind:null,message:"",okAt:null,failures:0};
 function online(){return conn.since===null;}
-function answered(){conn.since=null;conn.failures=0;conn.okAt=Date.now();renderConn();}
+function answered(){
+  const back=!online();
+  conn.since=null;conn.failures=0;conn.okAt=Date.now();renderConn();
+  if(back)resumeUploads();else pump();
+  sendWaiting();
+}
 function unanswered(e){
   if(conn.since===null)conn.since=Date.now();
   conn.kind=e.kind;conn.message=e.message;conn.failures++;renderConn();
@@ -254,7 +280,7 @@ function renderConn(){
   box.replaceChildren();
   for(const x of document.querySelectorAll("[data-needs]"))x.disabled=x.dataset.needs==="off"||!online();
   if(b){const t=el("span","txt",b.text);if(b.old)t.append(el("span","old",` · ${b.old}`));box.append(t);if(b.button)box.append(button(null,b.button,()=>kick()));}
-  syncSend();keepEnd();
+  renderChips();syncSend();keepEnd();
 }
 // The page is older than the backend: days on a home screen. Never reloads by itself. The phones'
 // page names no build (mobile spec 4.2): there it is the first the backend told.
