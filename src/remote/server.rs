@@ -462,7 +462,9 @@ mod tests {
         assert_eq!(set(link), 1);
         assert!(link.starts_with("text,url){\n  const u=mdAddress(url);if(!u)return text;"), "{link}");
         assert!(link.contains(r#"a.target="_blank";a.rel="noopener noreferrer""#));
-        for other in ["\"href\"", "'href'", "xlink", "window.open", "location.assign", "location.replace", ".action="] {
+        for other in
+            ["\"href\"", "'href'", "href:", "xlink", "window.open", "location.assign", "location.replace", ".action="]
+        {
             assert!(!script().contains(other), "{other}");
         }
     }

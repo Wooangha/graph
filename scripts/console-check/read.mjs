@@ -87,6 +87,10 @@ async function look(g,[w,h]){
   // Each part of the answer in a picture.
   const see=async(sel,what)=>{await p.js(sel=>{document.querySelector(sel).scrollIntoView({block:"start"});},sel);await wait(120);assert.deepEqual(await looks(p),[],`${size} ${what}`);await shot(what);};
   await see(answer,"제목과-목록");await see(answer+".code","코드");await see(answer+".tbl","표");await see(answer+".chart","차트");await see(answer+".card","순서도-카드");
+  // One long word anywhere in a drawing's words doesn't widen the page.
+  const words=await p.js(sel=>[...document.querySelectorAll(sel)].map(e=>{const was=e.textContent;e.textContent="a".repeat(400);return was;}),answer+".chart>.h,"+answer+".unit");
+  assert.ok(words.length===3);assert.deepEqual(await looks(p),[],`${size} 긴 단위`);assert.ok(await p.js(()=>{const l=document.querySelector("#log");return l.scrollWidth<=l.clientWidth;}));
+  await p.js((sel,words)=>{[...document.querySelectorAll(sel)].forEach((e,i)=>{e.textContent=words[i];});},answer+".chart>.h,"+answer+".unit",words);
   await p.js(()=>{document.querySelector("#log").scrollTop=1e9;});await wait(100);await shot("끝");
   await see("#log .msg.peer","한-줄-알림");
   const page=await p.text("#log");

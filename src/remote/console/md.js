@@ -123,7 +123,11 @@ function mdBlocks(text){
     if(fence){
       const item=fence.item!==null&&mdItem(fence.item);
       if(item)blocks.push({type:"item",indent:item.indent,marker:item.marker,text:runs(mdTrim(item.body))});
-      blocks.push({type:"code",lang:fence.lang,code:fence.code.join("\n"),closed:fence.closed,item:fence.item!==null});
+      const b={type:"code",lang:fence.lang,code:fence.code.join("\n"),closed:fence.closed,item:fence.item!==null};
+      // A chart's table counts as any other; without room for it, the chart is a card.
+      const chart=!b.item&&b.lang.toLowerCase()==="chart"&&mdChart(b.code),cells=chart?(chart.x.length+1)*(chart.series.length+1):0;
+      if(chart&&budget.pieces+cells<=MD.pieces){budget.pieces+=cells;b.chart=chart;}
+      blocks.push(b);
       i=fence.next;continue;
     }
     const image=mdImage(t);
@@ -294,7 +298,8 @@ function mdBrackets(s,i,known,next,budget){
     else if(c==="(")deep++;
     else if(c===")"&&deep--===0){
       const to=mdTrim(s.slice(from,at));
-      return to?{label,to,end:at+1}:null;
+      if(to)return {label,to,end:at+1};
+      break;
     }
   }
   budget.work-=at-i;
@@ -457,8 +462,8 @@ function mdBlock(b,view){
   if(b.type==="plain")return el("div","txt",b.text);
   if(b.type==="rule")return el("hr");
   if(b.type==="code"){
-    const lang=b.item?"":b.lang.toLowerCase(),chart=lang==="chart"&&mdChart(b.code);
-    if(chart)return mdChartTable(chart,b,view);
+    if(b.chart)return mdChartTable(b.chart,b,view);
+    const lang=b.item?"":b.lang.toLowerCase();
     return lang==="chart"||lang==="mermaid"?mdCard(b,lang,view):mdCodeBox(b,view);
   }
   if(b.type==="table")return mdTable(b.head,b.rows,view);

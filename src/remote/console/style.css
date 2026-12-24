@@ -265,7 +265,7 @@ dialog .acts{display:flex;gap:8px;justify-content:flex-end}
 .md .quoted{border-left:3px solid var(--line);padding-left:10px;color:#c9c3ba}
 .md hr{border:0;border-top:1px solid var(--line);margin:12px 0}
 .md a,.msg.user a{color:var(--blue);text-underline-offset:2px;unicode-bidi:isolate}
-.md .note,.md .unit{font-size:12px;color:var(--muted)}
+.md .note,.md .unit{font-size:12px;color:var(--muted)}.md .unit{overflow-wrap:anywhere}
 .md code,.md pre{font-family:ui-monospace,Consolas,monospace;font-size:.88em}
 .md code{background:#302e2b;border-radius:4px;padding:1px 4px}
 .md .strong{font-weight:700}

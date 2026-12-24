@@ -198,7 +198,7 @@ test("what isn't a safe address of the web never leads anywhere",()=>{
 
 test("any text is read in time that goes with its length",()=>{
   const bits=["*","**a ","__a","**","_",".__a","~~","[","[a](","[](","[a]","![","!","(","`","`a``b","`` ` ","|","||\n","a|b\n-|-\n","|-","<","<http://","https://","https://a.com/a ","https://a.com/가","- ","  - ","> ","#","# a\n","\t"," ","\n","\\","```\n","~~~a\n","1. ","\u200b","가 ","file:///a "];
-  const texts=bits.flatMap(b=>["","]`**__~~)>\n|-|"].map(end=>b.repeat(Math.ceil(100000/b.length))+end));
+  const texts=bits.flatMap(b=>["","]`**__~~)>\n|-|","]()","]( )"].map(end=>b.repeat(Math.ceil(100000/b.length))+end));
   texts.push(Array.from({length:100},(_,i)=>">".repeat(i+1)+" 글").join("\n"),Array.from({length:100},(_,i)=>"  ".repeat(i)+"- 글").join("\n"),"|".repeat(400)+"\n"+"-|".repeat(400)+"\n"+"|\n".repeat(90000),Array.from({length:440},(_,i)=>"`".repeat(440-i)).join(" "));
   for(const text of texts){
     const from=performance.now(),blocks=md.mdBlocks(text),ms=performance.now()-from;
@@ -206,6 +206,9 @@ test("any text is read in time that goes with its length",()=>{
     assert.ok(blocks.length<=2000&&blocks.reduce((n,b)=>n+(b.type==="table"?(b.rows.length+1)*b.head.length:1),0)<=20000,text.slice(0,20));
   }
   same([shapes("가".repeat(200001)),shapes("a\n\n".repeat(2001)),shapes("a\n\n".repeat(2000)).length],[["plain"],["plain"],2000]);
+  // The tables of charts count too: what has no room is a card.
+  const wide="```chart\n"+JSON.stringify({type:"bar",title:"t",x:Array(20).fill("a"),series:Array(254).fill({name:"a",values:Array(20).fill(1)})})+"\n```\n";
+  same(md.mdBlocks(wide.repeat(6)).map(b=>[b.type,!!b.chart]),[1,1,1,0,0,0].map(c=>["code",!!c]));
   // A few odd lines don't cost the rest its marks.
   same(shapes("[".repeat(3000)+"\n\n**굵게** [글](https://a.com)").slice(1),["p <bold 굵게> <글 → https://a.com/>"]);
 });
