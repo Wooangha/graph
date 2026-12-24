@@ -9,6 +9,10 @@ use std::sync::OnceLock;
 
 const FILE: &str = "daemon.log";
 const PREVIOUS: &str = "daemon.log.1";
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+const APP_FILE: &str = "app.log";
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+const APP_PREVIOUS: &str = "app.log.1";
 /// The previous log keeps at most this much of its end.
 const MAX_BYTES: u64 = 1024 * 1024;
 /// How far back [`tail`] looks in each file.
@@ -56,7 +60,18 @@ pub fn attach(root: &Path) {
     }));
 }
 
-/// Logs one message of the daemon.
+/// Makes [`line`] also write to `app.log`: the desktop app's own messages, as an app started from a
+/// menu or the Dock has no stderr anyone sees. Kept over runs; a long one becomes `app.log.1`.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn attach_app(root: &Path) {
+    let log = root.join(APP_FILE);
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > MAX_BYTES) {
+        std::fs::rename(&log, root.join(APP_PREVIOUS)).ok();
+    }
+    APPEND_TO.set(log).ok();
+}
+
+/// Logs one message of the daemon, or of the app after [`attach_app`].
 pub fn line(message: &str) {
     let text = stamped(message);
     // Not `eprintln!`: it panics once the terminal is closed, which is one way to be stopped.

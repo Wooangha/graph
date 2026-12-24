@@ -245,6 +245,8 @@ pub struct GraphEditor {
     pub(super) nav_gen: u64,
     /// What the canvas area shows (a graph, loading, empty, unavailable).
     view: machines_ui::ViewState,
+    /// The last view that was not `Loading`.
+    settled_view: Option<machines_ui::ViewState>,
     machine_dialog: Option<machine_dialog::MachineDialog>,
     remote_folder_picker: Option<remote_fs_modal::RemoteFolderPicker>,
     /// A remote folder picker to open at the next render (opening needs the window).
@@ -479,7 +481,7 @@ pub struct RemoteStart {
 /// What to show of a failed backend call: the backend's own words when it refused, without the
 /// request and status code around them.
 fn api_message(e: &anyhow::Error) -> String {
-    e.downcast_ref::<crate::remote::RemoteApiError>().map_or_else(|| format!("{e:#}"), |e| e.message.clone())
+    crate::remote::plain_error(e)
 }
 
 /// What became of what the composer sent.
@@ -620,6 +622,7 @@ impl GraphEditor {
             pending_open: None,
             nav_gen: 0,
             view: machines_ui::ViewState::Loading("그래프 여는 중…".into()),
+            settled_view: None,
             machine_dialog: None,
             remote_folder_picker: None,
             folder_picker_request: None,
@@ -1098,7 +1101,7 @@ impl GraphEditor {
                     });
                     this.open_graph(target, Some(meta.id), cx);
                 }
-                Err(e) => this.notice(format!("새 그래프 생성 실패: {e:#}")),
+                Err(e) => this.notice(format!("새 그래프 생성 실패: {}", crate::remote::plain_error(&e))),
             },
             cx,
         );
@@ -1173,7 +1176,7 @@ impl GraphEditor {
                     });
                     this.open_graph(target, Some(id), cx);
                 }
-                Err(e) => this.notice(format!("워크스페이스를 열지 못했어요: {e:#}")),
+                Err(e) => this.notice(format!("워크스페이스를 열지 못했어요: {}", crate::remote::plain_error(&e))),
             },
             cx,
         );
@@ -1195,7 +1198,7 @@ impl GraphEditor {
             move |s, i| s.toggle_workspace_collapsed(i, &workspace),
             |this, got, _| {
                 if let Err(e) = got {
-                    this.notice(format!("워크스페이스 토글 실패: {e:#}"));
+                    this.notice(format!("워크스페이스 토글 실패: {}", crate::remote::plain_error(&e)));
                 }
             },
             cx,
@@ -1208,7 +1211,7 @@ impl GraphEditor {
             move |s, i| s.remove_workspace(i, &workspace),
             |this, got, _| match got {
                 Ok(()) => this.notice("빈 워크스페이스를 제거했어요."),
-                Err(e) => this.notice_error(format!("{e:#}")),
+                Err(e) => this.notice_error(crate::remote::plain_error(&e)),
             },
             cx,
         );
@@ -1227,7 +1230,7 @@ impl GraphEditor {
             move |s, i| s.delete_graph(i, &id),
             move |this, got, cx| {
                 if let Err(e) = got {
-                    this.notice(format!("그래프 삭제 실패: {e:#}"));
+                    this.notice(format!("그래프 삭제 실패: {}", crate::remote::plain_error(&e)));
                     return;
                 }
                 if target == this.active_machine {
@@ -1297,7 +1300,7 @@ impl GraphEditor {
                         this.renaming_graph = None;
                     }
                 }
-                Err(e) => this.notice(format!("이름 변경 실패: {e:#}")),
+                Err(e) => this.notice(format!("이름 변경 실패: {}", crate::remote::plain_error(&e))),
             },
             cx,
         );
@@ -2231,7 +2234,7 @@ impl GraphEditor {
                     this.notice(format!("워크스페이스: {ws}"));
                 }
                 Ok(_) => this.notice("다른 그래프로 전환되어 폴더 변경을 취소했어요."),
-                Err(e) => this.notice(format!("워크스페이스 이동 실패: {e:#}")),
+                Err(e) => this.notice(format!("워크스페이스 이동 실패: {}", crate::remote::plain_error(&e))),
             },
             cx,
         );
@@ -2418,7 +2421,7 @@ fn quota_view(
     if remote && !quota_endpoint_missing(&asked) {
         let theirs = match asked {
             Some(Ok(v)) => serde_json::from_value::<crate::quota::Quotas>(v).map_err(|e| format!("{e}")),
-            Some(Err(e)) => Err(format!("{e:#}")),
+            Some(Err(e)) => Err(crate::remote::plain_error(&e)),
             None => Err("연결되어 있지 않아요".into()),
         };
         return match theirs {
@@ -2492,7 +2495,7 @@ async fn upload_attachments(
             Err(e) => {
                 return Err(AttachError {
                     path: Some(path.clone()),
-                    message: format!("원격 PC로 파일을 올리지 못했어요: {e:#}"),
+                    message: format!("원격 PC로 파일을 올리지 못했어요: {}", crate::remote::plain_error(&e)),
                 });
             }
         }

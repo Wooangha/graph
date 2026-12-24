@@ -906,7 +906,9 @@ impl GraphEditor {
                         let gone = Entry::limit(&machine, &block);
                         this.drop_entries(&[gone]);
                     }
-                    Err(err) => this.notice_error(format!("기다리기를 저장하지 못했어요: {err:#}")),
+                    Err(err) => {
+                        this.notice_error(format!("기다리기를 저장하지 못했어요: {}", crate::remote::plain_error(&err)))
+                    }
                 }
                 cx.notify();
             })
@@ -961,7 +963,7 @@ impl GraphEditor {
                         return;
                     }
                     Err(err) => super::standin_ui::Sent {
-                        error: Some(format!("대신 실행을 시작하지 못했어요: {err:#}")),
+                        error: Some(format!("대신 실행을 시작하지 못했어요: {}", crate::remote::plain_error(&err))),
                         ..Default::default()
                     },
                 };

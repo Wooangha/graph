@@ -222,6 +222,7 @@ fn run_desktop(args: &[String]) {
             std::process::exit(2);
         }
     };
+    daemon_log::attach_app(store::Store::open_default().root());
     // Started by an update: mark that it started, then let the old app end before this one talks
     // to the backend (docs/app-update-spec.md 4.5). The screen reads the pid back.
     if let Some(old_pid) = after_update {

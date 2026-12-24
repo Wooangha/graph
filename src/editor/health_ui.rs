@@ -353,7 +353,9 @@ impl GraphEditor {
                 .background_executor()
                 .spawn(async move {
                     match backend {
-                        Some(b) if remote => b.daemon_log(DIAGNOSTIC_LOG_LINES).map_err(|e| format!("{e:#}")),
+                        Some(b) if remote => {
+                            b.daemon_log(DIAGNOSTIC_LOG_LINES).map_err(|e| crate::remote::plain_error(&e))
+                        }
                         None if remote => Err("연결 안 됨".to_string()),
                         _ => Ok(crate::daemon_log::tail(&root, DIAGNOSTIC_LOG_LINES)),
                     }

@@ -192,7 +192,7 @@ impl GraphEditor {
                     this.notice(format!("'{}' 그래프를 만들었어요. 세션과 로그는 복사되지 않아요.", meta.name));
                     this.open_graph(target, Some(meta.id), cx);
                 }
-                Err(e) => this.notice_error(format!("그래프 복제 실패: {e:#}")),
+                Err(e) => this.notice_error(format!("그래프 복제 실패: {}", crate::remote::plain_error(&e))),
             },
             cx,
         );
