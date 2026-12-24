@@ -173,7 +173,7 @@ fn a_message_outlives(place: &Place, stops: &[&dyn Fn(&Backend)]) {
 
 #[cfg(unix)]
 mod unix {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::ptr::null_mut;
 
@@ -389,8 +389,10 @@ mod unix {
         assert_gone(&cli);
     }
 
-    /// docs/mobile-spec.md 5.4: when daemon.json goes, the phones are cut off already. Nobody
-    /// waits for the port to be free: a moment longer it may take a connection, and answer nothing.
+    /// docs/mobile-spec.md 5.4: the phones' port is closed first of all, before daemon.json goes.
+    /// Nobody waits for the port to be free: a connection it has not taken yet may last a moment
+    /// longer, with no answer. So this doesn't look at one instant: it holds the stop at
+    /// daemon.json until the phones are gone.
     #[test]
     fn a_signal_closes_the_phones_port_before_daemon_json_goes() {
         let place = Place::new("phones");
@@ -407,13 +409,29 @@ mod unix {
         let mut phone = until("the phones' port", connect);
         phone.set_nonblocking(true).unwrap();
         backend.say(node, "remember this");
-        signal(&backend, libc::SIGTERM);
+        // The backend reads the file before it removes it, and waits there for what is in the pipe.
         let file = place.at("store").join("daemon.json");
-        until("daemon.json to go", || (!file.exists()).then_some(()));
-        let read = phone.read(&mut [0]);
-        assert!(!matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "a phone is still connected");
+        let info = std::fs::read(&file).unwrap();
+        let pipe = place.at("pipe");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        std::fs::rename(&pipe, &file).unwrap();
+        signal(&backend, libc::SIGTERM);
+        until("the phone to be cut off", || {
+            let waits = matches!(phone.read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+            (!waits).then_some(())
+        });
         until("the phones' port to close", || connect().is_none().then_some(()));
+        assert!(backend.child.try_wait().unwrap().is_none(), "its end cut the phone off, not the stop");
+        // It opens once the backend is at the file.
+        let mut pipe = until("the backend to read daemon.json", || {
+            std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&file).ok()
+        });
+        pipe.write_all(&info).unwrap();
+        drop(pipe);
         assert!(backend.wait().success());
+        assert!(!file.exists());
         assert!(place.start().state().to_string().contains("remember this"));
     }
 

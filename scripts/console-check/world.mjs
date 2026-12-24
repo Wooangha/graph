@@ -110,6 +110,7 @@ class Page{
   }
   async shot(name){const {data}=await this.b.send("browsingContext.captureScreenshot",{context:this.context});fs.writeFileSync(path.join(shots,name+".png"),Buffer.from(data,"base64"));}
   // A tap in the middle of what `sel` (or the button with `text`) shows: a real pointer event.
+  // What is out of sight, or behind a bar, is scrolled to first.
   // On a busy PC the finger may stay down for longer than a tap takes, and Firefox makes no click
   // of that, on any page: only then it is done again.
   async tap(sel,text){
@@ -121,7 +122,7 @@ class Page{
     }
   }
   async press(sel,text){
-    const at=await until(`${sel} ${text||""} 보임`,()=>this.js((sel,text)=>{const e=[...document.querySelectorAll(sel)].find(e=>e.getClientRects().length&&!e.disabled&&(!text||e.textContent.includes(text)));if(!e)return null;const top=e.getBoundingClientRect();if(top.bottom<0||top.top>innerHeight)e.scrollIntoView({block:"center"});const r=e.getBoundingClientRect();return [r.left+r.width/2,r.top+Math.min(r.height/2,40)];},sel,text));
+    const at=await until(`${sel} ${text||""} 보임`,()=>this.js((sel,text)=>{const e=[...document.querySelectorAll(sel)].find(e=>e.getClientRects().length&&!e.disabled&&(!text||e.textContent.includes(text)));if(!e)return null;const at=()=>{const r=e.getBoundingClientRect();return [r.left+r.width/2,r.top+Math.min(r.height/2,40)];},hit=document.elementFromPoint(...at());if(!hit||!e.contains(hit))e.scrollIntoView({block:"center"});return at();},sel,text));
     const [x,y]=at.map(Math.round);
     await this.b.send("input.performActions",{context:this.context,actions:[{type:"pointer",id:"f",parameters:{pointerType:"touch"},actions:[{type:"pointerMove",x,y},{type:"pointerDown",button:0},{type:"pointerUp",button:0}]}]});
   }

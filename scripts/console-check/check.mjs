@@ -45,6 +45,13 @@ async function makeGraphs(){
 const say=(g,n,content,more={})=>b.call("POST",`/api/g/${g}/node/${n}/message`,{content,new_request:true,...more});
 const status=(g,n)=>b.call("GET",`/api/g/${g}/state`).then(s=>s.nodes.find(x=>x.id===n).status);
 const requests=(g,text)=>b.call("GET",`/api/g/${g}/state`).then(s=>s.requests.filter(r=>r.content===text).length);
+// Has agent `n` ask, and gives that question once it is there: others may have been left open.
+const open=async(g,n)=>(await b.call("GET","/api/inbox")).questions.filter(q=>q.graph===g&&q.node===n);
+async function asks(g,n){
+  const before=(await open(g,n)).map(q=>q.id);
+  await say(g,n,"물어봐 주세요");
+  return until("질문",async()=>(await open(g,n)).find(q=>!before.includes(q.id)));
+}
 const home=()=>`http://127.0.0.1:${proxy.port}/`;
 const enter=p=>p.open(home()+`?token=${TOKEN}`);
 
@@ -70,7 +77,7 @@ const reach=(p,hash)=>until("주소 "+hash,()=>p.js(()=>location.hash).then(h=>h
 
 const parts={
 async 4(g){
-  await say(g.shop,3,"물어봐 주세요");await until("질문",async()=>(await b.call("GET","/api/graphs")).status[g.shop].questions===1);
+  await asks(g.shop,3);
   await say(g.shop,2,"천천히 3 해 주세요\n긴 경로: /home/me/project/src/remote/console/averyveryverylongpathwithoutanybreaksatall/console/app.js");
   await say(g.shop,2,"기다리는 말 하나");await say(g.shop,4,"오류 내 주세요");
   await until("dev 끝",async()=>await status(g.shop,2)==="idle");
@@ -112,7 +119,8 @@ async 4(g){
   ok(4,"다섯 크기의 모든 화면이 넘치지 않고 44px·16px·12px 이상, 761×900은 두 칸, 터미널 탭에서 좁히면 채팅(고른 것이 없으면 그래프 목록)이고 쓰던 글이 남음");
 },
 async 5(g){
-  await say(g.shop,3,"물어봐 주세요");await until("질문",async()=>(await b.call("GET","/api/graphs")).status[g.shop].questions>=1);
+  // Of an agent that no other part has ask: its chat answers all that it asked.
+  const card=`#questions .q[data-key="${g.shop}/${(await asks(g.shop,5)).id}"]`;
   const p=await fx.page(390,844);await enter(p);
   let taps=0;const tap=async(...a)=>{taps++;await p.tap(...a);};
   // See: 0 how many run, 1 what each does, 2 the log.
@@ -127,15 +135,15 @@ async 5(g){
   await p.shows("#log","네 번에 말 걸기");
   // Answer: 질문, a choice, send.
   await go(p,"#/");await p.shows("#v-graphs","웹 상점");taps=0;
-  await tap("#bottom button","질문");await tap("#questions label.opt","장바구니");await tap("#questions button.primary","보내기");assert.equal(taps,3);
-  await p.shows("#questions","✓ 답했어요: 장바구니");
+  await tap("#bottom button","질문");await tap(card+" label.opt","장바구니");await tap(card+" button.primary","보내기");assert.equal(taps,3);
+  await p.shows(card,"✓ 답했어요: 장바구니");
   // From the last agent: the question's band, the box, send.
-  await say(g.shop,3,"물어봐 주세요");await until("질문",async()=>(await b.call("GET","/api/graphs")).status[g.shop].questions>=1);
-  await go(p,`#/g/${g.shop}/a/3`);await p.shows("#askBand","질문에 답해요",9000);await p.shot("390-질문-띠");taps=0;
+  const {id}=await asks(g.shop,5);
+  await go(p,`#/g/${g.shop}/a/5`);await p.shows("#askBand","질문에 답해요",9000);await p.shot("390-질문-띠");taps=0;
   await tap("#msg");await p.type("상품 목록으로 해 주세요");await tap("#send");assert.equal(taps,2);
-  await until("답이 됨",async()=>(await b.call("GET","/api/graphs")).status[g.shop].questions===0);
+  await until("답이 됨",async()=>!(await open(g.shop,5)).some(q=>q.id===id));
   // Reload stays, `‹` and the phone's back go up.
-  await p.reload();await p.shows("#title","qa");await reach(p,`#/g/${g.shop}/a/3`);
+  await p.reload();await p.shows("#title","아주아주 긴 이름");await reach(p,`#/g/${g.shop}/a/5`);
   await p.tap("#back");await reach(p,`#/g/${g.shop}`);await p.shows("#agents","head");
   await p.tap("#agents button","head");await reach(p,`#/g/${g.shop}/a/1`);await p.history(-1);await reach(p,`#/g/${g.shop}`);
   await p.tap("#agents button","head");await reach(p,`#/g/${g.shop}/a/1`);
