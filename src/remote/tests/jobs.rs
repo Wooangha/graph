@@ -450,8 +450,10 @@ fn long_texts_hold_nobody_up() {
     // Two hundred requests of the worst kind: chosen once, then remembered.
     let slow = format!("{}\n", "[".repeat(3999)).repeat(5);
     let lines = format!("{}\n", "[](".repeat(133)).repeat(20);
-    let many =
-        |id: u64| Request { content: if id % 2 == 0 { slow.clone() } else { lines.clone() }, ..part(id, 1, 1, 10) };
+    let many = |id: u64| Request {
+        content: if id.is_multiple_of(2) { slow.clone() } else { lines.clone() },
+        ..part(id, 1, 1, 10)
+    };
     f.rt.lock().requests.clear();
     put(&f, [mine(10, f.node)]);
     put(&f, (11..210).map(many));
