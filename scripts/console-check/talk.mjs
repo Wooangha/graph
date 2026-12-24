@@ -141,6 +141,12 @@ const parts={
       await kick(p);await wait(300);const then=await top();assert.ok(Math.abs(then-was)<=1,`${name} ${width}: 그다음 ${was} → ${then}`);same(await p.js(()=>$("send").getAttribute("aria-label")),"맨 아래로");same(await looks(p),[],name);
       if(name==="긴 답")await p.shot(`${width}-대화-순서도`);await p.end();
     }
+    // So long that a little of its end is out of sight: the next look doesn't go there by itself.
+    const text=LONG.split("\n\n").slice(0,8).join("\n\n");let left=0;
+    for(const more of [0,-30]){
+      const p=await on(fx,"quiet","#/g/g1",{height:600+(more?left+more:0)});await ask(p,text);await p.press("#page .p-item","결제를 두 단계로");await reach(p,HEAD+"?r=571");await near(()=>from(p,"결제를 두 단계로"),12);
+      left=await end(p);if(more){same(left,-more);await kick(p);await wait(300);await near(()=>from(p,"결제를 두 단계로"),12);}else assert.ok(left>60,`${left}`);await p.end();
+    }
     // At the end of the log, where nobody was led to an answer: it stays the end.
     const e=await on(fx,"quiet"),come=later(e.s.shop);await ask(e,`순서는 이래요.\n\n${DOWN}`);await go(e,HEAD);await e.shows("#log","그리는 중…");await scroll(e,0);await scroll(e,-1);come();await drawn(e);await wait(100);assert.ok(await end(e)<3);await e.end();
     return "첫 줄부터 열린 답은 그림이 늦게 와도 그대로(길거나, 그림이 와야 길어지거나), 끝을 보고 있으면 끝";

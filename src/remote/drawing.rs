@@ -41,6 +41,11 @@ impl Drawings {
             Drawing { all: self, device: device.to_string() }
         })
     }
+
+    #[cfg(test)]
+    pub fn in_work(&self, device: &str) -> usize {
+        self.counts().get(device).copied().unwrap_or_default()
+    }
 }
 
 /// A flowchart in work, counted for its device until it is dropped.

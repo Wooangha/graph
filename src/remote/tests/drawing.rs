@@ -110,15 +110,10 @@ fn a_phone_has_two_flowcharts_in_work_at_most() {
     let p = phones();
     let body = json!({ "code": format!("{SMALL}{}", " ".repeat(2000)) });
     let mut held: Vec<_> = (0..2).map(|_| p.halfway(PATH, &body)).collect();
-    // Their heads may be read a little later than they are sent.
-    let third = std::cell::RefCell::new(None);
-    wait_until("both are in work", || {
-        let r = p.ask("POST", PATH, body.clone());
-        let refused = r.status != 200;
-        third.replace(Some(r));
-        refused
-    });
-    assert_eq!(third.take().unwrap().no(), (503, "busy".into()));
+    // Their heads may be read a little later than they are sent. Counted, not asked for: a third
+    // that comes before them takes a place itself, and one of them would be refused.
+    wait_until("both are in work", || p.f.hub.phone.drawings.in_work(&p.device) == 2);
+    assert_eq!(p.ask("POST", PATH, body.clone()).no(), (503, "busy".into()));
     let (_, other) = p.connect("another");
     assert_eq!(p.json(&other, "POST", PATH, &body).status, 200);
     // The app's port has no such limit, and nothing else of this phone's waits.

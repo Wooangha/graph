@@ -33,7 +33,7 @@ type Reply = tiny_http::Response<std::io::Cursor<Vec<u8>>>;
 pub struct PhonePort {
     link: PhoneLink,
     pub(super) uploads: Uploads,
-    drawings: Drawings,
+    pub(super) drawings: Drawings,
     /// Taken before anything `link` locks.
     port: Mutex<Port>,
     changed: Condvar,
