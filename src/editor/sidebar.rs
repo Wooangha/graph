@@ -3365,14 +3365,13 @@ fn account_lines(note: Option<String>, resets: Option<LimitResets>, used_up: boo
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod account_line_tests {
     use super::*;
 
     /// 2.6 in a real gpui layout (the headless platform, as the model list's test), at the narrowest
     /// and the usual sidebar: the longest lines are whole, one under the other, and an account with
     /// nothing to say takes no room.
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_longest_account_lines_fit_and_none_leave_no_gap() {
         use std::cell::RefCell;
