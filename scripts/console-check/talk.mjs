@@ -147,6 +147,10 @@ const parts={
       const p=await on(fx,"quiet","#/g/g1",{height:600+(more?left+more:0)});await ask(p,text);await p.press("#page .p-item","결제를 두 단계로");await reach(p,HEAD+"?r=571");await near(()=>from(p,"결제를 두 단계로"),12);
       left=await end(p);if(more){same(left,-more);await kick(p);await wait(300);await near(()=>from(p,"결제를 두 단계로"),12);}else assert.ok(left>60,`${left}`);await p.end();
     }
+    // Its answer and the next request at once: what is written then is followed as ever.
+    const q=await on(fx,"busy",HEAD),shop=q.s.shop;await until("맨 아래",async()=>await end(q)<3);shop.finish(1,553,"짧은 답이에요.");
+    const id=shop.sayTo("g1",1,"다음 것도 해 줘");shop.jobs=[shop.job(id,id,null,null,1,"다음 것도 해 줘",0,"running")];shop.set(1,{status:"running",does:"답을 쓰는 중"});await q.js(()=>{kick();});await q.shows("#log","짧은 답이에요.");await q.shows("#log","다음 것도 해 줘");
+    shop.drafts[1]=LONG.slice(0,1500);await kick(q);await q.shows("#log .p-draft","결제를 두 단계로");await near(()=>from(q,"결제를 두 단계로"),12);await q.end();
     // At the end of the log, where nobody was led to an answer: it stays the end.
     const e=await on(fx,"quiet"),come=later(e.s.shop);await ask(e,`순서는 이래요.\n\n${DOWN}`);await go(e,HEAD);await e.shows("#log","그리는 중…");await scroll(e,0);await scroll(e,-1);come();await drawn(e);await wait(100);assert.ok(await end(e)<3);await e.end();
     return "첫 줄부터 열린 답은 그림이 늦게 와도 그대로(길거나, 그림이 와야 길어지거나), 끝을 보고 있으면 끝";

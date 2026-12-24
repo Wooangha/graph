@@ -170,7 +170,8 @@ function renderTalk(){
   beads.room=8;
   const last=log.entries.findLast(e=>turnEnd(e)===null),end=last?last.seq:-1,came=end>log.end;log.end=end;
   noteScroll();
-  if(came)log.landed=false;
+  // Something new to follow, also where the next request came together with the answer.
+  if(came||node&&node.draft)log.landed=false;
   const follow=log.follow&&!log.landed,held=follow?null:heldPlace(box),shown=new Map(),made=[],row=[];
   const piece=(key,look,make)=>{
     const was=log.shown.get(key),e=was&&was.look===look?was.e:make();
@@ -219,7 +220,7 @@ function renderTalk(){
   // An answer that came while its request was looked at.
   const arrived=groups.filter(g=>g.answer&&log.wasOpen.has(g.key));
   for(const g of groups)tell(g,arrived.includes(g));
-  if(log.single)alive("single",!one&&h("p",{class:"p-lost p-empty",key:"gone"},"정리된 답이라 볼 수 없어요"),h("button",{class:"p-again p-press p-back",key:"now",on:()=>{log.single=null;log.follow=true;log.free=true;renderLog();}},"지금 대화 보기"));
+  if(log.single)alive("single",!one&&h("p",{class:"p-lost p-empty",key:"gone"},"정리된 답이라 볼 수 없어요"),h("button",{class:"p-again p-press p-back",key:"now",on:()=>{log.single=null;toBottom();renderLog();}},"지금 대화 보기"));
   else{
     write();
     const under=new Set(groups.filter(g=>g.open&&g.request!==null).flatMap(g=>givenHere(g.request).map(r=>r.id))),loose=givenHere().filter(r=>!under.has(r.id));
