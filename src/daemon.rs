@@ -264,6 +264,7 @@ impl Hub {
             .unwrap_or_default();
         // No graph is created here: an empty store shows the first-run setup instead.
         let cwd = store.root().to_path_buf();
+        let phone = crate::remote::PhonePort::new(phone, store.root());
         let slots = Arc::<crate::runtime::RuntimeSlots>::default();
         slots.set_limits(settings.max_running);
         let cli_jobs = CliJobs::new(store.root(), slots.clone(), sources);
@@ -294,7 +295,7 @@ impl Hub {
             quitting: Mutex::new(()),
             save_errors: Mutex::new(HashMap::new()),
             inbox: Mutex::default(),
-            phone: crate::remote::PhonePort::new(phone),
+            phone,
         });
         for meta in hub.index().graphs {
             let id = meta.id;

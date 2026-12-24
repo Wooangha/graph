@@ -258,7 +258,7 @@ fn brief_chat(s: &State, id: u64) -> Value {
         let skip = d.text.chars().count().saturating_sub(DRAFT_CHARS);
         d.text.chars().skip(skip).collect::<String>()
     });
-    json!({
+    let mut out = json!({
         "id": id,
         "log_next_seq": st.log_next_seq(),
         "running_from": running_from(st),
@@ -273,7 +273,24 @@ fn brief_chat(s: &State, id: u64) -> Value {
         "waiting": waiting,
         "questions": questions,
         "retry_request": crate::runtime::retryable_request(id, s.requests.values()).map(|(request, _)| request),
-    })
+    });
+    // `지금 전하기` (steer spec 3): whether, into which request, and whose that is.
+    use crate::runtime::{SteerRefusal, steer_allowed};
+    match steer_allowed(id, st, &s.requests, None) {
+        Ok(()) => out["steer"] = "ready".into(),
+        Err(SteerRefusal::StandingIn) => out["steer"] = "standin".into(),
+        Err(_) => {}
+    }
+    if let Some(working_on) = st.active.filter(|_| st.status == crate::runtime::Status::Running) {
+        out["working_on"] = working_on.into();
+        if let Some(Party::Node(from)) = s.requests.get(&working_on).map(|r| r.from) {
+            out["working_for"] = s.graph.node(from).map_or_else(|| format!("#{from}"), |n| n.name.clone()).into();
+        }
+    }
+    if st.steering() {
+        out["steering"] = true.into();
+    }
+    out
 }
 
 /// `text` within `max` characters, and whether some of it is left out.

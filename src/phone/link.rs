@@ -539,6 +539,11 @@ impl PhoneLink {
         kept
     }
 
+    /// A number for something of a phone's that nobody can guess: 32 hex digits.
+    pub fn new_number(&self) -> Option<String> {
+        self.random_hex::<16>()
+    }
+
     fn random_hex<const N: usize>(&self) -> Option<String> {
         let mut bytes = [0; N];
         (self.world.random)(&mut bytes).then(|| store::hex(&bytes))

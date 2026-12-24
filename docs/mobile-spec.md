@@ -276,17 +276,15 @@
 | GET | `/api/ping`, `/api/graphs`, `/api/inbox` |
 | POST | `/api/g/{g}/open` |
 | GET | `/api/g/{g}/brief`, `/api/g/{g}/map`, `/api/g/{g}/requests`, `/api/g/{g}/request/{id}`, `/api/g/{g}/node/{id}/log` |
-| POST | `/api/g/{g}/node/{id}/message`, `/api/g/{g}/node/{id}/stop`, `/api/g/{g}/question/{id}/answer` |
+| POST | `/api/g/{g}/node/{id}/message`, `/api/g/{g}/node/{id}/steer` (11.4절), `/api/g/{g}/node/{id}/stop`, `/api/g/{g}/question/{id}/answer` |
 | POST | `/api/g/{g}/request/{id}/cancel`, `/api/g/{g}/request/{id}/retry` |
 | POST | `/api/g/{g}/stop_all`, `/api/g/{g}/continue` |
+| POST | `/api/uploads` (4.8절) |
+| PUT | `/api/uploads/{id}` |
+| DELETE | `/api/uploads/{id}` |
 | DELETE | `/api/phone/me` (이 기기 연결 끊기) |
 
-2차에서 더하는 길. 아직 막혀 있다. 시험(`tests/phone_routes.rs`)이 위 표를 읽어 코드의 목록과 비교하므로, 단위를 구현하는 커밋에서 그 단위의 줄을 `ALLOWED`와 함께 위 표로 옮긴다(한 줄에 방법 하나).
-
-| 단위 | 더하는 길 |
-|---|---|
-| 나 | POST `/api/uploads`, PUT `/api/uploads/{id}`, DELETE `/api/uploads/{id}` (4.8절) |
-| 나 | POST `/api/g/{g}/node/{id}/steer` (11.4절) |
+시험(`tests/phone_routes.rs`)이 위 표를 읽어 코드의 목록과 비교한다. 새 길은 구현하는 커밋에서 `ALLOWED`와 함께 위 표에 더한다(한 줄에 방법 하나). 2차 개선의 길은 모두 위 표에 있다.
 
 - 그래프 번호 없는 옛 길(`/api/node/…`)은 막는다. `/api/state`도 막는다(지시사항과 폴더가 든다).
 - 기기 토큰의 응답은 **보내도 되는 칸만 골라서** 만든다. 지금 응답에서 칸을 지우는 방식은 새 칸이 저절로 새어 나가므로 쓰지 않는다.

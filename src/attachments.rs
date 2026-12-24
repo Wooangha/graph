@@ -197,12 +197,20 @@ pub fn take_fallback_notice() -> Option<String> {
 }
 
 fn month_dir_in(primary: &Path, fallback: &Path) -> anyhow::Result<PathBuf> {
+    let month = this_month();
+    Ok(usable_root(primary, fallback, &month)?.join(month))
+}
+
+fn this_month() -> String {
+    chrono::Local::now().format("%Y-%m").to_string()
+}
+
+/// `primary`, or else `fallback`: the one where the folder `sub` is there or could be made.
+fn usable_root<'a>(primary: &'a Path, fallback: &'a Path, sub: &str) -> anyhow::Result<&'a Path> {
     static WARNED: std::sync::Once = std::sync::Once::new();
-    let month = chrono::Local::now().format("%Y-%m").to_string();
-    let made =
-        |root: &Path| private_dir(root).and_then(|()| private_dir(&root.join(&month))).map(|()| root.join(&month));
+    let made = |root: &'a Path| private_dir(root).and_then(|()| private_dir(&root.join(sub))).map(|()| root);
     match made(primary) {
-        Ok(dir) => Ok(dir),
+        Ok(root) => Ok(root),
         Err(error) => {
             WARNED.call_once(|| {
                 eprintln!("[attachments] {}을(를) 쓰지 못해 {}에 둬요: {error}", primary.display(), fallback.display());
@@ -275,10 +283,8 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
 /// The largest file one may attach (20 MiB).
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// How many attachments one message may have.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub const MAX_FILES: usize = 10;
 /// All attachments of one message together (50 MiB).
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Characters a name loses: the drawings' hidden ones (direction marks and isolates, line and
@@ -652,6 +658,101 @@ fn save_named_bytes_in(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<P
     }
 }
 
+// ───── what a phone sends (mobile spec 4.8) ─────
+
+/// In an attachments folder: what phones have uploaded and not sent in a message yet.
+const UPLOADS: &str = "uploads";
+
+/// A new empty file for the upload `id`, a name made here: the attachments folder it is in (`own`,
+/// or else `shared`) and the file.
+pub fn new_upload(own: &Path, shared: &Path, id: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let root = usable_root(own, shared, UPLOADS)?;
+    let path = root.join(UPLOADS).join(id);
+    create_private(&path)?;
+    Ok((root.to_path_buf(), path))
+}
+
+/// Moves an upload of `size` bytes to this month's folder in the same `root`, as `{ms}-{n}-{name}`
+/// and with the time of now: `첨부 폴더 비우기` keeps what is new. `NotFound`: the file, or a part
+/// of it, isn't there any more.
+pub fn send_upload(root: &Path, from: &Path, name: &str, size: u64) -> std::io::Result<PathBuf> {
+    let file = OpenOptions::new().write(true).open(from)?;
+    match file.metadata()?.len().cmp(&size) {
+        std::cmp::Ordering::Less => return Err(std::io::ErrorKind::NotFound.into()),
+        std::cmp::Ordering::Equal => {}
+        // Left by a write that failed and couldn't be undone.
+        std::cmp::Ordering::Greater => file.set_len(size)?,
+    }
+    // Before the move: there is no moment when it lies there and looks old.
+    file.set_modified(SystemTime::now())?;
+    file.sync_all()?;
+    drop(file);
+    let other = |e: std::io::Error| std::io::Error::other(e.to_string());
+    let month = root.join(this_month());
+    private_dir(root).and_then(|()| private_dir(&month)).map_err(other)?;
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    move_into(&month, from, ms, name)
+}
+
+/// The name is taken first, and the move goes over the empty file: on Unix a move replaces whatever
+/// is there without a word, and the app puts its copies in the same folder.
+fn move_into(dir: &Path, from: &Path, ms: u128, name: &str) -> std::io::Result<PathBuf> {
+    for n in 0..1000 {
+        let path = dir.join(format!("{ms}-{n}-{name}"));
+        match create_private(&path) {
+            Ok(file) => drop(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(std::io::Error::other(e.to_string())),
+        }
+        return match fs::rename(from, &path) {
+            Ok(()) => Ok(path),
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(e)
+            }
+        };
+    }
+    Err(std::io::Error::other("every name is taken"))
+}
+
+/// Puts an upload back that didn't go out with its message.
+pub fn unsend_upload(sent: &Path, back: &Path) -> std::io::Result<()> {
+    if let Some(dir) = back.parent() {
+        private_dir(dir)?;
+    }
+    fs::rename(sent, back)
+}
+
+/// Removes the uploads in the attachments folder `root`: those not written to for `age`, or all.
+/// Nothing if `root` or the folder in it is a link, or another user's.
+pub fn clear_uploads(root: &Path, age: Option<std::time::Duration>) {
+    let dir = root.join(UPLOADS);
+    if !is_own_dir(root) || !is_own_dir(&dir) {
+        return;
+    }
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.path().symlink_metadata() else { continue };
+        let old = age.is_none_or(|age| {
+            meta.modified().is_ok_and(|t| SystemTime::now().duration_since(t).is_ok_and(|since| since >= age))
+        });
+        // Only files are ever made there. A link goes itself, not what it points at.
+        if old && !meta.is_dir() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A real folder of this user's. Nothing is made or changed.
+fn is_own_dir(dir: &Path) -> bool {
+    let Ok(meta) = dir.symlink_metadata() else { return false };
+    #[cfg(unix)]
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let own = std::os::unix::fs::MetadataExt::uid(&meta) == unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let own = true;
+    meta.is_dir() && own
+}
+
 /// The folders the app made in `dir`: real (not linked) folders named `YYYY-MM`.
 fn month_folders(dir: &Path) -> Vec<PathBuf> {
     let is_month = |name: &str| {
@@ -792,7 +893,6 @@ pub fn compose_message_with_images(text: &str, images: &[PathBuf]) -> String {
 
 /// Appends pictures as `![name](<file URL>)` and then files as `[name](<file URL>)`
 /// (attachments spec 3.4).
-#[cfg(any(feature = "gui", test))]
 pub fn compose_message(text: &str, images: &[PathBuf], files: &[PathBuf]) -> String {
     if images.is_empty() && files.is_empty() {
         return text.to_owned();

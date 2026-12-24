@@ -10,7 +10,7 @@ use crate::runtime::Status;
 
 /// A request that waits for its body ends by itself after ten seconds: what takes less than this
 /// didn't wait for it. A second, as the spec has it, is too short for a test machine's disk.
-const MOMENT: Duration = Duration::from_secs(5);
+pub(super) const MOMENT: Duration = Duration::from_secs(5);
 
 pub(super) const HOST: &str = "pc.tail1.ts.net";
 
@@ -80,7 +80,7 @@ pub(super) fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn open_phones(store: crate::store::Store, tailscale: &Arc<Tailscale>) -> Arc<Hub> {
+pub(super) fn open_phones(store: crate::store::Store, tailscale: &Arc<Tailscale>) -> Arc<Hub> {
     let says = tailscale.clone();
     let link = PhoneLink::with_tailscale(store.root(), move |what| Some(says.says(what)));
     Hub::open_with_phone(store, Default::default(), link).unwrap()
@@ -119,7 +119,7 @@ impl Phones {
         serde_json::from_value(self.app("GET", "/api/phone", None)).unwrap()
     }
 
-    fn turn(&self, on: bool) -> PhoneStatus {
+    pub fn turn(&self, on: bool) -> PhoneStatus {
         serde_json::from_value(self.app("PUT", "/api/phone", Some(json!({ "enabled": on })))).unwrap()
     }
 
@@ -128,7 +128,7 @@ impl Phones {
     }
 
     /// Tailscale leads to the port as soon as it is open.
-    fn ready(&self) {
+    pub fn ready(&self) {
         wait_until("the port", || self.f.hub.phone.number().is_some());
         self.tailscale.to.store(self.port(), Ordering::Relaxed);
         self.app("GET", "/api/phone?card=1&again=1", None);
@@ -139,7 +139,7 @@ impl Phones {
     }
 
     /// The device's number and its token.
-    fn connect(&self, name: &str) -> (String, String) {
+    pub fn connect(&self, name: &str) -> (String, String) {
         let code = self.app("POST", "/api/phone/code", None);
         let new = self.pair(code["code"].as_str().unwrap(), name);
         assert_eq!(new.status, 200, "{}", new.body);
@@ -159,7 +159,7 @@ impl Phones {
         read_reply(wire)
     }
 
-    fn wire(&self) -> TcpStream {
+    pub fn wire(&self) -> TcpStream {
         let wire = TcpStream::connect(("127.0.0.1", self.port())).unwrap();
         wire.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         wire
@@ -179,7 +179,7 @@ impl Phones {
         format!("/api/g/{}/{rest}", self.f.hub.active().unwrap().id)
     }
 
-    fn message(&self) -> String {
+    pub fn message(&self) -> String {
         self.graph(&format!("node/{}/message", self.f.node))
     }
 
@@ -198,7 +198,7 @@ impl Phones {
         Halfway { wire, rest: rest.to_string() }
     }
 
-    fn requests(&self) -> usize {
+    pub fn requests(&self) -> usize {
         self.f.rt.lock().requests.len()
     }
 }
@@ -220,7 +220,7 @@ pub(super) fn heads(token: &str) -> String {
     format!("Host: {HOST}\r\nContent-Type: application/json\r\n{token}")
 }
 
-fn read_reply(mut wire: TcpStream) -> Reply {
+pub(super) fn read_reply(mut wire: TcpStream) -> Reply {
     let mut bytes = Vec::new();
     // Whatever came before a reset counts: the answer has to be in it.
     wire.read_to_end(&mut bytes).ok();

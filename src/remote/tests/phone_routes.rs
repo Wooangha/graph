@@ -129,12 +129,16 @@ const ALLOWED: &[&str] = &[
     "GET /api/g/{g}/request/900",
     "GET /api/g/{g}/node/{node}/log",
     "POST /api/g/{g}/node/{node}/message",
+    "POST /api/g/{g}/node/{node}/steer",
     "POST /api/g/{g}/node/{node}/stop",
     "POST /api/g/{g}/question/901/answer",
     "POST /api/g/{g}/request/900/cancel",
     "POST /api/g/{g}/request/900/retry",
     "POST /api/g/{g}/stop_all",
     "POST /api/g/{g}/continue",
+    "POST /api/uploads",
+    "PUT /api/uploads/{id}",
+    "DELETE /api/uploads/{id}",
     "DELETE /api/phone/me",
 ];
 
@@ -354,7 +358,8 @@ fn a_phone_is_refused_whatever_the_spec_does_not_name_and_nothing_changes() {
     for allowed in ALLOWED {
         let (method, path) = allowed.split_once(' ').unwrap();
         let path = path.replace("{g}", &g).replace("{node}", &p.f.node.to_string());
-        for other in ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"].into_iter().filter(|m| *m != method) {
+        let others = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"].into_iter();
+        for other in others.filter(|m| *m != method && !is_allowed(&p, m, &path)) {
             assert_eq!(p.ask(other, &path, Value::Null).no(), (403, "not_allowed".into()), "{other} {path}");
         }
         // Without a body in the answer, so only its status.
@@ -375,8 +380,8 @@ fn what_a_phone_gets_has_nothing_private_in_it() {
     let mut asks = asks(&p);
     asks.sort_by_key(|a| a.method != "GET");
     for Ask { method, path } in asks.iter().filter(|a| is_allowed(&p, &a.method, &a.path)) {
-        let r =
-            p.ask(method, path, if method == "GET" { Value::Null } else { json!({ "content": "x", "text": "yes" }) });
+        let body = json!({ "content": "x", "text": "yes", "working_on": 900 });
+        let r = p.ask(method, path, if method == "GET" { Value::Null } else { body });
         assert!(matches!(r.status, 200 | 409), "{method} {path}: {} {}", r.status, r.body);
         assert!(!r.body.contains(SECRET) && !r.head.contains(SECRET), "{method} {path}: {}", r.body);
         assert!(!r.body.contains(&p.f.dir.display().to_string()), "{method} {path}: {}", r.body);
@@ -445,6 +450,7 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
         let st = s.nodes.get_mut(&p.f.node).unwrap();
         st.turns = 3;
         st.failure_kind = Some(crate::runtime::health::FailureKind::Network);
+        (st.status, st.active) = (Status::Running, Some(900));
         // One with a last answer, and a request that is open between two.
         let other = p.others[0];
         let answer = LogEntry { ms: 5, kind: LogKind::Assistant, text: "done".into(), ..Default::default() };
@@ -461,6 +467,8 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
             },
         );
     }
+    // The agent is taking the user's words.
+    p.f.rt.steer(p.f.node, "words".into(), None, Some(900)).unwrap();
     let b = p.app("GET", &p.graph("brief"), None);
     assert!(b["nodes"][0]["asks"].is_string() && b["nodes"][1]["last"] == "done" && b["live"].is_array(), "{b}");
     for path in ["brief", "map", &format!("brief?node={}", p.f.node), "requests", "request/900"] {
@@ -527,6 +535,7 @@ fn a_closed_graph_is_opened_by_its_button_only() {
         ("GET", "request/1"),
         ("GET", "node/1/log"),
         ("POST", "node/1/message"),
+        ("POST", "node/1/steer"),
         ("POST", "node/1/stop"),
         ("POST", "question/1/answer"),
         ("POST", "request/1/cancel"),

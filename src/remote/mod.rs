@@ -52,6 +52,7 @@ mod phone_port;
 mod routes;
 mod server;
 mod tunnel;
+mod uploads;
 
 use brief::*;
 pub use client::*;
@@ -73,6 +74,7 @@ mod tests {
     mod phone_routes;
     mod sent_twice;
     mod stopping;
+    mod uploads;
 
     use super::*;
     use crate::model::Graph;
@@ -91,6 +93,9 @@ mod tests {
             self.server.stop();
             self.hub.shutdown();
             std::fs::remove_dir_all(&self.dir).ok();
+            for uploaded in self.hub.phone.uploads.folders() {
+                std::fs::remove_dir_all(uploaded).ok();
+            }
         }
     }
 

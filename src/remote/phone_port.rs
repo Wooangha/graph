@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, MutexGuard, PoisonError, Weak};
 
 use super::server::{PHONE_CONSOLE, console_response, response};
+use super::uploads::{MAX_CHUNK, Sending, Uploads};
 use super::*;
 use crate::daemon::Loaded;
 use crate::phone::{HelloError, PairError, PhoneLink, PortStep, Refusal};
@@ -29,6 +30,7 @@ type Reply = tiny_http::Response<std::io::Cursor<Vec<u8>>>;
 /// The phone link of a backend with its port: there also while it is off, when no port is open.
 pub struct PhonePort {
     link: PhoneLink,
+    pub(super) uploads: Uploads,
     /// Taken before anything `link` locks.
     port: Mutex<Port>,
     changed: Condvar,
@@ -50,9 +52,11 @@ struct Port {
 }
 
 impl PhonePort {
-    pub fn new(link: PhoneLink) -> Arc<Self> {
+    /// `store`: the folder of the backend's store.
+    pub fn new(link: PhoneLink, store: &Path) -> Arc<Self> {
         Arc::new(Self {
             link,
+            uploads: Uploads::new(store),
             port: Mutex::default(),
             changed: Condvar::new(),
             running: Arc::default(),
@@ -102,7 +106,9 @@ impl PhonePort {
     }
 
     fn keep_open(self: &Arc<Self>, hub: &Weak<Hub>) {
-        let mut seen = 0;
+        // Also while the phone link is off; no port is open yet, so no phone waits for this.
+        self.uploads.sweep();
+        let (mut seen, mut tidied) = (0, Instant::now());
         // Since when, and the port that failed last.
         let mut tries: Option<(Instant, Option<u16>)> = None;
         while hub.strong_count() > 0 {
@@ -124,7 +130,16 @@ impl PhonePort {
             }
             let Some(news) = self.wait(seen, if tries.is_some() { TRY_AGAIN } else { LOOK_AGAIN }) else { return };
             seen = news;
+            if tidied.elapsed() >= LOOK_AGAIN {
+                tidied = Instant::now();
+                self.tidy();
+            }
         }
+    }
+
+    /// Deletes the uploads that nobody will send any more.
+    pub(super) fn tidy(&self) {
+        self.uploads.tidy(|device| self.link.is_connected(device));
     }
 
     fn opened(self: &Arc<Self>, server: tiny_http::Server, hub: &Weak<Hub>) {
@@ -218,6 +233,7 @@ impl PhonePort {
                     // If it couldn't be saved it is off all the same, and the status says so.
                     self.link.set_enabled(false).ok();
                     self.close();
+                    self.uploads.clear();
                 }
                 Some(_) => return Err(api_err(400, "`enabled` must be true or false")),
             },
@@ -239,6 +255,7 @@ impl PhonePort {
     fn disconnect(&self, id: &str) {
         let known = self.link.is_connected(id);
         self.link.disconnect(id).ok();
+        self.uploads.forget(id);
         if known {
             crate::daemon_log::line(&format!("휴대폰 연결을 끊었어요: {id}"));
         }
@@ -282,13 +299,20 @@ impl PhonePort {
         // Every refusal here comes before the body, or in place of it, and ends the connection.
         let admitted = self.admit(&req, &method, path, &segs).and_then(|(asked, device)| {
             if page {
-                return Ok((asked, device, Value::Null));
+                return Ok((asked, device, Body::Json(Value::Null)));
             }
             // Whoever has no token and is slow with the body takes nobody's place meanwhile.
             if device.is_none() {
                 turn = None;
             }
-            let body = read_json(&mut req, &asked)?;
+            let body = match (asked, &device) {
+                (Asked::Chunk(_), Some(device)) => {
+                    // Before the body: a phone's slow pieces don't take every place.
+                    let sending = self.uploads.begin_chunk(device).ok_or(No::BUSY)?;
+                    Body::Chunk(read_chunk(&mut req)?, sending)
+                }
+                _ => Body::Json(read_json(&mut req, &asked)?),
+            };
             turn = turn.take().or_else(|| Turn::take(&self.running));
             if turn.is_none() { Err(No::BUSY) } else { Ok((asked, device, body)) }
         });
@@ -374,8 +398,12 @@ impl PhonePort {
         asked: &Asked,
         device: Option<&str>,
         query: &[(String, String)],
-        body: &Value,
+        body: &Body,
     ) -> Result<Value, No> {
+        let (body, chunk) = match body {
+            Body::Json(body) => (body, None),
+            Body::Chunk(bytes, _) => (&Value::Null, Some(bytes)),
+        };
         let text = |key: &str| body[key].as_str().unwrap_or_default();
         let device = match (asked, device) {
             (Asked::Pair, _) => return self.pair(text("code"), text("name")),
@@ -434,6 +462,24 @@ impl PhonePort {
                 Ok(log(&node_log(&loaded(hub, graph)?.rt, number(node)?, &asked)?))
             }
             Asked::Do(graph, act) => self.change(&*loaded(hub, graph)?, device, act, body),
+            Asked::NewUpload => self.uploads.create(
+                device,
+                body,
+                || self.link.new_number(),
+                |put| self.link.while_connected(device, put),
+            ),
+            Asked::Chunk(id) => {
+                let at = query_get(query, "at").and_then(|at| at.parse().ok()).ok_or_else(No::unreadable)?;
+                let bytes = chunk.ok_or_else(No::unreadable)?;
+                self.uploads.chunk(device, id, at, bytes, || self.link.while_connected(device, || ()))
+            }
+            Asked::DropUpload(id) => {
+                if self.uploads.delete(device, id) {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(No::missing())
+                }
+            }
         }
     }
 
@@ -441,20 +487,61 @@ impl PhonePort {
     /// takes: once `[끊기]` has returned, nothing of that phone goes in. The `client_id` comes
     /// first, so nobody waits for another request while holding that lock.
     fn change(&self, graph: &Loaded, device: &str, act: Act, body: &Value) -> Result<Value, No> {
+        // Not carried out, and a failure for `Once`, which then forgets the `client_id`.
         let refused = Cell::new(None);
+        let refuse = |why: No| {
+            let failure = api_err(why.status, "");
+            refused.set(Some(why));
+            Err(failure)
+        };
         let checked = |change: &dyn Fn() -> ApiResult| {
-            self.link.while_connected(device, change).unwrap_or_else(|why| {
-                // Not carried out, and a failure for `Once`, which then forgets the `client_id`.
-                refused.set(Some(why));
-                Err(api_err(why.status(), why.text()))
-            })
+            self.link.while_connected(device, change).unwrap_or_else(|why| refuse(why.into()))
         };
         let rt = &graph.rt;
+        // The user's words in `key`, with what the phone uploaded for them (spec 4.8).
+        let send = |node: u64, action: &str, key: &str, body: &Value| {
+            let ids = attached(body)?;
+            if ids.is_empty() {
+                return checked(&|| node_action(rt, node, action, body));
+            }
+            let composed = (|| {
+                self.link.while_connected(device, || ())?;
+                let taken = self.uploads.take(device, ids)?;
+                let text = taken.compose(body[key].as_str().unwrap_or_default())?;
+                Ok((taken, text))
+            })();
+            // Given back when this is over, however it ends, and not before the device list is free.
+            let (taken, text) = match composed {
+                Ok(composed) => composed,
+                Err(why) => return refuse(why),
+            };
+            let mut body = body.clone();
+            body[key] = text.into();
+            checked(&|| {
+                if let Err(why) = taken.still_wanted() {
+                    return refuse(why);
+                }
+                let done = node_action(rt, node, action, &body)?;
+                taken.sent();
+                Ok(done)
+            })
+        };
         let done = match act {
             Act::Message(node) => {
                 let node = number(node)?;
                 let path = format!("api/node/{node}/message");
-                graph.once.run(&path, body, |body| checked(&|| node_action(rt, node, "message", body)))
+                graph.once.run(&path, body, |body| send(node, "message", "content", body))
+            }
+            Act::Steer(node) => {
+                let node = number(node)?;
+                // The runtime would let the words join whatever it works on by now, and drop them
+                // without a word if a waiting message is to join.
+                let words = !body["text"].as_str().unwrap_or_default().is_empty() || !attached(body)?.is_empty();
+                if body["working_on"].as_u64().is_none() || (words && !body["request"].is_null()) {
+                    return Err(No::unreadable());
+                }
+                let path = format!("api/node/{node}/steer");
+                graph.once.run(&path, body, |body| send(node, "steer", "text", body))
             }
             Act::Answer(id) => {
                 let id = number(id)?;
@@ -483,8 +570,8 @@ impl PhonePort {
                 Ok(json!({ "ok": true }))
             }),
         };
-        let done = done.map_err(|e| refused.take().map_or_else(|| No::from(e), No::from))?;
-        Ok(pick(&done, &["ok", "request_id", "queued", "answered", "question_id", "paused"]))
+        let done = done.map_err(|e| refused.take().unwrap_or_else(|| No::from(e)))?;
+        Ok(pick(&done, &["ok", "request_id", "queued", "answered", "question_id", "paused", "joined"]))
     }
 
     fn pair(&self, code: &str, name: &str) -> Result<Value, No> {
@@ -530,12 +617,16 @@ enum Asked<'a> {
     Request(&'a str, &'a str),
     Log(&'a str, &'a str),
     Do(&'a str, Act<'a>),
+    NewUpload,
+    Chunk(&'a str),
+    DropUpload(&'a str),
 }
 
 /// A change in a graph.
 #[derive(Clone, Copy)]
 enum Act<'a> {
     Message(&'a str),
+    Steer(&'a str),
     Stop(&'a str),
     Answer(&'a str),
     Cancel(&'a str),
@@ -547,7 +638,7 @@ enum Act<'a> {
 impl<'a> Asked<'a> {
     /// What a device's token opens, with the path in the pieces `route` goes by.
     fn of(method: &tiny_http::Method, segs: &[&'a str]) -> Option<Self> {
-        use tiny_http::Method::{Delete, Get, Post};
+        use tiny_http::Method::{Delete, Get, Post, Put};
         Some(match (method, segs) {
             (Get, ["api", "ping"]) => Self::Ping,
             (Get, ["api", "graphs"]) => Self::Graphs,
@@ -560,46 +651,64 @@ impl<'a> Asked<'a> {
             (Get, ["api", "g", graph, "request", id]) => Self::Request(graph, id),
             (Get, ["api", "g", graph, "node", id, "log"]) => Self::Log(graph, id),
             (Post, ["api", "g", graph, "node", id, "message"]) => Self::Do(graph, Act::Message(id)),
+            (Post, ["api", "g", graph, "node", id, "steer"]) => Self::Do(graph, Act::Steer(id)),
             (Post, ["api", "g", graph, "node", id, "stop"]) => Self::Do(graph, Act::Stop(id)),
             (Post, ["api", "g", graph, "question", id, "answer"]) => Self::Do(graph, Act::Answer(id)),
             (Post, ["api", "g", graph, "request", id, "cancel"]) => Self::Do(graph, Act::Cancel(id)),
             (Post, ["api", "g", graph, "request", id, "retry"]) => Self::Do(graph, Act::Retry(id)),
             (Post, ["api", "g", graph, "stop_all"]) => Self::Do(graph, Act::StopAll),
             (Post, ["api", "g", graph, "continue"]) => Self::Do(graph, Act::Continue),
+            (Post, ["api", "uploads"]) => Self::NewUpload,
+            (Put, ["api", "uploads", id]) => Self::Chunk(id),
+            (Delete, ["api", "uploads", id]) => Self::DropUpload(id),
             _ => return None,
         })
     }
 
     /// Whether it changes what the backend saves: such a request passes the gate of the stop.
+    /// Uploads don't: the next backend forgets them anyhow.
     fn changes(&self) -> bool {
         matches!(self, Self::Pair | Self::Me | Self::Open(_) | Self::Do(..))
     }
 }
 
+/// What came with a request.
+enum Body<'a> {
+    Json(Value),
+    /// A piece of a file, and its place among those of its device.
+    Chunk(Vec<u8>, #[expect(dead_code, reason = "held until the answer is there")] Sending<'a>),
+}
+
 /// A refusal, for the person (`text`) and for the page (`code`).
-struct No {
+pub(super) struct No {
     status: u16,
     code: &'static str,
     text: Cow<'static, str>,
+    /// The uploads it is about ([`Uploads::take`]).
+    uploads: Vec<String>,
 }
 
 impl No {
     const BUSY: Self = Self::new(503, "busy", "PC의 Wovi가 바빠요. 잠시 뒤에 다시 시도해 주세요");
 
-    const fn new(status: u16, code: &'static str, text: &'static str) -> Self {
-        Self { status, code, text: Cow::Borrowed(text) }
+    pub(super) const fn new(status: u16, code: &'static str, text: &'static str) -> Self {
+        Self { status, code, text: Cow::Borrowed(text), uploads: Vec::new() }
     }
 
-    fn missing() -> Self {
+    pub(super) fn about(self, uploads: Vec<String>) -> Self {
+        Self { uploads, ..self }
+    }
+
+    pub(super) fn missing() -> Self {
         Self::new(404, "missing", "찾을 수 없어요")
     }
 
-    fn unreadable() -> Self {
+    pub(super) fn unreadable() -> Self {
         Self::new(400, "unreadable", "요청을 읽지 못했어요")
     }
 
     /// What went wrong is for the log only: it can name folders of this PC.
-    fn failed(why: &dyn std::fmt::Display) -> Self {
+    pub(super) fn failed(why: &dyn std::fmt::Display) -> Self {
         crate::daemon_log::line(&format!("휴대폰의 요청을 처리하지 못했어요: {why}"));
         Self::new(500, "failed", "백엔드에서 오류가 났어요")
     }
@@ -625,7 +734,7 @@ impl From<(u16, String)> for No {
             404 => Self::missing(),
             400 | 409 if for_user => {
                 let code = if status == 400 { "unreadable" } else { "conflict" };
-                Self { status, code, text: text.into() }
+                Self { status, code, text: text.into(), uploads: Vec::new() }
             }
             400 => Self::unreadable(),
             _ => Self::failed(&text),
@@ -665,11 +774,7 @@ fn read_json(req: &mut tiny_http::Request, asked: &Asked) -> Result<Value, No> {
     if req.body_length().is_some_and(|length| length as u64 > max) {
         return Err(too_long());
     }
-    let mut body = Vec::new();
-    if let Err(e) = req.as_reader().take(max + 1).read_to_end(&mut body) {
-        let late = matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock);
-        return Err(if late { No::new(408, "late", "요청을 읽지 못했어요") } else { No::unreadable() });
-    }
+    let body = read_all(req, max)?;
     if body.len() as u64 > max {
         return Err(too_long());
     }
@@ -677,6 +782,43 @@ fn read_json(req: &mut tiny_http::Request, asked: &Asked) -> Result<Value, No> {
         return Ok(Value::Null);
     }
     serde_json::from_slice(&body).map_err(|_| No::unreadable())
+}
+
+/// The bytes of a piece of a file: all of them, or none.
+fn read_chunk(req: &mut tiny_http::Request) -> Result<Vec<u8>, No> {
+    let mut kinds = values(req, "Content-Type");
+    if !kinds.next().is_some_and(|kind| kind.eq_ignore_ascii_case("application/octet-stream")) {
+        return Err(No::new(415, "not_json", "요청을 읽지 못했어요"));
+    }
+    drop(kinds);
+    let length = req.body_length().ok_or_else(No::unreadable)? as u64;
+    if length > MAX_CHUNK {
+        return Err(No::new(413, "too_long", "요청을 읽지 못했어요"));
+    }
+    let bytes = read_all(req, length)?;
+    if bytes.len() as u64 == length { Ok(bytes) } else { Err(No::unreadable()) }
+}
+
+/// The body, and one byte more than `max` if it is longer.
+fn read_all(req: &mut tiny_http::Request, max: u64) -> Result<Vec<u8>, No> {
+    let mut body = Vec::new();
+    match req.as_reader().take(max + 1).read_to_end(&mut body) {
+        Ok(_) => Ok(body),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+            Err(No::new(408, "late", "요청을 읽지 못했어요"))
+        }
+        Err(_) => Err(No::unreadable()),
+    }
+}
+
+/// The uploads that go with a message.
+fn attached(body: &Value) -> Result<Vec<String>, (u16, String)> {
+    let not_texts = || api_err(400, "`attachments` is a list of texts");
+    match &body["attachments"] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(ids) => ids.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(not_texts)).collect(),
+        _ => Err(not_texts()),
+    }
 }
 
 fn json_reply(status: u16, v: &Value) -> Reply {
@@ -687,7 +829,11 @@ fn json_reply(status: u16, v: &Value) -> Reply {
 /// loads itself again (without a script).
 fn refusal(no: &No, page: bool) -> Reply {
     if !page {
-        return json_reply(no.status, &json!({ "error": no.text, "code": no.code }));
+        let mut told = json!({ "error": no.text, "code": no.code });
+        if !no.uploads.is_empty() {
+            told["uploads"] = json!(no.uploads);
+        }
+        return json_reply(no.status, &told);
     }
     // The words are this file's and `Refusal`'s own: nothing in them needs escaping.
     let html = format!(
@@ -800,7 +946,20 @@ fn brief_of(v: &Value) -> Value {
     ];
     within(&mut out, v, "nodes", |nodes| each(nodes, |n| pick(n, &row)));
     within(&mut out, v, "node", |n| {
-        let mut chat = pick(n, &["id", "log_next_seq", "running_from", "draft", "retry_request"]);
+        let mut chat = pick(
+            n,
+            &[
+                "id",
+                "log_next_seq",
+                "running_from",
+                "draft",
+                "retry_request",
+                "steer",
+                "working_on",
+                "working_for",
+                "steering",
+            ],
+        );
         let usage = ["input_tokens", "output_tokens", "cost_usd", "has_usage", "has_cost"];
         within(&mut chat, n, "usage", |u| pick(u, &usage));
         for list in ["waiting", "questions"] {
