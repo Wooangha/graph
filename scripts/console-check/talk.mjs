@@ -55,6 +55,8 @@ const parts={
     // Read on in it: it stays there while it grows, and at its end once it is the answer.
     const r=await on(fx,"busy",HEAD);r.s.shop.drafts[1]=LONG.slice(0,1500);r.s.shop.set(1,{status:"running",does:"답을 쓰는 중"});r.s.shop.jobs=r.s.shop.jobs.filter(j=>j.id===553).map(j=>({...j,state:"running"}));await kick(r);await r.shows("#log .p-draft","결제를 두 단계로");
     await scroll(r,await where(r)+200);const at=await where(r);r.s.shop.drafts[1]=LONG.slice(0,2700).slice(-2000);await kick(r);await wait(300);await near(()=>where(r),at);await scroll(r,-1);
+    // Looked at between the end of the writing and the answer, too.
+    r.s.shop.drafts[1]="";await kick(r);await until("글이 빔",()=>r.js(()=>!document.querySelector("#log .p-draft")));
     r.s.shop.finish(1,553,LONG);await r.js(()=>{kick();});await until("답이 됨",()=>r.js(()=>!document.querySelector("#log .p-draft")&&!!document.querySelector("#log .p-tail")));await wait(200);assert.ok(await end(r)<3);await r.end();
     // Looking further up: not a pixel, but the arrow has a dot, and a line above says so when it is read past.
     const q=await on(fx,"busy",HEAD);await until("맨 아래",async()=>await end(q)<3);await scroll(q,200);const was=await where(q),seen=await from(q,"배송이 어디쯤",".p-mine");

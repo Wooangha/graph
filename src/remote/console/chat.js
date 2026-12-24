@@ -3,7 +3,7 @@
 // opened to write, `talk`: its groups, `wasOpen`: those that weren't over, `went`: what was just
 // sent, `single`: one request by itself, `came`: something new is further down, `free`: what is
 // being written is followed to its end.
-function emptyLog(){return {fresh:true,say:false,talk:null,wasOpen:new Set(),went:null,single:null,came:false,free:false,loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:null,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {fresh:true,say:false,talk:null,wasOpen:new Set(),went:null,single:null,came:false,free:false,readOn:false,loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:null,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
 // files}. `tried`: this went out and no answer came. `files`: see attach.js.

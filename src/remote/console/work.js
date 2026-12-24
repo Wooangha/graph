@@ -250,7 +250,7 @@ function talkGroups(entries,{open=new Set(),alone=null,running=false,now:turnNow
     if(turn!==null&&request===null)by.set("turn "+turn,now);
     if(now.first!==e)now.lines.push(e);
   }
-  const held=waits&&!open.size?groups.findLast(g=>g.request!==null&&!over.has(g.request)):null;
+  const held=waits&&!open.size?groups.findLast(g=>g.request!==null&&!over.has(g.request)&&!g.lines.some(e=>e.kind==="System"&&ENDS.test(e.text))):null;
   for(const g of groups){
     const end=g.request!==null?over.get(g.request):undefined;
     g.open=!end&&(g.request!==null?open.has(g.request)||g===held:running&&g===groups[groups.length-1]);

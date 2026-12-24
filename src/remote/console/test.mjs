@@ -2079,6 +2079,7 @@ test("a chat goes by its requests: the words, what was done meanwhile, the answe
   // It waits, and nobody said for what: for the last that wasn't answered.
   const held=[["UserIn",1,1,1],["Assistant",1],["ReplyOut",1,1,1,SENT(2)],["RequestIn",2,2,2,{peer:"lead"}],["Assistant",2]];
   same(talk(held),["1: user1 answer2","2: given4 answer5"]);same(talk(held,{waits:true}),["1: user1 answer2","2 open: given4 words5"]);
+  same(talk([["UserIn",1,1,1],["Tool",1],["System",1,1,null,{text:"■ 중지됨"}]],{waits:true})[0],"1: user1 (2) stop3","not for one that was stopped");
   // By itself at it, its last words are told beside its face.
   same(talk([["UserIn",1,1,1],["Tool",1],["Assistant",1]],{open:[1],alone:1}),["1 open: user1 (2 3)"]);
   // A waiting message that was changed, and what the app noted beside an answer.

@@ -224,7 +224,9 @@ function renderTalk(){
     if(!groups.length&&!going&&row.length<1)piece("empty page","",()=>el("div","p-lost p-empty","아직 나눈 말이 없어요. 아래에 할 일을 적어 보세요"));
   }
   // Whoever read on in what was being written is at its end now, and stays there.
-  const readOn=!draft&&log.free&&log.shown.has("written");
+  // The answer may come a look later than the end of the writing.
+  if(draft)log.readOn=false;else if(log.free&&log.shown.has("written"))log.readOn=true;
+  const readOn=log.readOn;if(arrived.length)log.readOn=false;
   placeRows(box,row);
   log.shown=shown;log.wasOpen=new Set(groups.filter(g=>g.request!==null&&!g.answer).map(g=>g.key));
   if(!draft)log.free=false;
