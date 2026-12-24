@@ -597,12 +597,25 @@ fn turning_off_holds_even_if_it_cannot_be_saved_and_turning_on_does_not() {
     assert_eq!(rig.link.set_enabled(true), Err(NotSaved));
     let status = rig.link.status();
     assert_eq!((status.enabled, status.unsaved), (false, Some(Unsaved::TurnedOff)));
+    assert_eq!(rig.link.save_again(), Err(NotSaved));
     rig.mend(&file);
-    assert_eq!(rig.link.set_enabled(false), Ok(()));
+    assert_eq!(rig.link.save_again(), Ok(()));
     assert_eq!(rig.link.status().unsaved, None);
+    assert!(!rig.link.enabled(), "saving never turns it on");
     rig.restart();
     assert!(!rig.link.enabled());
     assert!(rig.link.is_connected(&a.device), "the list stays");
+}
+
+/// The card can tell which answer is newer, and an old one from a new code.
+#[test]
+fn answers_are_numbered_in_the_order_they_were_true() {
+    let mut rig = Rig::ready();
+    let (a, code, b) = (rig.link.status(), rig.link.new_code().unwrap(), rig.link.status());
+    assert!(a.stamp.before(code.stamp) && code.stamp.before(b.stamp) && !b.stamp.before(a.stamp));
+    rig.pass(Duration::from_millis(1));
+    rig.restart();
+    assert!(!rig.link.status().stamp.before(b.stamp), "another start isn't older");
 }
 
 // ---- Disconnecting while something runs ----
@@ -1210,7 +1223,8 @@ fn readings_asked_for_at_the_same_time_are_one() {
 fn it_opens_in_the_real_world() {
     let rig = Rig::new();
     let link = PhoneLink::open(&rig.dir);
-    assert_eq!(link.status(), PhoneStatus::default());
+    let status = link.status();
+    assert_eq!(status, PhoneStatus { stamp: status.stamp, ..Default::default() });
     assert_eq!(link.wait_to_read(true), None);
     assert!(link.port_step(Duration::ZERO, None) == PortStep::Try(7879) && !rig.file().exists());
     let (a, b) = (new_token().unwrap(), new_token().unwrap());

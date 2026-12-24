@@ -121,6 +121,24 @@ impl Wire {
     }
 }
 
+/// The status of a GET on a connection of its own. The client sees a connection end a little before
+/// its slot is free, so one that is turned away tries again.
+fn once_there_is_room(server: &Harness, path: &str) -> u16 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut wire = server.wire();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        wire.0.get_mut().write_all(request.as_bytes()).ok();
+        let mut answer = Vec::new();
+        wire.0.read_to_end(&mut answer).ok();
+        if let Some(status) = String::from_utf8_lossy(&answer).split_whitespace().nth(1) {
+            return status.parse().unwrap();
+        }
+        assert!(Instant::now() < deadline, "slot was not released");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn echo(mut request: Request) {
     let mut body = Vec::new();
     match request.as_reader().read_to_end(&mut body) {
@@ -240,18 +258,7 @@ fn connection_slots_are_released_and_an_unlimited_server_is_independent() {
     assert_eq!(other.response().0, 200);
     assert!(start.elapsed() < Duration::from_secs(1));
     drop(held.pop());
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let mut next = server.wire();
-        next.0.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok();
-        let mut bytes = Vec::new();
-        next.0.read_to_end(&mut bytes).ok();
-        if bytes.starts_with(b"HTTP/1.1 200") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "slot was not released");
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(once_there_is_room(&server, "/"), 200);
 }
 
 #[test]
@@ -436,9 +443,7 @@ fn all_sixty_four_slots_expire_and_completed_or_panicking_requests_release_them(
     for wire in &mut connections {
         wire.closed();
     }
-    let mut wire = server.wire();
-    wire.send(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert_eq!(wire.response().0, 200);
+    assert_eq!(once_there_is_room(&server, "/"), 200);
     let server = Harness::limited(tiny_http::Limits { max_connections: 1, ..short_limits() }, |request| {
         if request.url() == "/panic" {
             panic!("handler failure");
@@ -446,18 +451,8 @@ fn all_sixty_four_slots_expire_and_completed_or_panicking_requests_release_them(
         request.respond(Response::empty(200)).unwrap();
     });
     for index in 0..12 {
-        let mut wire = server.wire();
-        wire.send(
-            format!(
-                "GET /{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                if index % 2 == 0 { "panic" } else { "ok" }
-            )
-            .as_bytes(),
-        );
-        assert_eq!(wire.response().0, if index % 2 == 0 { 500 } else { 200 });
-        wire.closed();
-        // EOF precedes the worker's final guard drop by a few instructions.
-        thread::sleep(Duration::from_millis(20));
+        let (path, status) = if index % 2 == 0 { ("/panic", 500) } else { ("/ok", 200) };
+        assert_eq!(once_there_is_room(&server, path), status);
     }
 }
 

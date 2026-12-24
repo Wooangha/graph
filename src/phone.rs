@@ -20,11 +20,27 @@ pub use link::{CodeError, HelloError, NotSaved, PairError, Paired, PhoneLink, Re
 #[allow(unused_imports)]
 pub use timing::PortStep;
 
+/// Which of two answers is newer, whatever order they were asked for or came in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stamp {
+    /// The backend's start: nothing is said about answers of different ones.
+    pub boot: u64,
+    pub at: u64,
+}
+
+impl Stamp {
+    pub fn before(self, other: Self) -> bool {
+        self.boot == other.boot && self.at < other.at
+    }
+}
+
 /// What `/api/phone` answers (spec 4.7), and what the app's card shows. Every call that changes
 /// something answers with it too. Never a token, its hash or a code.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhoneStatus {
+    pub stamp: Stamp,
     pub enabled: bool,
     pub link: Link,
     /// Why the state couldn't be read, in one line: only with [`Link::Unknown`].
@@ -116,6 +132,9 @@ pub enum Unsaved {
 /// What `POST /api/phone/code` answers: the only time the code is given.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewCode {
+    /// Counts with [`PhoneStatus::stamp`].
+    #[serde(default)]
+    pub stamp: Stamp,
     /// As it is read out: `K7QM-3XWD`.
     pub code: String,
     /// What the QR has: the address with the code behind `#`.
@@ -143,7 +162,12 @@ mod tests {
 
     #[test]
     fn a_new_code_is_not_in_its_debug_text() {
-        let new = NewCode { code: "K7QM-3XWD".into(), url: "https://pc/#pair=K7QM3XWD".into(), expires_in_ms: 1 };
+        let new = NewCode {
+            stamp: Stamp::default(),
+            code: "K7QM-3XWD".into(),
+            url: "https://pc/#pair=K7QM3XWD".into(),
+            expires_in_ms: 1,
+        };
         let text = format!("{new:?}");
         assert!(!text.contains("K7QM") && !text.contains("3XWD"), "{text}");
     }

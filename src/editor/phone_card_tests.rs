@@ -1,5 +1,5 @@
 use super::*;
-use crate::phone::PhoneDevice;
+use crate::phone::Stamp;
 
 fn said(items: &[Item]) -> Vec<String> {
     items.iter().filter_map(|i| if let Item::Text(s, _) = i { Some(s.clone()) } else { None }).collect()
@@ -88,16 +88,16 @@ fn phone_off_with_the_way_open_shows_how_to_close_it() {
     );
 }
 
-/// What couldn't be saved is red, and trying again never changes whether it is on.
+/// What couldn't be saved is red, and trying again only saves.
 #[test]
-fn phone_unsaved_changes_are_red_and_retried_as_they_are() {
-    for (state, on, words) in [
-        ("off-unsaved", false, "지금은 껐지만 저장하지 못했어요. 백엔드를 다시 켜면 다시 열릴 수 있어요"),
-        ("unsaved", true, "지금은 끊었지만 저장하지 못했어요. 백엔드를 다시 켜면 되살아날 수 있어요"),
+fn phone_unsaved_changes_are_red_and_retrying_never_turns_it_on() {
+    for (state, words) in [
+        ("off-unsaved", "지금은 껐지만 저장하지 못했어요. 백엔드를 다시 켜면 다시 열릴 수 있어요"),
+        ("unsaved", "지금은 끊었지만 저장하지 못했어요. 백엔드를 다시 켜면 되살아날 수 있어요"),
     ] {
         let items = trouble_items(&example(state));
         assert!(items[0] == text(words, RED));
-        assert!(items[1] == Item::Buttons(vec![("다시 시도", Command::Enable(on))]));
+        assert!(items[1] == Item::Buttons(vec![("다시 시도", Command::SaveAgain)]));
     }
 }
 
@@ -133,13 +133,24 @@ fn phone_news_is_told_once_and_old_devices_are_none() {
     assert_eq!(told(None, &public), [stopped], "also at the start");
     assert_eq!(told(Some(&ready), &public), [stopped]);
     assert!(told(Some(&public), &public).is_empty());
+    let waits = "이 주소가 공개 인터넷에 열린 것을 보고 휴대폰 연결을 멈췄어요";
+    assert_eq!(told(None, &example("public-wait")), [waits], "it isn't seen to be public now");
     assert_eq!(told(Some(&PhoneStatus { devices: moved.devices.clone(), ..ready }), &moved).len(), 1);
 }
 
-fn with_code(devices: Vec<PhoneDevice>) -> PhoneCard {
+fn at(at: u64) -> Stamp {
+    Stamp { boot: 1, at }
+}
+
+fn code_at(n: u64) -> NewCode {
+    NewCode { stamp: at(n), ..example_code() }
+}
+
+/// With a code from the time 5 on it.
+fn with_code() -> PhoneCard {
     PhoneCard {
-        status: Some(PhoneStatus { code: CodeState::Waiting, devices, ..example("ready") }),
-        pairing: Pairing::new(example_code(), 0),
+        status: Some(PhoneStatus { stamp: at(4), code: CodeState::Waiting, ..example("ready") }),
+        pairing: Pairing::new(code_at(5)),
         shown: true,
         ..Default::default()
     }
@@ -148,91 +159,92 @@ fn with_code(devices: Vec<PhoneDevice>) -> PhoneCard {
 /// The code goes when a phone used it, when the backend dropped it, and when it all stops.
 #[test]
 fn phone_a_code_goes_from_the_card_when_it_is_no_use_any_more() {
-    let status = |code, devices| PhoneStatus { code, devices, ..example("ready") };
+    let status = |n, code, devices| PhoneStatus { stamp: at(n), code, devices, ..example("ready") };
     let devices = example("devices").devices;
 
-    let mut card = with_code(vec![]);
-    card.answered(status(CodeState::Waiting, vec![]), 1);
+    let mut card = with_code();
+    card.answered(status(6, CodeState::Waiting, vec![]));
     assert!(card.pairing.is_some());
-    assert_eq!(card.answered(status(CodeState::None, devices[..1].to_vec()), 2).len(), 1);
+    assert_eq!(card.answered(status(7, CodeState::None, devices[..1].to_vec())).len(), 1);
     assert_eq!((card.pairing.is_some(), card.expired), (false, false), "a phone used it");
 
+    let mut card = with_code();
+    card.answered(status(4, CodeState::None, vec![]));
+    assert!(card.pairing.is_some(), "from before the code");
+
     for (new, expired) in [
-        (status(CodeState::None, vec![]), true),
-        (status(CodeState::TooManyTries, vec![]), false),
-        (example("public"), false),
-        (example("off"), false),
+        (status(6, CodeState::None, vec![]), true),
+        (status(6, CodeState::TooManyTries, vec![]), false),
+        (PhoneStatus { stamp: at(6), ..example("public") }, false),
+        (PhoneStatus { stamp: at(6), ..example("off") }, false),
     ] {
-        let mut card = with_code(vec![]);
-        card.answered(new, 1);
+        let mut card = with_code();
+        card.answered(new);
         assert_eq!((card.pairing.is_some(), card.expired), (false, expired));
     }
 }
 
-fn sent(card: &mut PhoneCard, command: Command) -> Option<u64> {
-    card.take(&command).then(|| card.start(&command))
+fn sent(card: &mut PhoneCard, command: Command) -> bool {
+    let go = card.take(&command);
+    if go {
+        card.start(&command);
+    }
+    go
 }
 
 /// [끊기] and [끄기] go out at once, whatever slow thing is under way; the others wait their turn.
 #[test]
 fn phone_a_press_is_never_lost_and_disconnecting_never_waits() {
-    let mut card = with_code(vec![]);
+    let mut card = with_code();
     let cut = |id: &str| Command::Disconnect(id.into());
-    assert!(sent(&mut card, Command::Poll).is_some());
-    assert!(sent(&mut card, Command::Poll).is_none(), "one at a time");
-    assert!(sent(&mut card, Command::Again).is_some(), "the timer's question doesn't count");
-    assert!(sent(&mut card, cut("a")).is_some());
-    assert!(sent(&mut card, cut("a")).is_none(), "pressed twice");
-    assert!(sent(&mut card, cut("b")).is_some());
-    assert!(sent(&mut card, Command::NewCode).is_none());
-    assert!(sent(&mut card, Command::NewCode).is_none());
-    assert!(card.queue == [Command::NewCode]);
-    assert!(card.pairing.is_some());
-    assert!(sent(&mut card, Command::Enable(false)).is_some());
-    assert!(card.pairing.is_none(), "off the screen at once");
+    assert!(sent(&mut card, Command::Poll));
+    assert!(!sent(&mut card, Command::Poll), "one at a time");
+    assert!(sent(&mut card, Command::Again), "the timer's question doesn't count");
+    assert!(sent(&mut card, cut("a")));
+    assert!(!sent(&mut card, cut("a")), "pressed twice");
+    assert!(sent(&mut card, cut("b")));
+    assert!(!sent(&mut card, Command::DropCode) && !sent(&mut card, Command::NewCode));
+    let (_, next) = card.finish(&cut("b"), Err(anyhow::anyhow!("x")));
+    assert!(next.is_none() && card.queue == [Command::DropCode, Command::NewCode], "in their order");
+    assert!(sent(&mut card, Command::Enable(false)));
     assert!(card.queue.is_empty(), "no code once it is off");
 
-    // On and off get there in the order they were pressed.
-    assert!(sent(&mut card, Command::Enable(true)).is_none());
-    let (_, next) = card.finish(&Command::Enable(false), 5, Ok(Answer::Status(example("off"))));
-    assert!(next == Some(Command::Enable(true)));
+    // On and off get there in the order they were pressed, and the last one counts.
+    assert!(!sent(&mut card, Command::Enable(true)));
+    assert!(!sent(&mut card, Command::Enable(false)));
+    assert!(card.queue.is_empty(), "off again: it stays off");
+    assert!(!sent(&mut card, Command::Enable(true)));
     card.running = None;
-    assert!(sent(&mut card, Command::Enable(true)).is_some());
-    assert!(sent(&mut card, Command::Enable(false)).is_none());
+    let (_, next) = card.finish(&Command::Enable(false), Ok(Answer::Status(example("off"))));
+    assert!(next == Some(Command::Enable(true)));
+    assert!(sent(&mut card, Command::Enable(true)));
+    assert!(!sent(&mut card, Command::Enable(false)));
     assert!(card.queue == [Command::Enable(false)]);
 }
 
-/// What was asked first can be answered last.
+/// A code that comes when it is turned off, used up or not looked at is never shown.
 #[test]
-fn phone_an_answer_from_before_changes_nothing() {
-    let devices = example("devices");
-    let mut card = PhoneCard { status: Some(devices.clone()), shown: true, ..Default::default() };
-    let again = sent(&mut card, Command::Again).unwrap();
-    let cut = Command::Disconnect(devices.devices[0].id.clone());
-    let cut_at = sent(&mut card, cut.clone()).unwrap();
-    let left = PhoneStatus { devices: devices.devices[1..].to_vec(), ..devices.clone() };
-    let (told, _) = card.finish(&cut, cut_at, Ok(Answer::Status(left.clone())));
-    assert_eq!(told.iter().map(|t| t.message.as_str()).collect::<Vec<_>>(), ["끊었어요"]);
-    let (told, _) = card.finish(&Command::Again, again, Ok(Answer::Status(devices.clone())));
-    assert!(told.is_empty(), "it isn't connected again");
-    assert!(card.status == Some(left) && card.running.is_none() && card.urgent.is_empty());
-
-    // Nor does it take a code away that was made since.
-    let cut = Command::Disconnect("b".into());
-    let code = sent(&mut card, Command::NewCode).unwrap();
-    let cut_at = sent(&mut card, cut.clone()).unwrap();
-    card.finish(&Command::NewCode, code, Ok(Answer::Code(example_code())));
-    card.finish(&cut, cut_at, Ok(Answer::Status(example("ready"))));
-    assert!(card.pairing.is_some());
-    // One that comes when it was turned off is dropped, and so is why there is none.
-    for answer in [Ok(Answer::Code(example_code())), Err(anyhow::anyhow!("아직"))] {
-        let made = answer.is_ok();
-        let mut card = PhoneCard { status: Some(example("off")), shown: true, ..Default::default() };
-        let code = sent(&mut card, Command::NewCode).unwrap();
-        let (_, next) = card.finish(&Command::NewCode, code, answer);
-        assert!(card.pairing.is_none() && card.error.is_none());
-        assert_eq!(next == Some(Command::DropCode), made);
+fn phone_a_code_that_comes_too_late_is_dropped() {
+    let ready = |n, code| PhoneStatus { stamp: at(n), code, ..example("ready") };
+    let off = PhoneStatus { stamp: at(6), ..example("off") };
+    for (status, shown, wanted) in [
+        (ready(4, CodeState::None), true, true),
+        (ready(6, CodeState::Waiting), true, true),
+        (ready(6, CodeState::None), true, false),
+        (ready(4, CodeState::None), false, false),
+        (off, true, false),
+    ] {
+        let mut card = PhoneCard { status: Some(status), shown, ..Default::default() };
+        card.error = Some("[끊기] failed".into());
+        assert!(sent(&mut card, Command::NewCode));
+        let (_, next) = card.finish(&Command::NewCode, Ok(Answer::Code(code_at(5))));
+        assert_eq!((card.pairing.is_some(), next == Some(Command::DropCode)), (wanted, !wanted));
+        assert!(card.error.is_some(), "only another press takes it away");
     }
+    let mut card = with_code();
+    assert!(sent(&mut card, Command::NewCode) && sent(&mut card, Command::Enable(false)));
+    card.finish(&Command::NewCode, Ok(Answer::Code(code_at(6))));
+    assert!(card.pairing.is_none(), "[끄기] is on its way");
 }
 
 /// [끊기] on a toast is pressed where the card isn't seen: what went wrong is told there too.
@@ -240,8 +252,8 @@ fn phone_an_answer_from_before_changes_nothing() {
 fn phone_what_fails_away_from_the_card_is_told_in_a_toast() {
     let told = |shown: bool, command: Command, answer: anyhow::Result<Answer>| {
         let mut card = PhoneCard { status: Some(example("devices")), shown, ..Default::default() };
-        let at = sent(&mut card, command.clone()).unwrap();
-        let (toasts, _) = card.finish(&command, at, answer);
+        assert!(sent(&mut card, command.clone()));
+        let (toasts, _) = card.finish(&command, answer);
         toasts.into_iter().map(|t| (t.severity, t.message)).collect::<Vec<_>>()
     };
     let cut = || Command::Disconnect("a".into());
@@ -253,6 +265,105 @@ fn phone_what_fails_away_from_the_card_is_told_in_a_toast() {
     assert_eq!(told(false, cut(), unsaved()), [(Severity::Error, unsaved_text(Unsaved::Disconnected).to_string())]);
     assert!(told(true, cut(), failed()).is_empty() && told(true, cut(), unsaved()).is_empty(), "the card says so");
     assert!(told(false, Command::Poll, failed()).is_empty() && told(false, Command::DropCode, failed()).is_empty());
+}
+
+/// Buttons pressed at any moment, with the backend getting to them and answering in any order: what
+/// was disconnected or turned off stays so, and in the end the card shows what is there.
+#[test]
+fn phone_no_order_of_answers_misleads_the_card() {
+    struct Backend {
+        now: PhoneStatus,
+        made: u64,
+    }
+    impl Backend {
+        fn does(&mut self, command: &Command) -> anyhow::Result<Answer> {
+            self.now.stamp.at += 1;
+            match command {
+                Command::Enable(on) => {
+                    self.now.enabled = *on;
+                    self.now.code = CodeState::None;
+                    self.now.link = if *on { Link::Ready } else { Link::Checking };
+                }
+                Command::NewCode if !self.now.enabled => return Err(anyhow::anyhow!("off")),
+                Command::NewCode => {
+                    self.now.code = CodeState::Waiting;
+                    self.made = self.now.stamp.at;
+                    return Ok(Answer::Code(code_at(self.made)));
+                }
+                Command::DropCode => self.now.code = CodeState::None,
+                Command::Disconnect(id) => self.now.devices.retain(|d| d.id != *id),
+                Command::SaveAgain => self.now.unsaved = None,
+                Command::Poll | Command::Again | Command::Install => {}
+            }
+            Ok(Answer::Status(self.now.clone()))
+        }
+    }
+    let mut seed = 1u64;
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for round in 0..4000 {
+        let start = PhoneStatus { stamp: at(1), unsaved: Some(Unsaved::Disconnected), ..example("devices") };
+        let mut backend = Backend { now: start.clone(), made: 0 };
+        let mut card = PhoneCard { status: Some(start), shown: true, ..Default::default() };
+        // Sent, and what came of it once the backend has got to it.
+        let mut under_way: Vec<(Command, Option<anyhow::Result<Answer>>)> = Vec::new();
+        let (mut on, mut cut) = (true, Vec::new());
+        for step in 0.. {
+            let pressing = step < 25;
+            if !pressing && under_way.is_empty() {
+                break;
+            }
+            let (mut pressed, mut next) = (None, None);
+            if pressing && pick(3) == 0 {
+                let id = example("devices").devices[pick(3)].id.clone();
+                let command = [
+                    Command::Poll,
+                    Command::Again,
+                    Command::Enable(true),
+                    Command::Enable(false),
+                    Command::SaveAgain,
+                    Command::NewCode,
+                    Command::DropCode,
+                    Command::Disconnect(id),
+                ][pick(8)]
+                .clone();
+                if let Command::Enable(to) = command {
+                    on = to;
+                }
+                pressed = Some(command);
+            } else if !under_way.is_empty() {
+                let i = pick(under_way.len());
+                if under_way[i].1.is_none() {
+                    let done = backend.does(&under_way[i].0);
+                    under_way[i].1 = Some(done);
+                } else {
+                    let (command, answer) = under_way.remove(i);
+                    next = card.finish(&command, answer.unwrap()).1;
+                    if let Command::Disconnect(id) = command {
+                        cut.push(id);
+                    }
+                }
+            }
+            if let Some(next) = &next {
+                card.start(next);
+            }
+            if let Some(command) = next.or(pressed.filter(|command| sent(&mut card, command.clone()))) {
+                under_way.push((command, None));
+            }
+            let status = card.status.as_ref().unwrap();
+            assert!(status.devices.iter().all(|d| !cut.contains(&d.id)), "round {round}: it was disconnected");
+            assert!(on || card.pairing.is_none(), "round {round}: a code after [끄기]");
+        }
+        assert!(card.queue.is_empty() && card.running.is_none() && card.urgent.is_empty(), "round {round}");
+        let status = card.status.clone().unwrap();
+        assert_eq!((backend.now.enabled, status.enabled), (on, on), "round {round}: the last press counts");
+        assert_eq!(status.devices, backend.now.devices, "round {round}");
+        if let Some(pairing) = &card.pairing {
+            assert_eq!((pairing.new.stamp.at, backend.now.code), (backend.made, CodeState::Waiting), "round {round}");
+        }
+    }
 }
 
 #[test]
@@ -293,7 +404,7 @@ fn phone_the_qr_code_says_the_address() {
     let n = qr.size();
     // Version 3, all of it in one block: what follows needn't put blocks back together.
     assert_eq!((n, qr.error_correction_level()), (29, QrCodeEcc::Low));
-    let pairing = Pairing::new(new.clone(), 0).unwrap();
+    let pairing = Pairing::new(new.clone()).unwrap();
     assert_eq!(pairing.modules, n + 8);
     let mut dark = vec![false; (n * n) as usize];
     for &(y, from, to) in &pairing.runs {
