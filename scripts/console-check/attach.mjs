@@ -31,16 +31,21 @@ async function world(){
   return w;
 }
 const fx=new Browser();fx.kind="window";
+// What still comes in isn't yet where it will be pressed.
+const come=p=>p.js(()=>Promise.all(document.getAnimations().filter(a=>a.effect.getComputedTiming().endTime<Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>1));
+const plainPage=fx.page.bind(fx);
+fx.page=async(...a)=>{const p=await plainPage(...a),{press}=p;p.press=async(...b)=>{await come(p);return press.apply(p,b);};return p;};
 const violations=[];
+const HEAD="#topbar h1";
 async function chat(w,width=390,height=844,user){
   const p=await fx.page(width,height,`()=>{window.broken=[];document.addEventListener("securitypolicyviolation",e=>window.broken.push(e.violatedDirective+" "+e.blockedURI));}`,user);
   if(!user){
     // There is one code at a time.
     const before=w.pairing;let done;w.pairing=new Promise(r=>done=r);await before;
     const {code}=await w.b.call("POST","/api/phone/code",{});
-    await p.open(`${w.front.url}#pair=${code}`);await p.tap("#pairGo");await p.shows("#v-graphs","첨부 시험").finally(done);
+    await p.open(`${w.front.url}#pair=${code}`);await p.tap("#pairGo");await p.shows("#topbar","첨부 시험").finally(done);
   }else await p.open(w.front.url);
-  await p.js(h=>{location.hash=h;},`#/g/${w.graph}/a/1`);await p.shows("#title","dev");await p.shows("#log",/./);
+  await p.js(h=>{location.hash=h;},`#/g/${w.graph}/a/1`);await p.shows(HEAD,"dev");await p.shows("#log",/./);
   const shut=p.close.bind(p);
   p.close=async()=>{violations.push(...await p.js(()=>window.broken));await shut();};
   return p;
@@ -55,12 +60,12 @@ const plain=(p,...files)=>give(p,"fromFiles",files.map(([n,s,seed=1])=>`make(${J
 const photo=(w,h,type,name)=>`(async()=>{const c=document.createElement("canvas");c.width=${w};c.height=${h};const g=c.getContext("2d");for(let i=0;i<60;i++){g.fillStyle="hsl("+i*37%360+" 60% 50%)";g.fillRect(i*97%${w},i*61%${h},${w}/4,${h}/5);}return new File([await new Promise(r=>c.toBlob(r,${JSON.stringify(type)},.9))],${JSON.stringify(name)},{type:${JSON.stringify(type)}});})()`;
 const write=async(p,text)=>{await p.tap("#msg");await p.type(text);assert.equal(await p.value("#msg"),text);};
 const chips=p=>p.js(()=>[...document.querySelectorAll(".chip")].map(c=>[...c.children].filter(e=>e.getClientRects().length&&e.matches(".name,.state,.again")).map(e=>e.textContent).join("|")));
-const looks=p=>p.js(()=>{
+const looks=async p=>{await come(p);return p.js(()=>{
   const bad=[];if(document.scrollingElement.scrollWidth>innerWidth)bad.push("wider than the screen");
   for(const e of document.querySelectorAll("button,textarea,.chip,.file,.band.on .txt")){const r=e.getClientRects()[0];if(!r||!r.width||e.closest("dialog:not([open])"))continue;
     if(r.right>innerWidth+0.5||r.left<-0.5)bad.push("out: "+(e.id||e.className)+e.textContent);
     if(e.matches("button")&&(r.height<43.9||r.width<43.9))bad.push(`small: ${e.id||e.className} ${e.textContent} ${r.width}×${r.height}`);}
-  return bad;});
+  return bad;});};
 const size=f=>{const b=fs.readFileSync(f);if(b[0]===0x89)return [b.readUInt32BE(16),b.readUInt32BE(20)];for(let i=2;i<b.length;){if(b[i]!==0xff)return null;const m=b[i+1];if(m>=0xc0&&m<=0xc3)return [b.readUInt16BE(i+7),b.readUInt16BE(i+5)];i+=2+b.readUInt16BE(i+2);}};
 const ok=what=>console.log(`나.9 ✓ ${what}`);
 
@@ -94,7 +99,7 @@ async early(){
     await write(p,text);await plain(p,[text+".bin",2*MB,leaves?3:4]);
     await p.tap("#send");await until("기다림",async()=>/^올리는 중 \d+%$/.test(await p.text("#send")));
     assert.deepEqual(await looks(p),[]);await p.shot(`${leaves?320:390}-올리는-중에-보내기`);
-    if(leaves){await p.js(()=>{go({screen:"agents",graph:S.route.graph,agent:null});});await p.shows("#title","첨부 시험");await p.tap("#agents button","dev");await p.shows("#title","dev");}
+    if(leaves){await p.js(()=>{go({screen:"home",graph:S.route.graph,agent:null});});await p.shows("#topbar","첨부 시험");await p.tap("#talkGo","dev에게 말하기");await p.shows(HEAD,"dev");}
     slow=false;await until("다 올림",async()=>{const c=await chips(p);return leaves?/2\.0 MB/.test(c[0]):!c.length;},30000);
     if(leaves){await wait(1500);assert.equal(await p.text("#send"),"보내기");assert.equal(await p.value("#msg"),text);assert.ok(!(await w.requests()).some(r=>r.content.startsWith(text)));}
     else {assert.equal(await p.value("#msg"),"");await until("요청",async()=>(await w.requests()).filter(r=>r.content.startsWith(text)).length===1);}
@@ -149,7 +154,7 @@ async photos(){
   await plain(p,...Array.from({length:11},(_,i)=>[`이름이 꽤 긴 파일 ${i}.pdf`,2000+i]));await p.shows("#sendFail","한 번에 10개까지");
   await until("열 개",async()=>(await chips(p)).filter(x=>/2 KB/.test(x)).length===10);assert.deepEqual(await looks(p),[]);
   assert.ok(await p.js(()=>{const c=document.querySelector("#chips");return c.scrollHeight>c.clientHeight&&c.clientHeight<=140&&new Set([...c.children].map(e=>e.offsetLeft)).size===2;}));await p.shot("320-열-개");
-  await p.js(()=>{S.sub="timeline";go({screen:"agents",graph:S.route.graph,agent:null});S.sub="timeline";render();kick();});await p.shows("#timeline","▣ 풍경.jpg");await p.size(390,844);await wait(200);assert.deepEqual(await looks(p),[]);await p.shot("390-타임라인의-첨부");
+  await p.js(()=>{go({screen:"requests",graph:S.route.graph,agent:null});});await p.shows("#timeline","▣ 풍경.jpg");await p.size(390,844);await wait(200);assert.deepEqual(await looks(p),[]);await p.shot("390-타임라인의-첨부");
   await p.close();ok("4,000px JPEG는 2,560px가 되고 PNG와 작은 사진은 그대로, 보낸 뒤에는 이름만 보임");
 },
 async steer(){

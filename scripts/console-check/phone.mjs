@@ -19,6 +19,10 @@ const b=real?{dir:process.cwd(),async call(method,p,body){
 const port=real?new RealPort({...arg,backend:b}):new FakePort(b),fx=new Browser();
 fx.kind="window";
 const fronts=[];
+// What still comes in isn't yet where it will be pressed.
+const come=p=>p.js(()=>Promise.all(document.getAnimations().filter(a=>a.effect.getComputedTiming().endTime<Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>1));
+const plainPage=fx.page.bind(fx);
+fx.page=async(...a)=>{const p=await plainPage(...a),{press}=p;p.press=async(...b)=>{await come(p);return press.apply(p,b);};return p;};
 const front=async()=>{const f=new Front(port);await f.start();fronts.push(f);return f;};
 const ok=(n,what)=>console.log(`기준 2a.${n} ✓ ${what}`);
 const LOST="이 기기의 연결이 끊겼어요. PC의 Wovi에서 새 코드를 만들어 다시 연결해 주세요";
@@ -28,6 +32,7 @@ let turn=Promise.resolve();
 const withCode=use=>{const mine=turn.then(async()=>use(await port.code()));turn=mine.catch(()=>{});return mine;};
 const NAME="휴대폰 시험 그래프";
 let graph;
+const HEAD="#topbar h1";
 // A page that says what it thought when something didn't show.
 async function page(f,...how){
   const p=await fx.page(...how),{shows}=p;
@@ -37,20 +42,20 @@ async function page(f,...how){
 async function connect(f,{width=390,height=844,hash="",preload,user}={}){
   const p=await page(f,width,height,preload,user);
   await withCode(async code=>{await p.open(`${f.url}#pair=${code}`);await p.tap("#pairGo");await until("연결됨",async()=>(await kept(p)).device);});
-  await p.shows(width<761?"#v-graphs":"#agents",width<761?NAME:"dev");
-  if(hash){await p.js(h=>{location.hash=h;},hash);await p.shows("#title","dev");await p.shows("#log",/./);}
+  await p.shows(width<761?"#topbar":"#agents",width<761?NAME:"dev");
+  if(hash){await p.js(h=>{location.hash=h;},hash);await p.shows(HEAD,"dev");await p.shows("#log",/./);}
   return p;
 }
 const write=async(p,text)=>{await p.tap("#msg");await p.type(text);assert.equal(await p.value("#msg"),text);};
 const hide=(p,on)=>p.js(on=>{Object.defineProperty(document,"hidden",{configurable:true,get:()=>on});document.dispatchEvent(new Event("visibilitychange"));},on);
 // Nothing sticks out, and everything pressed is thumb-sized.
-const looks=(p,phone=true)=>p.js(phone=>{
+const looks=async(p,phone=true)=>{await come(p);return p.js(phone=>{
   const bad=[];if(document.scrollingElement.scrollWidth>innerWidth)bad.push("wider than the screen");
   for(const e of document.querySelectorAll("button,input,select,textarea,p,h2")){const r=e.getClientRects()[0];if(!r||!r.width||e.closest("dialog:not([open])"))continue;
     if(r.right>innerWidth+0.5||r.left<-0.5)bad.push("out: "+e.id);
     if(phone&&e.matches("button,input:not([type=radio])")&&(r.height<43.9||r.width<43.9))bad.push(`small: ${e.id} ${r.width}×${r.height}`);
     if(phone&&e.matches("input:not([type=radio]),textarea")&&parseFloat(getComputedStyle(e).fontSize)<16)bad.push("small text: "+e.id);}
-  return bad;},phone);
+  return bad;},phone);};
 
 const parts={
 async 7(){
@@ -64,10 +69,10 @@ async 7(){
   // The page's own script ran under the policy; one put in afterwards doesn't.
   await p.js(()=>{const s=document.createElement("script");s.textContent="window.slipped=1";document.body.append(s);});
   assert.equal(await p.js(()=>window.slipped===undefined),true);
-  await p.tap("#v-graphs button",NAME);await p.shows("#agents","dev");await p.tap("#more");await p.shows("#sheet",/Wovi \d/);
-  await p.shot("390-휴대폰-더-보기");assert.deepEqual(await looks(p),[]);
+  await p.tap(".p-where");await p.tap("#sheet .p-line",NAME);await p.shows("#talkGo","dev에게 말하기");await p.tap("#moreGo");await p.shows("#sheet",/Wovi \d/);await p.shows("#sheet","이 기기 연결 끊기");
+  assert.deepEqual(await looks(p),[]);await p.shot("390-휴대폰-더-보기");
   // The graph comes through this port too, and is drawn under the policy.
-  await p.tap("#sheet button","닫기");await p.tap("#subTabs button","그래프");await p.shows("#mapBox","dev");
+  await p.tap("#sheet .p-grab");await p.tap("[data-to=map]");await p.shows("#mapBox","dev");
   assert.ok(await p.js(()=>document.querySelector(".mbox").getBoundingClientRect().width>100));assert.deepEqual(await looks(p),[]);await p.close();
   ok(7,"정책이 스크립트의 해시만 허락하고(두 포트), 페이지가 돌고, 끼워 넣은 스크립트는 돌지 않음");
 },
@@ -80,40 +85,41 @@ async 8(){
   for(const [w,h] of [[320,640],[844,390],[1200,800],[390,844]]){await p.size(w,h);await until("크기",()=>p.js(phone=>document.body.classList.contains(phone?"phone":"wide"),w<=844));assert.deepEqual(await looks(p,w<=844),[],`연결 화면 ${w}`);await p.shot(`${w}-연결-화면`);}
   await hide(p,true);await hide(p,false);await wait(1200);
   assert.deepEqual(f.api(),[],"누르기 전에는 요청이 없음");
-  await p.tap("#pairGo");await p.shows("#v-graphs",NAME);
+  await p.tap("#pairGo");await p.shows("#topbar",NAME);
   });
   const one=await kept(p);assert.match(one.device.token,/^[0-9a-f]{64}$/);assert.ok(!one.session.includes(one.device.token));
   assert.deepEqual(f.api().slice(0,3).map(e=>[e.path,e.auth]),[["/api/pair",false],["/api/phone/hello",false],["/api/graphs",true]]);
   // Another code, in the tab that is open.
   await p.js(h=>{location.hash=h;},"#pair=00000000");await p.shows("#connect","앞서 연결한 기록이 있어요");assert.deepEqual(await looks(p),[]);
   assert.ok(!(await p.js(()=>location.hash)).includes("pair"));const n=f.api().length;await wait(700);
-  await p.tap("#pairKeep");await p.shows("#v-graphs",NAME);assert.equal((await kept(p)).device.token,one.device.token);assert.ok(f.api().length>n);
+  await p.tap("#pairKeep");await p.shows("#topbar",NAME);assert.equal((await kept(p)).device.token,one.device.token);assert.ok(f.api().length>n);
   // By hand: a code that is none, a wrong one, the right one.
   const q=await page(f,390,844);await q.open(f.url);await q.shows("#connect","연결 코드");assert.deepEqual(await looks(q),[]);await q.shot("390-연결-코드-칸");
   await q.tap("#pairCode");await q.type("0000");await q.tap("#pairGo");await q.shows("#pairFail","여덟 글자");
   await q.tap("#pairCode");await q.type("0000");await q.tap("#pairGo");await q.shows("#pairFail","코드가 맞지 않거나 시간이 지났어요");assert.deepEqual(await looks(q),[]);await q.shot("390-코드-틀림");
-  await withCode(async code=>{const typed=code.toLowerCase().replace("-","");await q.js(()=>{document.querySelector("#pairCode").value="";});await q.tap("#pairCode");await q.type(typed.slice(0,4)+" - "+typed.slice(4)+"\uE007");await q.shows("#v-graphs",NAME);});await q.close();
+  await withCode(async code=>{const typed=code.toLowerCase().replace("-","");await q.js(()=>{document.querySelector("#pairCode").value="";});await q.tap("#pairCode");await q.type(typed.slice(0,4)+" - "+typed.slice(4)+"\uE007");await q.shows("#topbar",NAME);});await q.close();
   // A question of a graph that isn't open.
   if(!real){
-    await p.tap("#bottom button","질문");await p.shows("#questions","아직 열지 않은 그래프예요");await p.shot("390-열지-않은-그래프의-질문");assert.deepEqual(await looks(p),[]);
-    assert.equal(await p.js(()=>[...document.querySelectorAll("#questions button")].some(b=>b.textContent==="보내기"&&b.getClientRects().length)),false);
-    await p.tap("#questions textarea");await p.type("쓰던 답");assert.equal(port.unopened.size,1);
-    await p.tap("#questions button","열기");await until("열림",()=>!port.unopened.size);
-    await until("보내기가 보임",()=>p.js(()=>[...document.querySelectorAll("#questions button")].some(b=>b.textContent==="보내기"&&b.getClientRects().length&&!b.disabled)));
-    assert.equal(await p.value("#questions textarea"),"쓰던 답");await p.tap("#questions button","보내기");await p.shows("#questions","✓ 답했어요");
+    await p.shows("#page .p-asks","아직 열지 않은 그래프예요");await p.shot("390-열지-않은-그래프의-질문");assert.deepEqual(await looks(p),[]);
+    const sends=()=>p.js(()=>[...document.querySelectorAll("#page button,#bottom button")].some(b=>b.textContent==="보내기"&&b.getClientRects().length));
+    assert.equal(await sends(),false);await p.tap("#page .p-from");await p.shows("#bottom","아직 열지 않은 그래프예요");assert.deepEqual(await looks(p),[]);assert.equal(await sends(),false);
+    await p.tap("#askText");await p.type("쓰던 답");assert.equal(port.unopened.size,1);
+    await p.tap("#bottom .p-big","열기");await until("열림",()=>!port.unopened.size);
+    await until("보내기가 보임",()=>p.js(()=>[...document.querySelectorAll("#bottom .p-big")].some(b=>b.textContent==="보내기"&&!b.disabled)));
+    assert.equal(await p.value("#askText"),"쓰던 답");await p.tap("#bottom .p-big","보내기");await p.shows("#toast","답을 보냈어요");await p.shows("#topbar",NAME);
     await until("답이 됨",async()=>!(await b.call("GET","/api/inbox")).questions.length);
   }else console.log("  열지 않은 그래프의 질문 카드는 흉내 포트로만 봐요: 보지 않음");
   // Two tabs of one browser. One disconnects: the other hears of it, and forgets too.
-  const t=await page(f,390,844,null,p.user);await t.open(f.url);await t.shows("#v-graphs",NAME);
-  await t.js(h=>{location.hash=h;},`#/g/${graph}/a/1`);await t.shows("#title","dev");await write(t,"남으면 안 되는 글");
-  await p.js(()=>{location.hash="#/";});await p.tap("#more");await p.tap("#sheet button","이 기기 연결 끊기");await p.shows("#confirm","이 기기의 연결을 끊을까요?");assert.deepEqual(await looks(p),[]);await p.tap("#confirm button.danger","연결 끊기");
+  const t=await page(f,390,844,null,p.user);await t.open(f.url);await t.shows("#topbar",NAME);
+  await t.js(h=>{location.hash=h;},`#/g/${graph}/a/1`);await t.shows(HEAD,"dev");await write(t,"남으면 안 되는 글");
+  await p.js(()=>{location.hash="#/";});await p.shows("#topbar",NAME);await p.tap("#moreGo");await p.tap("#sheet .p-line","이 기기 연결 끊기");await p.shows("#sheet","이 기기의 연결을 끊을까요?");assert.deepEqual(await looks(p),[]);await p.shot("390-연결-끊기-확인");await p.tap("#sheet .p-big","연결 끊기");
   await p.shows("#connect","이 기기의 연결을 끊었어요");await t.shows("#connect",LOST);
   assert.equal(await port.known(one.device.id),false);
   const left=async(p,...texts)=>{const k=await kept(p);assert.deepEqual([k.local,k.session],[[],"{}"]);const all=await p.js(()=>document.body.textContent.split("const $=")[0]+[...document.querySelectorAll("input,textarea")].map(e=>e.value).join());for(const x of texts)assert.ok(!all.includes(x),x);};
   await left(p,NAME);await left(t,NAME,"남으면 안 되는 글");await t.shut();
   // Disconnected on the PC: the next look is a 401.
-  await p.js(()=>{document.querySelector("#pairCode").value="";});await p.tap("#pairCode");await withCode(async code=>{await p.type(code);await p.tap("#pairGo");await p.shows("#v-graphs",NAME);});
-  await p.js(h=>{location.hash=h;},`#/g/${graph}/a/1`);await p.shows("#title","dev");await write(p,"쓰던 글");
+  await p.js(()=>{document.querySelector("#pairCode").value="";});await p.tap("#pairCode");await withCode(async code=>{await p.type(code);await p.tap("#pairGo");await p.shows("#topbar",NAME);});
+  await p.js(h=>{location.hash=h;},`#/g/${graph}/a/1`);await p.shows(HEAD,"dev");await write(p,"쓰던 글");
   await port.drop((await kept(p)).device.id);await p.shows("#connect",LOST,9000);assert.equal(await p.js(()=>document.querySelector("#helloAgain").hidden),true);
   await left(p,NAME,"쓰던 글");await p.shot("390-끊긴-뒤");await p.close();
   // The wide page.
@@ -152,7 +158,7 @@ async 13(){
     await p.shows("#connect",LOST);assert.deepEqual(f.api(n).map(e=>[e.path,e.auth]),[["/api/phone/hello",false]]);
     assert.equal(await p.text("#log"),null);assert.equal(await p.value("#msg"),"남을 글");assert.equal((await kept(p)).device.token,device.token);
     assert.deepEqual(await looks(p),[]);await p.shot("390-끊겼는지-다시-확인");await p.tap("#helloAgain");await until("다시 물음",()=>f.api(n).length===2);await p.shows("#connect",LOST);
-    await p.tap("#pairCode");await withCode(async code=>{await p.type(code);await p.tap("#pairGo");await p.shows("#title","dev");});await p.shows("#log",/./);
+    await p.tap("#pairCode");await withCode(async code=>{await p.type(code);await p.tap("#pairGo");await p.shows(HEAD,"dev");});await p.shows("#log",/./);
     assert.equal(await p.value("#msg"),"남을 글");assert.notEqual((await kept(p)).device.token,device.token);await p.close();
     console.log("  hello가 401: 가리기만 하고 토큰과 쓰던 글이 남음, 새로 연결해도 글이 남음");
   })()]));

@@ -60,9 +60,13 @@ const LINES=[...tale,
 const agent=(id,name,x)=>({id,name,x,y:0,group:null,runtime:"ClaudeCli",description:"",system_prompt:""});
 const project={graph:{workspace:b.dir+"/work",nodes:[agent(1,"dev-lead",0),agent(2,"qa",400)],groups:[],edges:[{from:1,to:2}]},
   logs:{1:LINES,2:[{time:"14:00:00",ms:now,kind:"Assistant",text:"qa의 말이에요",seq:0}]},next_seq:{1:LINES.length,2:1}};
+// What still comes in isn't yet where it will be pressed.
+const come=p=>p.js(()=>Promise.all(document.getAnimations().filter(a=>a.effect.getComputedTiming().endTime<Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>1));
+const plainPage=fx.page.bind(fx);
+fx.page=async(...a)=>{const p=await plainPage(...a),{press}=p;p.press=async(...b)=>{await come(p);return press.apply(p,b);};return p;};
 // Nothing sticks out; only code and tables go sideways, in their own boxes; what is pressed is
 // thumb-sized (links are part of a text), and there is no small print.
-const looks=p=>p.js(()=>{
+const looks=async p=>{await come(p);return p.js(()=>{
   const bad=[];
   if(document.scrollingElement.scrollWidth>innerWidth)bad.push("wider than the screen");
   for(const e of document.querySelectorAll("body *")){
@@ -72,10 +76,10 @@ const looks=p=>p.js(()=>{
     if(!own&&(box.right>innerWidth+0.5||box.left<-0.5))bad.push("out: "+name);
     if(/auto|scroll/.test(s.overflowX)&&e.scrollWidth>e.clientWidth+1&&e!==own)bad.push("sideways: "+name);
     if(e.matches("button")&&(box.height<43.9||box.width<43.9))bad.push(`small ${box.width}×${box.height}: ${name}`);
-    if([...e.childNodes].some(c=>c.nodeType===3&&c.data.trim())&&parseFloat(s.fontSize)<12)bad.push(`text ${s.fontSize}: ${name}`);
+    if([...e.childNodes].some(c=>c.nodeType===3&&c.data.trim())&&!e.closest("[aria-hidden=true]")&&parseFloat(s.fontSize)<12)bad.push(`text ${s.fontSize}: ${name}`);
   }
   return bad;
-});
+});};
 // Pressed where it can be seen: a tap doesn't know that the message box covers the end of the log.
 const press=async(p,sel,what)=>{await p.js(sel=>{document.querySelector(sel).scrollIntoView({block:"center"});},sel);await wait(100);await p.tap(sel,what);};
 const last=".msg.answer:last-child ",answer=`#log ${last}`;
@@ -129,7 +133,7 @@ async function after({p,size,see,shot,state,was}){
   assert.match(await p.text("#log .msg.peer .txt"),/^봐 주세요\n기준 3을 read\.mjs로/);
   await p.tap("#log .msg.peer .more");assert.deepEqual(await p.js(()=>[...document.querySelector("#log .msg.peer").querySelectorAll(".h,b,code,.li")].map(e=>e.textContent)),["봐 주세요","기준 3","read.mjs","•320","•390","•844"]);
   await see("#log .msg.peer","펼친-말");
-  await p.tap("#log .msg.peer button.head");await p.shows("#title","qa");await p.shows("#log","qa의 말이에요");
+  await p.tap("#log .msg.peer button.head");await p.shows("#topbar h1","qa");await p.shows("#log","qa의 말이에요");
   await p.history(-1);await p.shows("#log","끝이에요");await wait(200);
   const back=await p.js(()=>document.querySelector("#log").scrollTop);assert.ok(Math.abs(back-at)<=2,`${at} → ${back}`);
   assert.equal((await state()).code,32);
