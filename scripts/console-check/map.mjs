@@ -1,5 +1,6 @@
 // The `자(PC)` criteria 4, 5 and 6 of docs/mobile-spec.md 11.9 가, on this PC's Firefox, at the
-// places docs/phone-screens-spec.md 8.8 gives them:
+// places docs/phone-screens-spec.md 8.8 gives them, with a real backend. The picture itself is
+// looked at by graph.mjs:
 //   cargo build --no-default-features && node scripts/console-check/map.mjs target/debug/ai-graph [4,5,6]
 // As check.mjs: a backend, a store and a profile of its own in ~/.cache/wovi-mobile-test, and
 // `fakebin/claude`. The graph is the shape of one of 20 agents that is in use
@@ -33,7 +34,7 @@ const agent=async(g,n)=>(await b.call("GET",`/api/g/${g}/brief`)).nodes.find(x=>
 // `at`: through which of the two; one of them is taken away for a while.
 const enter=async(w,h,hash,at=proxy,preload)=>{const p=await fx.page(w,h,preload);await p.open(`http://127.0.0.1:${at.port}/?token=${TOKEN}`);await p.js(h=>{location.hash=h;},hash);return p;};
 const SIZES=[[320,640],[390,844],[844,390]];
-// Nothing sticks out, everything pressed is thumb-sized, no small print, and no box over another.
+// Nothing sticks out, everything pressed is thumb-sized and no small print.
 const looks=async p=>{await come(p);return p.js(()=>{
   const bad=[],shown=e=>{const r=e.getClientRects()[0];return r&&r.width>0&&r.height>0;};
   if(document.scrollingElement.scrollWidth>innerWidth)bad.push("wider than the screen");
@@ -45,23 +46,14 @@ const looks=async p=>{await come(p);return p.js(()=>{
     if(/auto|scroll/.test(s.overflowX)&&e.scrollWidth>e.clientWidth+1)bad.push("sideways: "+name);
     if(e.matches("button")&&(r.height<43.9||r.width<43.9))bad.push(`small ${r.width}×${r.height}: ${name}`);
     if([...e.childNodes].some(c=>c.nodeType===3&&c.data.trim())&&!e.closest("[aria-hidden=true]")&&parseFloat(s.fontSize)<(e.closest("#bottom .p-tab2")?11.5:12))bad.push("text "+s.fontSize+": "+name);
-    if(e.matches(".mrow .name")&&s.fontSize!=="14px")bad.push("name "+s.fontSize);
   }
-  const boxes=[...document.querySelectorAll(".mbox")].map(e=>e.getBoundingClientRect());
-  boxes.forEach((a,i)=>boxes.slice(i+1).forEach(c=>{if(a.left<c.right&&c.left<a.right&&a.top<c.bottom&&c.top<a.bottom)bad.push("boxes over each other");}));
   return bad;
 });};
-// Where the boxes are, and what is chosen.
-const places=p=>p.js(()=>[...document.querySelectorAll(".mbox")].map(e=>e.getAttribute("style")));
-const chosen=p=>p.js(()=>[...document.querySelectorAll('#mapBox [aria-pressed=true]')].map(e=>e.getAttribute("aria-label")));
-const inView=p=>p.js(()=>{const v=document.querySelector("#mapScroll").getBoundingClientRect(),r=document.querySelector('#mapBox [aria-pressed=true]').getBoundingClientRect();return r.top>=v.top-0.5&&r.bottom<=v.bottom+0.5;});
-const top=p=>p.js(()=>document.querySelector("#mapScroll").scrollTop);
-const named=name=>`.mrow[aria-label^="${name},"]`;
-// A tap on a row that is at the lower end of what shows, where the panel then comes up.
-const choose=async(p,name)=>{await p.js(sel=>document.querySelector(sel).scrollIntoView({block:"end"}),named(name));await p.tap(named(name));};
-const focus=p=>p.js(()=>document.activeElement.getAttribute("aria-label")||document.activeElement.textContent);
-
-let keys=Promise.resolve();
+// Where the places are.
+const places=p=>p.js(()=>[...document.querySelectorAll(".p-spot")].map(e=>[e.dataset.at,e.style.left,e.style.top].join()));
+const named=name=>`.p-spot[aria-label^="${name},"]`;
+// What is read aloud of a place comes to say this.
+const says=(p,name,what,ms)=>until(`${name}, ${what}`,()=>p.js(sel=>!!document.querySelector(sel),`.p-spot[aria-label="${name}, ${what}"]`),ms);
 
 const parts={
 async 4(g){
@@ -76,94 +68,45 @@ async 4(g){
     const list=await p.text("#sheet");
     for(const said of ["정해 주실 것이 있어요","일하는 중","오류로 멈췄어요","3시간 전에 일했어요","아직 한 일이 없어요"])assert.ok(list.includes(said),`${said}: ${list}`);
     assert.match(list,/dev-lead\s+1[4-9]분 전에 일했어요/);
-    await p.tap("#sheet .p-grab");await p.tap("[data-to=map]");await p.shows("#mapBox","moderator");
+    await p.tap("#sheet .p-grab");await p.tap("[data-to=map]");await p.shows(".p-map","moderator");
     assert.deepEqual(await looks(p),[]);await p.shot(`${size}-그래프`);
-    assert.equal((await places(p)).length,14);assert.equal(await p.js(()=>document.querySelectorAll(".edge.live").length),1);
-    // The whole of it in one picture.
-    const whole=await p.js(()=>document.querySelector("#mapBox").offsetHeight);
-    // Choosing: what is chosen shows beside the panel, wherever it is.
-    for(const name of ["head","b-review","qa-test","moderator","dev-core"]){
-      await choose(p,name);await p.shows("#mapPanel",name);
-      assert.ok(await inView(p),`${size} ${name}`);assert.deepEqual(await looks(p),[],`${size} ${name}`);
-      const tall=await p.js(()=>document.querySelector("#mapPanel").getBoundingClientRect().height/innerHeight);assert.ok(tall<=0.451,`${tall}`);
-      if(name==="b-review")await p.shot(`${size}-그래프-고름`);
-    }
-    // What one said last, or asks, in its panel.
-    for(const [name,said] of [["dev-lead","결론: 통과"],["release","코드"],["dev-core","질문: 첫 화면에 무엇을"]]){await choose(p,name);await p.shows("#mapPanel",said);}
-    await choose(p,"head");await p.shows("#mapPanel","명령 실행 중");await p.shot(`${size}-head를-고름`);
-    // To one it is joined to, which is far below; then to a member.
-    await p.tap("#mapPanel .chip","qa");assert.deepEqual(await chosen(p),["qa 그룹, 2명"]);assert.ok(await inView(p));
-    await p.shows("#mapPanel","멤버");await p.shot(`${size}-그룹을-고름`);assert.deepEqual(await looks(p),[]);
-    await p.tap("#mapPanel .chip","qa-test");assert.deepEqual(await chosen(p),["qa-test, 대기, qa 그룹"]);
-    // The chat and back, by the phone's own way: the same tab, place and choice.
-    const at=await top(p);assert.ok(at>0);
-    await p.tap("#mapPanel button","채팅 열기");await p.shows(HEAD,"qa-test");await p.shows("#send","");
-    await p.history(-1);await p.shows("#mapBox","qa-test");
-    assert.equal(await top(p),at);assert.deepEqual(await chosen(p),["qa-test, 대기, qa 그룹"]);
-    // `×`, and a press beside the boxes.
-    await p.tap("#mapPanel .x");assert.equal(await p.text("#mapPanel"),null);assert.deepEqual(await chosen(p),[]);
-    await choose(p,"qa-lead");await p.shows("#mapPanel","qa-lead");
-    await p.js(()=>{const v=document.querySelector("#mapScroll").getBoundingClientRect();window.gap=[v.left+5,v.top+v.height/2];});
-    const [x,y]=await p.js(()=>window.gap);
-    await fx.send("input.performActions",{context:p.context,actions:[{type:"pointer",id:"f",parameters:{pointerType:"touch"},actions:[{type:"pointerMove",x:Math.round(x),y:Math.round(y)},{type:"pointerDown",button:0},{type:"pointerUp",button:0}]}]});
-    await until("빈 곳을 눌러 닫힘",async()=>await p.text("#mapPanel")===null);
-    // The graph keeps its place while the home is looked at, and the home its own on the way back
-    // from a chat.
-    const map0=await top(p);await p.tap("[data-to=home]");await p.shows("#page","첫 화면에 무엇을");
-    await p.js(()=>{document.querySelector("#page").scrollTop=150;});await wait(100);
-    const list0=await p.js(()=>document.querySelector("#page").scrollTop);assert.ok(list0>0);
-    await p.tap("#talkGo");await p.shows("#log",/./);await p.tap("#backGo");await p.shows("#page","첫 화면에 무엇을");
-    assert.equal(await p.js(()=>document.querySelector("#page").scrollTop),list0);
-    await p.tap("[data-to=map]");await p.shows("#mapBox","head");assert.equal(await top(p),map0);
-    // The keyboard: from top to bottom and left to right, Enter opens, Esc closes and leaves it there.
-    // One window at a time: only the one in front gets a key's click.
-    const mine=keys;let over;keys=new Promise(r=>{over=r;});await mine;
-    await fx.send("browsingContext.activate",{context:p.context});await p.js(()=>{document.querySelector("#mapScroll").scrollTop=0;document.querySelector("#moreGo").focus();});
-    // Firefox stops at what scrolls first.
-    await p.type("\uE004");assert.equal(await p.js(()=>document.activeElement.id),"mapScroll");
-    const order=[];for(let i=0;i<5;i++){await p.type("\uE004");order.push(await focus(p));}
-    const [first,second,third]=order.map(o=>o.split(",")[0]);assert.deepEqual([first,second,third],["moderator","head","idea-claude"]);
-    const spots=await p.js(()=>[...document.querySelectorAll("#mapBox button")].map(e=>{const r=e.closest(".mbox").getBoundingClientRect();return [r.top,r.left,e.getBoundingClientRect().top];}));
-    assert.deepEqual(spots,[...spots].sort((a,b)=>a[0]-b[0]||a[1]-b[1]||a[2]-b[2]));
-    await p.type("\uE007");await p.shows("#mapPanel",order[4].split(",")[0]);
-    await p.type("\uE00C");await until("Esc로 닫힘",async()=>await p.text("#mapPanel")===null);assert.equal(await focus(p),order[4]);over();
-    // As high as that, a wide one is no phone any more.
-    if(w===390){
-      // Turned: what is chosen still shows.
-      await choose(p,"qa-test");await p.size(844,390);await wait(300);assert.ok(await inView(p));await p.size(390,844);await wait(300);assert.ok(await inView(p));await p.tap("#mapPanel .x");
-    }
-    if(w<=760){await p.size(w,whole+200);await wait(300);await p.shot(`${size}-그래프-전체`);await choose(p,"head");await p.shot(`${size}-그래프-전체-고름`);}
+    // Each place once, and head's work for claude-2 is the one line lit.
+    const at=await places(p);assert.ok(at.length>5);assert.equal(new Set(at.map(x=>x.split(",")[0])).size,at.length);assert.equal(await p.js(()=>document.querySelectorAll(".p-ln.p-hot").length),1);
+    // What one said last, or asks, in its card.
+    for(const [name,said] of [["dev 3명","결론: 통과"],["release","코드"],["dev 3명","첫 화면에 무엇을"],["head","명령 실행 중"]]){await p.tap(named(name));await p.shows(".p-picked",said);assert.deepEqual(await looks(p),[],`${size} ${name}`);if(name==="head")await p.shot(`${size}-그래프-고름`);await p.tap('.p-picked [aria-label="닫기"]');}
+    // A member's chat and back, by the phone's own way.
+    await p.tap(named("qa 2명"));await p.shows(".p-picked","qa-test");await p.tap(".p-picked .p-pal","qa-test");await p.shows(HEAD,"qa-test");await p.shows("#send","");await p.history(-1);await p.shows(".p-picked","qa-test");
     await p.close();
   }));
   // The other states of the screen.
   const p=await enter(390,844,`#/g/${g.none}`);await p.shows("#page","에이전트가 없어요");assert.equal(await p.text("#talkGo"),null);
-  await p.tap("[data-to=map]");await p.shows("#mapBox","에이전트가 없어요");await p.shot("390x844-에이전트-없음");
-  await p.js(h=>{location.hash=h;},`#/g/${g.loose}/map`);await p.shows("#mapBox","연결 없음");await p.shot("390x844-연결-없음");
-  await p.js(h=>{location.hash=h;},`#/g/${g.shut}/map`);await p.shows("#page","아직 열지 않은 그래프예요");await p.tap("#page .p-big","열기");await p.shows("#mapBox","혼자");
+  await p.tap("[data-to=map]");await p.shows("#page","에이전트가 없어요");await p.shot("390x844-에이전트-없음");
+  await p.js(h=>{location.hash=h;},`#/g/${g.loose}/map`);await p.shows("#page","따로 있는 에이전트");await p.shot("390x844-연결-없음");
+  await p.js(h=>{location.hash=h;},`#/g/${g.shut}/map`);await p.shows("#page","아직 열지 않은 그래프예요");await p.tap("#page .p-big","열기");await p.shows(".p-map","혼자");
   await p.close();
-  ok(4,"세 크기에서 넘침 없음, 이름 14px, 44px, 고른 것이 보임, 이어진 곳으로 옮김, 채팅에서 돌아온 자리, Tab·Enter·Esc, 빈 곳과 ×");
+  ok(4,"세 크기에서 넘침 없음, 44px, 누가 무엇을 하는지와 고른 카드, 대화에서 돌아온 자리, 빈 그래프와 연 그래프");
 },
 async 5(g){
   const asked=()=>own.log.filter(e=>e.path.endsWith(`${g.calm}/map`)).length;
-  const p=await enter(390,844,`#/g/${g.calm}`,own);await p.tap("[data-to=map]");await p.shows("#mapBox","moderator");
+  const p=await enter(390,844,`#/g/${g.calm}`,own);await p.tap("[data-to=map]");await p.shows(".p-map","moderator");
   const was=await places(p);
-  // Work, a question, an error and their ends: every one is written into the boxes that are there.
-  await p.js(()=>{window.boxes=[...document.querySelectorAll(".mbox")];});
+  // Work, a question, an error and their ends: every one is written into the places that are there.
+  await p.js(()=>{window.boxes=[...document.querySelectorAll(".p-spot")];});
   await say(g.calm,1,"천천히 16 해 주세요");await say(g.calm,3,"물어봐 주세요");await say(g.calm,30,"오류 내 주세요");
-  await p.shows(named("head"),"실행 중",9000);await p.shows(named("head"),"명령 실행 중",9000);await p.shows(named("dev-lead"),"질문 대기",9000);await p.shows(named("idea-codex"),"오류",9000);await p.shows(named("head"),"대기",15000);
+  await says(p,"head","일하는 중",9000);await p.shows("#page","명령 실행 중",9000);await says(p,"dev 3명","질문이 있어요",9000);await until("오류",()=>p.js(()=>!!document.querySelector('.p-spot[aria-label$=", 오류"]')),9000);await says(p,"head","쉬는 중",15000);
   assert.deepEqual(await places(p),was);assert.ok(await p.js(()=>window.boxes.every(e=>e.isConnected)));assert.equal(asked(),1);
   await p.close();
   // Ten minutes of looks, one every 5 seconds, without the seconds between them.
   const before=asked(),q=await enter(390,844,`#/g/${g.calm}`,own,"()=>{const set=setTimeout;window.setTimeout=(f,ms)=>set(f,ms===5000&&/look/.test(f.name||'')?20:ms);}");
-  await q.tap("[data-to=map]");await q.shows("#mapBox","moderator");
+  await q.tap("[data-to=map]");await q.shows(".p-map","moderator");
   const n=own.log.length;await until("조회 120번(5초마다 10분)",()=>own.log.length-n>=120,40000);
   const idle=own.api(n);// Another graph's answer (criterion 6 runs beside this) has the inbox read once more.
   const other=idle.filter(e=>!e.path.includes("/brief")).map(e=>e.path);assert.ok(other.length<=6&&other.every(p=>p==="/api/inbox"),JSON.stringify(other.slice(0,5)));assert.equal(asked()-before,1);
   console.log(`  brief ${idle.length}번, ${idle.reduce((s,e)=>s+e.bytes,0)}바이트`);
   // Cut off: the picture stays under the band.
-  own.mode="down";await q.shows("#connBand","PC에 연결할 수 없어요",30000);await q.shows("#mapBox","moderator");await choose(q,"head");await q.shows("#mapPanel","채팅 열기");await q.shot("390x844-끊김");own.mode="pass";
+  own.mode="down";await q.shows("#connBand","PC에 연결할 수 없어요",30000);await q.shows(".p-map","moderator");await q.tap(named("head"));await q.shows(".p-picked","head");await q.shot("390x844-끊김");own.mode="pass";
   await q.close();
-  ok(5,"상태가 바뀌어도 상자가 그대로, 10분 동안 map 한 번, 끊겨도 그림이 남음");
+  ok(5,"상태가 바뀌어도 자리가 그대로, 10분 동안 map 한 번, 끊겨도 그림이 남음");
 },
 async 6(g){
   // An answer from before this phone knew the graph isn't new to it.

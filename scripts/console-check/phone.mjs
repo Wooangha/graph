@@ -72,8 +72,8 @@ async 7(){
   await p.tap(".p-where");await p.tap("#sheet .p-line",NAME);await p.shows("#talkGo","dev에게 말하기");await p.tap("#moreGo");await p.shows("#sheet",/Wovi \d/);await p.shows("#sheet","이 기기 연결 끊기");
   assert.deepEqual(await looks(p),[]);await p.shot("390-휴대폰-더-보기");
   // The graph comes through this port too, and is drawn under the policy.
-  await p.tap("#sheet .p-grab");await p.tap("[data-to=map]");await p.shows("#mapBox","dev");
-  assert.ok(await p.js(()=>document.querySelector(".mbox").getBoundingClientRect().width>100));assert.deepEqual(await looks(p),[]);await p.close();
+  await p.tap("#sheet .p-grab");await p.tap("[data-to=map]");await p.shows("#page .p-map","dev");
+  assert.ok(await p.js(()=>document.querySelector(".p-spot").getBoundingClientRect().width>=44));assert.deepEqual(await looks(p),[]);await p.close();
   ok(7,"정책이 스크립트의 해시만 허락하고(두 포트), 페이지가 돌고, 끼워 넣은 스크립트는 돌지 않음");
 },
 async 8(){

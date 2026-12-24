@@ -26,7 +26,7 @@ function go(r,replace){
 }
 function back(){
   if(depth()>0){history.back();return;}
-  const up=parentRoute(S.route);
+  const up=S.route.screen==="flow"&&flowParent()||parentRoute(S.route);
   history.replaceState({d:0},"",routeHash(up));enter(up);
 }
 window.addEventListener("popstate",()=>{
@@ -142,10 +142,10 @@ function clearScreen(){
   S.route={screen:"graphs",graph:null,agent:null};history.replaceState(null,"","#/");
   Object.assign(S,{tab:"log",graphs:null,graphsAt:0,graphsDue:false,inbox:null,answered:new Set(),opening:null,brief:null,tag:"",closed:null,startedMs:null,briefAt:0,asks:0,depth:0,base:null,titled:true});
   answers.clear();places.clear();leftGraphs.clear();opened={text:null,by:{}};version="";
-  timeline=emptyTimeline();plan=emptyPlan();tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();steerIds.clear();written.clear();leftChats.clear();
+  timeline=emptyTimeline();plan=emptyPlan();course=emptyCourse();tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();steerIds.clear();written.clear();leftChats.clear();
   openChat();
   for(const id of ["askBand","steerBand","chatBand","mapBand"])band($(id),null);
-  for(const id of ["questions","graphPick","v-closed","agents","timeline","mapBox","mapPanel","nodeBar","queue","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
+  for(const id of ["questions","graphPick","v-closed","agents","timeline","nodeBar","queue","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
   for(const id of ["topbar","page","bottom","sheet","above"])wipe($(id));
   render();
 }
@@ -162,7 +162,6 @@ function showViews(){
   const view=p?{requests:"timeline",chat:"log"}[r.screen]:S.tab;
   const showClosed=!p&&closed&&(S.tab==="log"||S.tab==="timeline");
   $("side").hidden=p;
-  $("v-map").hidden=!mapShown();
   $("work").hidden=p&&(!view||closed);
   $("v-closed").hidden=!showClosed;
   for(const v of ["log","timeline","term","ask"])$("v-"+v).hidden=showClosed||v!==view;
@@ -180,7 +179,7 @@ function render(){
   if(questionsShown())openCards();
   renderClosed();renderAgents();
   if(timelineShown())renderTimeline();
-  renderMap();backToPlace();
+  backToPlace();
   if(!S.phone)renderNodeBar();
   if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();if(!S.phone)keepEnd();}
   seatToast();
@@ -188,9 +187,9 @@ function render(){
 }
 // Where each of a graph's tabs was scrolled to: one that isn't shown loses that.
 const tops=new Map(),shownTabs=new Set();
-for(const id of ["agents","timeline","mapScroll"])$(id).addEventListener("scroll",()=>{if(shownTabs.has(id)&&$(id).clientHeight)tops.set(id,$(id).scrollTop);});
+for(const id of ["agents","timeline"])$(id).addEventListener("scroll",()=>{if(shownTabs.has(id)&&$(id).clientHeight)tops.set(id,$(id).scrollTop);});
 function backToPlace(){
-  const shows={agents:!$("side").hidden,timeline:timelineShown(),mapScroll:mapShown()};
+  const shows={agents:!$("side").hidden,timeline:timelineShown()};
   for(const id in shows){
     if(!shows[id])shownTabs.delete(id);
     else if(!shownTabs.has(id)){shownTabs.add(id);$(id).scrollTop=tops.get(id)||0;}
@@ -308,7 +307,7 @@ function setLayout(){
   go(r,true);
   return true;
 }
-function refit(){fitKeyboard();noteScroll();growComposer();renderMap();}
+function refit(){fitKeyboard();noteScroll();growComposer();if(mapShown()||S.route.screen==="flow")renderPhone();}
 PHONE.addEventListener("change",setLayout);
 window.addEventListener("resize",refit);
 // iOS has no `interactive-widget`: the keyboard covers the page, and only `visualViewport` says

@@ -4,20 +4,22 @@ import assert from "node:assert/strict";
 import {Browser,until,wait} from "./world.mjs";
 import {Stage} from "./stage.mjs";
 export const same=(a,b,...why)=>assert.deepEqual(JSON.parse(JSON.stringify(a??null)),b,...why);
+// Until nothing is on its way in any more.
+export const still=p=>until("멈춤",()=>p.js(()=>!document.getAnimations().some(a=>a.playState==="running"&&a.effect.getTiming().iterations!==Infinity)));
 // A phone on a stage of its own, at `hash`.
 export async function on(fx,state,hash="#/",{width=390,height=844,user,stage}={}){
   const s=stage||await new Stage(state).start(),p=await s.phone(fx,width,height,user);
-  await p.open(s.url+hash);await until("그려짐",()=>p.js(()=>!!document.querySelector("#topbar .p-top")&&!connect.on&&(!!document.querySelector("#page .p-hello,#page .p-ask")||!$("work").hidden||!$("v-map").hidden)));
+  await p.open(s.url+hash);await until("그려짐",()=>p.js(()=>!!document.querySelector("#topbar .p-top")&&!connect.on&&(!!document.querySelector("#page .p-hello,#page .p-ask")||!$("work").hidden||!!document.querySelector(".p-graph,.p-course1"))));
   await p.js(()=>document.fonts.ready.then(()=>new Promise(r=>setTimeout(r,320))));
-  const still=()=>until("멈춤",()=>p.js(()=>!document.getAnimations().some(a=>a.playState==="running"&&a.effect.getTiming().iterations!==Infinity)));await still();
+  await still(p);
   // Not while a sheet or a page is still coming in: what is pressed moves.
-  const press=p.press.bind(p),tap=p.tap,js=p.js.bind(p);p.press=async(...a)=>{await still();return tap.call({js,press},...a);};
+  const press=p.press.bind(p),tap=p.tap,js=p.js.bind(p);p.press=async(...a)=>{await still(p);return tap.call({js,press},...a);};
   p.at=()=>p.js(()=>location.hash);p.s=s;
   p.end=async()=>{await p.close();if(!stage)await s.stop();};
   return p;
 }
 export const reach=(p,hash)=>until("주소 "+hash,async()=>await p.at()===hash).catch(async e=>{throw new Error(`${e.message} ${await p.at()} ${(await p.text("#app")||"").slice(0,500)}`);});
-export const go=async(p,hash)=>{await p.js(h=>{location.hash=h;},hash);await wait(350);};
+export const go=async(p,hash)=>{await p.js(h=>{location.hash=h;},hash);await wait(350);await still(p);};
 export const back=async p=>{await p.js(()=>{history.back();});await wait(350);};
 export const home=p=>p.shows("#page h1",/./);
 // What is wrong with what shows: too wide, too small for a finger, or words over words.
@@ -29,7 +31,7 @@ export const looks=p=>p.js(()=>{
     if(!seen(e)||e.closest("svg"))continue;
     const r=e.getBoundingClientRect();
     if(r.right>innerWidth+1&&!cut(e))bad.push(`넘침 ${e.className} ${e.textContent.slice(0,16)}`);
-    if(e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).overflowX==="hidden"&&getComputedStyle(e).textOverflow!=="ellipsis"&&e.clientWidth&&/p-|page/.test(e.className+e.id))bad.push(`잘림 ${e.className||e.id} ${e.textContent.slice(0,16)}`);
+    if(e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).overflowX==="hidden"&&getComputedStyle(e).textOverflow!=="ellipsis"&&e.clientWidth>1&&/p-|page/.test(e.className+e.id))bad.push(`잘림 ${e.className||e.id} ${e.textContent.slice(0,16)}`);
     if(e.matches("button,textarea,input")&&r.height&&(r.height<43.5||r.width<43.5))bad.push(`작음 ${e.className} ${e.textContent.slice(0,16)} ${Math.round(r.width)}×${Math.round(r.height)}`);
   }
   // Words of two different places on the same spot.

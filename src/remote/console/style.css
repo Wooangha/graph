@@ -155,7 +155,7 @@ dialog .acts{display:flex;gap:8px;justify-content:flex-end}
 .phone{font-size:15px}
 .phone #app{position:fixed;top:0;left:0;right:0;height:var(--vh,100dvh);transform:translateY(var(--vtop,0))}
 .phone main{display:flex;flex-direction:column}
-.phone #work,.phone #v-map{flex:1;min-height:0;min-width:0;border:0;background:var(--bg)}
+.phone #work{flex:1;min-height:0;min-width:0;border:0;background:var(--bg)}
 .phone button{min-height:44px;min-width:44px;font-size:14px}
 .phone input,.phone textarea,.phone select{font-size:16px;min-height:44px}
 .phone .scroll{padding:8px max(12px,env(safe-area-inset-right)) 8px max(12px,env(safe-area-inset-left))}
@@ -183,45 +183,6 @@ dialog .acts{display:flex;gap:8px;justify-content:flex-end}
 #chips .chip .again{grid-column:3;grid-row:1/3}
 #chips .chip .x{grid-column:4;grid-row:1/3;border:0;background:none;color:var(--muted);font-size:18px;height:100%;min-width:44px;padding:0}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
-/* The graph (docs/mobile-spec.md 11.2). */
-.phone #v-map{overflow:hidden}
-#mapScroll{flex:1;min-height:0;overflow:hidden scroll;padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left)}
-#mapBox{position:relative}
-#mapBox .empty button{margin-top:10px}
-#mapBox h2{position:absolute;left:16px;margin:0;font-size:12px;font-weight:400;line-height:24px;color:var(--muted)}
-#mapBox .lines{position:absolute;left:0;top:0;display:block}
-.edge .line{fill:none;stroke:#6b655d;stroke-width:1.5}
-.edge .tip{fill:#6b655d}
-.edge.dim .line{stroke:#302e2b}.edge.dim .tip{fill:#302e2b}
-.edge.on .line,.edge.live .line{stroke:var(--accent)}
-.edge.on .tip,.edge.live .tip{fill:var(--accent)}
-.edge.live .line{stroke-width:3}
-.edge.live.dim .line{stroke:#5a3a2e}.edge.live.dim .tip{fill:#5a3a2e}
-.mbox{position:absolute;background:var(--card);border-radius:9px;box-shadow:0 0 0 1px var(--line);overflow:hidden}
-.mbox.running{box-shadow:0 0 0 1px var(--ok)}
-.mbox.sel{box-shadow:0 0 0 2px var(--accent)}
-.phone .mbox button{display:block;width:100%;border:0;border-radius:0;background:none;padding:0 10px;text-align:left;min-width:0}
-.phone .mbox button+button{border-top:1px solid var(--line)}
-.phone .mbox .mhead{height:44px;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.phone .mbox .mrow{height:48px;display:flex;flex-direction:column;justify-content:center}
-.phone .mbox button[aria-pressed=true]{background:#3a2a22}
-.mbox button:focus-visible{outline-offset:-2px}
-.mrow .top{display:flex;align-items:center;gap:6px;line-height:20px}
-.mrow .name{flex:1;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mrow .now{font-size:12px;line-height:16px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.st{flex:none;font-size:12px;color:var(--muted)}
-.st.running{color:var(--ok)}.st.waiting{color:var(--blue)}.st.interrupted{color:var(--warn)}.st.error{color:var(--err)}
-.mbox.dim .name,.mbox.dim .st,.mbox.dim .now,.mbox.dim .mhead{color:#5d5850}
-#mapPanel{flex:none;max-height:calc(var(--vh,100dvh)*.45);overflow:auto;background:var(--panel);border-top:1px solid var(--accent);padding:4px max(16px,env(safe-area-inset-right)) 10px max(16px,env(safe-area-inset-left))}
-#mapPanel .hd{display:flex;align-items:center;gap:10px}
-#mapPanel .hd b{font-size:16px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#mapPanel .x{border:0;background:none;font-size:22px;padding:0}
-#mapPanel p{margin:0 0 4px;font-size:13px;overflow-wrap:anywhere}
-#mapPanel .sub{color:var(--muted)}
-#mapPanel .to{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0}
-#mapPanel .lbl{flex:none;min-width:58px;font-size:13px;color:var(--muted)}
-#mapPanel .chip{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#mapPanel .primary{width:100%;margin-top:6px}
 /* An answer with its marks (docs/mobile-spec.md 11.5): only code and tables go sideways, in their own boxes. */
 .md{min-width:0}
 .md>*{margin:0 0 8px}

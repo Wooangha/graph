@@ -166,12 +166,13 @@ function answerRow(r){
     h("span",{class:"p-grow"},h("span",{class:"p-said p-two"+(r.fresh?" p-b":"")},r.text),h("span",{class:"p-by p-one"},`${r.name} · `,h("span",{live:r.when}),r.ask&&` · “${r.ask}”`)),
     r.fresh&&h("i",{class:"p-news",role:"img","aria-label":"새 답"}));
 }
-// An agent in a list: its last words, or what it does; or `line`, and `side` at its end.
-function personRow(n,on,{line,side}={}){
-  const state=faceState(n),held=heldWords(n,pcNow()),said=line||(n.asks!=null?`질문: ${n.asks}`:held||(state==="run"?doingOf(n):n.last)||n.runtime_label);
+// An agent in a list: its last words, or what it does; or `said`, and the time; or `line`, and `side`
+// at its end.
+function personRow(n,on,{line,side,said:told}={}){
+  const state=faceState(n),held=heldWords(n,pcNow()),said=line||told||(n.asks!=null?`질문: ${n.asks}`:held||(state==="run"?doingOf(n)||"일하는 중":n.last)||(n.line_ms==null?"아직 한 일이 없어요":n.runtime_label));
   return h("button",{class:"p-pal p-press",key:n.id,on},face(n.id,38,{state}),
     h("span",{class:"p-grow"},h("span",{class:"p-b p-one"},n.name),h("span",{class:"p-by p-one"+(n.asks!=null||state==="held"?" p-warn":state==="error"?" p-bad":""),swap:state==="run"},said)),
-    line?side:[n.line_ms!=null&&state!=="run"&&h("span",{class:"p-by p-none",live:()=>pastWords(n.line_ms,pcNow())}),icon("next",15,2.2)]);
+    line?side:[n.queued>0?h("span",{class:"p-by p-none p-num"},`대기열 ${n.queued}`):n.line_ms!=null&&state!=="run"&&h("span",{class:"p-by p-none",live:()=>pastWords(n.line_ms,pcNow())}),icon("next",15,2.2)]);
 }
 // One of a question's choices: a pill. `into`: whether `Tab` comes to it.
 function pill(text,on,best,press,into){return h("button",{class:"p-pill p-press",key:text,"aria-pressed":String(on),tabindex:into?"0":"-1",needs:true,on:press},h("span",null,text),best&&h("span",{class:"p-best"},"추천"));}

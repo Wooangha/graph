@@ -170,7 +170,7 @@ async without(){
   await p.close();ok(7,"404, 403, 끊김에서 원문이 보이고, 앞의 둘에는 다시 시도가 없음. 422는 까닭과 원문");
 },
 async big(){
-  const p=await phone(390,844);await p.to(LATE);await p.js(()=>{document.querySelector("#log .flow-slot").scrollIntoView({block:"center"});});await p.drawn();await p.js(()=>{document.querySelector("#log .flow-foot").scrollIntoView({block:"center"});});await settle(p);
+  const p=await phone(390,844);await p.to(LATE);await until("자리",()=>p.js(()=>!!document.querySelector("#log .flow-slot")));await p.js(()=>{document.querySelector("#log .flow-slot").scrollIntoView({block:"center"});});await p.drawn();await p.js(()=>{document.querySelector("#log .flow-foot").scrollIntoView({block:"center"});});await settle(p);
   const at=()=>p.js(()=>[document.querySelector("#log").scrollTop,location.hash]),was=await at(),open=()=>p.js(()=>!!document.querySelector(".flow-big[open]"));
   const show=async()=>{await p.tap("#log .flow .more","크게 보기");await until("크게",open);};
   // The phone's own back, `×` and Esc, each back to where one was, and none of them twice.

@@ -132,6 +132,53 @@
 .phone .p-foot{width:100%;padding:2px max(8px,calc(env(safe-area-inset-right) - 8px)) 0 max(8px,calc(env(safe-area-inset-left) - 8px))}
 .phone .p-plain{display:block;width:100%;min-height:44px;border-radius:14px;color:var(--soft);font-size:16px;text-align:center}
 .phone .p-foot .p-plain{margin-bottom:-4px}
+/* the graph (10): the picture is as wide as the screen */
+.phone .p-unseen{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%)}
+.phone .p-map{position:relative;width:var(--w);margin-inline:calc((100% - var(--w))/2)}
+.phone .p-lines{position:absolute;left:0;top:0;display:block;fill:none;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+.phone .p-ln{stroke:#4d4842;stroke-width:1.7;transition:opacity .2s}
+.phone .p-ln.p-far{stroke:#34312e}
+.phone .p-ln.p-sel{stroke:var(--text);stroke-width:2.4}
+.phone .p-ln.p-hot{stroke:var(--accent);stroke-width:3.2}.phone .p-ln.p-hot.p-sel{stroke-width:4}
+.phone .p-tip{stroke:var(--accent);stroke-width:3.2;transition:opacity .2s}
+.phone .p-ln.p-dim,.phone .p-tip.p-dim{opacity:.25}
+.phone .p-spot{display:flex;flex-direction:column;align-items:center;gap:7px;padding:8px;border-radius:20px;transition:transform .12s,background-color .12s,opacity .2s}
+.phone .p-map .p-spot{position:absolute;width:max-content;translate:-50%}
+.phone .p-rows .p-spot{padding:8px 4px}
+.phone .p-spot.p-dim{opacity:.3}
+.phone .p-spot[aria-pressed=true]{background:var(--up)}
+.phone .p-spot.p-calm .p-av{opacity:.7}
+.phone .p-faces{display:block;border-radius:14px;background:var(--bg)}
+.phone .p-faces.p-pack{box-shadow:7px 0 0 -3px #45413c}
+.phone .p-map .p-faces{box-shadow:0 0 0 4px var(--bg)}.phone .p-map .p-faces.p-pack{box-shadow:0 0 0 4px var(--bg),7px 0 0 1px #45413c}
+.phone .p-name{display:flex;flex-wrap:wrap;justify-content:center;column-gap:4px;max-width:88px;padding:1px 6px;border-radius:7px;background:var(--bg);color:var(--text);font-size:12.5px;line-height:1.2;font-weight:650;text-align:center}
+.phone .p-name>*{min-width:0;max-width:100%}.phone .p-name b{flex:none;font-weight:650}
+.phone .p-calm .p-name{color:var(--soft);font-weight:400}
+.phone .p-spot[aria-pressed=true] .p-name{background:none}
+.phone .p-apart{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:6px 0;margin:0 -8px}
+.phone .p-side>.p-rest{min-height:52px;color:var(--muted);font-size:16px}
+.phone .p-side>.p-card+.p-rest{margin-top:10px}
+.phone .p-picked{padding:12px 10px 10px;animation:fade .16s ease-out}
+.phone .p-headline{display:flex;align-items:center;padding-left:6px}.phone .p-headline h2{margin:0;font-size:16.5px;font-weight:650}
+.phone .p-ways{margin:0;padding:6px 6px 4px}.phone .p-ways span{display:block;white-space:pre-wrap}
+/* the course of an answer (11) */
+.phone .p-hello.p-course{padding:16px 0 10px}.phone .p-course h1{font-size:22px;letter-spacing:-.02em}
+.phone .p-course1{position:relative}.phone .p-course1 svg{display:block;overflow:visible}
+.phone .p-course1 .p-row{stroke:#2c2a28}.phone .p-whole1{fill:#54473f}
+.phone .p-job1{transition:opacity .15s}.phone .p-job1.p-off{opacity:.2}
+.phone .p-drop{fill:none;stroke:#8a6a5c;stroke-width:1.3}
+.phone .p-bar{fill:#6b655d}.phone .p-bar.p-live,.phone .p-bar.p-idle{fill:var(--accent)}.phone .p-bar.p-idle{fill-opacity:.45}.phone .p-off .p-bar.p-idle{fill-opacity:1}.phone .p-bar.p-bad{fill:var(--err)}
+.phone .p-cross{fill:none;stroke:#2a0f0b;stroke-width:2}
+.phone .p-course1 text{fill:var(--muted);font-size:12px}
+.phone .p-names{position:absolute;left:0;top:0;pointer-events:none}
+.phone .p-names>div{display:flex;align-items:center;gap:7px;height:42px;font-size:12.5px}
+.phone .p-gives .p-what{font-size:15.5px;line-height:1.4;font-weight:650}
+.phone .p-step+.p-step{box-shadow:0 -1px 0 #2a2826}
+.phone .p-way{display:flex;flex-wrap:wrap;column-gap:4px}.phone .p-way>*{flex:none}.phone .p-way .p-one{flex:0 1 auto;min-width:0;white-space:nowrap}
+.phone .p-step{scroll-margin:8px 0 60px}
+.phone .p-step.p-on{border-radius:14px;background:var(--up)}
+.phone .p-step .p-rest{padding:0 6px 4px 53px}
+.phone .p-took{text-align:right}.phone .p-took span{display:block}
 /* the sheet */
 .phone #sheet{position:fixed;inset:auto 0 0;width:auto;max-width:520px;max-height:86%;margin:0 auto;padding:0;border:0;outline:0;scrollbar-width:none;border-radius:26px 26px 0 0;background:var(--card);color:var(--text);overflow:hidden auto;overscroll-behavior:contain}
 .phone #sheet[open]{display:block;animation:up .28s var(--ease)}
@@ -156,8 +203,8 @@
 .phone #toast.on{animation:drop .3s var(--ease)}
 .phone .p-toast{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;padding:10px 14px;border-radius:18px;background:var(--up);box-shadow:0 8px 30px #000a}
 .phone h1:focus{outline:0}
-/* the requests and the graph within these */
-.phone .scroll,.phone #mapScroll{scrollbar-width:none}
+/* the requests within these */
+.phone .scroll{scrollbar-width:none}
 /* the chat: what was said */
 .phone #log{padding:4px var(--r) 24px var(--l);overscroll-behavior:contain}
 .phone .p-day,.phone .p-stopped,.phone .p-lost{margin:18px 0 4px;text-align:center;font-size:12.5px;color:var(--muted)}
@@ -237,6 +284,7 @@
 .typing .phone .p-foot .p-plain{display:none}
 @media (max-height:500px){.phone .p-top{min-height:46px}.phone .p-hello{padding:2px 0 10px}.phone .p-hello h1{font-size:22px}.phone .p-page,.phone #log{padding-left:max(var(--l),calc(50% - 300px));padding-right:max(var(--r),calc(50% - 300px))}
 .phone #bottom{padding-top:4px;padding-bottom:calc(4px + env(safe-area-inset-bottom))}.phone #bottom .p-tab2{width:auto;min-height:44px;padding:0 12px;flex-direction:row;gap:6px}.phone #bottom .p-talk,.phone #bottom .p-whom,.phone #bottom .p-say{height:44px;line-height:44px}
+.phone .p-page.p-full{padding-left:var(--l);padding-right:var(--r)}.phone .p-beside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;align-items:start}.phone .p-beside .p-map{margin-inline:-16px 0}.phone .p-beside .p-side{position:sticky;top:0}
 .phone .p-foot{display:flex;gap:8px;max-width:616px;margin:0 auto}.phone .p-foot .p-big{flex:1;min-height:44px}.phone .p-foot .p-plain{width:auto;margin:0;padding:0 14px}}
 @media (prefers-reduced-motion:reduce){.p-bead{display:none}.p-ring .p-rail{opacity:1!important}.p-ring.p-run .p-arc{stroke-dasharray:none!important}*,*::before,*::after,::backdrop{animation:none!important;transition:none!important}}
 /* sent photos */

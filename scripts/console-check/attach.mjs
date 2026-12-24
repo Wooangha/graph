@@ -57,7 +57,7 @@ const make=`(name,size,seed)=>{const a=new Uint32Array(Math.ceil(size/4));let x=
 const same=(size,seed)=>{const a=new Uint32Array(Math.ceil(size/4));let x=seed;for(let i=0;i<a.length;i++){x=(Math.imul(x,1664525)+1013904223)|0;a[i]=x;}return createHash("sha256").update(Buffer.from(a.buffer,0,size)).digest("hex");};
 const sum=f=>createHash("sha256").update(fs.readFileSync(f)).digest("hex");
 // As the picker does it.
-const give=(p,input,files)=>p.js(`(async()=>{const make=${make};const d=new DataTransfer();for(const f of [${files}])d.items.add(await f);pick=((was)=>i=>{picking={key:draftKey(),mine:draft,life};})(pick);pick();const e=document.getElementById(${JSON.stringify(input)});e.files=d.files;e.dispatchEvent(new Event("change"));})()`);
+const give=(p,input,files)=>p.js(`(async()=>{const make=${make};const d=new DataTransfer();for(const f of [${files}])d.items.add(await f);picking={key:draftKey(),mine:draft,life};const e=document.getElementById(${JSON.stringify(input)});e.files=d.files;e.dispatchEvent(new Event("change"));})()`);
 const plain=(p,...files)=>give(p,"fromFiles",files.map(([n,s,seed=1])=>`make(${JSON.stringify(n)},${s},${seed})`).join());
 const photo=(w,h,type,name)=>`(async()=>{const c=document.createElement("canvas");c.width=${w};c.height=${h};const g=c.getContext("2d");for(let i=0;i<60;i++){g.fillStyle="hsl("+i*37%360+" 60% 50%)";g.fillRect(i*97%${w},i*61%${h},${w}/4,${h}/5);}return new File([await new Promise(r=>c.toBlob(r,${JSON.stringify(type)},.9))],${JSON.stringify(name)},{type:${JSON.stringify(type)}});})()`;
 const write=async(p,text)=>{await p.tap("#msg");await p.type(text);assert.equal(await p.value("#msg"),text);};

@@ -1,5 +1,6 @@
 // A backend that is only its answers, for looking at the phone's screens (docs/phone-screens-spec.md
 // 8): a shop with 17 agents, all of it invented. `Shop.call` is what `FakePort` asks.
+import {SHAPES,peopleOf} from "./shapes.mjs";
 const MIN=60000;
 const GROUPS=[{id:2,name:"dev",members:[3,4,5]},{id:6,name:"design",members:[7,8]},{id:9,name:"qa",members:[10,11]},{id:40,name:"back",members:[41,42,43]}];
 const EDGES=[[1,2],[1,6],[1,9],[1,40],[1,12],[1,20],[2,6],[2,9],[6,9],[40,9],[40,6],[28,29],[28,30],[28,31],[28,1]];
@@ -41,7 +42,8 @@ export class Shop{
       reply(31,2,"planner",60,50,"할인할 물건을 골라 줘","스무 가지를 골랐어요.","g2"),reply(12,1,"namer",4400,4380,"가게 이름 후보를 더 줘","부르기 쉬운 이름 여덟 개를 골랐어요.","g3")];
     this.unread=[536,31];
     this.asks=[this.ask({})];
-    this[state]();
+    this.flows={536:this.shipped()};
+    if(SHAPES[state])this.shaped(SHAPES[state][0]);else this[state]();
   }
   ask(more){return {graph:"g1",graph_name:"온라인 가게",id:554,node:1,name:"head",created_ms:this.ago(12),blocking:true,upstream_closed:false,paused:false,path:{first_line:CART,agents:["head"]},
     ask:{question:"회원이 아닌 손님도 주문할 수 있게 할까요?",context:"지금은 가입해야 주문할 수 있어요. 결제를 그만둔 손님 열 명 가운데 네 명이 가입 화면에서 나갔어요. 나머지 일은 답과 상관없이 이어서 해요.",recommend:"주문할 수 있게 하기",options:[{label:"주문할 수 있게 하기",detail:"휴대폰 번호로 주문을 찾아요. 가입은 주문한 뒤에 권해요"},{label:"지금처럼 가입 먼저",detail:"회원 할인은 그대로 쉽게 줄 수 있어요"},{label:"나중에 정하기",detail:"결제 화면만 먼저 고쳐요"}]},...more};}
@@ -76,13 +78,35 @@ export class Shop{
   crowd(){
     this.busy();this.unread=[536,31,530];const three=this.asks;this.many();
     for(const n of this.people)if([4,5,7,11,41].includes(n.id))n.name=("checkout-"+n.name+"-for-the-shop").slice(0,20);
-    for(const j of this.jobs)j.title=(j.title+" 그리고 배송 날짜와 쿠폰까지 한 번에 정리하기").slice(0,32);
+    for(const j of this.jobs)j.title=(j.title+" 그리고 배송 날짜와 쿠폰까지 한 번에 정리하기").slice(0,31)+"…";
     this.set(8,{status:"error",failure_kind:"other"});
     this.asks[0].ask.options[0].label="주문할 수 있게 하고 전화번호로 찾게 하기";void three;
   }
 
+  // A graph of another shape: one at work for another, where anybody is joined.
+  shaped(s){
+    this.people=peopleOf(s).map((n,i)=>({...n,line_ms:this.ago(30+i)}));this.map=s.map;this.asks=[];this.replies=[];this.talk=1;this.jobs=[];
+    const first=[...s.map.edges].sort((a,b)=>a[0]-b[0])[0],of=id=>(s.map.groups.find(g=>g.id===id)||{members:[id]}).members[0];
+    if(!first)return;
+    const [a,b]=first.map(of);this.talk=a;this.set(b,runs("파일 고치는 중","맡은 일을 하고 있어요"));
+    this.jobs=[this.job(9,9,null,null,a,"첫 일",5,"waiting"),this.job(10,9,9,a,b,"둘째 일 정리하기",4,"running")];
+  }
+  // The course of the answer 536, and of others that are harder to show.
+  shipped(){
+    const j=(id,up,from,to,title,begun,over,state="done")=>this.job(id,536,up,from,to,title,begun,state,over===null?{}:{end:this.ago(over)});
+    return {id:536,jobs:[j(536,null,null,1,"배송이 어디쯤인지 볼 수 있게 해 줘",204,15),j(537,536,1,7,"배송 조회 화면의 규칙 정하기",203,186),j(538,537,7,8,"규칙과 지금 화면 대조",195,189),j(539,536,1,3,"배송 조회 화면 구현",184,60),j(540,539,3,4,"택배사에서 위치 받아 오기",180,130),j(541,539,3,5,"화면 만들기",178,120),
+      j(542,536,1,41,"배송 자료를 저장할 곳 만들기",183,121),j(543,542,41,43,"저장하는 곳 검토",140,132),j(544,539,3,10,"배송 조회 검토",110,62),j(545,544,10,11,"시험 모두 돌리기",105,88,"failed"),j(546,544,10,11,"시험 다시 돌리기",86,66),j(547,536,1,20,"도움말에 배송 조회 더하기",58,45),j(548,536,1,12,"가게에 올리기",40,16)]};
+  }
+  // As many pieces of work as an answer tells of, by 20 agents, one of them gone, over two days.
+  long(){
+    this.quiet();
+    const to=[1,3,4,5,7,8,10,11,12,20,28,29,30,31,41,42,43,51,52,99],ends=["done","done","failed","done","stopped"];
+    for(const [id,name] of [[51,"checkout-planner-one"],[52,"긴 이름을 가진 디자이너"]])this.people.push({id,name,runtime_label:"Codex",status:"idle",archived:false,queued:0,turns:1});
+    this.flows[700]={id:700,more:12,jobs:[this.job(700,700,null,null,1,"가게를 새로 만들어 줘",3000,"done",{end:this.ago(20)}),
+      ...Array.from({length:199},(_,i)=>{const at=2990-i*14.8;return this.job(701+i,700,700,to[i%7],to[i%19+1],"가게의 "+(i+1)+"번째 화면을 손님이 쓰기 쉽게 다시 만들고 시험하기",at,ends[i%5],{end:this.ago(at-[.01,3,60,14][i%4])});})]};
+  }
   // By itself at a turn that is longer than what a phone asks for of the log at first.
-  deep(){this.quiet();this.set(1,runs("명령 실행 중","시험을 하나씩 돌리고 있어요"));this.jobs=[this.job(553,553,null,null,1,CART,40,"running")];this.long=74;}
+  deep(){this.quiet();this.set(1,runs("명령 실행 중","시험을 하나씩 돌리고 있어요"));this.jobs=[this.job(553,553,null,null,1,CART,40,"running")];this.longTurn=74;}
   // An answer 600 lines back, and one of a request that is there no more.
   farBack=0;purged=null;
   distant(){this.quiet();this.farBack=330;this.replies.push(this.replyOf(300),this.replyOf(299));this.purged=299;}
@@ -111,6 +135,7 @@ export class Shop{
     if(!this.open.has(graph))this.refuse(409,{error:"아직 열지 않은 그래프예요",code:"graph_closed"});
     if(rest==="map")return graph==="g1"?this.map:{rev:"m1",groups:[],edges:[],places:[[2,0,0]]};
     if(rest==="requests")return {requests:this.requests(graph),older:false};
+    const flow=/^request\/(\d+)\/flow$/.exec(rest);if(flow){const id=Number(flow[1]),open=this.jobs.filter(j=>j.root===id);if(!this.flows[id]&&!open.length)this.refuse(404,{error:"없는 요청이에요",code:"not_found"});return this.flows[id]||{id,jobs:open};}
     const one=/^request\/(\d+)$/.exec(rest);if(one){
       const id=+one[1],r=this.replies.find(r=>r.graph===graph&&r.id===id);if(id===this.purged)this.refuse(404,{error:"없는 요청이에요"});
       return {id,content:r?r.title:id===553?CART:TASK,title:r?r.title:"결제 화면을 두 단계로 다시 그리기",...(r?{reply:r.whole||r.first}:{})};
@@ -125,7 +150,7 @@ export class Shop{
     if(ask.get("tag")===tag)return {same:true};
     const nodes=graph==="g1"?this.people:[{id:2,name:"planner",runtime_label:"Claude",status:"idle",archived:false,queued:0,turns:2,last:"스무 가지를 골랐어요.",line_ms:this.ago(50)}];
     const n=nodes.find(n=>n.id===Number(ask.get("node"))),job=n&&this.jobs.find(j=>j.to===n.id&&j.state!=="queued");
-    return {open:true,tag,build:"",started_ms:5,inbox_rev:this.rev,name,paused:graph==="g1"&&this.paused,total_turns:40,max_total_turns:4294967295,questions:this.asks.filter(q=>q.blocking).length,map:"m1",nodes,
+    return {open:true,tag,build:"",started_ms:5,inbox_rev:this.rev,name,paused:graph==="g1"&&this.paused,total_turns:40,max_total_turns:4294967295,questions:this.asks.filter(q=>q.blocking).length,map:graph==="g1"?this.map.rev:"m1",nodes,
       ...(graph==="g1"?{talk:this.talk,jobs:this.jobs,...(this.more?{more_jobs:this.more}:{}),live:[]}:{jobs:[]}),
       ...(n?{node:{id:n.id,log_next_seq:this.nextSeq(graph,n.id),running_from:n.status==="running"?this.logOf(graph,n.id).find(e=>e.turn_id===9)?.seq??null:null,usage:{},draft:this.drafts[n.id]||"",waiting:n.queued?[{id:564,text:"도움말에 결제 방법도 적어 줘"}]:[],questions:this.asks.filter(q=>q.graph===graph&&q.node===n.id).map(q=>({id:q.id,text:q.ask.question})),retry_request:n.retry_request??null,...(job&&n.status==="running"?{working_on:job.id,working_for:"head",steer:"ready"}:{})}}:{})};
   }
@@ -146,7 +171,7 @@ export class Shop{
       at("SendOut","→ design-lead (req 537): 배송 조회 화면의 규칙을 정해 주세요.",203,{turn_id:4,peer:"design-lead",req_id:537});steps(6,202,190,4);
       at("ReplyIn","← design-lead 답장 (req 537): 규칙을 정했어요. **상자마다** 따로 보여 줘요.",186,{turn_id:5,turn_req:536,peer:"design-lead",req_id:537});at("Assistant","규칙이 나와서 화면을 만들기 시작해요.",185,{turn_id:5});steps(6,120,20,5);
       answer(ANSWER,15.01,5,536);
-      if(this.long){at("UserIn",CART,40,{turn_id:9,turn_req:553,req_id:553});steps(this.long,39,1,9);return out;}
+      if(this.longTurn){at("UserIn",CART,40,{turn_id:9,turn_req:553,req_id:553});steps(this.longTurn,39,1,9);return out;}
       if(this.jobs.some(j=>j.id===553)){
         at("UserIn",CART,13,{turn_id:6,turn_req:553,req_id:553});at("Assistant","지금 결제 화면부터 볼게요.",12.8,{turn_id:6});steps(5,12.7,12.1,6);
         at("SendOut",`→ design-lead (req 555): ${TASK}`,12,{turn_id:6,peer:"design-lead",req_id:555});at("SendOut","→ back-lead (req 556): 가끔 실패하는 결제 시험을 고쳐 주세요.",11,{turn_id:6,peer:"back-lead",req_id:556});
