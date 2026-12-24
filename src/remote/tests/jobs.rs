@@ -63,7 +63,10 @@ fn jobs_tell_who_asked_whom_for_what_and_how_it_goes() {
         let mut s = f.rt.lock();
         let st = s.nodes.get_mut(&c).unwrap();
         (st.status, st.active) = (Status::Running, Some(3));
-        s.nodes.get_mut(&d).unwrap().inbox.push_back(InboxItem::Request(4));
+        // At something else: an idle one would take it and refuse it, as it has no turns.
+        let st = s.nodes.get_mut(&d).unwrap();
+        st.status = Status::Running;
+        st.inbox.push_back(InboxItem::Request(4));
         s.requests.get_mut(&3).unwrap().title = Some("나".repeat(40));
     }
     let v = brief(&f, "");
@@ -418,34 +421,38 @@ fn a_brief_of_twenty_agents_stays_small() {
     eprintln!("a brief takes {:?}", began.elapsed() / 20);
 }
 
-/// 2.7, 2: texts made to be slow, in every place they are cut and cleaned.
+/// 2.7, 2: texts made to be slow, in every place they are cut and cleaned. The best of three: the
+/// computer may be busy, but what is slow by itself is so each time.
 #[test]
 fn long_texts_hold_nobody_up() {
     let f = fixture();
     let mb = |piece: &str| piece.repeat((1 << 20) / piece.len());
     for text in [mb("*"), mb("["), mb("**a _b "), mb(">"), mb("[a]("), format!("```\n{}", mb("x\n"))] {
         let shown = text[..8].to_string();
-        put(&f, [ended(mine(1, f.node), RequestStatus::Answered), part(2, f.node, 0, 1), mine(3, f.node)]);
-        {
-            let mut s = f.rt.lock();
-            let r = s.requests.get_mut(&1).unwrap();
-            (r.content, r.reply) = (text.clone(), Some(text.clone()));
-            let ask = Ask { to_user: true, question: text.clone(), ..Default::default() };
-            s.requests.get_mut(&2).unwrap().ask = Some(ask);
-            s.requests.get_mut(&3).unwrap().content = text.clone();
-        }
-        running(&f, vec![line(LogKind::Assistant, &text)]);
-        // Several texts at once here: the title, what is said, the question.
-        let began = Instant::now();
-        brief(&f, "");
-        let looked = began.elapsed();
-        set(&f, |st| st.status = Status::Idle);
-        let began = Instant::now();
-        brief(&f, "");
-        flow(&f, 1).unwrap();
-        let again = began.elapsed();
-        eprintln!("{shown:?}: at work {looked:?}, then {again:?}");
-        assert!(looked.max(again) < Duration::from_secs(2), "{shown:?}: {looked:?} {again:?}");
+        let took = || {
+            put(&f, [ended(mine(1, f.node), RequestStatus::Answered), part(2, f.node, 0, 1), mine(3, f.node)]);
+            {
+                let mut s = f.rt.lock();
+                let r = s.requests.get_mut(&1).unwrap();
+                (r.content, r.reply) = (text.clone(), Some(text.clone()));
+                let ask = Ask { to_user: true, question: text.clone(), ..Default::default() };
+                s.requests.get_mut(&2).unwrap().ask = Some(ask);
+                s.requests.get_mut(&3).unwrap().content = text.clone();
+            }
+            running(&f, vec![line(LogKind::Assistant, &text)]);
+            // Several texts at once here: the title, what is said, the question.
+            let began = Instant::now();
+            brief(&f, "");
+            let looked = began.elapsed();
+            set(&f, |st| st.status = Status::Idle);
+            let began = Instant::now();
+            brief(&f, "");
+            flow(&f, 1).unwrap();
+            looked.max(began.elapsed())
+        };
+        let best = [took(), took(), took()].into_iter().min().unwrap();
+        eprintln!("{shown:?}: {best:?}");
+        assert!(best < Duration::from_millis(1500), "{shown:?}: {best:?}");
     }
     // Two hundred requests of the worst kind: chosen once, then remembered.
     let slow = format!("{}\n", "[".repeat(3999)).repeat(5);
