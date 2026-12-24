@@ -164,6 +164,8 @@ pub struct Binding {
     sending: AtomicBool,
     /// That job is something the user did, not the asking for ids.
     sending_work: AtomicBool,
+    /// No window shows this graph: an action the backend refuses is noted (`take_notes`).
+    tells_refused: AtomicBool,
     /// Saves the backend refused (not lost on the way): the editor drops its undo history.
     graph_rejections: AtomicU64,
     edits: Mutex<Edits>,
@@ -182,6 +184,22 @@ pub struct Binding {
     no_sandbox_api: AtomicBool,
     /// The backend's tag of each request here: it sends only those that changed since.
     request_tags: Mutex<HashMap<u64, String>>,
+}
+
+/// What the user calls the action posted to `rest`.
+fn action_name(rest: &str) -> &'static str {
+    match rest.rsplit('/').next().unwrap_or_default() {
+        "stop" => "중지",
+        "stop_all" => "모두 중지",
+        "archive" => "보관 바꾸기",
+        "reset" | "reset_all_sessions" => "세션 초기화",
+        "reset_usage" => "사용량 초기화",
+        "clear_log" => "로그 지우기",
+        "continue" => "이어서 하기",
+        "discard" => "남은 일 버리기",
+        "retry_now" => "지금 다시 시도",
+        _ => "요청한 동작",
+    }
 }
 
 /// Queued work for the backend, sent in order. One queued graph push sends every diff waiting.
@@ -311,6 +329,32 @@ impl Binding {
             parts.push(format!("동작 {actions}개"));
         }
         (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    fn note(&self, said: String) {
+        self.edits.lock().unwrap_or_else(|e| e.into_inner()).notes.push(said);
+    }
+
+    /// From now on refused actions are noted too, as nobody sees the graph.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn tell_refused(&self) {
+        self.tells_refused.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes back the actions not sent yet, with a note that says so: what the user wanted then
+    /// (stop everything, say) may do harm now. Edits stay.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn drop_actions(&self) {
+        let mut names: Vec<&str> = Vec::new();
+        self.outbox.lock().unwrap_or_else(|e| e.into_inner()).jobs.retain(|job| {
+            let Job::Post(rest, _) = job else { return true };
+            names.push(action_name(rest));
+            false
+        });
+        names.dedup();
+        if !names.is_empty() {
+            self.note(format!("연결이 오래 끊겨 있어서 하지 않은 동작이 있어요: {}", names.join(", ")));
+        }
     }
 
     /// Keeps the sender from sending anything.
@@ -497,6 +541,7 @@ impl AgentRuntime {
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
             sending_work: AtomicBool::new(false),
+            tells_refused: AtomicBool::new(false),
             graph_rejections: AtomicU64::new(0),
             edits: Mutex::new(Edits::default()),
             session: super::new_token().chars().take(12).collect(),
@@ -559,7 +604,13 @@ impl AgentRuntime {
                 let lost = match job {
                     Job::Post(rest, body) => match b.post_result(&rest, body.clone()) {
                         Err(e) if is_sent_again(&e) => Some(Job::Post(rest, body)),
-                        _ => None,
+                        Err(e) => {
+                            if b.tells_refused.load(Ordering::Relaxed) {
+                                b.note(format!("{} 실패: {}", action_name(&rest), action_error(&e)));
+                            }
+                            None
+                        }
+                        Ok(_) => None,
                     },
                     Job::PushGraph => sender.send_graph(&b).then_some(Job::PushGraph),
                     Job::Reserve => b.reserve_ids().then_some(Job::Reserve),
@@ -884,6 +935,12 @@ impl AgentRuntime {
                     e.notes.push(format!("저장하지 못해서 되돌렸어요: {}", action_error(&err)));
                     e.refused = true;
                     answered(&mut s, &mut e);
+                    let more = !e.pending.is_empty();
+                    drop(e);
+                    drop(s);
+                    if more {
+                        b.enqueue(Job::PushGraph);
+                    }
                 }
                 self.bump();
                 again
@@ -1595,6 +1652,7 @@ mod tests {
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
             sending_work: AtomicBool::new(false),
+            tells_refused: AtomicBool::new(false),
             graph_rejections: AtomicU64::new(0),
             edits: Mutex::new(Edits::default()),
             session: super::super::new_token().chars().take(12).collect(),

@@ -12,6 +12,9 @@ use crate::remote::{RemoteApiError, log_original};
 /// Before trying again to reach a graph that didn't answer.
 const RETRY: Duration = Duration::from_secs(10);
 
+/// An action (stop, archive, …) that waited longer than this isn't sent any more; an edit always is.
+const ACTIONS_FOR: Duration = Duration::from_secs(10 * 60);
+
 /// A graph as the window shows it: where it is, what the user calls both, and its mirror.
 pub struct Shown {
     pub machine: MachineId,
@@ -29,6 +32,9 @@ struct Left {
     retry_at: Option<Instant>,
     /// The user knows that something isn't saved yet.
     told: bool,
+    /// The backend refused some of it.
+    refused: bool,
+    since: Instant,
 }
 
 impl Left {
@@ -38,6 +44,12 @@ impl Left {
         self.told = true;
         let Shown { name, label, .. } = &self.shown;
         Some(format!("'{name}'에 아직 저장하지 못한 변경이 있어요 ({what}). {label}에 다시 연결되면 저장해요."))
+    }
+
+    fn drop_stale_actions(&self, now: Instant) {
+        if let Some(b) = self.shown.rt.binding().filter(|_| now.duration_since(self.since) > ACTIONS_FOR) {
+            b.drop_actions();
+        }
     }
 
     fn lost(&self, why: &str) -> Option<String> {
@@ -80,11 +92,14 @@ impl LeftGraphs {
         // What was left before is older, and goes out first.
         for i in (0..self.items.len()).rev() {
             if same(&self.items[i].shown) {
-                to.adopt_unsent(&self.items.remove(i).shown.rt);
+                let l = self.items.remove(i);
+                l.drop_stale_actions(Instant::now());
+                to.adopt_unsent(&l.shown.rt);
             }
         }
         from.rt.shutdown();
-        if stays { None } else { self.keep(from) }
+        // One without an id was deleted.
+        if stays || from.graph.is_empty() { None } else { self.keep(from) }
     }
 
     /// Keeps `shown` if it has something unsent. Its mirror may still be sending it.
@@ -93,11 +108,20 @@ impl LeftGraphs {
         if !b.unsent_work() {
             return None;
         }
+        b.tell_refused();
         let connected = b.is_connected();
         let known = self.items.iter().position(|l| l.shown.rt.binding().is_some_and(|o| std::sync::Arc::ptr_eq(o, b)));
         let i = known.unwrap_or_else(|| {
             self.last_key += 1;
-            self.items.push(Left { key: self.last_key, shown, opening: false, retry_at: None, told: false });
+            self.items.push(Left {
+                key: self.last_key,
+                shown,
+                opening: false,
+                retry_at: None,
+                told: false,
+                refused: false,
+                since: Instant::now(),
+            });
             self.items.len() - 1
         });
         if connected { None } else { self.items[i].tell() }
@@ -126,6 +150,7 @@ impl LeftGraphs {
             if l.opening || b.is_connected() || b.is_sending() || l.retry_at.is_some_and(|t| now < t) {
                 continue;
             }
+            l.drop_stale_actions(now);
             l.opening = true;
             due.push(Due { key: l.key, machine: l.shown.machine.clone(), graph: l.shown.graph.clone() });
         }
@@ -145,6 +170,9 @@ impl LeftGraphs {
         l.opening = false;
         match got {
             Ok(rt) => {
+                if let Some(b) = rt.binding() {
+                    b.tell_refused();
+                }
                 rt.adopt_unsent(&l.shown.rt);
                 // It still sends what it has.
                 rt.shutdown();
@@ -165,12 +193,13 @@ impl LeftGraphs {
     /// Lets go of those whose backend has answered everything, with what it said about them.
     pub fn settle(&mut self) -> Vec<LeftNote> {
         let mut notes = Vec::new();
-        self.items.retain(|l| {
+        self.items.retain_mut(|l| {
             let Some(b) = l.shown.rt.binding() else { return false };
             // First, as the last answer brings its notes along.
             let done = !b.unsent_work();
             let said = b.take_notes();
-            if done && l.told && said.is_empty() {
+            l.refused |= !said.is_empty();
+            if done && l.told && !l.refused {
                 notes.push(LeftNote::Saved(format!("'{}'에 저장하지 못했던 변경을 저장했어요.", l.shown.name)));
             }
             notes.extend(said.into_iter().map(|n| LeftNote::Problem(format!("'{}': {n}", l.shown.name))));
@@ -270,6 +299,7 @@ mod tests {
             g.node_mut(id).unwrap().name = "late".into();
             rt.sync_editor(&mut g, &mut rev);
             assert!(rt.binding().unwrap().unsent_work() && !self.arrived());
+            settled(&rt);
             rt
         }
 
@@ -301,6 +331,15 @@ mod tests {
             }
             self.hub.shutdown();
             std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// Nothing is on its way any more: the last try came back, and the dead connection takes no next.
+    fn settled(rt: &AgentRuntime) {
+        let deadline = Instant::now() + WAIT;
+        while rt.binding().unwrap().is_sending() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -407,6 +446,40 @@ mod tests {
         a.shutdown();
     }
 
+    /// Review 607: an action the backend refuses is not "saved", whatever else arrives.
+    #[test]
+    fn a_refused_action_is_told_and_not_called_saved() {
+        let mut pc = Pc::new("refused");
+        let a = pc.a_with_an_unsent_edit();
+        a.set_archived(999, true);
+        let mut left = LeftGraphs::default();
+        let told = left.keep(shown(&pc.a, &a)).unwrap();
+        assert!(told.contains("late, 동작 1개"), "{told}");
+        pc.connect();
+        let notes = pc.rounds(&mut left);
+        assert!(pc.arrived());
+        let [LeftNote::Problem(said)] = &notes[..] else { panic!("{notes:?}") };
+        assert!(said.starts_with("'가': 보관 바꾸기 실패: ") && said.contains("#999"), "{said}");
+    }
+
+    /// `모두 중지` of an hour ago doesn't stop what runs now; the edit made with it still arrives.
+    #[test]
+    fn an_old_action_is_dropped_and_said_while_the_edit_is_sent() {
+        let mut pc = Pc::new("stale");
+        let a = pc.a_with_an_unsent_edit();
+        a.stop_all();
+        let mut left = LeftGraphs::default();
+        left.keep(shown(&pc.a, &a));
+        pc.connect();
+        let later = Instant::now() + ACTIONS_FOR + Duration::from_secs(1);
+        let due = left.due(later, |_| Some(pc.port()));
+        left.opened(due[0].key, AgentRuntime::attach_to_send(pc.client(), &due[0].graph), later);
+        let notes = pc.rounds(&mut left);
+        let [LeftNote::Problem(said)] = &notes[..] else { panic!("{notes:?}") };
+        assert!(said.contains("하지 않은 동작이 있어요: 모두 중지"), "{said}");
+        assert!(pc.arrived());
+    }
+
     /// Left while connected, the old mirror sends the rest by itself; the drop comes after.
     #[test]
     fn a_connection_lost_right_after_leaving_a_graph_loses_nothing() {
@@ -421,6 +494,7 @@ mod tests {
         assert_eq!(left.switch(shown(&pc.a, &a), &box_(), "", &AgentRuntime::inert()), None, "it is on its way");
         assert_eq!(left.items.len(), 1);
         pc.drop_connection();
+        settled(&a);
         assert_eq!(left.disconnected(&box_()).len(), 1);
         assert_eq!(left.disconnected(&box_()).len(), 0, "told once");
         pc.connect();

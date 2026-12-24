@@ -781,7 +781,38 @@ impl GraphEditor {
         for id in refresh {
             self.refresh_machine_status(id, cx);
         }
+        self.follow_shown_graph(cx);
         self.send_left(cx);
+    }
+
+    /// Whether the graph on screen comes over a connection its machine has no more.
+    fn shown_over_old_connection(&self) -> bool {
+        let machine = self.machine(&self.active_machine);
+        let now = machine.filter(|m| m.connected()).and_then(|m| m.backend.as_ref()).map(|b| b.client.port());
+        self.runtime.binding().is_some_and(|b| Some(b.client.port()) != now)
+    }
+
+    /// Its machine came back while another graph was being opened, and that one didn't come: the
+    /// graph on screen looks alive but hangs on the old connection. Opens it over the new one. A
+    /// graph that waits for its machine goes on waiting.
+    fn follow_shown_graph(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit() || !self.shown_over_old_connection() {
+            return;
+        }
+        let waiting = self.pending_open.take();
+        self.open_graph(self.active_machine.clone(), Some(self.active_graph_id.clone()), cx);
+        self.pending_open = waiting.map(|p| PendingOpen { nav_gen: self.nav_gen, ..p });
+    }
+
+    /// Has what the graph on screen didn't send go out over the next connection, whatever is
+    /// opened there and however long that takes.
+    fn keep_shown_unsent(&mut self) {
+        if self.shown_over_old_connection() {
+            let shown = self.shown_graph();
+            if let Some(note) = self.left.keep(shown) {
+                self.notice_warn(note);
+            }
+        }
     }
 
     /// Sends what graphs no longer on screen still had to send, over their machine's present
@@ -836,8 +867,9 @@ impl GraphEditor {
         }
     }
 
-    /// Whether the window may close: not the first time when something can't be saved now.
-    pub(super) fn may_lose_unsent(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Whether the app may end: not the first time when something can't be saved now. `again` says
+    /// how the user goes on anyway.
+    pub(super) fn may_lose_unsent(&mut self, again: &str, cx: &mut Context<Self>) -> bool {
         let mut unsaved = self.left.unsaved();
         if let Some(what) = self.runtime.binding().filter(|b| !b.is_connected()).and_then(|b| b.unsent_summary()) {
             // The one on screen may be kept there already.
@@ -851,7 +883,7 @@ impl GraphEditor {
         }
         self.close_warned = Some(Instant::now());
         self.notice_warn(format!(
-            "아직 저장하지 못한 변경이 있어요: {}. 지금 닫으면 사라져요. 그래도 닫으려면 한 번 더 닫아 주세요.",
+            "아직 저장하지 못한 변경이 있어요: {}. 지금 끝내면 사라져요. {again}",
             unsaved.join(", ")
         ));
         cx.notify();
@@ -1134,6 +1166,7 @@ impl GraphEditor {
     /// next one, unless none is coming (the user disconnected the machine).
     fn reopen_on_new_connection(&mut self, machine: MachineId, graph: String, cx: &mut Context<Self>) {
         self.view = self.view_to_return_to();
+        self.keep_shown_unsent();
         cx.notify();
         let Some(m) = self.machine(&machine) else { return };
         if m.connected() {
@@ -1172,15 +1205,7 @@ impl GraphEditor {
         if machine == self.active_machine {
             self.view = ViewState::Unavailable(msg);
             self.failed_graph = Some(target);
-            // The graph before it hangs on a connection that is gone: what it didn't send goes out
-            // over the new one, however long this one takes to open.
-            let port = self.backend().map(|b| b.client.port());
-            if self.runtime.binding().is_some_and(|b| Some(b.client.port()) != port) {
-                let shown = self.shown_graph();
-                if let Some(note) = self.left.keep(shown) {
-                    self.notice_warn(note);
-                }
-            }
+            self.keep_shown_unsent();
         } else {
             // Stay where we were; the other machine's graph just didn't open.
             self.view = self.view_to_return_to();

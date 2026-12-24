@@ -61,6 +61,9 @@ pub(super) fn card_index(card: SettingsCard) -> usize {
 /// The toasts of the update share this key: each replaces the one before (2.4).
 const TOAST_KEY: &str = "update";
 
+/// Ends the warning that something unsaved would be lost, on a button that ends the app.
+const PRESS_AGAIN: &str = "그래도 하려면 한 번 더 눌러 주세요.";
+
 /// Said when the window is closed or the app quit while the app is being swapped.
 pub(super) const CLOSE_WHILE_SWAPPING: &str = "바꾸는 중이에요. 잠시 뒤에 닫아 주세요";
 
@@ -720,6 +723,9 @@ impl GraphEditor {
                 return self.restart_to_update(cx);
             }
             UpdateButton::QuitForFinder => {
+                if !self.may_lose_unsent(PRESS_AGAIN, cx) {
+                    return;
+                }
                 // As at the end of 4.5: `cx.quit()` alone skips the window's clean-up.
                 self.save_and_stop_all();
                 return cx.quit();
@@ -738,6 +744,9 @@ impl GraphEditor {
         else {
             return;
         };
+        if !self.may_lose_unsent(PRESS_AGAIN, cx) {
+            return;
+        }
         self.update.state = UpdateState::Unquarantining { version: version.clone() };
         cx.spawn(async move |this, cx| {
             let target = original.clone();
@@ -773,6 +782,10 @@ impl GraphEditor {
         let UpdateState::Ready { staged } = &self.update.state else { return };
         let staged = staged.clone();
         let version = staged.version.clone();
+        // Before the swap: nothing may stop it once it runs.
+        if !self.may_lose_unsent(PRESS_AGAIN, cx) {
+            return;
+        }
         self.toasts.clear_key(TOAST_KEY);
         // From here to the end of the wait `update.json` is the new app's to write: the screen
         // doesn't save its copy (`save_update_check`) and reads the file again after.
@@ -834,7 +847,7 @@ impl GraphEditor {
     /// The 2.3 line's `앱 다시 시작`: this app only, started again; the backend is replaced by the
     /// start-up rule when it is idle.
     fn restart_app(&mut self, cx: &mut Context<Self>) {
-        if self.update.state.busy() {
+        if self.update.state.busy() || !self.may_lose_unsent(PRESS_AGAIN, cx) {
             return;
         }
         match app_update::relaunch_self() {
@@ -863,7 +876,7 @@ impl GraphEditor {
     /// PC's backend): false while swapping ([`may_close`]), with a toast saying to wait.
     pub fn may_close_now(&mut self, cx: &mut Context<Self>) -> bool {
         if may_close(&self.update.state) {
-            return self.may_lose_unsent(cx);
+            return self.may_lose_unsent("그래도 닫으려면 한 번 더 닫아 주세요.", cx);
         }
         self.notice_warn(CLOSE_WHILE_SWAPPING);
         cx.notify();
