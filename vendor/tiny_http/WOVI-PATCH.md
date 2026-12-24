@@ -63,8 +63,9 @@ Phone-server limits (opt-in; the existing HTTP server remains unlimited):
 - `Server::close` stops acceptance and shuts down all tracked sockets without
   joining workers or waiting for port release. Limited-server drop calls it.
   Unlimited-server drop retains the original lifecycle, including responding
-  to requests already handed to the application. The registry also lets an
-  explicit `close` interrupt an unlimited server without changing its drop.
+  to requests already handed to the application. Its sockets aren't registered,
+  so a connection takes no more handles than before, and `close` only stops it
+  from accepting.
 
 CI loopback regressions live in `src/phone/limits_tests.rs`. The existing
 `src/remote/tests/body_cleanup.rs` continues to cover the unlimited path.

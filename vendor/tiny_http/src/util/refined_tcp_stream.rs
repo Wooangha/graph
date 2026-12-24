@@ -84,7 +84,6 @@ impl Write for Stream {
 
 pub struct RefinedTcpStream {
     stream: Stream,
-    guard: Option<std::sync::Arc<crate::limits::SocketGuard>>,
     close_read: bool,
     close_write: bool,
 }
@@ -100,27 +99,17 @@ impl RefinedTcpStream {
 
         let read = RefinedTcpStream {
             stream: read,
-            guard: None,
             close_read: true,
             close_write: false,
         };
 
         let write = RefinedTcpStream {
             stream: write,
-            guard: None,
             close_read: false,
             close_write: true,
         };
 
         (read, write)
-    }
-
-    pub(crate) fn set_guard(&mut self, guard: std::sync::Arc<crate::limits::SocketGuard>) {
-        self.guard = Some(guard);
-    }
-
-    pub(crate) fn guard(&self) -> Option<std::sync::Arc<crate::limits::SocketGuard>> {
-        self.guard.clone()
     }
 
     /// Returns true if this struct wraps around a secure connection.

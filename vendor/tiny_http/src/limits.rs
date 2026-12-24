@@ -358,7 +358,7 @@ pub(crate) fn serve(
         let (tx, rx) = mpsc::channel();
         messages.push(
             request
-                .with_socket(Some(guard.clone()))
+                .with_socket(guard.clone())
                 .with_notify_sender(tx)
                 .into(),
         );

@@ -579,8 +579,8 @@ impl Request {
         result
     }
 
-    pub(crate) fn with_socket(mut self, socket: Option<Arc<crate::limits::SocketGuard>>) -> Self {
-        self.socket = socket;
+    pub(crate) fn with_socket(mut self, socket: Arc<crate::limits::SocketGuard>) -> Self {
+        self.socket = Some(socket);
         self
     }
 

@@ -39,7 +39,6 @@ pub struct ClientConnection {
     // true if the connection goes through SSL
     secure: bool,
     closed: Arc<AtomicBool>,
-    socket: Option<Arc<crate::limits::SocketGuard>>,
 }
 
 // Check before the buffered reader too: buffered body bytes must never become headers.
@@ -74,7 +73,6 @@ impl ClientConnection {
         write_socket: RefinedTcpStream,
         mut read_socket: RefinedTcpStream,
     ) -> ClientConnection {
-        let socket = read_socket.guard();
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
 
@@ -93,7 +91,6 @@ impl ClientConnection {
             no_more_requests: false,
             secure,
             closed,
-            socket,
         }
     }
 
@@ -195,7 +192,7 @@ impl ClientConnection {
         })?;
 
         // return the request
-        Ok(request.with_socket(self.socket.clone()))
+        Ok(request)
     }
 }
 

@@ -607,9 +607,12 @@ impl PhoneLink {
         // Nobody has to connect again if all have expired.
         status.address_changed = saved.address_changed && !status.devices.is_empty();
         status.other_paths = verdict.other_paths;
+        if verdict.public && !verdict.ours_to_close {
+            status.look_command = Some(tailscale::look_command(verdict.mac_app));
+        }
         status.command = match status.link {
-            // It can look private already, and wait for the second reading that says so.
-            Link::Public if verdict.ours_to_close => {
+            // It can be private already, and wait for the second reading that says so.
+            Link::Public if verdict.public && verdict.ours_to_close => {
                 let to = s.open_port;
                 let way = verdict.way.zip(to).map(|(way, to)| Way { to, ..way });
                 way.map(|way| tailscale::open_command(verdict.mac_app, way))
