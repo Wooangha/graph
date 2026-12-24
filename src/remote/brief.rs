@@ -141,6 +141,12 @@ fn brief_nodes(s: &State) -> Vec<Value> {
         if let Some(kind) = st.failure_kind {
             v["failure_kind"] = json!(kind);
         }
+        // The phone's home offers it without opening the chat (phone screens spec 8.3).
+        if st.status == crate::runtime::Status::Error
+            && let Some((request, _)) = crate::runtime::retryable_request(n.id, s.requests.values())
+        {
+            v["retry_request"] = request.into();
+        }
         let retry_at_ms = retry_at_ms(st);
         // A limit whose reset nobody knows says so.
         if limited || retry_at_ms.is_some() {

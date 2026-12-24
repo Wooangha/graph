@@ -181,7 +181,7 @@
 ### 3.1 `GET /api/g/{그래프}/brief?tag=T&node=N`
 
 - 응답: `tag`, `build`, `started_ms`, `name`, `paused`, `total_turns`, `max_total_turns`, `questions`(모든 그래프의 막는 질문 수), `inbox_rev`, `nodes`, `map`, `live`(11.2절), 그리고 `talk`, `jobs`, `more_jobs`(phone-screens-spec 2.3절).
-- `nodes`의 칸: `id`, `name`, `runtime_label`, `status`, `waiting_for_user`, `archived`, `queued`, `failure_kind`, `limited`, `retry_at_ms`, `turns`, 그리고 `asks`, `now`, `last` 가운데 하나와 `line_ms`(11.5절), 실행 중이면 `does`와 `says`(phone-screens-spec 2.3절). 지시사항, 작업 폴더, 세션 번호는 넣지 않는다. 요청의 글은 제목(40자까지의 한 줄)만 넣는다.
+- `nodes`의 칸: `id`, `name`, `runtime_label`, `status`, `waiting_for_user`, `archived`, `queued`, `failure_kind`, `limited`, `retry_at_ms`, `retry_request`(`status`가 `error`이고 다시 보낼 요청이 있을 때만), `turns`, 그리고 `asks`, `now`, `last` 가운데 하나와 `line_ms`(11.5절), 실행 중이면 `does`와 `says`(phone-screens-spec 2.3절). 지시사항, 작업 폴더, 세션 번호는 넣지 않는다. 요청의 글은 제목(40자까지의 한 줄)만 넣는다.
 - 응답을 줄이려고 **아닌 것과 0은 뺀다.** `waiting_for_user`, `archived`, `limited`는 참일 때만, `queued`와 `turns`는 0보다 클 때만 있다. `failure_kind`, `retry_at_ms`, `now`도 있을 때만 온다. 다만 `limited`인데 풀리는 때를 모르면 `retry_at_ms: null`이 온다. 받는 쪽은 없는 칸을 거짓이나 0으로 읽는다.
 - `now`: 실행 중인 턴의 마지막 줄을 80자로. 도구면 `note`, 없으면 도구 이름. 생각이면 `생각 중`. 쓰는 중이면 `답을 쓰는 중`. 실행 중이 아니면 없다. **휴대폰 포트에는 없고**, 휴대폰은 `says`와 `does`를 읽는다.
 - `limited`는 한도 때문에 기다리는지다: 실행 중이 아니고 `quota_retry_at_ms`가 있음(`quota_waiting`과 같다). `/api/graphs`의 `limited`는 오래 막힌 것만 세므로 뜻이 다르다. `retry_at_ms`는 `quota_retry_at_ms`와 `retry`에서 고르되, `limited`인데 풀리는 때를 모르면(`quota_known`이 거짓) `null`이다. 네트워크 재시도에는 `quota_known`을 보지 않고 `retry.at_ms`를 준다. 모르는 때에도 `quota_retry_at_ms`에는 다시 해 볼 시각이 들어 있어서 그대로 보내면 화면이 틀린 시각을 말한다.

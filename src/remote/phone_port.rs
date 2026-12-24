@@ -1023,6 +1023,7 @@ fn brief_of(v: &Value) -> Value {
         "failure_kind",
         "limited",
         "retry_at_ms",
+        "retry_request",
         "turns",
         "does",
         "says",

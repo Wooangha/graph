@@ -98,7 +98,7 @@ function pcNow(){return (online()?Date.now():conn.okAt??Date.now())-ahead;}
 // ── pictures ──
 const ICON={back:"M15 5l-7 7 7 7",more:"M5 12h.01M12 12h.01M19 12h.01",home:"M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z",
   graph:"M12 4.5v5M12 9.5L6 15M12 9.5l6 5.5M12 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM5.5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18.5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
-  up:"M12 19V6M6 11.5L12 5.5l6 6",plus:"M12 5v14M5 12h14",down:"M6 9l6 6 6-6",next:"M9 5l7 7-7 7",check:"M5 12.5l4.5 4.5L19 7.5",into:"M7 17V7h10M7 7l10 10",less:"M6 15l6-6 6 6",stop:"M7.5 7.5h9v9h-9z",close:"M6 6l12 12M18 6L6 18"};
+  up:"M12 19V6M6 11.5L12 5.5l6 6",plus:"M12 5v14M5 12h14",down:"M6 9l6 6 6-6",next:"M9 5l7 7-7 7",check:"M5 12.5l4.5 4.5L19 7.5",into:"M7 17V7h10M7 7l10 10",less:"M6 15l6-6 6 6",stop:"M6.5 6.5h11v11h-11z",close:"M6 6l12 12M18 6L6 18"};
 function icon(name,size=24,w=2){return s("svg",{class:"p-ico",viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:"currentColor","stroke-width":w,"stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"},s("path",{d:ICON[name]}));}
 // `docs/logo-ideas/wovi/mark.svg` in its colours for a dark ground.
 let marks=0;

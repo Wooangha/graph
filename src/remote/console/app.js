@@ -90,10 +90,9 @@ async function lookAtInbox(of){
   S.asks=(j.questions||[]).filter(q=>q.blocking).length;
 }
 async function lookAtBrief(){
-  // At home, of the one that stopped: whether it can be tried again.
-  const r=S.route,graph=r.graph,agent=r.agent,node=agent!==null?agent:S.phone&&r.screen==="home"?troubled():null;
+  const r=S.route,graph=r.graph,agent=r.agent;
   let j;
-  try{j=await api("GET",graphPath(graph,`brief?tag=${encodeURIComponent(S.tag)}${node!==null?`&node=${node}`:""}`));}
+  try{j=await api("GET",graphPath(graph,`brief?tag=${encodeURIComponent(S.tag)}${agent!==null?`&node=${agent}`:""}`));}
   catch(e){
     if(e.status!==404||S.route!==r)throw e;
     toast("없어진 그래프예요");S.graphs=null;go({screen:"graphs",graph:null,agent:null},true);return false;

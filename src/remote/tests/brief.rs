@@ -381,6 +381,11 @@ fn retry_request_is_the_one_the_app_offers() {
     assert_eq!((end(second, RequestStatus::Answered), retry()), (None, Value::Null));
     let third = send("three");
     assert_eq!((end(third, RequestStatus::Error), retry()), (Some(third), json!(third)));
+    // Among the agents only while it is stopped by it.
+    let row = || brief(&f, "")["nodes"].as_array().unwrap().iter().find(|n| n["id"] == f.node).unwrap().clone();
+    assert_eq!(row().get("retry_request"), None);
+    f.rt.lock().nodes.get_mut(&f.node).unwrap().status = crate::runtime::Status::Error;
+    assert_eq!((&row()["status"], &row()["retry_request"]), (&json!("error"), &json!(third)));
     let again = client(&f).call("POST", &format!("/api/request/{third}/retry"), Some(&json!({}))).unwrap();
     assert!(again["request_id"].as_u64().unwrap() > third);
 }

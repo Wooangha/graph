@@ -15,9 +15,6 @@ async function lookOnPhone(){
     render();return 5000;
   }
   if(!await lookAtBrief()||!here())return 0;
-  // One stopped: once more, for whether it can be tried again.
-  const bad=S.brief&&r.screen==="home"?troubled():null;
-  if(bad!==null&&!(S.brief.node&&S.brief.node.id===bad)&&(!await lookAtBrief()||!here()))return 0;
   // Before the log, so that what is new in it is known to be there.
   await lookAtInbox(S.brief||S.graphs);
   if(S.brief&&here()){
@@ -241,12 +238,10 @@ function writeIn(text){
   const was=$("msg").value;
   $("msg").value=was.trim()&&was!==text?`${was}\n${text}`:text;$("msg").oninput();
 }
-// Why an agent stopped, and what helps. What to try again is known of the first of them
-// (`lookAtBrief`), and of the others in their chat.
+// Why an agent stopped, and what helps.
 function trouble(n){return {auth:"로그인이 필요해요. PC의 Wovi에서 로그인해 주세요","not-installed":"CLI가 없어요. PC의 Wovi에서 설치해 주세요"}[n.failure_kind]||"오류로 멈췄어요";}
-function troubled(){const n=S.brief&&S.brief.nodes.find(n=>!n.archived&&faceState(n)==="error");return n?n.id:null;}
 function troubleCard(n){
-  const more=S.brief.node&&S.brief.node.id===n.id?S.brief.node.retry_request:null;
+  const more=n.retry_request;
   return h("section",{class:"p-card p-work",key:"bad "+n.id},h("button",{class:"p-job p-press",key:"top",on:()=>openAgent(S.route.graph,n.id)},faceOf(n.id,38),
     h("span",{class:"p-grow"},h("span",{class:"p-by"},n.name),h("span",{class:"p-b p-why2"},trouble(n))),icon("next",18,2.2)),
     more!=null&&h("button",{class:"p-again p-press",key:"again",needs:true,on:()=>tryAgain(more)},{auth:"로그인했으면 다시 시도","not-installed":"설치했으면 다시 시도"}[n.failure_kind]||"다시 시도"));
@@ -308,7 +303,8 @@ function openFirst(q){return h("div",{key:"open"},h("p",{class:"p-what2"},"아�
 // What to know before answering.
 function askNotes(q){
   const now=pcNow(),status=S.graphs&&S.graphs.status[q.graph],paused=S.brief?S.brief.paused:status?status.paused:q.paused;
-  return [q.limit_until_ms!=null&&q.limit_until_ms>now&&`답해도 ${timeWords(q.limit_until_ms,now)}에 이어서 해요`,paused&&"그래프가 멈춰 있어서 이어서 진행하면 전해져요",
+  const n=q.graph===S.route.graph&&S.brief?S.brief.nodes.find(n=>n.id===q.node):null,at=n?n.retry_at_ms:null;
+  return [n&&n.limited&&`답해도 ${at!=null&&at>now?timeWords(at,now)+"에":"한도가 풀리면"} 이어서 해요`,paused&&"그래프가 멈춰 있어서 이어서 진행하면 전해져요",
     q.upstream_closed&&"맡긴 일은 이미 끝났어요. 답하면 이 에이전트만 이어서 일해요",!q.blocking&&q.ask.default!=null&&`답이 없으면 “${q.ask.default}”로 해요`].filter(Boolean);
 }
 function askPage(){

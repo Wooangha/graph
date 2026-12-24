@@ -30,7 +30,7 @@ export class Shop{
     this.asks=[this.ask({})];
     this[state]();
   }
-  ask(more){return {graph:"g1",graph_name:"온라인 가게",id:554,node:1,name:"head",created_ms:this.ago(12),blocking:true,upstream_closed:false,limit_until_ms:null,paused:false,path:{first_line:CART,agents:["head"]},
+  ask(more){return {graph:"g1",graph_name:"온라인 가게",id:554,node:1,name:"head",created_ms:this.ago(12),blocking:true,upstream_closed:false,paused:false,path:{first_line:CART,agents:["head"]},
     ask:{question:"회원이 아닌 손님도 주문할 수 있게 할까요?",context:"지금은 가입해야 주문할 수 있어요. 결제를 그만둔 손님 열 명 가운데 네 명이 가입 화면에서 나갔어요. 나머지 일은 답과 상관없이 이어서 해요.",recommend:"주문할 수 있게 하기",options:[{label:"주문할 수 있게 하기",detail:"휴대폰 번호로 주문을 찾아요. 가입은 주문한 뒤에 권해요"},{label:"지금처럼 가입 먼저",detail:"회원 할인은 그대로 쉽게 줄 수 있어요"},{label:"나중에 정하기",detail:"결제 화면만 먼저 고쳐요"}]},...more};}
   set(id,x){Object.assign(this.people.find(n=>n.id===id),x);this.tag++;}
   rest(){for(const n of this.people)if(n.status!=="idle")Object.assign(n,{status:"idle",waiting_for_user:false,does:undefined,says:undefined,last:PEOPLE.find(p=>p[0]===n.id)[3],line_ms:this.ago(PEOPLE.find(p=>p[0]===n.id)[4])});this.jobs=[];this.asks=[];}
@@ -54,7 +54,7 @@ export class Shop{
       this.ask({id:566,node:12,name:"release",blocking:false,created_ms:this.ago(3),ask:{question:"내보내기 전에 백업을 하나 더 만들까요?",default:"만들기",options:[{label:"만들기"},{label:"만들지 않기"}]}})];
   }
   limit(){this.asks=[];this.set(1,{waiting_for_user:false});this.told();this.set(41,{status:"waiting",limited:true,retry_at_ms:this.now+70*MIN,does:undefined,says:undefined});this.jobs[2].state="waiting";}
-  error(){this.rest();this.told();this.set(1,{status:"error",failure_kind:"auth"});this.retry={1:553};}
+  error(){this.rest();this.told();this.set(1,{status:"error",failure_kind:"auth",retry_request:553});}
   halt(){const jobs=this.jobs;this.rest();this.told();this.paused=true;this.set(1,{status:"waiting"});this.jobs=jobs.map(j=>({...j,state:j.id===553?"waiting":"queued"}));}
   first(){this.rest();this.talk=undefined;this.replies=this.replies.filter(r=>r.graph!=="g1");for(const n of this.people)Object.assign(n,{last:undefined,line_ms:undefined,turns:0});}
   none(){this.graphs=[];this.asks=[];this.replies=[];}
@@ -101,7 +101,7 @@ export class Shop{
     const n=nodes.find(n=>n.id===Number(ask.get("node"))),job=n&&this.jobs.find(j=>j.to===n.id&&j.state!=="queued");
     return {open:true,tag,build:"",started_ms:5,inbox_rev:this.rev,name,paused:graph==="g1"&&this.paused,total_turns:40,max_total_turns:4294967295,questions:this.asks.filter(q=>q.blocking).length,map:"m1",nodes,
       ...(graph==="g1"?{talk:this.talk,jobs:this.jobs,...(this.more?{more_jobs:this.more}:{}),live:[]}:{jobs:[]}),
-      ...(n?{node:{id:n.id,log_next_seq:9,running_from:n.status==="running"?6:null,usage:{},draft:"",waiting:n.queued?[{id:564,text:"도움말에 결제 방법도 적어 줘"}]:[],questions:this.asks.filter(q=>q.graph===graph&&q.node===n.id).map(q=>({id:q.id,text:q.ask.question})),retry_request:(this.retry||{})[n.id]??null,...(job&&n.status==="running"?{working_on:job.id,working_for:"head",steer:"ready"}:{})}}:{})};
+      ...(n?{node:{id:n.id,log_next_seq:9,running_from:n.status==="running"?6:null,usage:{},draft:"",waiting:n.queued?[{id:564,text:"도움말에 결제 방법도 적어 줘"}]:[],questions:this.asks.filter(q=>q.graph===graph&&q.node===n.id).map(q=>({id:q.id,text:q.ask.question})),retry_request:n.retry_request??null,...(job&&n.status==="running"?{working_on:job.id,working_for:"head",steer:"ready"}:{})}}:{})};
   }
   requests(graph){return this.replies.filter(r=>r.graph===graph).map(r=>({id:r.id,from:0,from_name:"사용자",to:r.node,to_name:r.name,status:"Answered",content:r.title,title:r.title,reply:r.first,created_ms:r.created_ms,finished_ms:r.finished_ms,created_at:"20:16:02"}));}
   lines(graph,id){
@@ -128,7 +128,7 @@ export class Shop{
     if(rest==="stop_all"){this.rest();this.tag++;this.rev++;return said;}
     const stop=/^node\/(\d+)\/stop$/.exec(rest);if(stop){this.set(Number(stop[1]),{status:"idle",does:undefined,says:undefined});return said;}
     const to=/^node\/(\d+)\/message$/.exec(rest);if(to){this.talk=Number(to[1]);this.tag++;return {...said,request_id:600};}
-    const again=/^request\/(\d+)\/retry$/.exec(rest);if(again){for(const n of this.people)if(n.status==="error")Object.assign(n,{status:"idle",failure_kind:undefined});this.retry={};this.tag++;return said;}
+    const again=/^request\/(\d+)\/retry$/.exec(rest);if(again){for(const n of this.people)if(n.status==="error")Object.assign(n,{status:"idle",failure_kind:undefined,retry_request:undefined});this.tag++;return said;}
     if(/^request\/\d+\/cancel$/.test(rest)){this.jobs=this.jobs.filter(j=>j.state!=="queued");for(const n of this.people)n.queued=0;this.tag++;return said;}
     if(/^node\/\d+\/steer$/.test(rest))return {...said,joined:body.working_on};
     this.refuse(404,{error:"없어요"});
