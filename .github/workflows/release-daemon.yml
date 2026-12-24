@@ -76,7 +76,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
             binary: ai-graph
             artifact: ai-graph-linux-aarch64
-          - runner: macos-15
+          # Intel runners avoid ARM runner capacity failures; the target stays arm64.
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
             binary: ai-graph
             artifact: ai-graph-macos-arm64
@@ -107,6 +108,17 @@ jobs:
 
       - name: Build headless binary
         run: cargo build --release --no-default-features --locked --target "$TARGET" --bin ai-graph
+
+      - name: Verify arm64 Mac backend
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          binary="target/$TARGET/release/$BINARY"
+          test "$(lipo -archs "$binary")" = arm64
+          codesign --verify --strict --verbose=2 "$binary"
+          signature=$(codesign --display --verbose=4 "$binary" 2>&1)
+          printf '%s\n' "$signature"
+          grep -q 'Signature=adhoc' <<< "$signature"
+          vtool -show-build "$binary"
 
       - name: Stage named binary
         run: |
