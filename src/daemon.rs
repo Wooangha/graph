@@ -983,10 +983,13 @@ pub fn run(args: &[String]) {
     } else {
         make_private(&info_path(&root));
     }
-    println!("Wovi 백엔드 실행 중 — {} (pid {})", server.addr(), info.pid);
-    println!("  웹 콘솔  : http://{}/ (토큰은 앱 설정 또는 `ai-graph status`에서 확인)", server.addr());
-    println!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>"));
-    println!("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
+    crate::daemon_log::show(&format!("Wovi 백엔드 실행 중 — {} (pid {})", server.addr(), info.pid));
+    crate::daemon_log::show(&format!(
+        "  웹 콘솔  : http://{}/ (토큰은 앱 설정 또는 `ai-graph status`에서 확인)",
+        server.addr()
+    ));
+    crate::daemon_log::show(&format!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>")));
+    crate::daemon_log::show("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
 
     while !hub.quit_requested() && !stop_signal.wait(Duration::from_millis(700)) {
         hub.save_changed();
@@ -997,7 +1000,7 @@ pub fn run(args: &[String]) {
     }
     hub.shutdown();
     server.stop();
-    println!("Wovi 백엔드를 종료했어요.");
+    crate::daemon_log::show("Wovi 백엔드를 종료했어요.");
 }
 
 mod inbox;

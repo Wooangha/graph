@@ -59,10 +59,32 @@ static TURNS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 pub(crate) fn kill_all_turns() {
     #[cfg(unix)]
     for pid in TURNS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        // SAFETY: killpg only sends a signal; the leader isn't reaped, so its id is still its own.
+        // SAFETY: killpg only sends a signal. An id leaves the list right after its leader is
+        // reaped, so it can't have gone to another group yet, short of all ids being used up.
         unsafe {
             libc::killpg(*pid as libc::pid_t, libc::SIGKILL);
         }
+    }
+}
+
+/// Whether a CLI ended as one does that is told to by the system or by hand, not by itself: killed
+/// by a signal that asks to end, or with the exit code for one.
+pub(crate) fn ended_from_outside(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let asks = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+        status.signal().is_some_and(|s| asks.contains(&s)) || status.code().is_some_and(|c| asks.contains(&(c - 128)))
+    }
+    #[cfg(windows)]
+    {
+        // DBG_TERMINATE_PROCESS (the session ends) and STATUS_CONTROL_C_EXIT.
+        status.code().is_some_and(|c| [0x4001_0004, 0xC000_013A].contains(&(c as u32)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = status;
+        false
     }
 }
 

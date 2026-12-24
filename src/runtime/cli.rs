@@ -121,6 +121,7 @@ impl AgentRuntime {
         } else {
             child.lock().unwrap().wait()
         };
+        out.cut_off = status.as_ref().is_ok_and(super::proc::ended_from_outside);
         if out.error.is_none()
             && let Ok(st) = status
             && !st.success()

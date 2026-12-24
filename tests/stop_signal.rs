@@ -161,6 +161,7 @@ fn a_message_outlives(place: &Place, stops: &[&dyn Fn(&Backend)]) {
 mod unix {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::ptr::null_mut;
 
     use super::*;
 
@@ -173,7 +174,7 @@ mod unix {
     fn put_claude(place: &Place) {
         let file = place.at("bin").join("claude");
         let script = "#!/bin/sh\ncase \" $* \" in *stream-json*) ;; *) echo 1.0.0; exit 0;; esac\n\
-                      sleep 600 &\necho \"$$ $!\" >> \"$STOP_TEST_DIR/turns\"\nwait\n";
+                      sleep 600 >/dev/null 2>&1 &\necho \"$$ $!\" >> \"$STOP_TEST_DIR/turns\"\nwait\n";
         std::fs::write(&file, script).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -260,6 +261,71 @@ mod unix {
         let again = turns(&place).pop().unwrap();
         signal(&backend, libc::SIGTERM);
         assert_gone(&again);
+    }
+
+    #[test]
+    fn a_cli_that_a_logout_ends_first_goes_on_after_the_restart() {
+        let place = Place::new("first");
+        put_claude(&place);
+        let mut backend = place.start();
+        let node = backend.add_agent();
+        backend.say(node, "long work");
+        let cli = running_turn(&place);
+        // SAFETY: only sends a signal, to the fake CLI started for this test.
+        unsafe { libc::kill(cli[0], libc::SIGTERM) };
+        std::thread::sleep(Duration::from_millis(50));
+        signal(&backend, libc::SIGTERM);
+        assert!(backend.wait().success());
+        assert_gone(&cli);
+        let backend = place.start();
+        let state = backend.state();
+        assert_eq!(state["paused"], true, "the turn waits to go on: {state}");
+    }
+
+    /// The terminal it runs in is closed: SIGHUP, and what it prints from then on fails. Here the
+    /// saves fail too, which it logs.
+    #[test]
+    fn a_closed_terminal_ends_the_backend_in_order() {
+        let place = Place::new("terminal");
+        put_claude(&place);
+        let (mut terminal, mut inside) = (-1, -1);
+        // SAFETY: openpty fills in two descriptors that are this test's own.
+        unsafe {
+            assert_eq!(libc::openpty(&mut terminal, &mut inside, null_mut(), null_mut(), null_mut()), 0);
+            for fd in [terminal, inside] {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        let mut cmd = place.command();
+        // SAFETY: only async-signal-safe calls; the terminal becomes the new session's.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(inside, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for fd in 0..3 {
+                    libc::dup2(inside, fd);
+                }
+                Ok(())
+            });
+        }
+        let mut backend = place.start_as(cmd);
+        // SAFETY: this test's own descriptor, closed once.
+        unsafe { libc::close(inside) };
+        let node = backend.add_agent();
+        backend.say(node, "work");
+        let cli = running_turn(&place);
+        let graphs = place.at("store").join("graphs");
+        let mode = |mode| std::fs::set_permissions(&graphs, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o500);
+        // SAFETY: as above.
+        unsafe { libc::close(terminal) };
+        let status = backend.wait();
+        mode(0o700);
+        assert!(status.success(), "{status:?}");
+        assert_gone(&cli);
+        let log = std::fs::read_to_string(place.at("store").join("daemon.log")).unwrap();
+        assert!(log.contains("저장 실패") && !log.contains("panicked"), "{log}");
     }
 
     #[test]

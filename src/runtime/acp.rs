@@ -80,7 +80,8 @@ impl AgentRuntime {
         }
 
         child.lock().unwrap().kill().ok();
-        child.lock().unwrap().wait().ok();
+        let status = child.lock().unwrap().wait();
+        out.cut_off = !finished && status.is_ok_and(|st| super::proc::ended_from_outside(&st));
 
         if !finished && out.error.is_none() {
             let detail = err_tail.text();
