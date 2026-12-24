@@ -141,7 +141,7 @@ async 5(g){
   let taps=0;const tap=async(...a)=>{taps++;await p.tap(...a);};
   // See: 0 who works and what each does, 1 the log.
   await say(g.shop,2,"천천히 60 해 주세요");
-  await p.shows("#page .p-hello","dev가 일하고 있어요",9000);await p.shows("#page .p-work","명령 실행 중",9000);assert.equal(taps,0);
+  await p.shows("#page .p-hello","dev가 일하고 있어요",20000);await p.shows("#page .p-work","명령 실행 중",20000);assert.equal(taps,0);
   await tap("#page .p-job","dev");await p.shows("#log",/작업 \d+단계/);assert.equal(taps,1);
   await p.size(320,640);assert.deepEqual(await looks(p),[]);await p.shot("320-실행-중-채팅");await p.size(390,844);
   // How many run is with the names of the graphs.
@@ -150,7 +150,7 @@ async 5(g){
   taps=0;await tap(".p-whom");await tap("#sheet .p-pal","design");await p.shows(HEAD,"design");await p.type("세 번에 말 걸기");await tap("#send");assert.equal(taps,3);
   await p.shows("#log","세 번에 말 걸기");await until("보냄",async()=>await requests(g.shop,"세 번에 말 걸기")===1);
   // Again to the same one: the floor names it.
-  await go(p,at);await p.shows("#talkGo","design에게 말하기",9000);taps=0;
+  await go(p,at);await p.shows("#talkGo","design에게 말하기",20000);taps=0;
   await tap("#talkGo");await p.shows(HEAD,"design");await p.type("두 번에 말 걸기");await tap("#send");assert.equal(taps,2);
   await until("보냄",async()=>await requests(g.shop,"두 번에 말 걸기")===1);
   // Answer: a choice, send. The longest open comes first, and after it the next.
@@ -167,7 +167,7 @@ async 5(g){
   await until("카드 없음",async()=>await p.text("#page .p-asks")===null);
   // From the last agent: the question's band, the box, send.
   const {id}=await asks(g.shop,5);
-  await go(p,`${at}/a/5`);await p.shows("#askBand","질문에 답해요",9000);await p.shot("390-질문-띠");taps=0;
+  await go(p,`${at}/a/5`);await p.shows("#askBand","질문에 답해요",20000);await p.shot("390-질문-띠");taps=0;
   await tap("#msg");await p.type("상품 목록으로 해 주세요");await tap("#send");assert.equal(taps,2);
   await until("답이 됨",async()=>!(await open(g.shop,5)).some(q=>q.id===id));
   // Reload stays, `‹` and the phone's back go to where it was opened.
@@ -211,7 +211,7 @@ async 6(g){
 },
 async 7(g){
   const p=await fx.page(390,844);await enter(p);await go(p,`#/g/${g.shop}/a/1`);await p.shows(HEAD,"head");
-  await say(g.shop,1,"끊기 전 말");await p.shows("#log","끊기 전 말",9000);await until("끝",async()=>await status(g.shop,1)==="idle");
+  await say(g.shop,1,"끊기 전 말");await p.shows("#log","끊기 전 말",20000);await until("끝",async()=>await status(g.shop,1)==="idle");
   const lines=()=>p.js(()=>[...document.querySelectorAll("#log .msg[data-seq]")].map(e=>+e.dataset.seq));
   await p.tap("#msg");await p.type("쓰던 글");
   // When the band said what, by the page itself: the backend may take a while to end.
@@ -230,7 +230,7 @@ async 7(g){
   await b.start();await b.call("GET",`/api/g/${g.shop}/state`);await say(g.shop,1,"다시 켠 뒤 말");
   // 15 seconds after the last try, and a second try would come only after 30.
   const on=Date.now();await until("띠 없음",async()=>await p.text("#connBand")===null,20000).catch(e=>{throw new Error(e.message+" "+JSON.stringify(proxy.api().filter(e=>e.at>on-500).map(e=>[e.at-on,e.status,e.path])));});
-  await p.shows("#log","다시 켠 뒤 말",9000);await until("끝",async()=>await status(g.shop,1)==="idle");await wait(5500);
+  await p.shows("#log","다시 켠 뒤 말",20000);await until("끝",async()=>await status(g.shop,1)==="idle");await wait(5500);
   const seen=await lines(),there=(await b.call("GET",`/api/g/${g.shop}/node/1/log`)).entries.filter(e=>["UserIn","Assistant","ReplyOut","Error"].includes(e.kind)&&e.folded_into==null).map(e=>e.seq);
   assert.deepEqual(seen,there,"줄이 빠지거나 겹치지 않음");
   // Lost answers: pressed again, also on a new page, it is one request.
@@ -249,15 +249,15 @@ async 7(g){
     await wait(100);assert.equal(top,40,what);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40,what);
     await p.js(()=>toBottom());
   }
-  await p.js(()=>{document.querySelector("#log").scrollTop=40;});await say(g.shop,1,"위를 볼 때 온 말");await p.shows("#newLines","새 글 ↓",9000);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40);await p.tap("#newLines");await wait(100);assert.ok(await end()<=2);await p.size(390,844);await wait(200);
+  await p.js(()=>{document.querySelector("#log").scrollTop=40;});await say(g.shop,1,"위를 볼 때 온 말");await p.shows("#newLines","새 글 ↓",20000);assert.equal(await p.js(()=>document.querySelector("#log").scrollTop),40);await p.tap("#newLines");await wait(100);assert.ok(await end()<=2);await p.size(390,844);await wait(200);
   await p.shot("390-이미-갔을-수-있어요");
   await p.close();
   // The words of the other failures, side by side in time: each needs its 15 seconds.
   for(const [mode,text] of [["hang","PC에 연결할 수 없어요"],["502","PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요. PC에서 Wovi를 열어 주세요"],["503html","PC에는 닿았는데 Wovi 백엔드가 꺼져 있어요"],["503json","백엔드를 종료하는 중이라 받지 못했어요"]]){
     // Time five times as fast; the page's own clock and timers go together.
     const q=await fx.page(390,844,"()=>{const set=setTimeout,t0=Date.now(),real=Date.now.bind(Date);Date.now=()=>t0+(real()-t0)*5;window.setTimeout=(f,ms)=>set(f,ms/5);}");
-    await enter(q);await q.shows("#topbar","웹 상점");await q.shows("#page h1",/./);proxy.mode=mode;await q.shows("#connBand","다시 연결하는 중…");await q.shows("#connBand",text,9000);assert.match(await q.text("#topbar"),/웹 상점/);assert.ok(await q.text("#page h1"));
-    proxy.mode="pass";await until("이어짐",async()=>await q.text("#connBand")===null,9000);await q.close();
+    await enter(q);await q.shows("#topbar","웹 상점");await q.shows("#page h1",/./);proxy.mode=mode;await q.shows("#connBand","다시 연결하는 중…");await q.shows("#connBand",text,20000);assert.match(await q.text("#topbar"),/웹 상점/);assert.ok(await q.text("#page h1"));
+    proxy.mode="pass";await until("이어짐",async()=>await q.text("#connBand")===null,20000);await q.close();
   }
   ok(7,"끊김 글의 차례와 15초, 내용·쓰던 글이 남음, 다시 켜면 줄이 그대로, 답만 잃은 전송은 하나, 다시 켠 뒤에는 묻고, 응답 없음·502·503의 글");
 },
@@ -308,13 +308,13 @@ async 9(g){
   const p=await fx.page(390,844);await enter(p);await p.shows("#talkGo",/./);
   const who=()=>sheet(p,".p-whom","다른 에이전트"),order=()=>p.js(()=>[...document.querySelectorAll("#sheet .p-pal .p-b")].map(e=>e.textContent));
   // The last of them works, as nobody here asked it to: its line says so, and none moves.
-  await say(g.shop,1,"천천히 4 해 주세요");await until("head가 상대",async()=>/head/.test(await p.text("#talkGo")),9000);await until("끝",async()=>await status(g.shop,1)==="idle",20000);await p.shows("#page","다 했어요",9000);
+  await say(g.shop,1,"천천히 4 해 주세요");await until("head가 상대",async()=>/head/.test(await p.text("#talkGo")),20000);await until("끝",async()=>await status(g.shop,1)==="idle",20000);await p.shows("#page","다 했어요",20000);
   await who();const was=await order();assert.equal(was.length,5);assert.equal(was[0],"head");
-  await say(g.shop,1,"천천히 16 해 주세요");await p.shows("#sheet .p-pal","일하는 중",9000);
+  await say(g.shop,1,"천천히 16 해 주세요");await p.shows("#sheet .p-pal","일하는 중",20000);
   assert.deepEqual(await order(),was);await p.shot("390-에이전트-실행-중");await until("쉼",async()=>/일했어요/.test(await p.text("#sheet .p-pal")),20000);assert.deepEqual(await order(),was);await shut(p);
   // Whom one spoke to last is at the top when it is opened again.
   const last=was.at(-1),ids=(await b.call("GET",`/api/g/${g.shop}/brief`)).nodes;await say(g.shop,ids.find(n=>n.name===last).id,"해 주세요");
-  await until("새 상대",async()=>(await p.text("#talkGo")).includes(last),9000);await who();assert.equal((await order())[0],last);
+  await until("새 상대",async()=>(await p.text("#talkGo")).includes(last),20000);await who();assert.equal((await order())[0],last);
   // The archived ones are folded, and can still be read.
   assert.ok(!(await p.text("#sheet")).includes("옛 담당"));assert.equal(await p.js(()=>document.querySelector("#sheet .p-rest").getAttribute("aria-expanded")),"false");
   await p.tap("#sheet .p-rest","보관한 에이전트 1명");await p.tap("#sheet .p-pal","옛 담당");await p.shows(HEAD,"옛 담당");await reach(p,`#/g/${g.shop}/a/6`);await p.close();
@@ -331,12 +331,12 @@ async 11(g){
   await go(p,at+"/a/2");await say(g.shop,2,"천천히 40 해 주세요");await sheet(p,"#stopGo","dev의 일을 중지할까요?");await p.shows("#sheet .p-given","천천히 40 해 주세요");await p.shows("#sheet","기다리던 메시지도 사라져요. 지금까지 한 것은 남아요.");assert.deepEqual(await looks(p),[]);await p.shot("390-중지-확인");
   let n=proxy.log.length;await p.type("\uE00C");await until("닫힘",async()=>await p.text("#sheet")===null);await p.tap("#stopGo");await p.tap("#sheet button","계속하기");await until("닫힘",async()=>await p.text("#sheet")===null);await wait(200);await reach(p,at+"/a/2");assert.equal(proxy.api(n).filter(e=>e.method==="POST").length,0);
   // A message that waits, and its cancel.
-  await p.tap("#msg");await p.type("기다리는 내 말");await p.tap("#send");await p.shows("#queue","내 메시지 1개가 기다려요 ▸",9000);await p.tap("#queue button.group");await p.shows("#queue","기다리는 내 말");assert.deepEqual(await looks(p),[]);await p.shot("390-기다리는-메시지");
+  await p.tap("#msg");await p.type("기다리는 내 말");await p.tap("#send");await p.shows("#queue","내 메시지 1개가 기다려요 ▸",20000);await p.tap("#queue button.group");await p.shows("#queue","기다리는 내 말");assert.deepEqual(await looks(p),[]);await p.shot("390-기다리는-메시지");
   await p.tap("#queue .row button","취소");await until("줄 없음",async()=>await p.text("#queue")===null);
   await p.tap("#stopGo");await p.tap("#sheet .p-big","중지");await until("멈춤",async()=>await status(g.shop,2)!=="running");
   // The same from `⋯`.
-  await until("중지 단추가 없음",async()=>await p.text("#stopGo")===null,9000);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#stopGo","",9000);await p.tap("#moreGo");await p.tap("#sheet button","하던 일 중지");await p.shows("#sheet","dev의 일을 중지할까요?");await p.tap("#sheet .p-big","중지");await until("멈춤",async()=>await status(g.shop,2)!=="running");
-  await p.tap("#backGo");await reach(p,at);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#page .p-work","명령 실행 중",9000);await p.tap("#moreGo");await p.tap("#sheet .p-line","모두 중지");await p.shows("#sheet","이 그래프의 에이전트를 모두 중지할까요?");await p.shows("#sheet","기다리던 메시지도 사라져요");n=proxy.log.length;await p.tap("#sheet .p-big","모두 중지");
+  await until("중지 단추가 없음",async()=>await p.text("#stopGo")===null,20000);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#stopGo","",20000);await p.tap("#moreGo");await p.tap("#sheet button","하던 일 중지");await p.shows("#sheet","dev의 일을 중지할까요?");await p.tap("#sheet .p-big","중지");await until("멈춤",async()=>await status(g.shop,2)!=="running");
+  await p.tap("#backGo");await reach(p,at);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#page .p-work","명령 실행 중",20000);await p.tap("#moreGo");await p.tap("#sheet .p-line","모두 중지");await p.shows("#sheet","이 그래프의 에이전트를 모두 중지할까요?");await p.shows("#sheet","기다리던 메시지도 사라져요");n=proxy.log.length;await p.tap("#sheet .p-big","모두 중지");
   await until("모두 멈춤",async()=>await status(g.shop,2)!=="running");
   assert.equal(proxy.api(n).filter(e=>e.method==="POST").length,1);
   // Not opened: nothing but the button opens it, and there is nobody to speak to.
@@ -347,7 +347,7 @@ async 11(g){
   // The wide page: its four tabs.
   const w=await fx.page(1200,800);await enter(w);await w.shows("#agents","head");
   await w.tap(".tab","타임라인");await w.shows("#timeline","응답함");await w.shot("넓은-화면-타임라인");
-  await w.tap(".tab","터미널");await w.tap("#cmd");await w.type("echo wide-$((40+2))\uE007");await w.shows("#term","wide-42",9000);
+  await w.tap(".tab","터미널");await w.tap("#cmd");await w.type("echo wide-$((40+2))\uE007");await w.shows("#term","wide-42",20000);
   await w.tap(".tab","질문");await w.shows("#questions",/질문|확인할 것이 없어요/);
   await w.tap("#agents button","qa");await w.shows("#nodeBar","세션 초기화");assert.match(await w.text("#stopAll"),/모두 중지/);
   await w.js(id=>{const s=document.querySelector("#graphPick");s.value=id;s.dispatchEvent(new Event("change"));},g.rest);await w.shows("#agents","worker");

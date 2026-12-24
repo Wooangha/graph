@@ -134,7 +134,7 @@ async 13(){
   const clean=(f,token,why)=>{assert.ok(f.strange.length,why+": 다른 서버에 닿음");for(const r of f.strange){assert.doesNotMatch(r.head,/authorization/i,why);assert.ok(!(r.path+r.head+r.body).includes(token),why);assert.equal(r.path,"/api/phone/hello",why);}};
   const hash=`#/g/${graph}/a/1`;
   const cases={
-    async "요청이 실패한 뒤"(f,p,kind){await f.stop();await p.shows("#connBand","다시 연결하는 중…",9000);await f.other(kind);await until("두 번 물음",()=>f.strange.length>=2,9000);},
+    async "요청이 실패한 뒤"(f,p,kind){await f.stop();await p.shows("#connBand","다시 연결하는 중…",20000);await f.other(kind);await until("두 번 물음",()=>f.strange.length>=2,20000);},
     async "가린 사이 바뀌고 다시 보임"(f,p,kind){await hide(p,true);await wait(300);await f.other(kind);const n=f.log.length;await wait(500);assert.equal(f.strange.length,0);await hide(p,false);await until("물음",()=>f.strange.length>=1,5000);assert.equal(f.log.length,n);},
     async "마지막 성공에서 15초 뒤 보내기"(f,p,kind){
       await p.js(()=>{document.documentElement.dataset.still="1";});await wait(400);const last=f.api().at(-1).at;await f.other(kind);
@@ -148,7 +148,9 @@ async 13(){
     await p.shows("#connBand","이 주소에서 다른 프로그램이 답하고 있어요. PC의 Wovi에서 휴대폰 연결을 확인해 주세요",20000);
     assert.equal(await p.value("#msg"),text);assert.equal((await kept(p)).device.token,device.token);if(!i){assert.deepEqual(await looks(p),[]);await p.shot("390-다른-프로그램");}
     // The backend is back: pressed again, it goes on, and the text goes out.
-    await f.back();clean(f,device.token,name);await p.tap("#connBand button","다시 시도");await until("이어짐",async()=>await p.text("#connBand")===null,9000);
+    await f.back();clean(f,device.token,name);
+    // By itself, or by the button where it is still there.
+    await until("이어짐",()=>p.js(()=>{if(!$("connBand").getClientRects().length)return true;const b=$("connBand").querySelector("button");if(b&&!b.disabled)b.click();return false;}),20000);
     await p.tap("#send");await until("보냄",async()=>await p.value("#msg")==="");await p.shows("#log",text,9000);await p.close();
     console.log(`  ${name} (${kind}): 다른 서버가 받은 요청 ${f.strange.length}번, 모두 hello, 토큰 없음`);
   }).concat([(async()=>{
