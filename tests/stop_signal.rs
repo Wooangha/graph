@@ -51,7 +51,21 @@ impl Place {
         }
         cmd.env("AI_GRAPH_STORE", self.at("store")).env("STOP_TEST_DIR", &self.root);
         #[cfg(unix)]
-        cmd.env("PATH", format!("{}:/usr/bin:/bin", self.at("bin").display()));
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", self.at("bin").display()));
+            // A shell that runs these tests in the background ignores SIGINT, and so would the
+            // backend.
+            // SAFETY: signal() is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                    Ok(())
+                });
+            }
+        }
         #[cfg(windows)]
         cmd.env("PATH", self.at("bin"));
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

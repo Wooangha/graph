@@ -63,6 +63,7 @@ impl ChangeGate {
         let until = Instant::now() + wait;
         let mut g = self.lock();
         g.closed = true;
+        self.left.notify_all();
         while g.running > 0 {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
