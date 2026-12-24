@@ -12,7 +12,7 @@
 //! }
 //! ```
 
-// The backend shows no drawing.
+// The backend shows no drawing, but lays flowcharts out for phones.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use std::collections::HashMap;

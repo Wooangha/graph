@@ -185,7 +185,7 @@ impl Phones {
 
     /// A request whose head is in and whose body isn't: past the token and the list, and not
     /// carried out yet.
-    fn halfway(&self, path: &str, body: &Value) -> Halfway {
+    pub fn halfway(&self, path: &str, body: &Value) -> Halfway {
         let body = body.to_string();
         // A short body is read with the head.
         assert!(body.len() > 1024);
@@ -203,13 +203,13 @@ impl Phones {
     }
 }
 
-struct Halfway {
+pub(super) struct Halfway {
     wire: TcpStream,
     rest: String,
 }
 
 impl Halfway {
-    fn finish(mut self) -> Reply {
+    pub fn finish(mut self) -> Reply {
         self.wire.write_all(self.rest.as_bytes()).unwrap();
         read_reply(self.wire)
     }

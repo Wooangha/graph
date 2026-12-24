@@ -129,14 +129,19 @@ function answerHead(request,ms){
   return h(to?"button":"div",{class:"p-head"+(to?" p-press":""),key:"many",on:to},h("span",{class:"p-stack"},who.map(x=>face(x,28))),h("span",{class:"p-by p-grow"},`${withWords(nameOf(id))} ${r.agents}명이 ${took} 동안 했어요`),to&&icon("next",17,2.2));
 }
 // What is being written, as it will look: a table or a drawing only once it is whole.
-const DRAWN={table:"표를 그리는 중…",chart:"그림을 그리는 중…",mermaid:"그림을 그리는 중…"};
-function draftElement(text){
-  const d=el("div","p-answer p-draft"),body=el("div","md");
-  mdBlocks(text).forEach((b,i)=>{
+const DRAWN={table:"표를 그리는 중…",chart:"그림을 그리는 중…"};
+// `was`: the one of the words so far, of which every block that is still the same stays.
+function draftElement(text,was){
+  const d=was||el("div","p-answer p-draft"),body=was?d.firstChild:el("div","md"),blocks=mdBlocks(text),looks=blocks.map(b=>JSON.stringify(b)),had=d.looks||[];
+  let same=0;while(same<had.length&&had[same]===looks[same])same++;
+  while(body.childNodes.length>same)body.lastChild.remove();
+  d.looks=looks;
+  blocks.forEach((b,i)=>{
+    if(i<same)return;
     const drawn=DRAWN[b.type==="code"?b.lang.toLowerCase():b.type];
-    body.append(drawn?el("div","p-by",drawn):mdBlock(b,{open:log.parts,key:"draft/"+i,around}));
+    body.append(drawn?el("div","p-by",drawn):mdBlock(b,{open:log.parts,key:"draft/"+i,around,writing:true}));
   });
-  leadOut(body);d.append(body);return d;
+  leadOut(body);if(!was)d.append(body);return d;
 }
 
 // ── what goes on now ──
@@ -165,7 +170,9 @@ function renderTalk(){
   beads.room=8;
   const last=log.entries.findLast(e=>turnEnd(e)===null),end=last?last.seq:-1,came=end>log.end;log.end=end;
   noteScroll();
-  const follow=log.follow,held=follow?null:heldPlace(box),shown=new Map(),made=[],row=[];
+  // Something new to follow, also where the next request came together with the answer.
+  if(came||node&&node.draft)log.landed=false;
+  const follow=log.follow&&!log.landed,held=follow?null:heldPlace(box),shown=new Map(),made=[],row=[];
   const piece=(key,look,make)=>{
     const was=log.shown.get(key),e=was&&was.look===look?was.e:make();
     if(!was||was.e!==e)made.push(e);
@@ -175,7 +182,7 @@ function renderTalk(){
   const alive=(key,...kids)=>show(piece(key,"live",()=>el("div","p-piece")),...kids);
   const at=log.single?null:workedOn(),draft=wholeDraft(at!==null||agent&&agent.status==="running"?node&&node.draft:null);
   let drawn=!draft,day=null,until=0;
-  const write=()=>{if(drawn)return;drawn=true;alive("h draft",h("div",{class:"p-head",key:"one"},face(S.route.agent,28,{state:"run"}),h("span",{class:"p-by"},"쓰는 중…")));piece("written",draft,()=>draftElement(draft));};
+  const write=()=>{if(drawn)return;drawn=true;alive("h draft",h("div",{class:"p-head",key:"one"},face(S.route.agent,28,{state:"run"}),h("span",{class:"p-by"},"쓰는 중…")));piece("written",draft,()=>draftElement(draft,(log.shown.get("written")||{}).e));};
   const line=e=>[e.seq,e.cut?1:0,e.text.length,log.open.has(e.seq)?1:0];
   // What began on an earlier day than what stands over it says so itself: the days don't go back.
   const dated=(key,ms)=>{
@@ -213,7 +220,7 @@ function renderTalk(){
   // An answer that came while its request was looked at.
   const arrived=groups.filter(g=>g.answer&&log.wasOpen.has(g.key));
   for(const g of groups)tell(g,arrived.includes(g));
-  if(log.single)alive("single",!one&&h("p",{class:"p-lost p-empty",key:"gone"},"정리된 답이라 볼 수 없어요"),h("button",{class:"p-again p-press p-back",key:"now",on:()=>{log.single=null;log.follow=true;log.free=true;renderLog();}},"지금 대화 보기"));
+  if(log.single)alive("single",!one&&h("p",{class:"p-lost p-empty",key:"gone"},"정리된 답이라 볼 수 없어요"),h("button",{class:"p-again p-press p-back",key:"now",on:()=>{log.single=null;toBottom();renderLog();}},"지금 대화 보기"));
   else{
     write();
     const under=new Set(groups.filter(g=>g.open&&g.request!==null).flatMap(g=>givenHere(g.request).map(r=>r.id))),loose=givenHere().filter(r=>!under.has(r.id));
@@ -279,7 +286,7 @@ function goToGroup(g){
   const to=mine&&(!body||body.bottom-mine.top<=box.clientHeight-24)?mine:head||mine;
   if(!to)return;
   box.scrollTop+=to.top-edge-12;
-  log.top=box.scrollTop;log.follow=atBottom();log.came=false;
+  log.top=box.scrollTop;log.follow=atBottom();log.came=false;log.landed=true;
 }
 
 // ── one that is too far back (9.3) ──

@@ -3,9 +3,9 @@
 //!
 //! ```ignore
 //! // On the screen's thread, where text can be measured. Short.
-//! let texts = flow_layout::measure(&flow, &node_font, &edge_font);
+//! let texts = flow_layout::measure(&flow, &node_font, &edge_font, &flow_layout::APP);
 //! // On any thread.
-//! let layout = flow_layout::lay_out(&flow, texts);
+//! let layout = flow_layout::lay_out(&flow, texts, &flow_layout::APP);
 //! // `layout.nodes[i]` is `flow.nodes[i]`, `layout.edges[i]` is `flow.edges[i]`. Draw the edges
 //! // first, but leave out what is behind their own texts: an edge runs straight through its text.
 //! ```
@@ -23,9 +23,19 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::flow::{Direction, Flow, Shape};
 
-/// The widest line of a node's text, and of an edge's (3.21).
-pub const NODE_TEXT_WIDTH: f32 = 240.;
-pub const EDGE_TEXT_WIDTH: f32 = 160.;
+/// How wide things may get.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// The widest line of a node's text, and of an edge's.
+    pub node_text: f32,
+    pub edge_text: f32,
+    /// The parts of a chart that no edge joins stand side by side up to this width.
+    pub row: f32,
+}
+
+/// The app's (3.21). A phone's are in `flow_text`.
+#[cfg(any(feature = "gui", test))]
+pub const APP: Room = Room { node_text: 240., edge_text: 160., row: 480. };
 /// Edges reach a node at least this far from its corners, so that they can be rounded.
 pub const CORNER: f32 = 10.;
 /// The straight end of an edge at a node, at least: room for the arrow head.
@@ -35,8 +45,7 @@ pub const ARROW_ROOM: f32 = 12.;
 const MARGIN: f32 = 4.;
 /// Between a node's text and its border.
 const PAD: (f32, f32) = (14., 9.);
-/// The parts of a chart that no edge joins stand side by side up to this width.
-const ROW_WIDTH: f32 = 480.;
+/// Between the parts of a chart that no edge joins.
 const PART_GAP: f32 = 32.;
 /// Between two neighbors of a layer.
 const NODE_GAP: f32 = 28.;
@@ -54,6 +63,9 @@ const LAYER_GAP: f32 = 36.;
 const TEXT_LAYER_GAP: f32 = 18.;
 /// How often the order in the layers is improved.
 const SWEEPS: usize = 12;
+
+/// An edge's text keeps this much off what is around it, both sides together.
+pub const EDGE_TEXT_ROOM: (f32, f32) = (8., 4.);
 
 /// How a text will look.
 pub struct Font<'a> {
@@ -121,10 +133,10 @@ pub struct Route {
 }
 
 /// Breaks the chart's texts into lines, for [`lay_out`].
-pub fn measure(flow: &Flow, node: &Font, edge: &Font) -> Texts {
+pub fn measure(flow: &Flow, node: &Font, edge: &Font, room: &Room) -> Texts {
     Texts {
-        nodes: flow.nodes.iter().map(|n| wrap(&n.text, NODE_TEXT_WIDTH, node)).collect(),
-        edges: flow.edges.iter().map(|e| e.text.as_ref().map(|t| wrap(t, EDGE_TEXT_WIDTH, edge))).collect(),
+        nodes: flow.nodes.iter().map(|n| wrap(&n.text, room.node_text, node)).collect(),
+        edges: flow.edges.iter().map(|e| e.text.as_ref().map(|t| wrap(t, room.edge_text, edge))).collect(),
     }
 }
 
@@ -156,14 +168,14 @@ fn wrap(text: &str, most: f32, font: &Font) -> Text {
     Text { lines, size: Size { w, h } }
 }
 
-/// Places the chart. `texts`: this chart's, from [`measure`].
-pub fn lay_out(flow: &Flow, texts: Texts) -> Layout {
+/// Places the chart. `texts`: this chart's, from [`measure`] with the same `room`.
+pub fn lay_out(flow: &Flow, texts: Texts, room: &Room) -> Layout {
     let sideways = flow.direction == Direction::Right;
     let mut nodes: Vec<Rect> = vec![Rect { x: 0., y: 0., w: 0., h: 0. }; flow.nodes.len()];
     let mut routes: Vec<(Vec<Point>, Option<Rect>)> = vec![(Vec::new(), None); flow.edges.len()];
     // The parts in rows, in the order they are written.
     let parts: Vec<Placed> = parts(flow).iter().map(|part| part.place(flow, &texts, sideways)).collect();
-    let row_width = parts.iter().map(|p| p.size.w).fold(ROW_WIDTH, f32::max);
+    let row_width = parts.iter().map(|p| p.size.w).fold(room.row, f32::max);
     let (mut x, mut y, mut row_height, mut width) = (0., 0., 0f32, 0f32);
     for part in parts {
         if x > 0. && x + part.size.w > row_width {
@@ -426,7 +438,7 @@ fn even(half: f32) -> f32 {
 
 /// An edge's text keeps a little off what is around it.
 fn with_room(text: Size) -> Size {
-    Size { w: text.w + 8., h: text.h + 4. }
+    Size { w: text.w + EDGE_TEXT_ROOM.0, h: text.h + EDGE_TEXT_ROOM.1 }
 }
 
 /// The size of a node with a text of this size.
