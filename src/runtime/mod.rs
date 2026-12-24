@@ -46,7 +46,7 @@ pub use outside::{held_agents, limited_agents, waits_only_outside};
 mod pending;
 pub use pending::waiting_inbox;
 mod proc;
-pub(crate) use proc::{ProcessTree, pid_alive, tree_command};
+pub(crate) use proc::{ProcessTree, kill_all_turns, pid_alive, tree_command};
 mod saving;
 mod scheduler;
 mod slots;

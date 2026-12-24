@@ -902,7 +902,7 @@ impl Hub {
 }
 
 /// `ai-graph daemon [addr] [--token T] [--workspace DIR]`: runs the backend in the foreground until it is asked to
-/// quit (`POST /api/shutdown`). Exits right away if a daemon for this store already answers.
+/// quit (`POST /api/shutdown`, or a signal: [`stop_signal`]). Exits right away if a daemon for this store already answers.
 pub fn run(args: &[String]) {
     let mut bind: Option<String> = None;
     let mut token: Option<String> = None;
@@ -944,6 +944,8 @@ pub fn run(args: &[String]) {
             std::process::exit(1);
         }
     };
+    // Before the API opens: from here on there is something to save.
+    let stop_signal = stop_signal::listen(hub.gate.clone());
     // `--workspace <dir>` starts an empty graph there, but only for a store that has none.
     if let Some(ws) = workspace.filter(|w| !w.trim().is_empty())
         && hub.index().graphs.is_empty()
@@ -986,8 +988,7 @@ pub fn run(args: &[String]) {
     println!("  SSH 터널 : (조작할 PC에서) {}", server.ssh_command("<user>@<이 컴퓨터>"));
     println!("  앱을 닫아도 에이전트는 계속 실행돼요. 종료: 앱의 '백엔드 종료' 또는 POST /api/shutdown");
 
-    while !hub.quit_requested() {
-        std::thread::sleep(Duration::from_millis(700));
+    while !hub.quit_requested() && !stop_signal.wait(Duration::from_millis(700)) {
         hub.save_changed();
     }
     // Remove daemon.json before slow shutdown work so a rapid reconnect does not attach to this dying process.
@@ -1004,6 +1005,7 @@ mod inbox;
 mod inbox_tests;
 #[cfg(test)]
 mod log_history_tests;
+mod stop_signal;
 
 #[cfg(test)]
 mod tests {

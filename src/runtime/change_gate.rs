@@ -46,6 +46,11 @@ impl ChangeGate {
         Some(Change(self.clone()))
     }
 
+    /// Lets no new change in; [`Self::close`] still waits for those running.
+    pub fn refuse_new(&self) {
+        self.lock().closed = true;
+    }
+
     /// Lets no new change in and waits up to `wait` for those running. `false`: some still run.
     pub fn close(&self, wait: Duration) -> bool {
         let until = Instant::now() + wait;
@@ -62,7 +67,6 @@ impl ChangeGate {
         true
     }
 
-    #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         self.lock().closed
     }
