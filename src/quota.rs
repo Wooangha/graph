@@ -1024,8 +1024,13 @@ pub fn set_claude_quota_cache(quota: Option<AccountQuota>) {
 pub fn claude_quota() -> QuotaInfo {
     match claude_quota_latest() {
         Some(q) => QuotaInfo::Available(q),
-        None => QuotaInfo::Missing("Claude 에이전트가 한 턴 돌면 표시돼요".into()),
+        None => claude_unknown(),
     }
+}
+
+/// Shown while nothing is known of Claude's account.
+pub fn claude_unknown() -> QuotaInfo {
+    QuotaInfo::Missing("Claude 에이전트가 한 턴 돌면 표시돼요".into())
 }
 
 // ---- Antigravity ----

@@ -223,7 +223,7 @@ Request 30 is still open; don't answer it until the work is done.
 ### 2.5 실행 환경별 남은 양
 
 - 백엔드가 `GET /api/quota`로 세 실행 환경의 값을 준다. 출처는 실행 환경마다 다르다.
-  - Claude: 턴의 이벤트와, 앱이 보고 있을 때 백엔드가 묻는 `claude -p "/usage"`(`usage_report`, 0토큰) 가운데 더 새로운 값. `/usage` 값은 보여 주기만 하고 재시도 시각을 정하는 데는 쓰지 않는다(`src/claude_usage.rs`)
+  - Claude: 턴의 이벤트와, 앱이 보고 있을 때 백엔드가 묻는 `claude -p "/usage"`(`usage_report`, 0토큰) 가운데 한도마다 더 새로운 값. 초기화 시각이 지난 줄은 뺀다. `/usage` 값은 보여 주기만 하고 재시도 시각을 정하는 데는 쓰지 않는다(`src/claude_usage.rs`)
   - Codex: `account/rateLimits/read`와 세션 파일
   - Antigravity: `agy usage --json`
 - 이 함수들(`fetch_codex_live`, `read_codex`, `read_agy`, `read_snapshot`, `claude_quota`)은 지금 `#[cfg(feature = "gui")]`에 묶여 있다. SSH 머신의 화면 없는 백엔드에서도 돌도록 이 조건을 풀고 `QuotaInfo`에 직렬화를 더한다.

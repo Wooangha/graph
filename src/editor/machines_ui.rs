@@ -85,8 +85,8 @@ pub(super) struct MachineConn {
     /// What each Claude setting last ran as there (`docs/model-version-spec.md` 6), from the last
     /// `/api/graphs` answer. `None`: an older backend, which doesn't tell, or no answer yet.
     pub(super) claude_models: Option<Vec<SeenModel>>,
-    /// Its Claude account's limits, from the last poll; `None` too from an older backend.
-    pub(super) claude_quota: Option<crate::quota::AccountQuota>,
+    /// Its Claude account's limits, from the last poll; `None` from an older backend.
+    pub(super) claude_quota: Option<crate::quota::QuotaInfo>,
     pub(super) unread: UnreadTracker,
     /// The graph last shown from this machine, to come back to it.
     pub(super) last_graph: Option<String>,
@@ -275,10 +275,12 @@ fn parse_claude_models(graphs: &serde_json::Value) -> Option<Vec<SeenModel>> {
     Some(rows.iter().filter_map(|row| serde_json::from_value(row.clone()).ok()).collect())
 }
 
-/// The `claude_quota` of a `/api/graphs` answer; `None` from an older backend, or while it knows
-/// none.
-fn parse_claude_quota(graphs: &serde_json::Value) -> Option<crate::quota::AccountQuota> {
-    serde_json::from_value(graphs["claude_quota"].clone()).ok()
+/// The `claude_quota` of a `/api/graphs` answer; `None` from an older backend. One that knows none
+/// says so (`null`): what was read earlier doesn't hold any more.
+fn parse_claude_quota(graphs: &serde_json::Value) -> Option<crate::quota::QuotaInfo> {
+    use crate::quota::{QuotaInfo, claude_unknown};
+    let told = serde_json::from_value::<Option<_>>(graphs.get("claude_quota")?.clone()).ok()?;
+    Some(told.map_or_else(claude_unknown, QuotaInfo::Available))
 }
 
 /// The table of machine `id`, and only its own.
@@ -1746,6 +1748,16 @@ mod tests {
         assert_eq!(parse_claude_models(&newer), Some(vec![row]));
     }
 
+    #[test]
+    fn a_backend_that_knows_no_claude_limits_is_told_from_an_older_one() {
+        use crate::quota::{AccountQuota, QuotaInfo, claude_unknown};
+        use serde_json::json;
+        assert_eq!(parse_claude_quota(&json!({ "index": {} })), None);
+        assert_eq!(parse_claude_quota(&json!({ "claude_quota": null })), Some(claude_unknown()));
+        let q = AccountQuota { observed_at: Some(5), ..Default::default() };
+        assert_eq!(parse_claude_quota(&json!({ "claude_quota": q })), Some(QuotaInfo::Available(q)));
+    }
+
     /// V9: the screens read the machine they show, never another's table in its place.
     #[test]
     fn v9_another_machine_shows_its_own_versions_or_none() {
@@ -1775,7 +1787,7 @@ mod tests {
         assert_eq!(m.claude_models, None);
         m.claude_models = parse_claude_models(&graphs_with("claude-opus-5-5"));
         assert!(m.claude_models.is_some());
-        m.claude_quota = Some(Default::default());
+        m.claude_quota = Some(crate::quota::claude_unknown());
         let backend = Backend {
             client: crate::remote::RemoteClient::new(1, "t".into()),
             remote_label: Some("w".into()),
@@ -1787,7 +1799,7 @@ mod tests {
         assert!(m.connected());
         assert_eq!((&m.claude_models, &m.claude_quota), (&None, &None));
 
-        m.claude_quota = Some(Default::default());
+        m.claude_quota = Some(crate::quota::claude_unknown());
         m.claude_models = parse_claude_models(&graphs_with("claude-opus-5-5"));
         let epoch = m.epoch;
         m.disconnect();
