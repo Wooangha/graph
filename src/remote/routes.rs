@@ -111,8 +111,9 @@ pub(super) fn route<'a>(
         (_, ["api", "phone", rest @ ..]) => return hub.phone.app_api(method, rest, query, body),
         (Get, ["api", "daemon", "log"]) => return read_daemon_log(hub, query),
         (Get, ["api", "quota", "claude"]) => {
-            hub.claude_usage.watched(crate::quota::now_secs());
-            return Ok(serde_json::to_value(hub.claude_usage.latest()).unwrap_or(Value::Null));
+            let now = crate::quota::now_secs();
+            hub.claude_usage.watched(now);
+            return Ok(serde_json::to_value(hub.claude_usage.latest(now)).unwrap_or(Value::Null));
         }
         (Post, ["api", "attachments"]) => return upload_attachment(body),
         (Get, ["api", "graphs"]) => {
@@ -125,7 +126,7 @@ pub(super) fn route<'a>(
                 "status": hub.graphs_status(),
                 "blocks": hub.blocks_status(),
                 "claude_models": hub.claude_models(),
-                "claude_quota": hub.claude_usage.latest(),
+                "claude_quota": hub.claude_usage.latest(crate::quota::now_secs()),
                 "inbox_rev": hub.inbox_rev(),
                 "started_ms": hub.started_ms,
             }));
@@ -187,9 +188,9 @@ pub(super) fn route<'a>(
         (Get, ["api", "quota"]) => {
             hub.claude_usage.watched(crate::quota::now_secs());
             let mut quotas = crate::quota::read_quotas(&|rt| hub.cli_jobs.locate(rt));
-            if let Some(claude) = hub.claude_usage.latest() {
-                quotas.claude = crate::quota::QuotaInfo::Available(claude);
-            }
+            // Not the turns' own reading: it may be of a window that has reset since.
+            let claude = hub.claude_usage.latest(quotas.checked_at);
+            quotas.claude = claude.map_or_else(crate::quota::claude_unknown, crate::quota::QuotaInfo::Available);
             return serde_json::to_value(quotas).map_err(|e| api_err(500, e.to_string()));
         }
         (Post, ["api", "store", op]) => return hub.store_op(op, body).map_err(internal),
