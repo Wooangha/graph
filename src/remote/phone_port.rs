@@ -179,19 +179,23 @@ impl PhonePort {
                     self.link.refresh();
                 }
             }
-            (Put, []) => match body["enabled"].as_bool() {
-                Some(true) => {
+            (Put, []) => match body.get("enabled") {
+                // `다시 시도`: only saves once more what is so already.
+                None => {
+                    self.link.save_again().ok();
+                }
+                Some(Value::Bool(true)) => {
                     self.link
                         .set_enabled(true)
                         .map_err(|_| api_err(500, "휴대폰 연결을 켜지 못했어요. 설정을 저장하지 못했어요"))?;
                     self.news();
                 }
-                Some(false) => {
+                Some(Value::Bool(false)) => {
                     // If it couldn't be saved it is off all the same, and the status says so.
                     self.link.set_enabled(false).ok();
                     self.close();
                 }
-                None => return Err(api_err(400, "`enabled` must be true or false")),
+                Some(_) => return Err(api_err(400, "`enabled` must be true or false")),
             },
             (Post, ["code"]) => {
                 let code = self.link.new_code().map_err(|e| {

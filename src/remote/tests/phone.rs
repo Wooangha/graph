@@ -721,10 +721,33 @@ fn turning_it_on_needs_the_file_and_the_words_are_told() {
     let no = call("PUT", "/api/phone", json!({ "enabled": true }));
     assert!(no.0 == 500 && no.1.contains("켜지 못했어요"), "{no:?}");
     assert_eq!(p.f.hub.phone.number(), None);
-    assert_eq!(call("PUT", "/api/phone", json!({})).0, 400);
+    assert_eq!(call("PUT", "/api/phone", json!({ "enabled": "yes" })).0, 400);
+    p.app("PUT", "/api/phone", Some(json!({})));
+    assert!(!p.status().enabled, "saving again turns nothing on");
     let no = call("POST", "/api/phone/code", Value::Null);
     assert!(no.0 == 409 && no.1.contains("준비가 되지 않았어요"), "{no:?}");
     for (method, path) in [("DELETE", "/api/phone/devices"), ("GET", "/api/phone/code"), ("DELETE", "/api/phone/me")] {
         assert_eq!(call(method, path, Value::Null).0, 404, "{path}");
     }
+}
+
+/// `[다시 시도]` saves what couldn't be saved, and leaves on or off as it is.
+#[test]
+fn what_could_not_be_saved_is_saved_again() {
+    let p = phones();
+    let file = p.f.dir.join("phone.json");
+    let again = || -> PhoneStatus { serde_json::from_value(p.app("PUT", "/api/phone", Some(json!({})))).unwrap() };
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    p.app("DELETE", &format!("/api/phone/device/{}", p.device), None);
+    let off = p.turn(false);
+    assert!(off.unsaved.is_some() && !off.enabled && off.devices.is_empty(), "{off:?}");
+    assert_eq!(p.f.hub.phone.number(), None, "off all the same");
+    assert!(again().unsaved.is_some(), "still no file");
+    std::fs::remove_dir(&file).unwrap();
+    let now = again();
+    assert!(now.unsaved.is_none() && !now.enabled, "{now:?}");
+    assert!(off.stamp.before(now.stamp));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!((&saved["enabled"], &saved["devices"]), (&json!(false), &json!([])));
 }

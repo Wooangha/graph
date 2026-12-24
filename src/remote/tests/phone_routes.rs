@@ -284,6 +284,8 @@ fn all(p: &Phones) -> Value {
     }
     let graphs = p.app("GET", "/api/graphs", None);
     let mut phone = p.app("GET", "/api/phone", None);
+    // It counts the answers.
+    phone["stamp"] = Value::Null;
     for d in phone["devices"].as_array_mut().unwrap() {
         d["last_used_ms"] = Value::Null;
     }

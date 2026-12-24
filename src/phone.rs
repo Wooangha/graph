@@ -27,6 +27,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn before(self, other: Self) -> bool {
         self.boot == other.boot && self.at < other.at
     }
