@@ -82,7 +82,7 @@ archives or run attached programs unless the user asks. Absolute paths:
 - 새 길: `POST /api/attachments/file?name=<이름>`. 본문은 파일 바이트 그대로이고(base64 아님), 상한은 20 MB로 이 길에만 적용한다. `remote/server.rs`가 `GET /api/attachments/raw`처럼 `read_body`(5 MiB) 전에 따로 갈라 받는다. 돌려주는 값은 `{ "path": "<원격 경로>" }`. 원격도 위 3절의 폴더와 이름 규칙을 쓴다.
 - 앱은 보낼 때 파일을 하나씩 올린다. 시간 상한은 15초 + MB마다 2초다 [추정]. 올리는 동안 보내기 버튼 자리에 `올리는 중 2/5`가 보인다. 하나라도 실패하면 보내지 않고 글과 첨부를 그대로 둔다: `원격 PC로 파일을 올리지 못했어요: …`.
 - 옛 원격 백엔드(`/api/ping`의 `features`에 `"attach_files"`가 없음): 사진은 지금 길로 보내고, 다른 파일이 있으면 보내기 전에 막는다: `원격 PC의 Wovi가 오래돼서 사진만 보낼 수 있어요`. 백엔드는 `/api/ping`에 `"features": ["attach_files", …]`를 더한다(작업 중 말 더하기 규약과 같은 칸).
-- 휴대폰 웹 화면에는 첨부를 넣지 않는다.
+- 휴대폰은 다른 길로 올린다([휴대폰 접속 규약](mobile-spec.md) 4.8·11.3절, 구현 전). 올리는 동안은 첨부 폴더의 `uploads/`에 두고, 보낼 때 `YYYY-MM/`으로 옮기며 고친 때를 지금으로 바꾼다. `첨부 폴더 비우기`는 `uploads/`를 건드리지 않는다. 7878의 웹 콘솔에는 첨부를 넣지 않는다.
 
 ## 5. 화면
 
