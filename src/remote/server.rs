@@ -315,34 +315,54 @@ pub(super) fn respond_json(req: tiny_http::Request, code: u16, v: &Value) {
 }
 
 pub(super) fn respond_html(req: tiny_http::Request) {
-    req.respond(console_response()).ok();
+    req.respond(console_response(&CONSOLE)).ok();
 }
 
-fn console_response() -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    let html = CONSOLE_HTML
-        .replace("__UNLIMITED__", &crate::model::UNLIMITED.to_string())
-        // The page says so when the backend it talks to is of another build (mobile spec 2.10).
-        .replace("__BUILD__", &crate::client::build_id());
-    tiny_http::Response::from_data(html.into_bytes())
+pub(super) fn console_response(page: &Page) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    tiny_http::Response::from_data(page.html.clone().into_bytes())
         .with_header(header("Content-Type: text/html; charset=utf-8"))
         .with_header(header("Cache-Control: no-store"))
         .with_header(header("X-Content-Type-Options: nosniff"))
         .with_header(header("Referrer-Policy: no-referrer"))
         .with_header(header("X-Frame-Options: DENY"))
-        .with_header(header(
-            "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        ))
+        .with_header(header(&page.policy))
 }
 
 // ───────────────────────────── web console ─────────────────────────────
 
 /// The web console, one page: `console/page.html` with its style and script put in. They are
 /// files of their own so that `node` can test the script's functions (`console/test.mjs`).
-pub(super) static CONSOLE_HTML: LazyLock<String> = LazyLock::new(|| {
-    include_str!("console/page.html")
-        .replace("/*STYLE*/\n", include_str!("console/style.css"))
-        .replace("/*SCRIPT*/\n", &CONSOLE_SCRIPT.concat())
-});
+pub(super) struct Page {
+    html: String,
+    /// The header that lets this very script run and no other (mobile spec 4.5).
+    policy: String,
+}
+
+/// What the port of the app and of the wide console serves, and what the phones' port does.
+pub(super) static CONSOLE: LazyLock<Page> = LazyLock::new(|| Page::new(false));
+#[allow(dead_code)] // the phones' port, next
+pub(super) static PHONE_CONSOLE: LazyLock<Page> = LazyLock::new(|| Page::new(true));
+
+impl Page {
+    fn new(phone: bool) -> Self {
+        // The page says so when the backend it talks to is of another build (mobile spec 2.10).
+        // The phones' port gives it to anybody who asks, so there it tells no version (4.2).
+        let build = if phone { String::new() } else { crate::client::build_id() };
+        let script = format!("\n{}", CONSOLE_SCRIPT.concat())
+            .replace("__UNLIMITED__", &crate::model::UNLIMITED.to_string())
+            .replace("__PHONE_PORT__", if phone { "true" } else { "false" })
+            .replace("__BUILD__", &build);
+        let html = include_str!("console/page.html")
+            .replace("/*STYLE*/\n", include_str!("console/style.css"))
+            .replace("\n/*SCRIPT*/\n", &script);
+        let hash = encode_base64(&<sha2::Sha256 as sha2::Digest>::digest(script.as_bytes()));
+        let policy = format!(
+            "Content-Security-Policy: default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; \
+             connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        );
+        Self { html, policy }
+    }
+}
 
 /// The console's script, in the order it runs.
 const CONSOLE_SCRIPT: [&str; 5] = [
@@ -355,33 +375,60 @@ const CONSOLE_SCRIPT: [&str; 5] = [
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_HTML, CONSOLE_SCRIPT, console_response};
-    use std::io::Read;
+    use super::{CONSOLE, CONSOLE_SCRIPT, PHONE_CONSOLE, Page, encode_base64};
+
+    fn script_of(page: &Page) -> &str {
+        page.html.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0
+    }
 
     fn script() -> &'static str {
-        CONSOLE_HTML.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0
+        script_of(&CONSOLE)
     }
 
     #[test]
     fn the_console_page_has_its_style_and_whole_script() {
-        for marker in ["/*STYLE*/", "/*SCRIPT*/"] {
-            assert!(!CONSOLE_HTML.contains(marker), "{marker}");
+        for page in [&*CONSOLE, &*PHONE_CONSOLE] {
+            for marker in ["/*STYLE*/", "/*SCRIPT*/", "__UNLIMITED__", "__BUILD__", "__PHONE_PORT__"] {
+                assert!(!page.html.contains(marker), "{marker}");
+            }
+            assert!(page.html.contains("<style>\n:root{"));
+            // Up to the page's own `</script>`: no part of the script ends it early.
+            assert!(script_of(page).starts_with("\n") && script_of(page).ends_with(last_lines()));
+            assert_eq!(page.html.matches("<script").count(), 1);
         }
-        assert!(CONSOLE_HTML.contains("<style>\n:root{"));
-        // Up to the page's own `</script>`: no part of the script ends it early.
-        assert_eq!(script(), format!("\n{}", CONSOLE_SCRIPT.concat()));
+    }
+
+    /// The end of the last file, which has no marker in it.
+    fn last_lines() -> &'static str {
+        let last = CONSOLE_SCRIPT.last().unwrap();
+        &last[last.trim_end().rfind('\n').unwrap()..]
     }
 
     #[test]
     fn served_console_html_resolves_its_markers_and_preserves_turn_labels() {
-        let mut html = String::new();
-        console_response().into_reader().read_to_string(&mut html).unwrap();
-        assert!(!html.contains("__UNLIMITED__") && !html.contains("__BUILD__"));
         let unlimited = crate::model::UNLIMITED;
-        assert!(html.contains(&format!(
+        assert!(script().contains(&format!(
             "S.brief.max_total_turns==={unlimited}?S.brief.total_turns:`${{S.brief.total_turns}}/${{S.brief.max_total_turns}}`"
         )));
-        assert!(html.contains(&format!("const BUILD=\"{}\";", crate::client::build_id())));
+        assert!(script().contains(&format!("const BUILD=\"{}\";", crate::client::build_id())));
+        assert!(script().contains("const PHONE_PORT=false;"));
+        assert!(script_of(&PHONE_CONSOLE).contains("const PHONE_PORT=true;"));
+        let (html, build) = (&PHONE_CONSOLE.html, crate::client::build_id());
+        assert!(!html.contains(&build) && !html.contains(env!("CARGO_PKG_VERSION")), "no version for anybody");
+    }
+
+    /// 2a.7: the policy lets the script in the page run, and nothing else.
+    #[test]
+    fn the_policy_names_the_script_that_is_served() {
+        for page in [&*CONSOLE, &*PHONE_CONSOLE] {
+            let hash = encode_base64(&<sha2::Sha256 as sha2::Digest>::digest(script_of(page).as_bytes()));
+            let scripts = page.policy.split("script-src ").nth(1).unwrap().split(';').next().unwrap();
+            assert_eq!(scripts, format!("'sha256-{hash}'"));
+            assert!(!script_of(page).contains('\r'), "a browser hashes it with other line ends");
+            // Handlers in the page's tags wouldn't run.
+            let tags = page.html.split_once("<body").unwrap().1.split_once("<script>").unwrap().0;
+            assert!(!tags.split_whitespace().any(|word| word.starts_with("on") && word.contains('=')));
+        }
     }
 
     /// No text ever goes in as HTML, anywhere in the script; and the token is kept for the tab

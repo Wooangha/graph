@@ -7,7 +7,7 @@ import path from "node:path";
 import vm from "node:vm";
 
 const here=path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/,"$1"));
-const read=n=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__","b1");
+const read=n=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__","b1").replaceAll("__PHONE_PORT__","false");
 // Values made in the script's own world compare by what they hold.
 const same=(got,want,why)=>assert.deepEqual(got===undefined?undefined:JSON.parse(JSON.stringify(got)),want,...(why?[why]:[]));
 const tests=[];

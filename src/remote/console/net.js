@@ -2,6 +2,8 @@
 // the next is planned when the last one is over (mobile spec 3.3).
 const $=s=>document.getElementById(s);
 const BUILD="__BUILD__";
+// Served by the port for phones (mobile spec 4): a device's token instead of the master token.
+const PHONE_PORT=__PHONE_PORT__;
 const store={
   get(k){try{return JSON.parse(sessionStorage.getItem(k));}catch(e){return null;}},
   set(k,v){try{if(v==null)sessionStorage.removeItem(k);else sessionStorage.setItem(k,JSON.stringify(v));}catch(e){}},
