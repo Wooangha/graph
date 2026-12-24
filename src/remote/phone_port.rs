@@ -235,7 +235,7 @@ impl PhonePort {
             let Some(hub) = hub.upgrade() else { return };
             let (me, turn) = (self.clone(), Turn::take(&self.running));
             std::thread::spawn(move || match turn {
-                Some(_turn) => me.handle(req, &hub),
+                Some(turn) => me.handle(req, &hub, turn),
                 None => {
                     let page = is_page(req.method(), path_of(&req));
                     req.reject(refusal(&No::BUSY, page)).ok();
@@ -244,22 +244,38 @@ impl PhonePort {
         }
     }
 
-    fn handle(&self, mut req: tiny_http::Request, hub: &Hub) {
+    fn handle(&self, mut req: tiny_http::Request, hub: &Hub, turn: Turn) {
         let url = req.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let (method, query) = (req.method().clone(), parse_query(query));
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let page = is_page(&method, path);
-        // Every refusal up to here: before the body, and the connection ends with it.
+        let mut turn = Some(turn);
+        // Every refusal here comes before the body, or in place of it, and ends the connection.
         let admitted = self.admit(&req, &method, path, &segs).and_then(|(asked, device)| {
-            let body = if page { Value::Null } else { read_json(&mut req, &asked)? };
-            Ok((asked, device, body))
+            if page {
+                return Ok((asked, device, Value::Null));
+            }
+            // Whoever has no token and is slow with the body takes nobody's place meanwhile.
+            if device.is_none() {
+                turn = None;
+            }
+            let body = read_json(&mut req, &asked)?;
+            turn = turn.take().or_else(|| Turn::take(&self.running));
+            if turn.is_none() { Err(No::BUSY) } else { Ok((asked, device, body)) }
         });
         let (asked, device, body) = match admitted {
             Ok(admitted) => admitted,
-            Err(no) => return drop(req.reject(refusal(&no, page))),
+            Err(no) => {
+                // What is left of the body is read away for up to ten seconds: not in a place that
+                // others need.
+                drop(turn);
+                return drop(req.reject(refusal(&no, page)));
+            }
         };
         if page {
+            // Anybody may have it, however slowly: it is there already, and needs no place.
+            drop(turn);
             return drop(req.respond(console_response(&PHONE_CONSOLE)));
         }
         // Until the answer is sent: the backend saves and stops only after that.

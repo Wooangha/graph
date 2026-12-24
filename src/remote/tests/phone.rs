@@ -637,6 +637,36 @@ fn sixteen_requests_at_once_and_the_other_port_answers_all_the_while() {
     wait_until("free again", || p.ask("GET", "/api/ping", Value::Null).status == 200);
 }
 
+/// Without a token nobody can take the sixteen places: not with a body that doesn't come, whether
+/// it was refused or is waited for.
+#[test]
+fn who_has_no_token_takes_nobodys_place() {
+    let p = phones();
+    let refused = format!("POST /api/state HTTP/1.1\r\n{}Content-Length: 60000\r\n\r\nx", heads(""));
+    let mut waiting = Vec::new();
+    for path in ["/api/pair", "/api/phone/hello"] {
+        waiting.push(format!("POST {path} HTTP/1.1\r\n{}Transfer-Encoding: chunked\r\n\r\n5\r\n", heads("")));
+        let expects = format!("{}Expect: 100-continue\r\nContent-Length: 500\r\n\r\n", heads(""));
+        waiting.push(format!("POST {path} HTTP/1.1\r\n{expects}"));
+    }
+    // Asked for with a body that doesn't come, and never read.
+    let page = format!("GET / HTTP/1.1\r\n{}Content-Length: 60000\r\n\r\nx", heads(""));
+    for slow in waiting.iter().chain([&refused, &page]) {
+        let held: Vec<TcpStream> = (0..20)
+            .map(|_| {
+                let mut wire = p.wire();
+                wire.write_all(slow.as_bytes()).unwrap();
+                wire
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..5 {
+            assert_eq!(p.ask("GET", "/api/ping", Value::Null).status, 200, "{slow}");
+        }
+        drop(held);
+    }
+}
+
 // ───── 2a.16 ─────
 
 #[test]
