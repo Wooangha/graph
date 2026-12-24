@@ -65,8 +65,8 @@ function flowPicture(p){
   const edge=e=>!!e&&list(e.points,q=>Array.isArray(q)&&q.length===2&&num(...q))&&e.points.length>1&&(e.text===undefined||block(e.text));
   return p&&num(p.width,p.height)&&p.width>0&&p.height>0&&list(p.nodes,block)&&list(p.edges,edge)?p:null;
 }
-// Everything of the last connection is forgotten, and what shows it closed.
-function dropFlows(){flows.known=[];flows.shown.clear();flows.width=0;flowShut();}
+// Everything of the last connection is forgotten.
+function dropFlows(){flows.known=[];flows.shown.clear();flows.width=0;}
 
 // ── the block in an answer ──
 // What a block shows, by what is known of it: `code` the text, `lines` how many it has.
@@ -164,6 +164,7 @@ async function flowLook(me,again){
 window.addEventListener("resize",()=>{for(const me of [...flows.shown]){if(!me.box.isConnected)flows.shown.delete(me);else if(me.seen)flowLook(me);}});
 // Changes `e`, whose height changes with it: what is read stays where it is. That is the end of the
 // log as long as it is followed, else what is at the top, or what is below if `e` goes out there.
+// An answer that was just gone to stays where it begins, also if its end was in sight as well.
 function flowPlace(e,change){
   const log_=$("log"),inLog=log_.contains(e);
   if(inLog)noteScroll();
@@ -171,10 +172,10 @@ function flowPlace(e,change){
   if(!e.isConnected){change();return;}
   const box=flowScroller(e),edge=box.getBoundingClientRect().top,was=e.getBoundingClientRect();
   change();
-  if(inLog&&log.follow){toBottom();return;}
+  if(inLog&&log.follow&&!log.landed){keepEnd();return;}
   const is=e.getBoundingClientRect(),moved=was.top<edge?is.bottom-was.bottom:is.top-was.top;
   if(moved)box.scrollTop+=moved;
-  if(inLog&&box===log_){log.top=box.scrollTop;noteReading();}
+  if(inLog&&box===log_){log.top=box.scrollTop;if(log.follow)log.follow=atBottom();noteReading();syncSend();}
 }
 
 // ── the picture ──
@@ -253,43 +254,35 @@ function flowSaid(p){
   const said=[];
   for(const e of p.edges){
     const from=at(e.points[0]),to=at(e.points[e.points.length-1]);
-    if(from&&to)said.push(`${name(from)}에서 ${name(to)}${flowTo(name(to))}${e.text?`: ${name(e.text)}`:""}`);
+    if(from&&to)said.push(`${name(from)}에서 ${name(to)}${flowToward(name(to))}${e.text?`: ${name(e.text)}`:""}`);
   }
   if(!p.edges.length)said.push(...p.nodes.map(name));
   const more=said.length-FLOW.said;
   return ["순서도",...said.slice(0,FLOW.said),...(more>0?[`외 ${more}개`]:[])].join(". ")+".";
 }
 // `로`, or `으로` after a letter or a digit that ends in a consonant other than `ㄹ`.
-function flowTo(word){
+function flowToward(word){
   if(/[036]$/.test(word))return "으로";
   const c=word.charCodeAt(word.length-1)-0xac00,end=c>=0&&c<11172?c%28:0;
   return end&&end!==8?"으로":"로";
 }
 
 // ── all over the screen ──
-// A step of the history, so that the phone's own back closes it. `stepping`: it was closed here,
-// and the step back is on its way.
-const flowBig={box:null,picture:null,zoom:1,stepping:false};
+// A sheet as any other (`openSheet`), so that there is one way back out of all of them.
+const flowBig={picture:null,zoom:1};
 function flowOpen(picture){
-  if(!flowBig.box){
-    const d=flowBig.box=el("dialog","flow-big");
-    d.addEventListener("cancel",e=>{e.preventDefault();flowClose();});
-    // Closed by the browser itself.
-    d.addEventListener("close",()=>flowClose());
-    d.addEventListener("keydown",e=>{const by={"+":1,"=":1,"-":-1}[e.key];if(by)flowZoom(by);});
-    document.body.append(d);
-  }
-  const d=flowBig.box,bar=el("div","flow-bar"),room=el("div","flow-room"),out=button(null,"－",()=>flowZoom(-1)),into=button(null,"＋",()=>flowZoom(1)),shut=button(null,"×",flowClose);
+  const d=$("sheet"),bar=el("div","flow-bar"),room=el("div","flow-room"),out=button(null,"－",()=>flowZoom(-1)),into=button(null,"＋",()=>flowZoom(1)),shut=button(null,"×",closeSheet);
   out.setAttribute("aria-label","작게");into.setAttribute("aria-label","크게");shut.setAttribute("aria-label","닫기");
   const size=el("span","flow-size");size.setAttribute("role","status");
   bar.append(el("b",null,"순서도"),out,size,into,shut);
   const svg=flowDraw(picture);room.append(svg);room.tabIndex=0;
-  d.setAttribute("aria-label","순서도 크게 보기");d.tabIndex=-1;d.replaceChildren(bar,room);
+  openSheet("순서도 크게 보기",()=>h("div",{class:"flow-view",key:"flow",whole:true},()=>[]),()=>{Object.assign(flowBig,{picture:null,svg:null,room:null});d.classList.remove("p-full","flow-big");});
+  // Put in here: what the sheet makes it makes again with every render.
+  d.classList.add("p-full","flow-big");d.querySelector(".flow-view").append(bar,room);
   Object.assign(flowBig,{picture,zoom:1,svg,room,out,into,size});
-  history.pushState({...history.state,d:(history.state&&history.state.d||0)+1,flow:true},"");
-  d.showModal();d.focus({preventScroll:true});
   flowTexts(svg);flowZoom(0);flowBegin(room,svg,picture);
 }
+$("sheet").addEventListener("keydown",e=>{const by={"+":1,"=":1,"-":-1}[e.key];if(by)flowZoom(by);});
 // One step more or less, about the middle of what shows.
 function flowZoom(by){
   const f=flowBig,at=FLOW.zooms.indexOf(f.zoom)+by;
@@ -301,29 +294,3 @@ function flowZoom(by){
   f.size.textContent=Math.round(f.zoom*100)+"%";
   f.out.disabled=at===0;f.into.disabled=at===FLOW.zooms.length-1;
 }
-function flowClose(){
-  if(!flowBig.picture)return;
-  flowShut();
-  if(history.state&&history.state.flow){flowBig.stepping=true;history.back();}
-}
-// The history is moved by whoever calls this.
-function flowShut(){
-  const d=flowBig.box;if(!flowBig.picture)return;
-  Object.assign(flowBig,{picture:null,svg:null,room:null});
-  if(d.open)d.close();d.replaceChildren();
-}
-// Heard before the page's own (`app.js`), which doesn't get to hear of a step that was only this.
-window.addEventListener("popstate",e=>{
-  if(flowBig.picture){
-    flowShut();
-    // Somewhere else, as with the address of a code: that is the page's to see.
-    if(location.hash!==routeHash(S.route))return;
-  }
-  else if(flowBig.stepping)flowBig.stepping=false;
-  // Forward into one that was closed.
-  else if(history.state&&history.state.flow){flowBig.stepping=true;history.back();}
-  else return;
-  e.stopImmediatePropagation();
-});
-// The page was opened anew on one.
-if(history.state&&history.state.flow){flowBig.stepping=true;history.back();}

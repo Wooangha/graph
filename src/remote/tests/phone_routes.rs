@@ -520,7 +520,7 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
     mine.as_object_mut().unwrap().remove("log_len");
     for line in mine["entries"].as_array_mut().unwrap() {
         let line = line.as_object_mut().unwrap();
-        for own in ["sent_time", "turn_req", "usage", "graph_edit", "graph_edit_kind"] {
+        for own in ["sent_time", "usage", "graph_edit", "graph_edit_kind"] {
             line.remove(own);
         }
     }

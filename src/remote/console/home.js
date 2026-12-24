@@ -20,7 +20,7 @@ async function lookOnPhone(){
   if(S.brief&&here()){
     await lookAtMap();
     if(r.screen==="requests")await lookAtTimeline();
-    if(r.screen==="chat"&&nodeShown()){await lookAtLog(nodeShown());if(here())await reachAnswer();}
+    if(r.screen==="chat"&&nodeShown()){await lookAtLog(nodeShown());if(here()){whereToOpen();await reachAnswer();}}
   }
   render();
   const n=agentShown();
@@ -82,7 +82,7 @@ function watchAnswers(){
   if(S.phone&&S.route.screen==="chat"&&S.inbox&&log.loaded&&!document.hidden){
     const box=$("log").getBoundingClientRect();
     for(const r of repliesHere())if(r.node===S.route.agent&&isNews(r)){
-      const line=log.shown.get("e"+answerLine(log.entries,r)),top=line&&(line.e.querySelector(".md")||line.e).getBoundingClientRect().top;
+      const line=log.shown.get("e"+answerAt(r.id)),top=line&&(line.e.querySelector(".md")||line.e).getBoundingClientRect().top;
       if(line&&box.height&&top>=box.top-2&&top+20<=box.bottom)at.set(r.id,r);
     }
   }
@@ -93,20 +93,9 @@ function watchAnswers(){
     if(Date.now()-inSight.get(id)>=1000){inSight.delete(id);wasRead(r);read=true;}else waits=true;
   }
   if(waits)setTimeout(watchAnswers,300);
-  if(read)renderPhone();
+  if(read){renderPhone();renderAbove();}
 }
 $("log").addEventListener("scroll",watchAnswers,{passive:true});
-// The answer the address names is looked for in the log, also further back.
-async function reachAnswer(){
-  const mine=log,at=S.route.at;
-  for(let i=0;i<5&&log.jump&&answerAt(at)===null&&log.older;i++){await loadOlder();if(mine!==log)return;}
-  if(log.jump&&answerAt(at)===null){log.jump=false;const r=repliesHere().find(r=>r.id===at);if(r)wasRead(r);}
-}
-function answerAt(request){
-  const r=repliesHere().find(r=>r.id===request);
-  return r?answerLine(log.entries,r):null;
-}
-
 // ── the screen ──
 // While a finger is on the page it stays as it is.
 let finger={on:false,due:false};
@@ -160,9 +149,9 @@ function headNow(){
   const r=S.route,b=S.brief,n=agentShown();
   if(connect.on||r.graph===null)return topHome("Wovi",null,connect.on?null:openMore);
   if(r.screen==="chat"){
-    const node=nodeShown(),running=n&&n.status==="running";
+    const node=nodeShown();
     return topInside({key:"chat",who:n?n.id:null,name:n?n.name:graphName(),sub:n&&b?h("span",{key:"sub",live:()=>stateLine(n,b.jobs,pcNow())}):null,now:node&&node.steering?STEERING:null,
-      side:running&&h("button",{class:"p-icon p-press",id:"stopGo",key:"stop",needs:true,"aria-label":`${n.name} 중지`,on:()=>stopAgent(n)},icon("stop",22,2.4)),more:openMore});
+      press:n?openMore:null,more:openMore});
   }
   if(r.screen==="ask"){
     const q=askShown(),list=holding(),at=q?list.findIndex(x=>qKey(x)===qKey(q)):-1;
@@ -188,7 +177,7 @@ function openFloor(to){
   // The one takes the place of the other: from both the phone's back leaves.
   if(r.graph!==null)go({screen:to,graph:r.graph,agent:null},true);
 }
-function speakTo(agent){openAgent(S.route.graph,agent);$("msg").focus();}
+function speakTo(agent){toWrite=true;openAgent(S.route.graph,agent);$("msg").focus();}
 // `null`: another file's part of the page shows.
 function pageNow(){
   const r=S.route;
@@ -283,7 +272,7 @@ function askShown(){return openQuestions().find(q=>qKey(q)===askKey())||(answers
 function askOpen(){return openQuestions().some(q=>qKey(q)===askKey())&&!(answers.get(askKey())||{}).closed;}
 function askFace(q,size){return q.graph===S.route.graph&&nodeOf(q.node)?faceOf(q.node,size,true):strangeFace(q.name,size);}
 function askShut(q){return limited()&&!!S.graphs&&!S.graphs.status[q.graph];}
-function choose(q,label){const a=answerOf(q);if(a.busy)return;a.pick=a.pick===label?null:label;a.fail=null;buzz(8);render();}
+function choose(q,label){const a=answerOf(q);if(a.busy)return;a.pick=a.pick===label?null:label;a.fail=null;a.lost=false;buzz(8);render();}
 // Among the choices the arrows go from one to the next.
 function choices(e){
   const by={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key],all=[...e.currentTarget.querySelectorAll("button:not(:disabled)")],at=all.indexOf(e.target);
@@ -328,7 +317,7 @@ function askPage(){
 function askField(q){
   const a=answerOf(q),t=el("textarea");
   t.rows=1;t.id="askText";t.value=a.text;t.placeholder=(q.ask.options||[]).length?"직접 쓰거나 덧붙이기":"답을 적어 주세요";t.setAttribute("aria-label","답");
-  t.oninput=()=>{a.text=t.value;a.fail=null;t.style.height="auto";t.style.height=t.scrollHeight+"px";render();};
+  t.oninput=()=>{a.text=t.value;a.fail=null;a.lost=false;t.style.height="auto";t.style.height=t.scrollHeight+"px";render();};
   return t;
 }
 function askFloor(){
@@ -355,7 +344,7 @@ async function answerQuestion(q,free){
   try{done=await api("POST",graphPath(q.graph,`question/${q.id}/answer`),{...body,client_id:a.tried.id});}catch(e){error=e;}
   a.busy=false;
   if(was!==life)return;
-  // Nobody said whether it arrived.
+  // Nobody said whether it arrived: until something else is written.
   if(error&&!error.unsent&&(!error.status||error.status>=500))a.lost=true;
   if(error){
     if(error.code==="graph_closed"){delete S.graphs.status[q.graph];S.graphsDue=true;}
@@ -400,19 +389,21 @@ function openWho(){
   });
 }
 let version="";
+const PUT_AWAY="보관한 에이전트예요. 되돌리기는 PC에서 할 수 있어요";
 function openMore(){
   const chat=S.route.screen==="chat",who=chat?agentShown():null;
   ping().then(j=>{version=`Wovi ${j.app_version}`;renderSheet();},()=>{});
-  openSheet(who?who.name:"더 보기",()=>{const n=who&&(nodeOf(who.id)||who),busy=S.brief&&S.brief.nodes.some(n=>n.status==="running"||n.queued);return [
+  openSheet(who?who.name:"더 보기",()=>{const n=who&&(nodeOf(who.id)||who),busy=S.brief&&S.brief.nodes.some(n=>n.status==="running"||n.queued),folds=n&&log.loaded&&!log.single?talkNow().flatMap(g=>g.parts).filter(p=>p.type==="between"):[],shut=folds.some(p=>!betweenOpen(p));return [
     n&&h("div",{class:"p-line",key:"who"},faceOf(n.id,52),h("span",{class:"p-grow"},h("span",{class:"p-n2 p-one"},n.name),h("span",{class:"p-by",live:()=>stateLine(n,S.brief?S.brief.jobs:[],pcNow())}))),
     n&&sheetRow("map","그래프에서 보기",()=>{go({screen:"map",graph:S.route.graph,agent:null});plan.pick={box:unitOf(n.id,plan.map?plan.map.groups:[]),agent:n.id};render();}),
     S.brief&&!chat&&sheetRow("requests","주고받은 일 모두 보기",openRequests),
-    n&&n.status==="running"&&sheetRow("stop","하던 일 중지",()=>stopAgent(n),{bad:true,needs:true}),
+    folds.length>0&&sheetRow("folds",shut?"접힌 줄 모두 펼치기":"펼친 줄 모두 접기",()=>{closeSheet();flip(log.groups,folds.flatMap(p=>p.lines.map(e=>e.seq)),!shut);}),
+    n&&(n.status==="running"||n.queued>0||openHere().size>0)&&sheetRow("stop","하던 일 중지",()=>stopAgent(n),{bad:true,needs:true}),
     busy&&!chat&&sheetRow("all","모두 중지",stopAll,{bad:true,needs:true}),
     installer&&!chat&&sheetRow("install","홈 화면에 추가",()=>{const e=installer;installer=null;closeSheet();e.prompt();}),
     // Also while the PC can't be reached: then only this phone forgets.
     PHONE_PORT&&!chat&&sheetRow("leave","이 기기 연결 끊기",disconnect,{bad:true}),
-    n?h("p",{class:"p-by p-note",key:"runs"},`실행 환경: ${n.runtime_label}`):[h("p",{class:"p-by p-note",key:"note"},"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"),h("p",{class:"p-by p-note",key:"version"},version)]];});
+    n?[h("p",{class:"p-by p-note",key:"runs"},`실행 환경: ${n.runtime_label}`),n.archived&&h("p",{class:"p-by p-note",key:"kept"},PUT_AWAY)]:[h("p",{class:"p-by p-note",key:"note"},"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"),h("p",{class:"p-by p-note",key:"version"},version)]];});
 }
 // Asks with what was given to it, as it was written: its short name may say something else.
 async function stopAgent(n){

@@ -6,44 +6,7 @@
 import assert from "node:assert/strict";
 import {Browser,until,wait} from "./world.mjs";
 import {Stage} from "./stage.mjs";
-const only=process.argv[2]?process.argv[2].split(","):null,done=[];
-const same=(a,b,...why)=>assert.deepEqual(JSON.parse(JSON.stringify(a??null)),b,...why);
-// A phone on a stage of its own, at `hash`.
-async function on(fx,state,hash="#/",{width=390,height=844,user,stage}={}){
-  const s=stage||await new Stage(state).start(),p=await s.phone(fx,width,height,user);
-  await p.open(s.url+hash);await until("그려짐",()=>p.js(()=>!!document.querySelector("#topbar .p-top")&&!connect.on&&(!!document.querySelector("#page .p-hello,#page .p-ask")||!$("work").hidden||!$("v-map").hidden)));
-  await p.js(()=>document.fonts.ready.then(()=>new Promise(r=>setTimeout(r,320))));
-  // Not while a sheet or a page is still coming in: what is pressed moves.
-  const press=p.press.bind(p),tap=p.tap,js=p.js.bind(p);p.press=async(...a)=>{await until("멈춤",()=>p.js(()=>!document.getAnimations().some(a=>a.playState==="running"&&a.effect.getTiming().iterations!==Infinity)));return tap.call({js,press},...a);};
-  p.at=()=>p.js(()=>location.hash);p.s=s;
-  p.end=async()=>{await p.close();if(!stage)await s.stop();};
-  return p;
-}
-const reach=(p,hash)=>until("주소 "+hash,async()=>await p.at()===hash).catch(async e=>{throw new Error(`${e.message} ${await p.at()} ${(await p.text("#app")||"").slice(0,500)}`);});
-const go=async(p,hash)=>{await p.js(h=>{location.hash=h;},hash);await wait(350);};
-const back=async p=>{await p.js(()=>{history.back();});await wait(350);};
-const home=p=>p.shows("#page h1",/./);
-// What is wrong with what shows: too wide, too small for a finger, or words over words.
-const looks=p=>p.js(()=>{
-  const seen=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility!=="hidden",cut=e=>{for(let x=e.parentElement;x&&x.id!=="app";x=x.parentElement)if(getComputedStyle(x).overflowX!=="visible")return x;return null;};
-  const bad=[],roots=$("sheet").open?[$("sheet")]:[$("screen")];
-  if(document.documentElement.scrollWidth>innerWidth)bad.push("페이지가 옆으로 넘침");
-  for(const root of roots)for(const e of root.querySelectorAll("*")){
-    if(!seen(e)||e.closest("svg"))continue;
-    const r=e.getBoundingClientRect();
-    if(r.right>innerWidth+1&&!cut(e))bad.push(`넘침 ${e.className} ${e.textContent.slice(0,16)}`);
-    if(e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).overflowX==="hidden"&&getComputedStyle(e).textOverflow!=="ellipsis"&&e.clientWidth&&/p-|page/.test(e.className+e.id))bad.push(`잘림 ${e.className||e.id} ${e.textContent.slice(0,16)}`);
-    if(e.matches("button,textarea,input")&&r.height&&(r.height<43.5||r.width<43.5))bad.push(`작음 ${e.className} ${e.textContent.slice(0,16)} ${Math.round(r.width)}×${Math.round(r.height)}`);
-  }
-  // Words of two different places on the same spot.
-  const lines=[];
-  for(const root of roots){const walk=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);while(walk.nextNode()){const t=walk.currentNode,e=t.parentElement;if(!t.data.trim()||!seen(e)||e.closest("[inert],svg"))continue;
-    const q=document.createRange();q.selectNodeContents(t);
-    const cuts=[];for(let x=e;x&&x!==document.body;x=x.parentElement)if(getComputedStyle(x).overflow!=="visible")cuts.push(x.getBoundingClientRect());
-    for(const r of q.getClientRects()){const top=Math.max(r.top,...cuts.map(c=>c.top)),bottom=Math.min(r.bottom,...cuts.map(c=>c.bottom)),left=Math.max(r.left,...cuts.map(c=>c.left)),right=Math.min(r.right,...cuts.map(c=>c.right));if(bottom-top>4&&right-left>2)lines.push({e,top:top+2,bottom:bottom-2,left:left+1,right:right-1,text:t.data.trim().slice(0,14)});}}}
-  for(let i=0;i<lines.length;i++)for(let j=0;j<i;j++){const a=lines[i],b=lines[j];if(a.e!==b.e&&a.top<b.bottom-1&&b.top<a.bottom-1&&a.left<b.right-1&&b.left<a.right-1)bad.push(`겹침 ${a.text} / ${b.text}`);}
-  return bad.slice(0,8);
-});
+import {back,go,home,looks,on,reach,run,same} from "./hand.mjs";
 
 const parts={
   // 3.7.2 and 8.9.9: three sizes, the most a screen has to hold, and letters twice as large.
@@ -161,7 +124,7 @@ const parts={
     const p=await on(fx,"fresh");same(await p.js(()=>document.querySelectorAll("#page .p-news").length),1);same(await p.text(".p-count"),"1");
     await p.press("#page .p-list .p-item");await wait(500);
     // At its first line, though the answer is long.
-    const first=await p.js(()=>{const e=[...document.querySelectorAll("#log .msg.answer")].find(e=>e.textContent.includes("배송 조회 화면을")),b=$("log").getBoundingClientRect();return Math.round(e.getBoundingClientRect().top-b.top);});assert.ok(first>=0&&first<40,String(first));
+    const first=await p.js(()=>{const e=[...document.querySelectorAll("#log .p-answer")].find(e=>e.textContent.includes("배송 조회 화면을")).previousElementSibling,b=$("log").getBoundingClientRect();return Math.round(e.getBoundingClientRect().top-b.top);});assert.ok(first>=0&&first<16,String(first));
     await wait(1300);await p.press("#backGo");await home(p);same(await p.js(()=>document.querySelectorAll("#page .p-news").length),0);await p.reload();await home(p);await p.shows("#page","지금은 모두 쉬고");same(await p.js(()=>document.querySelectorAll("#page .p-news").length),0);
     // One that ends while it is looked at elsewhere is told, and leads there.
     await go(p,"#/g/g1/a/12");p.s.shop.replies.unshift({...p.s.shop.replies[0],id:570,node:20,name:"docs",created_ms:Date.now()-60000,finished_ms:Date.now(),title:"새 일",first:"다 적었어요."});p.s.shop.rev++;p.s.shop.tag++;await p.js(()=>{kick();});
@@ -199,7 +162,7 @@ const parts={
     for(const [n,status,queued] of were)Object.assign(n,{status,queued});p.s.shop.tag++;await p.js(()=>{kick();});await p.shows("#sheet","모두 중지");await p.type("\uE00C");await wait(250);
     // Wider, and narrow again: nothing of the one stays in the other.
     await p.size(1200,800);await until("넓은 화면",()=>p.js(()=>!["page","bottom","topbar"].some(id=>$(id).getClientRects().length)));await p.size(390,844);await home(p);
-    await p.press("#page .p-kid","design-lead");await reach(p,"#/g/g1/a/7");await p.press("#stopGo");await p.shows("#sheet","design-lead의 일을 중지할까요?");await p.shows("#sheet","손님이 결제를 끝내기까지");await p.press("#sheet button","모두 보기");await p.shows("#sheet","배송 날짜는 고르지 않아도");
+    await p.press("#page .p-kid","design-lead");await reach(p,"#/g/g1/a/7");await p.press("#moreGo");await p.press("#sheet button","하던 일 중지");await p.shows("#sheet","design-lead의 일을 중지할까요?");await p.shows("#sheet","손님이 결제를 끝내기까지");await p.press("#sheet button","모두 보기");await p.shows("#sheet","배송 날짜는 고르지 않아도");
     await p.press("#sheet button","계속하기");await wait(300);same(posts(),[]);await p.press("#moreGo");await p.shows("#sheet","실행 환경: Claude");await p.press("#sheet button","하던 일 중지");await p.press("#sheet .p-big","중지");await until("중지",()=>posts().includes("node/7/stop"));await p.shows("#toast","중지했어요");
     await p.press("#moreGo");await p.press("#sheet button","그래프에서 보기");await reach(p,"#/g/g1/map");await p.shows("#mapPanel","design-lead");await p.press("#mapPanel button","채팅 열기");await reach(p,"#/g/g1/a/7");
     await go(p,"#/g/g1/a/20");await p.press("#queue button","내 메시지 1개가 기다려요");await p.press("#queue button","취소");await until("취소",()=>posts().includes("request/564/cancel"));
@@ -211,14 +174,4 @@ const parts={
     return "주고받은 일, 중지(맡긴 글), 그래프에서 보기, 취소, 지금 전하기, 모두 중지, 보관, 연결 끊기";
   },
 };
-const names=Object.keys(parts).filter(n=>!only||only.includes(n)),failed=[];
-// Two at a time: each has a Firefox of its own, and pages in windows of their own are not hidden.
-await Promise.all([0,1].map(async()=>{
-  const fx=new Browser();fx.kind="window";await fx.start();
-  try{for(;;){
-    const name=names.shift();if(!name)return;
-    try{const said=await parts[name](fx);assert.deepEqual(fx.errors.splice(0).filter(e=>!/NetworkError|network/i.test(e)),[]);done.push(name);console.log(`${name} ✓ ${said}`);}
-    catch(e){failed.push(name);console.log(`${name} ✗ ${e.stack.split("\n").slice(0,14).join("\n")}\n${fx.errors.splice(0).join("\n")}`);}
-  }}finally{await fx.stop();}
-}));
-console.log(failed.length?`실패 ${failed.join(", ")}`:`모두 ${done.length}개 통과`);process.exit(failed.length?1:0);
+await run(parts);

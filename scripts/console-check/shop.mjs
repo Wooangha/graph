@@ -10,21 +10,34 @@ const PEOPLE=[[1,"head","Claude","배송 조회 화면을 가게에 올렸어요
   [30,"reviews","Codex","손님이 불편해한 점을 모았어요.",625],[31,"prices","Antigravity","배송비를 비교했어요.",630],[41,"back-lead","Claude","주소 찾기를 새로 붙였어요.",120],[42,"back-dev","Codex","결제 기록을 남기게 했어요.",125],[43,"back-review","Claude","고친 곳이 모두 맞아요.",121]];
 const CART="장바구니에서 결제까지 더 쉽게 만들어 줘";
 const TASK="손님이 결제를 끝내기까지 누르는 횟수를 줄이고 싶어요.\n지금은 주소, 배송, 결제, 확인 네 단계예요. 두 단계로 줄인 화면을 그려 주세요.\n- 주소는 지난번 것을 먼저 보여 주기\n- 배송 날짜는 고르지 않아도 되게 하기";
+const ANSWER="배송 조회 화면을 가게에 올렸어요.\n\n주문 내역에서 `배송 조회`를 누르면 물건이 어디쯤 있는지 보여요. 택배사 화면으로 나가지 않아도 돼요.\n\n## 새로 되는 것\n- **지금 위치:** 물건이 있는 곳과 도착할 날을 맨 위에 보여 줘요.\n- **나눠서 오는 주문:** 상자마다 따로 볼 수 있어요.\n- **문의:** 늦어지면 `문의하기`가 나와요.\n\n## 아직 안 되는 것\n- 해외 배송은 택배사 화면으로 이어져요.\n\n## 확인한 것\n시험 214개가 모두 통과했어요. **실제 택배 번호로는 세 건만** 봤어요. 오늘 나가는 주문에서 한 번 눌러 봐 주세요.\n\n"+Array.from({length:14},(_,i)=>`${i+1}. ${i+1}번째로 고친 곳: 배송이 멈춘 까닭을 한 줄로 알려 줘요`).join("\n");
+const FAR="환불은 사흘 안에 돼요.\n\n카드사에 따라 하루가 더 걸릴 때가 있어요.";
 const runs=(does,says)=>({status:"running",does,says,last:undefined,line_ms:undefined});
+
+// Places for a flowchart written simply, one box after the other: down, or to the side with `LR`.
+function pictureOf(code){
+  const names=[...code.matchAll(/"([^"]+)"/g)].map(m=>m[1]),side=/^flowchart LR/.test(code),w=170,h=40,at=i=>side?[4+i*(w+40),4]:[4,4+i*(h+40)],end=at(names.length-1);
+  return {width:end[0]+w+4,height:end[1]+h+4,nodes:names.map((name,i)=>({x:at(i)[0],y:at(i)[1],w,h,lines:[name],...(i?{}:{shape:"round"})})),
+    edges:names.slice(1).map((_,i)=>{const [x,y]=at(i);return {points:side?[[x+w,y+h/2],[x+w+40,y+h/2]]:[[x+w/2,y+h],[x+w/2,y+h+40]]};})};
+}
 
 export class Shop{
   constructor(state="base"){
     this.now=Date.now();this.tag=0;this.rev=1;this.posts=[];this.log=[];this.hold=0;
+    // What was sent up, by its number, and the lines of what was said to somebody here.
+    this.ups=new Map();this.said=[];this.nextId=600;this.kept=new Map();this.far=[];this.drafts={};
+    // A picture comes once this promise is kept.
+    this.easel=null;
     const ago=m=>this.now-m*MIN,job=(id,root,up,from,to,title,min,state,x={})=>({id,root,...(up?{up}:{}),...(from?{from}:{}),to,title,ms:ago(min),state,...x});
     this.ago=ago;this.job=job;
-    const reply=(id,node,name,asked,done,title,first,graph="g1")=>({graph,graph_name:{g1:"온라인 가게",g2:"여름 할인 준비",g3:"새 이름 짓기"}[graph],id,node,name,kind:"reply",created_ms:ago(asked),finished_ms:ago(done),title,first});
+    const reply=(id,node,name,asked,done,title,first,more="g1",graph=typeof more==="string"?more:"g1")=>({...(typeof more==="string"?{}:more),graph,graph_name:{g1:"온라인 가게",g2:"여름 할인 준비",g3:"새 이름 짓기"}[graph],id,node,name,kind:"reply",created_ms:ago(asked),finished_ms:ago(done),title,first});
     this.graphs=[["g1","온라인 가게"],["g2","여름 할인 준비"],["g3","새 이름 짓기"]].map(([id,name])=>({id,name}));
     this.open=new Set(["g1","g2"]);
     this.people=PEOPLE.map(([id,name,runtime_label,last,min])=>({id,name,runtime_label,status:"idle",archived:false,queued:0,turns:3,last,line_ms:ago(min)}));
     this.set(1,{status:"waiting",waiting_for_user:true});this.set(7,runs("파일 고치는 중","결제 단계를 넷에서 둘로 줄여 보고 있어요"));this.set(41,runs("명령 실행 중","가끔 실패하는 결제 시험을 되풀이해 보고 있어요"));
     this.jobs=[job(553,553,null,null,1,CART,13,"waiting",{done:2}),job(555,553,553,1,7,"결제 화면을 두 단계로 다시 그리기",12,"running"),job(556,553,553,1,41,"가끔 실패하는 결제 시험 고치기",11,"running")];
     this.talk=1;this.paused=false;this.map={rev:"m1",groups:GROUPS,edges:EDGES,places:PLACES};
-    this.replies=[reply(536,1,"head",204,15,"배송이 어디쯤인지 볼 수 있게 해 줘","배송 조회 화면을 가게에 올렸어요."),reply(530,1,"head",300,296,"사진을 여러 장 올릴 수 있어?","네, 한 상품에 열 장까지 올릴 수 있어요."),reply(521,20,"docs",1500,1490,"도움말 맞춤법 봐 줘","틀린 곳 열두 군데를 고쳤어요."),
+    this.replies=[reply(536,1,"head",204,15,"배송이 어디쯤인지 볼 수 있게 해 줘","배송 조회 화면을 가게에 올렸어요.",{jobs:13,agents:7,who:[7,3,41]}),reply(530,1,"head",300,296,"사진을 여러 장 올릴 수 있어?","네, 한 상품에 열 장까지 올릴 수 있어요."),reply(521,20,"docs",1500,1490,"도움말 맞춤법 봐 줘","틀린 곳 열두 군데를 고쳤어요."),
       reply(31,2,"planner",60,50,"할인할 물건을 골라 줘","스무 가지를 골랐어요.","g2"),reply(12,1,"namer",4400,4380,"가게 이름 후보를 더 줘","부르기 쉬운 이름 여덟 개를 골랐어요.","g3")];
     this.unread=[536,31];
     this.asks=[this.ask({})];
@@ -56,7 +69,7 @@ export class Shop{
   limit(){this.asks=[];this.set(1,{waiting_for_user:false});this.told();this.set(41,{status:"waiting",limited:true,retry_at_ms:this.now+70*MIN,does:undefined,says:undefined});this.jobs[2].state="waiting";}
   error(){this.rest();this.told();this.set(1,{status:"error",failure_kind:"auth",retry_request:553});}
   halt(){const jobs=this.jobs;this.rest();this.told();this.paused=true;this.set(1,{status:"waiting"});this.jobs=jobs.map(j=>({...j,state:j.id===553?"waiting":"queued"}));}
-  first(){this.rest();this.talk=undefined;this.replies=this.replies.filter(r=>r.graph!=="g1");for(const n of this.people)Object.assign(n,{last:undefined,line_ms:undefined,turns:0});}
+  first(){this.rest();this.bare=true;this.talk=undefined;this.replies=this.replies.filter(r=>r.graph!=="g1");for(const n of this.people)Object.assign(n,{last:undefined,line_ms:undefined,turns:0});}
   none(){this.graphs=[];this.asks=[];this.replies=[];}
   empty(){this.rest();this.people=[];this.replies=[];this.talk=undefined;}
   // Long names and words, seven at work, three questions, an error: the most a screen has to hold.
@@ -68,6 +81,13 @@ export class Shop{
     this.asks[0].ask.options[0].label="주문할 수 있게 하고 전화번호로 찾게 하기";void three;
   }
 
+  // By itself at a turn that is longer than what a phone asks for of the log at first.
+  deep(){this.quiet();this.set(1,runs("명령 실행 중","시험을 하나씩 돌리고 있어요"));this.jobs=[this.job(553,553,null,null,1,CART,40,"running")];this.long=74;}
+  // An answer 600 lines back, and one of a request that is there no more.
+  farBack=0;purged=null;
+  distant(){this.quiet();this.farBack=330;this.replies.push(this.replyOf(300),this.replyOf(299));this.purged=299;}
+  replyOf(id){return {graph:"g1",graph_name:"온라인 가게",id,node:1,name:"head",kind:"reply",created_ms:this.ago(960),finished_ms:this.ago(900),title:"환불은 며칠 걸려?",first:FAR.split("\n")[0],whole:FAR};}
+
   // ── what it answers ──
   status(){
     const run=this.people.filter(n=>n.status==="running").length,by={g1:{running:run,questions:this.asks.filter(q=>q.graph==="g1"&&q.blocking).length,errors:this.people.filter(n=>n.status==="error").length,retrying:0,limited:this.people.filter(n=>n.limited).length,paused:this.paused},
@@ -76,11 +96,14 @@ export class Shop{
   }
   refuse(status,body){throw new Error(`x ${status} ${JSON.stringify(body)}`);}
   async call(method,url,body){
-    if(this.hold)await new Promise(r=>setTimeout(r,this.hold));
+    // Some time, or until a promise is kept.
+    if(this.hold)await (this.hold.then?this.hold:new Promise(r=>setTimeout(r,this.hold)));
     const [path,query]=url.split("?"),ask=new URLSearchParams(query);this.log.push({method,url,body});
     if(path==="/api/ping")return {ok:true,started_ms:5,build_id:"",app_version:"0.3.10"};
     if(path==="/api/graphs")return {index:{graphs:this.graphs},status:this.status(),inbox_rev:this.rev,started_ms:5};
+    if(path==="/api/drawing/flow"){if(this.easel)await this.easel;return pictureOf(body.code);}
     if(path==="/api/inbox")return {questions:this.asks,replies:this.replies};
+    if(path.startsWith("/api/uploads"))return this.upload(method,path.split("/")[3],body);
     const [,graph,rest]=/^\/api\/g\/([^/]+)\/(.+)$/.exec(path);
     if(method==="POST"){this.posts.push({graph,path:rest,body});return this.change(graph,rest,body);}
     if(!this.graphs.some(g=>g.id===graph))this.refuse(404,{error:"없는 그래프예요"});
@@ -88,8 +111,11 @@ export class Shop{
     if(!this.open.has(graph))this.refuse(409,{error:"아직 열지 않은 그래프예요",code:"graph_closed"});
     if(rest==="map")return graph==="g1"?this.map:{rev:"m1",groups:[],edges:[],places:[[2,0,0]]};
     if(rest==="requests")return {requests:this.requests(graph),older:false};
-    const one=/^request\/(\d+)$/.exec(rest);if(one)return {id:+one[1],content:+one[1]===553?CART:TASK,title:"결제 화면을 두 단계로 다시 그리기"};
-    const log=/^node\/(\d+)\/log$/.exec(rest);if(log)return {entries:this.lines(graph,+log[1]),next_seq:9,older:false,reset:false,dropped_entries:0,running_from:null};
+    const one=/^request\/(\d+)$/.exec(rest);if(one){
+      const id=+one[1],r=this.replies.find(r=>r.graph===graph&&r.id===id);if(id===this.purged)this.refuse(404,{error:"없는 요청이에요"});
+      return {id,content:r?r.title:id===553?CART:TASK,title:r?r.title:"결제 화면을 두 단계로 다시 그리기",...(r?{reply:r.whole||r.first}:{})};
+    }
+    const log=/^node\/(\d+)\/log$/.exec(rest);if(log)return this.pageOf(graph,+log[1],ask);
     this.refuse(404,{error:"없어요"});
   }
   brief(graph,ask){
@@ -101,18 +127,81 @@ export class Shop{
     const n=nodes.find(n=>n.id===Number(ask.get("node"))),job=n&&this.jobs.find(j=>j.to===n.id&&j.state!=="queued");
     return {open:true,tag,build:"",started_ms:5,inbox_rev:this.rev,name,paused:graph==="g1"&&this.paused,total_turns:40,max_total_turns:4294967295,questions:this.asks.filter(q=>q.blocking).length,map:"m1",nodes,
       ...(graph==="g1"?{talk:this.talk,jobs:this.jobs,...(this.more?{more_jobs:this.more}:{}),live:[]}:{jobs:[]}),
-      ...(n?{node:{id:n.id,log_next_seq:9,running_from:n.status==="running"?6:null,usage:{},draft:"",waiting:n.queued?[{id:564,text:"도움말에 결제 방법도 적어 줘"}]:[],questions:this.asks.filter(q=>q.graph===graph&&q.node===n.id).map(q=>({id:q.id,text:q.ask.question})),retry_request:n.retry_request??null,...(job&&n.status==="running"?{working_on:job.id,working_for:"head",steer:"ready"}:{})}}:{})};
+      ...(n?{node:{id:n.id,log_next_seq:this.nextSeq(graph,n.id),running_from:n.status==="running"?this.logOf(graph,n.id).find(e=>e.turn_id===9)?.seq??null:null,usage:{},draft:this.drafts[n.id]||"",waiting:n.queued?[{id:564,text:"도움말에 결제 방법도 적어 줘"}]:[],questions:this.asks.filter(q=>q.graph===graph&&q.node===n.id).map(q=>({id:q.id,text:q.ask.question})),retry_request:n.retry_request??null,...(job&&n.status==="running"?{working_on:job.id,working_for:"head",steer:"ready"}:{})}}:{})};
   }
   requests(graph){return this.replies.filter(r=>r.graph===graph).map(r=>({id:r.id,from:0,from_name:"사용자",to:r.node,to_name:r.name,status:"Answered",content:r.title,title:r.title,reply:r.first,created_ms:r.created_ms,finished_ms:r.finished_ms,created_at:"20:16:02"}));}
+  // ── the logs ──
+  // What was said to and by `id` before anything is sent here: whole requests, each a turn or two,
+  // with the numbers that the backend gives (`turn_req` on the lines that open and close a turn).
   lines(graph,id){
-    const at=(seq,kind,text,min,x={})=>({seq,kind,text,ms:this.ago(min),time:new Date(this.ago(min)).toTimeString().slice(0,8),turn_id:x.turn??1,...x});
-    if(id!==1||graph!=="g1"){
-      const n=this.people.find(n=>n.id===id),r=this.replies.find(r=>r.graph===graph&&r.node===id);
-      return [at(1,"RequestIn",`← head (req 555): ${TASK}`,12,{peer:"head",req_id:555}),at(2,"Assistant","먼저 지금 화면에서 손님이 멈추는 곳을 봐요.",11),at(3,"Tool","Read",10,{tool_name:"Read"}),...(r?[at(4,"Assistant",r.first,(this.now-r.finished_ms)/MIN+.01)]:[]),...(n&&n.status==="running"?[at(6,"Tool","Edit",1,{tool_name:"Edit"})]:[])];
+    const out=[],time=ms=>new Date(ms).toTimeString().slice(0,8),n=graph==="g1"?this.people.find(n=>n.id===id):null;
+    const at=(kind,text,min,x={})=>out.push({seq:out.length+1,kind,text,ms:this.ago(min),time:time(this.ago(min)),...x});
+    const steps=(count,from,to,turn_id)=>{for(let i=0;i<count;i++){const min=from+(to-from)*i/count;at("Tool",i%3?`cargo test part_${i}`:"src/checkout.rs",min,{turn_id,tool_name:i%3?"Bash":"Edit",note:i%3?"시험을 돌려요":"결제 화면을 고쳐요",call_id:"c"+out.length});at("ToolResult","끝났어요",min-.01,{turn_id,call_id:"c"+(out.length-1)});}};
+    const answer=(text,min,turn_id,req,to="user")=>{at("Assistant",text,min,{turn_id});at("System","턴 종료 · Opus 5.6 · 비용 $0.0123",min,{turn_id,turn_req:req});at("ReplyOut",`→ ${to} (req ${req}): ${text}`,min,{turn_id,turn_req:req,peer:to,req_id:req,folded_into:out.length-1,fold_kind:"delivered"});};
+    if(this.bare)return out;
+    if(id===1&&graph==="g1"){
+      if(this.farBack){answer(FAR,900,1,300);steps(this.farBack,890,310,2);}
+      at("UserIn","사진을 여러 장 올릴 수 있어?",300,{turn_id:3,turn_req:530,req_id:530});answer("네, 한 상품에 열 장까지 올릴 수 있어요.\n\n순서는 끌어서 바꿔요.",296,3,530);
+      at("UserIn","배송이 어디쯤인지 볼 수 있게 해 줘",204,{turn_id:4,turn_req:536,req_id:536});at("Assistant","화면은 dev-lead에게, 자료를 둘 곳은 back-lead에게 맡겼어요.",203,{turn_id:4});
+      at("SendOut","→ design-lead (req 537): 배송 조회 화면의 규칙을 정해 주세요.",203,{turn_id:4,peer:"design-lead",req_id:537});steps(6,202,190,4);
+      at("ReplyIn","← design-lead 답장 (req 537): 규칙을 정했어요. **상자마다** 따로 보여 줘요.",186,{turn_id:5,turn_req:536,peer:"design-lead",req_id:537});at("Assistant","규칙이 나와서 화면을 만들기 시작해요.",185,{turn_id:5});steps(6,120,20,5);
+      answer(ANSWER,15.01,5,536);
+      if(this.long){at("UserIn",CART,40,{turn_id:9,turn_req:553,req_id:553});steps(this.long,39,1,9);return out;}
+      if(this.jobs.some(j=>j.id===553)){
+        at("UserIn",CART,13,{turn_id:6,turn_req:553,req_id:553});at("Assistant","지금 결제 화면부터 볼게요.",12.8,{turn_id:6});steps(5,12.7,12.1,6);
+        at("SendOut",`→ design-lead (req 555): ${TASK}`,12,{turn_id:6,peer:"design-lead",req_id:555});at("SendOut","→ back-lead (req 556): 가끔 실패하는 결제 시험을 고쳐 주세요.",11,{turn_id:6,peer:"back-lead",req_id:556});
+        if(this.asks.some(q=>q.id===554))at("SendOut","→ 사용자 (req 554): 회원이 아닌 손님도 주문할 수 있게 할까요?",11,{turn_id:6,peer:"사용자",req_id:554});
+        at("Assistant","결제가 네 단계라 중간에 그만두는 손님이 많아요. **두 단계로 줄이는 안**을 design-lead가 그리고 있어요.\n\n가끔 실패하던 결제 시험은 back-lead가 함께 고쳐요.",10.9,{turn_id:6});at("System","턴 종료 · Opus 5.6 · 비용 $0.0123",10.9,{turn_id:6,turn_req:553});
+      }
+      return out;
     }
-    const long=Array.from({length:14},(_,i)=>`- ${i+1}번째로 고친 곳: 배송이 멈춘 까닭을 한 줄로 알려 줘요`).join("\n");
-    return [at(1,"UserIn","사진을 여러 장 올릴 수 있어?",300),at(2,"Assistant","네, 한 상품에 열 장까지 올릴 수 있어요.\n\n순서는 끌어서 바꿔요.",296),at(3,"UserIn","배송이 어디쯤인지 볼 수 있게 해 줘",204,{turn:2}),
-      at(4,"Assistant",`배송 조회 화면을 가게에 올렸어요.\n\n## 손님에게 보이는 것\n${long}`,15.01,{turn:2}),at(5,"UserIn",CART,13,{turn:3}),at(6,"Assistant","화면은 design-lead에게, 시험은 back-lead에게 맡겼어요.",12,{turn:3})];
+    const mine=graph==="g1"?this.jobs.filter(j=>j.to===id&&j.state!=="queued"):[],r=this.replies.find(r=>r.graph===graph&&r.node===id);
+    if(r){at("UserIn",r.title,(this.now-r.created_ms)/MIN,{turn_id:3,turn_req:r.id,req_id:r.id});answer(r.first,(this.now-r.finished_ms)/MIN+.01,3,r.id);}
+    for(const j of mine){
+      const from=j.from?this.people.find(n=>n.id===j.from).name:null,ago=(this.now-j.ms)/MIN;
+      at(from?"RequestIn":"UserIn",from?`← ${from} (req ${j.id}): ${j.id===555?TASK:j.title}`:j.title,ago,{turn_id:9,turn_req:j.id,req_id:j.id,...(from?{peer:from}:{})});
+      if(n.says)at("Assistant","먼저 지금 화면에서 손님이 멈추는 곳을 봐요.",ago*.9,{turn_id:9});
+      steps(3,ago*.8,ago*.3,9);
+      if(n.says){at("Assistant",n.says,ago*.25,{turn_id:9});steps(3,ago*.2,ago*.1,9);}
+    }
+    return out;
+  }
+  // What is written down stays, whatever becomes of the work.
+  written(graph,id){const key=`${graph}/${id}`;if(!this.kept.has(key))this.kept.set(key,this.lines(graph,id));return this.kept.get(key);}
+  logOf(graph,id){return this.written(graph,id).concat(this.linesOf(graph,id));}
+  pageOf(graph,id,ask){
+    const all=this.logOf(graph,id),num=k=>ask.has(k)?Number(ask.get(k)):null,since=num("since"),before=num("before"),only=num("only");
+    let entries=since!==null?all.filter(e=>e.seq>=since):only!==null?all.filter(e=>e.seq===only):all.filter(e=>before===null||e.seq<before).slice(-(before===null?num("last"):num("limit")));
+    const max=num("max_text"),long=e=>max!==null&&["ToolResult","SendOut","RequestIn","ReplyIn"].includes(e.kind)&&e.text.length>max;
+    entries=entries.map(e=>long(e)?{...e,text:e.text.slice(0,max),cut:true}:e);
+    const n=graph==="g1"&&this.people.find(n=>n.id===id);
+    return {entries,next_seq:this.nextSeq(graph,id),older:entries.length>0&&entries[0].seq>1,reset:false,dropped_entries:0,running_from:n&&n.status==="running"?all.find(e=>e.turn_id===9)?.seq??null:null};
+  }
+  // `id` answers what the user asked it: the lines, the reply, and nothing left to do.
+  finish(node,req,text,first=text.split("\n")[0]){
+    const now=Date.now(),time=new Date(now).toTimeString().slice(0,8),n=this.people.find(n=>n.id===node),job=this.jobs.find(j=>j.id===req);
+    const put=(kind,text,x={})=>{const seq=this.nextSeq("g1",node);this.said.push({graph:"g1",node,e:{seq,kind,text,ms:now,time,turn_id:19,...x}});return seq;};
+    const seq=put("Assistant",text);put("System","턴 종료 · Opus 5.6 · 비용 $0.0123",{turn_req:req});put("ReplyOut",`→ user (req ${req}): ${text}`,{turn_req:req,peer:"user",req_id:req,folded_into:seq,fold_kind:"delivered"});
+    this.jobs=this.jobs.filter(j=>j.id!==req&&j.root!==req);delete this.drafts[node];
+    Object.assign(n,{status:"idle",waiting_for_user:false,does:undefined,says:undefined,last:first,line_ms:now});this.asks=this.asks.filter(q=>q.node!==node);
+    this.replies.unshift({graph:"g1",graph_name:"온라인 가게",id:req,node,name:n.name,kind:"reply",created_ms:job?job.ms:now-60000,finished_ms:now,title:job?job.title:"",first});this.tag++;this.rev++;
+  }
+  // ── what is sent to it ──
+  upload(method,id,body){
+    if(method==="POST"){id="u"+(this.ups.size+1);this.ups.set(id,{name:body.name,size:body.size,at:0});return {upload:id,offset:0,size:body.size};}
+    const up=this.ups.get(id);if(!up)this.refuse(404,{error:"찾을 수 없어요",code:"missing"});
+    if(method==="PUT")up.at+=body.length;
+    return {offset:up.at};
+  }
+  linesOf(graph,id){return this.said.filter(l=>l.graph===graph&&l.node===id).map(l=>l.e);}
+  nextSeq(graph,id){return 1+this.written(graph,id).length+this.linesOf(graph,id).length;}
+  // As the PC writes it down: the pictures after the words, and then the other files. `joined`: the
+  // request that the words went into.
+  sayTo(graph,node,text,ids,joined){
+    const now=Date.now(),req_id=joined??this.nextId++,files=(ids||[]).map((id,n)=>({name:this.ups.get(id).name,n})),picture=f=>/\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name);
+    const links=[...files.filter(picture),...files.filter(f=>!picture(f))].map(f=>`${picture(f)?"!":""}[${now}-${f.n}-${f.name}](<file:///home/me/.ai-graph-attachments/2026-12/${now}-${f.n}-${encodeURIComponent(f.name)}>)`);
+    this.said.push({graph,node,e:{seq:this.nextSeq(graph,node),kind:"UserIn",text:[text,links.join("\n")].filter(Boolean).join("\n\n"),ms:now,time:new Date(now).toTimeString().slice(0,8),turn_id:19,turn_req:req_id,req_id,...(joined?{joined:true}:{})}});
+    return req_id;
   }
   change(graph,rest,body){
     const said={ok:true};
@@ -127,10 +216,12 @@ export class Shop{
     if(rest==="continue"){this.paused=false;this.tag++;return said;}
     if(rest==="stop_all"){this.rest();this.tag++;this.rev++;return said;}
     const stop=/^node\/(\d+)\/stop$/.exec(rest);if(stop){this.set(Number(stop[1]),{status:"idle",does:undefined,says:undefined});return said;}
-    const to=/^node\/(\d+)\/message$/.exec(rest);if(to){this.talk=Number(to[1]);this.tag++;return {...said,request_id:600};}
+    const to=/^node\/(\d+)\/message$/.exec(rest);if(to){this.talk=Number(to[1]);this.tag++;const q=body.answer_to||[];return {...said,queued:false,request_id:q[0]??this.sayTo(graph,Number(to[1]),body.content,body.attachments),answered:q};}
     const again=/^request\/(\d+)\/retry$/.exec(rest);if(again){for(const n of this.people)if(n.status==="error")Object.assign(n,{status:"idle",failure_kind:undefined,retry_request:undefined});this.tag++;return said;}
     if(/^request\/\d+\/cancel$/.test(rest)){this.jobs=this.jobs.filter(j=>j.state!=="queued");for(const n of this.people)n.queued=0;this.tag++;return said;}
-    if(/^node\/\d+\/steer$/.test(rest))return {...said,joined:body.working_on};
+    // `over`: the work had just ended.
+    const steer=/^node\/(\d+)\/steer$/.exec(rest);
+    if(steer){this.tag++;const id=this.sayTo(graph,Number(steer[1]),body.text||"",body.attachments,this.over?null:body.working_on);return this.over?{queued:id}:{joined:id};}
     this.refuse(404,{error:"없어요"});
   }
 }

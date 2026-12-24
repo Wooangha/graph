@@ -97,7 +97,7 @@ async 4(g){
     await p.tap("#mapPanel .chip","qa-test");assert.deepEqual(await chosen(p),["qa-test, 대기, qa 그룹"]);
     // The chat and back, by the phone's own way: the same tab, place and choice.
     const at=await top(p);assert.ok(at>0);
-    await p.tap("#mapPanel button","채팅 열기");await p.shows(HEAD,"qa-test");await p.shows("#v-log","보내기");
+    await p.tap("#mapPanel button","채팅 열기");await p.shows(HEAD,"qa-test");await p.shows("#send","");
     await p.history(-1);await p.shows("#mapBox","qa-test");
     assert.equal(await top(p),at);assert.deepEqual(await chosen(p),["qa-test, 대기, qa 그룹"]);
     // `×`, and a press beside the boxes.

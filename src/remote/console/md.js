@@ -452,7 +452,8 @@ function mdBare(text){return text.replace(/^[ \t]{0,12}#{1,6} +/gm,"").replace(/
 
 // ── on the page ──
 // `view`: {open, key, around}: which parts are open, under which name, and what is done around a
-// change of one. `writing`: more of the text is coming. The caller keeps `open`, so that a text shown anew has the same parts open.
+// change of one. `writing`: more of the text is coming. The caller keeps `open`, so that a text
+// shown anew has the same parts open.
 function mdElement(text,view={open:new Set(),key:"",around:f=>f()}){
   const root=el("div","md");
   mdBlocks(text).forEach((b,i)=>root.append(mdBlock(b,{...view,key:`${view.key}/${i}`})));
@@ -465,13 +466,14 @@ function mdBlock(b,view){
     if(b.chart)return mdChartTable(b.chart,b,view);
     const lang=b.item?"":b.lang.toLowerCase();
     // On a phone's screens a flowchart is a picture (`drawing.js`).
-    if(lang==="mermaid"&&S.phone)return flowIsOther(b.code)?mdCodeBox(b,view):flowBlock(b,view);
+    // Which kind it will be is known once its first line is written.
+    if(lang==="mermaid"&&S.phone)return flowIsOther(b.code)&&(b.closed||!view.writing||b.code.includes("\n"))?mdCodeBox(b,view):flowBlock(b,view);
     return lang==="chart"||lang==="mermaid"?mdCard(b,lang,view):mdCodeBox(b,view);
   }
   if(b.type==="table")return mdTable(b.head,b.rows,view);
   if(b.type==="item"){
     const row=el("div",`li i${b.indent}`),said=el("div","txt");
-    mdPut(said,b.text);row.append(el("span","mk",b.marker),said);return row;
+    mdPut(said,b.text);row.append(el("span",/^\d/.test(b.marker)?"mk":"mk pt",b.marker),said);return row;
   }
   const box=el("div",b.type==="heading"?`h h${Math.min(b.level,3)}`:b.type==="quote"?"txt quoted":"txt");
   if(b.type==="heading"){box.setAttribute("role","heading");box.setAttribute("aria-level",String(b.level));}
@@ -542,12 +544,12 @@ function mdCard(b,lang,view,why){
   return box;
 }
 // Copies `text` as it is, marks and all.
-function copyButton(text){
+function copyButton(text,name="복사"){
   let back=null;
-  const b=button("copy","복사",async()=>{
+  const b=button("copy",name,async()=>{
     try{await navigator.clipboard.writeText(text);}
     catch(e){toast("복사하지 못했어요. 글을 길게 눌러 골라 주세요");return;}
-    b.textContent="복사했어요";clearTimeout(back);back=setTimeout(()=>{b.textContent="복사";},2000);
+    b.textContent="복사했어요";clearTimeout(back);back=setTimeout(()=>{b.textContent=name;},2000);
   });
   return b;
 }

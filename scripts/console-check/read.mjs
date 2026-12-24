@@ -50,12 +50,13 @@ flowchart TD
 끝이에요. ${"아주긴한낱말".repeat(20)} ${"a".repeat(120)}`;
 const now=Date.now();let seq=0;
 const line=(kind,text,turn,more)=>({time:"14:20:31",ms:now-60000,kind,text,seq:seq++,turn_id:turn,...more});
-const tale=Array.from({length:12},(_,i)=>[line("UserIn",`${i+1}번째 부탁이에요`,i+1,{req_id:i+1}),line("Tool","$ ls",i+1,{note:"파일을 살펴봤어요",call_id:"c"+i}),line("Assistant",`${i+1}번째 답이에요. **다 했어요**`,i+1),line("System",`턴 종료 · Opus 5.6 · 비용 $0.0${10+i}`,i+1)]).flat();
+const tale=Array.from({length:12},(_,i)=>[line("UserIn",`${i+1}번째 부탁이에요`,i+1,{req_id:i+101}),line("Tool","$ ls",i+1,{note:"파일을 살펴봤어요",call_id:"c"+i}),line("Assistant",`${i+1}번째 답이에요. **다 했어요**`,i+1),line("System",`턴 종료 · Opus 5.6 · 비용 $0.0${10+i}`,i+1)]).flat();
 const LINES=[...tale,
+  line("UserIn","qa에게 물어봐 줘",13,{req_id:139}),
   line("SendOut","→ qa (req 40): ## 봐 주세요\n**기준 3**을 `read.mjs`로 봐 주세요\n- 320\n- 390\n- 844",13,{peer:"qa",req_id:40}),
   line("ReplyIn","← qa (req 40): 통과예요. `턴 종료` 줄이 보이지 않아요",13,{peer:"qa",req_id:40}),
   line("System","■ 중지됨",13),
-  line("UserIn","**이대로** 보여요 https://example.com/mine",14,{req_id:41}),
+  line("UserIn","**이대로** 보여요 https://example.com/mine",14,{req_id:141}),
   line("Assistant",ANSWER,14),line("System","턴 종료 · Opus 5.6 · 비용 $0.0123",14)];
 const agent=(id,name,x)=>({id,name,x,y:0,group:null,runtime:"ClaudeCli",description:"",system_prompt:""});
 const project={graph:{workspace:b.dir+"/work",nodes:[agent(1,"dev-lead",0),agent(2,"qa",400)],groups:[],edges:[{from:1,to:2}]},
@@ -82,7 +83,7 @@ const looks=async p=>{await come(p);return p.js(()=>{
 });};
 // Pressed where it can be seen: a tap doesn't know that the message box covers the end of the log.
 const press=async(p,sel,what)=>{await p.js(sel=>{document.querySelector(sel).scrollIntoView({block:"center"});},sel);await wait(100);await p.tap(sel,what);};
-const last=".msg.answer:last-child ",answer=`#log ${last}`;
+const answer=`#log .p-answer[data-seq="${LINES.length-2}"] `;
 let failed=0;const t0=Date.now();
 async function look(g,[w,h]){
   const p=await fx.page(w,h),size=`${w}x${h}`,shot=what=>p.shot(`${size}-읽기-${what}`);
@@ -96,32 +97,32 @@ async function look(g,[w,h]){
   assert.ok(words.length===2);assert.deepEqual(await looks(p),[],`${size} 긴 단위`);assert.ok(await p.js(()=>{const l=document.querySelector("#log");return l.scrollWidth<=l.clientWidth;}));
   await p.js((sel,words)=>{[...document.querySelectorAll(sel)].forEach((e,i)=>{e.textContent=words[i];});},answer+".chart>.h,"+answer+".unit",words);
   await p.js(()=>{document.querySelector("#log").scrollTop=1e9;});await wait(100);await shot("끝");
-  await see("#log .msg.peer","한-줄-알림");
+  await press(p,"#log .p-between .p-fold","주고받은 말 2개");await p.shows("#log .msg.peer","봐 주세요");await see("#log .msg.peer","한-줄-알림");
   const page=await p.text("#log");
   assert.ok(!page.includes("턴 종료 ·")&&!page.includes("비용"),"턴 종료 줄");
   assert.deepEqual(await p.js(sel=>[...document.querySelectorAll(sel)].map(a=>[a.textContent,a.href,a.target,a.rel]),answer+"a"),
     [["https://doc.rust-lang.org/std/","https://doc.rust-lang.org/std/"],["설명서","https://example.com/guide"],["github.com","https://example.net/x"],["그림: 첫 화면","https://example.com/a.png"]].map(a=>[...a,"_blank","noopener noreferrer"]));
-  assert.deepEqual(await p.js(()=>[document.querySelectorAll("#log img,#log script").length,document.querySelector(".msg.user:nth-last-child(2) a").textContent]),[0,"https://example.com/mine"]);
+  assert.deepEqual(await p.js(()=>[document.querySelectorAll("#log img,#log script").length,[...document.querySelectorAll("#log .p-me a")].at(-1).textContent]),[0,"https://example.com/mine"]);
   // Really a copy, and of what was received.
   await p.js(()=>{window.copied=[];const real=navigator.clipboard.writeText.bind(navigator.clipboard);navigator.clipboard.writeText=t=>{copied.push(t);return real(t);};});
-  await press(p,answer+".head .copy");await p.shows(answer+".head .copy","복사했어요");
+  await press(p,answer+".p-tail .copy");await p.shows(answer+".p-tail .copy","복사했어요");
   await press(p,answer+".code .copy");await p.shows(answer+".code .copy","복사했어요");
   assert.deepEqual(await p.js(()=>window.copied),[ANSWER,CODE]);
-  await p.shows(answer+".head .copy",/^복사$/,4000);
-  // How the turn ended, at the answer's time.
-  await press(p,answer+".at");await p.shows(answer+".mark","Opus 5.6 · 비용 $0.0123");await see(answer,"턴-끝");
+  await p.shows(answer+".p-tail .copy",/^답 복사$/,4000);
+  // How the turn ended.
+  await press(p,answer+".p-tail .p-fold","실행 정보");await p.shows(answer+".p-run","Opus 5.6 · 비용 $0.0123");await see(answer,"턴-끝");
   // Opened parts, a selection and the place stay when new lines come.
   await press(p,answer+".code .more","전체 보기");await press(p,answer+".flow .more","원문 보기");await p.shows(answer+".flow pre","flowchart TD");await see(answer+".flow","순서도-원문");
-  await press(p,"#log .steps.one .group","파일을 살펴봤어요");await p.shows("#log .steps.one .step","$ ls");await see("#log .steps.one","한-단계-펼침");
-  const state=()=>p.js(sel=>({top:document.querySelector("#log").scrollTop,said:String(getSelection()),code:document.querySelector(sel+".code pre").textContent.split("\n").length,open:document.querySelectorAll("#log .more[aria-expanded=true]").length,step:document.querySelector("#log .steps.one .step").textContent}),answer.replace(":last-child","[data-seq='"+(LINES.length-2)+"']"));
+  await press(p,"#log .p-between .p-fold","작업 1단계");await p.shows("#log .p-steps .step","$ ls");await see("#log .p-steps","한-단계-펼침");
+  const state=()=>p.js(sel=>({top:document.querySelector("#log").scrollTop,said:String(getSelection()),code:document.querySelector(sel+".code pre").textContent.split("\n").length,open:document.querySelectorAll("#log .more[aria-expanded=true]").length,step:document.querySelector("#log .p-steps .step").textContent}),answer);
   await p.js(sel=>{const q=document.querySelector(sel+".quoted");q.scrollIntoView({block:"center"});getSelection().selectAllChildren(q);},answer);await wait(150);
   const was=await state();
   assert.equal(was.code,32);assert.equal(was.open,2);assert.ok(was.top>0&&was.said.includes("2,000바이트"),JSON.stringify(was));
   return {p,size,see,shot,state,was};
 }
 async function after({p,size,see,shot,state,was}){
-  await until("새 줄",()=>p.js(()=>document.querySelector("#log .msg:last-child").textContent.includes("다 했어요")));
-  assert.deepEqual(await state(),was,`${size} 새 줄이 온 뒤`);assert.notEqual(await p.text("#newLines"),null);
+  await until("새 줄",()=>p.js(()=>[...document.querySelectorAll("#log .p-answer")].at(-1).textContent.includes("다 했어요")&&log.came));
+  assert.deepEqual(await state(),was,`${size} 새 줄이 온 뒤`);assert.deepEqual(await p.js(()=>[document.querySelector("#send").getAttribute("aria-label"),!!document.querySelector("#send .p-news")]),["맨 아래로",true]);
   assert.deepEqual(await looks(p),[]);await shot("새-글이-와도");
   // Turned: laid out anew, with the same parts open and the same text at the top.
   const seen=()=>p.js(()=>log.reading.key);

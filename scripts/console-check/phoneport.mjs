@@ -16,7 +16,7 @@ export function phonePage(){
   const hash=createHash("sha256").update(script).digest("base64");
   return {html,policy:`default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`};
 }
-const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+(\/flow)?|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|steer|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/]];
+const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+(\/flow)?|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|steer|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/],["POST",/^\/api\/(uploads|drawing\/flow)$/],["PUT",/^\/api\/uploads\/\w+$/],["DELETE",/^\/api\/uploads\/\w+$/]];
 const STATUS=["running","questions","errors","retrying","limited","paused"];
 const only=(o,keys)=>Object.fromEntries(keys.filter(k=>k in o).map(k=>[k,o[k]]));
 const listen=(server,port)=>new Promise((ok,no)=>{server.once("error",no);server.listen(port,"127.0.0.1",()=>ok(server.address().port));});
@@ -26,14 +26,15 @@ export class FakePort{
   // `backend.call(method, path, body)` asks the backend with the master token. `unopened`: the
   // graphs to show as not opened yet.
   constructor(backend){this.backend=backend;this.devices=new Map();this.codes=new Set();this.turned=null;this.unopened=new Set();
-    this.server=http.createServer((q,s)=>{const parts=[];q.on("data",c=>parts.push(c));q.on("end",()=>this.answer(q,Buffer.concat(parts).toString()).catch(e=>[500,{error:"백엔드에서 오류가 났어요",code:"error",why:String(e)}]).then(([status,body,head])=>{
+    this.server=http.createServer((q,s)=>{const parts=[];q.on("data",c=>parts.push(c));q.on("end",()=>this.answer(q,Buffer.concat(parts)).catch(e=>[500,{error:"백엔드에서 오류가 났어요",code:"error",why:String(e)}]).then(([status,body,head])=>{
       s.writeHead(status,{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Content-Type":"application/json",...head});s.end(typeof body==="string"?body:JSON.stringify(body));}));});}
   async start(){this.host=`127.0.0.1:${await listen(this.server,0)}`;}
   stop(){return shut(this.server);}
   async code(){const code=[...randomBytes(8)].map(b=>"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[b%32]).join("");this.codes.clear();this.codes.add(code);return code;}
   async drop(id){this.devices.delete(id);}
   async known(id){return this.devices.has(id);}
-  async answer(q,text){
+  async answer(q,bytes){
+    const piece=q.headers["content-type"]==="application/octet-stream",text=piece?"":bytes.toString();
     const no=(status,code,error)=>[status,{error,code}],p=q.url.split("?")[0];
     // `turned`: every request is turned away, as while stopped or getting ready.
     if(this.turned)return no(...this.turned);
@@ -61,7 +62,7 @@ export class FakePort{
     else if(shut&&p.endsWith("/brief"))return [200,{open:false,name:"열지 않은 그래프",auto_resume:true}];
     else if(shut)return no(409,"graph_closed","아직 열지 않은 그래프예요");
     let j;
-    try{j=await this.backend.call(q.method,q.url,text?JSON.parse(text):undefined);}
+    try{j=await this.backend.call(q.method,q.url,piece?bytes:text?JSON.parse(text):undefined);}
     catch(e){const m=/ (\d{3}) (\{.*)$/s.exec(e.message);if(!m)throw e;return [+m[1],{code:"refused",...JSON.parse(m[2])}];}
     if(p==="/api/ping")j={...only(j,["ok","started_ms","build_id","app_version"]),access:"phone"};
     if(p==="/api/graphs")j={index:{graphs:j.index.graphs.map(g=>only(g,["id","name"]))},status:Object.fromEntries(Object.entries(j.status).filter(([id])=>!this.unopened.has(id)).map(([id,s])=>[id,only(s,STATUS)])),inbox_rev:j.inbox_rev,started_ms:j.started_ms};
