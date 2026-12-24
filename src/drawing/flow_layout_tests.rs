@@ -26,8 +26,9 @@ fn flow(code: &str) -> Flow {
 }
 
 pub fn placed(flow: &Flow) -> Layout {
-    let texts = measure(flow, &Font { width: &width, line_height: 20. }, &Font { width: &width, line_height: 18. });
-    lay_out(flow, texts)
+    let texts =
+        measure(flow, &Font { width: &width, line_height: 20. }, &Font { width: &width, line_height: 18. }, &APP);
+    lay_out(flow, texts, &APP)
 }
 
 fn overlap(a: &Rect, b: &Rect) -> bool {
@@ -291,7 +292,7 @@ fn forty() -> String {
     code
 }
 
-fn chain() -> String {
+pub fn chain() -> String {
     let mut code = String::from("flowchart TD\n");
     (1..40).for_each(|i| code += &format!("n{} --> n{i}\n", i - 1));
     (0..41).for_each(|i| code += &format!("n{} -->|\"{i}\"| n{}\n", i * 13 % 40, i * 29 % 40));
@@ -420,7 +421,7 @@ fn a_full_chart_holds() {
 }
 
 /// Charts with as many edges as there can be.
-fn full_charts() -> Vec<(&'static str, String)> {
+pub fn full_charts() -> Vec<(&'static str, String)> {
     let chart = |edge: &dyn Fn(usize) -> String| {
         let nodes: String = (0..MAX_NODES).map(|i| format!("n{i}[\"{}\"]\n", "가".repeat(60))).collect();
         format!("flowchart TD\n{nodes}{}", (0..MAX_EDGES).map(edge).collect::<String>())
@@ -535,7 +536,7 @@ fn texts_break_at_spaces_first_and_are_never_cut() {
     let l = placed(&f);
     let widest = |b: &Block| b.lines.iter().map(|l| width(l)).fold(0., f32::max);
     let (node, edge) = (widest(&l.nodes[0]), widest(l.edges[0].text.as_ref().unwrap()));
-    assert!((200. ..=NODE_TEXT_WIDTH).contains(&node) && (120. ..=EDGE_TEXT_WIDTH).contains(&edge), "{node}, {edge}");
+    assert!((200. ..=APP.node_text).contains(&node) && (120. ..=APP.edge_text).contains(&edge), "{node}, {edge}");
 }
 
 /// Edges lead down (or to the right), those that close a cycle back, and the arrows are where they
@@ -561,7 +562,7 @@ fn parts_stand_in_rows() {
     assert!(y(0) == y(1) && y(1) == y(2) && y(3) > y(2));
     let many: String = (0..MAX_NODES).map(|i| format!("n{i}[\"할 일 {i}\"]\n")).collect();
     let l = placed(&flow(&format!("flowchart TD\n{many}")));
-    assert!(l.width <= ROW_WIDTH + 2. * MARGIN && l.height > 300., "{} x {}", l.width, l.height);
+    assert!(l.width <= APP.row + 2. * MARGIN && l.height > 300., "{} x {}", l.width, l.height);
 }
 
 fn decisions() -> String {
@@ -594,6 +595,20 @@ pub fn samples() -> Vec<(&'static str, String)> {
         ),
     ];
     samples.map(|(name, code)| (name, code.to_string())).into()
+}
+
+/// The app's pictures are the ones of before the phone had widths of its own, to the last point.
+#[test]
+fn the_apps_pictures_are_as_they_were() {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (_, code) in samples() {
+        for code in [code.to_string(), code.replace("flowchart TD", "flowchart LR")] {
+            for b in format!("{:?}", placed(&flow(&code))).bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    assert_eq!(hash, 0x86aa_8aed_1ab5_7db5, "{hash:#x}");
 }
 
 /// Pictures to look at: `WOVI_FLOW_SHOTS=<folder> cargo test flow_layout -- --ignored pictures`.

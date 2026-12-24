@@ -196,7 +196,7 @@ function forget(message){
     for(const k of ours)all.removeItem(k);
   }catch(e){}
   Object.assign(conn,{since:null,kind:null,message:"",okAt:null,failures:0});
-  clearTimeout(timer);clearScreen();
+  clearTimeout(timer);dropFlows();clearScreen();
   showConnect({message:connect.code?null:message,code:connect.code});renderConn();
 }
 // The screen that connects. `asking`: it waits for `연결하기`, and nothing goes out before.

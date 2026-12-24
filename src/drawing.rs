@@ -8,8 +8,8 @@ pub mod chart_layout;
 pub mod fence;
 pub mod figure;
 pub mod flow;
-#[cfg(any(feature = "gui", test))]
 pub mod flow_layout;
+pub mod flow_text;
 #[cfg(any(feature = "gui", test))]
 pub mod flow_view;
 pub mod guide;

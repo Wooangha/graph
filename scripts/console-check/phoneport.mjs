@@ -85,7 +85,7 @@ export const OTHERS={
 };
 export class Front{
   // `meddle(q)` may answer what becomes of a request: `lose` (done, but its answer never comes),
-  // `cut` (it never arrives), or a number: it is held up that many ms.
+  // `cut` (it never arrives), a number: it is held up that many ms, or [status, body]: that is the answer.
   constructor(port){this.to=port;this.log=[];this.strange=[];this.meddle=()=>null;}
   async start(){this.server=http.createServer((q,s)=>this.pass(q,s));this.port=await listen(this.server,this.port||0);this.url=`http://127.0.0.1:${this.port}/`;}
   stop(){const s=this.server;this.server=null;return s?shut(s):null;}
@@ -100,6 +100,7 @@ export class Front{
   async pass(q,s){
     const how=this.meddle(q);
     if(how==="cut"){q.socket.destroy();return;}
+    if(Array.isArray(how)){this.log.push({at:Date.now(),method:q.method,path:q.url,auth:!!q.headers.authorization});q.resume();q.on("end",()=>{s.writeHead(how[0],{"Content-Type":"application/json"});s.end(JSON.stringify(how[1]));});return;}
     if(typeof how==="number")await new Promise(r=>setTimeout(r,how));
     this.log.push({at:Date.now(),method:q.method,path:q.url,auth:!!q.headers.authorization});
     const [host,port]=(this.to.upstream||this.to.host).split(":");
