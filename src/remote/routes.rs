@@ -29,9 +29,11 @@ pub(super) fn changes_state(method: &tiny_http::Method, segs: &[&str]) -> bool {
     // Waits for changes and makes none; hears of the stop by itself.
     let polls = matches!(segs, ["api", "mirror"] | ["api", "g", _, "mirror"]);
     // Nothing of these is in the last save: the stop itself, the CLIs and their check, the
-    // terminal, and files that are on the disk when the call answers.
-    let not_saved =
-        matches!(segs, ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments" | "phone", ..]);
+    // terminal, files that are on the disk when the call answers, and drawings, which nothing keeps.
+    let not_saved = matches!(
+        segs,
+        ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments" | "phone" | "drawing", ..]
+    );
     !polls && !not_saved
 }
 
@@ -51,6 +53,10 @@ pub(super) fn route<'a>(
     use tiny_http::Method::{Get, Post, Put};
     if matches!((method, segs), (Get, ["api", "models"])) {
         return serde_json::to_value(crate::model::model_catalog()).map_err(|e| api_err(500, e.to_string()));
+    }
+    // Words in, places out: it needs no graph, and holds up nobody.
+    if matches!((method, segs), (Post, ["api", "drawing", "flow"])) {
+        return super::drawing::flow(body);
     }
     let hub = hub();
     let internal = |e: anyhow::Error| api_err(400, format!("{e:#}"));

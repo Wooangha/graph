@@ -110,7 +110,8 @@ impl Slot {
         }
         if self.start() {
             let (flow, texts) = (key.flow.clone(), measure(&key.flow, &key.font, window));
-            let job = cx.background_executor().spawn(async move { flow_layout::lay_out(&flow, texts) });
+            let job =
+                cx.background_executor().spawn(async move { flow_layout::lay_out(&flow, texts, &flow_layout::APP) });
             let this = self.clone();
             cx.spawn(async move |cx| {
                 this.layout.set(job.await.into()).ok();
@@ -141,7 +142,7 @@ impl Slot {
 fn measure(flow: &Flow, font: &Font, window: &Window) -> Texts {
     let width = |text: &str| f32::from(shape(text, font, FS_BODY_SM, MUTED, window).width);
     let font = flow_layout::Font { width: &width, line_height: LINE_HEIGHT };
-    flow_layout::measure(flow, &font, &font)
+    flow_layout::measure(flow, &font, &font, &flow_layout::APP)
 }
 
 fn shape(text: &str, font: &Font, size: f32, color: u32, window: &Window) -> ShapedLine {
@@ -591,7 +592,7 @@ mod tests {
     fn laid_out(flow: &Flow) -> Layout {
         let width = |text: &str| 8. * text.chars().count() as f32;
         let font = flow_layout::Font { width: &width, line_height: LINE_HEIGHT };
-        flow_layout::lay_out(flow, flow_layout::measure(flow, &font, &font))
+        flow_layout::lay_out(flow, flow_layout::measure(flow, &font, &font, &flow_layout::APP), &flow_layout::APP)
     }
 
     /// The job of `slot` ends.

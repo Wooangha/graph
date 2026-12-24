@@ -35,6 +35,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ),
     (r#"Get ["api", "daemon", "log"]"#, &["GET daemon/log"]),
     (r#"Get ["api", "quota", "claude"]"#, &["GET quota/claude"]),
+    (r#"Post ["api", "drawing", "flow"]"#, &["POST drawing/flow"]),
     (r#"Post ["api", "attachments"]"#, &["POST attachments"]),
     (r#"Get ["api", "graphs"]"#, &["GET graphs"]),
     (r#"Get ["api", "inbox"]"#, &["GET inbox"]),
@@ -141,6 +142,7 @@ const ALLOWED: &[&str] = &[
     "POST /api/uploads",
     "PUT /api/uploads/{id}",
     "DELETE /api/uploads/{id}",
+    "POST /api/drawing/flow",
     "DELETE /api/phone/me",
 ];
 
@@ -382,7 +384,7 @@ fn what_a_phone_gets_has_nothing_private_in_it() {
     let mut asks = asks(&p);
     asks.sort_by_key(|a| a.method != "GET");
     for Ask { method, path } in asks.iter().filter(|a| is_allowed(&p, &a.method, &a.path)) {
-        let body = json!({ "content": "x", "text": "yes", "working_on": 900 });
+        let body = json!({ "content": "x", "text": "yes", "working_on": 900, "code": "flowchart TD\na --> b" });
         let r = p.ask(method, path, if method == "GET" { Value::Null } else { body });
         assert!(matches!(r.status, 200 | 409), "{method} {path}: {} {}", r.status, r.body);
         assert!(!r.body.contains(SECRET) && !r.head.contains(SECRET), "{method} {path}: {}", r.body);

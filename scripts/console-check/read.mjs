@@ -86,10 +86,10 @@ async function look(g,[w,h]){
   await p.shows("#log","끝이에요");
   // Each part of the answer in a picture.
   const see=async(sel,what)=>{await p.js(sel=>{document.querySelector(sel).scrollIntoView({block:"start"});},sel);await wait(120);assert.deepEqual(await looks(p),[],`${size} ${what}`);await shot(what);};
-  await see(answer,"제목과-목록");await see(answer+".code","코드");await see(answer+".tbl","표");await see(answer+".chart","차트");await see(answer+".card","순서도-카드");
+  await see(answer,"제목과-목록");await see(answer+".code","코드");await see(answer+".tbl","표");await see(answer+".chart","차트");await p.js(sel=>{document.querySelector(sel+".flow-slot").scrollIntoView();},answer);await until("순서도 그림",()=>p.js(sel=>!!document.querySelector(sel+".flow svg"),answer));await see(answer+".flow","순서도");
   // One long word anywhere in a drawing's words doesn't widen the page.
   const words=await p.js(sel=>[...document.querySelectorAll(sel)].map(e=>{const was=e.textContent;e.textContent="a".repeat(400);return was;}),answer+".chart>.h,"+answer+".unit");
-  assert.ok(words.length===3);assert.deepEqual(await looks(p),[],`${size} 긴 단위`);assert.ok(await p.js(()=>{const l=document.querySelector("#log");return l.scrollWidth<=l.clientWidth;}));
+  assert.ok(words.length===2);assert.deepEqual(await looks(p),[],`${size} 긴 단위`);assert.ok(await p.js(()=>{const l=document.querySelector("#log");return l.scrollWidth<=l.clientWidth;}));
   await p.js((sel,words)=>{[...document.querySelectorAll(sel)].forEach((e,i)=>{e.textContent=words[i];});},answer+".chart>.h,"+answer+".unit",words);
   await p.js(()=>{document.querySelector("#log").scrollTop=1e9;});await wait(100);await shot("끝");
   await see("#log .msg.peer","한-줄-알림");
@@ -107,7 +107,7 @@ async function look(g,[w,h]){
   // How the turn ended, at the answer's time.
   await press(p,answer+".at");await p.shows(answer+".mark","Opus 5.6 · 비용 $0.0123");await see(answer,"턴-끝");
   // Opened parts, a selection and the place stay when new lines come.
-  await press(p,answer+".code .more","전체 보기");await press(p,answer+".card .more","원문 보기");await p.shows(answer+".card pre","flowchart TD");await see(answer+".card","순서도-원문");
+  await press(p,answer+".code .more","전체 보기");await press(p,answer+".flow .more","원문 보기");await p.shows(answer+".flow pre","flowchart TD");await see(answer+".flow","순서도-원문");
   await press(p,"#log .steps.one .group","파일을 살펴봤어요");await p.shows("#log .steps.one .step","$ ls");await see("#log .steps.one","한-단계-펼침");
   const state=()=>p.js(sel=>({top:document.querySelector("#log").scrollTop,said:String(getSelection()),code:document.querySelector(sel+".code pre").textContent.split("\n").length,open:document.querySelectorAll("#log .more[aria-expanded=true]").length,step:document.querySelector("#log .steps.one .step").textContent}),answer.replace(":last-child","[data-seq='"+(LINES.length-2)+"']"));
   await p.js(sel=>{const q=document.querySelector(sel+".quoted");q.scrollIntoView({block:"center"});getSelection().selectAllChildren(q);},answer);await wait(150);

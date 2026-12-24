@@ -285,6 +285,37 @@ dialog .acts{display:flex;gap:8px;justify-content:flex-end}
 .md th{background:var(--card)}
 .md .chart table{margin:8px 10px 4px}
 button.copy{flex:none;border:0;background:none;color:var(--muted);font-size:12px;padding:4px 8px}
+/* A flowchart (docs/phone-screens-spec.md 12.4): never wider than its answer, it goes sideways in its own box. */
+.flow,.flow-big{--card:#262522;--up:#302e2b;--text:#efebe5;--soft:#c9c3ba;--muted:#a19a90}
+.flow-slot{min-width:0}
+.flow{background:var(--card);border-radius:18px;padding:12px 12px 4px;color:var(--text)}
+.flow-note{padding:8px 0 16px;text-align:center;font-size:13px;color:var(--muted)}
+.flow-wide{overflow:auto hidden;overscroll-behavior-x:contain;scrollbar-width:none;border-radius:6px}
+.flow-wide.after{mask-image:linear-gradient(to left,transparent,#000 28px)}
+.flow-wide.before{mask-image:linear-gradient(to right,transparent,#000 28px)}
+.flow-wide.before.after{mask-image:linear-gradient(to right,transparent,#000 28px calc(100% - 28px),transparent)}
+.flow svg,.flow-big svg{display:block;margin:0 auto;flex:none;-webkit-text-size-adjust:none;text-size-adjust:none}
+.flow svg text,.flow-big svg text{white-space:pre;fill:var(--text);font-size:13.5px;font-weight:400}
+.flow svg .said,.flow-big svg .said{fill:var(--muted);font-size:12.5px}
+.flow svg .line,.flow-big svg .line{fill:none;stroke:#8d857b;stroke-width:1.6;stroke-linejoin:round}
+.flow svg .dotted,.flow-big svg .dotted{stroke-dasharray:4 4}
+.flow svg .behind,.flow-big svg .behind{fill:var(--card)}
+.flow svg .box,.flow-big svg .box{fill:#33302d;stroke:#5a554e}
+.flow svg .diamond,.flow-big svg .diamond{fill:#3a2a22;stroke:#d97757;stroke-width:1.4;stroke-linejoin:round}
+.flow-foot{display:flex;justify-content:space-between;gap:8px}
+.md .flow-foot button.more{margin:0;color:var(--soft)}
+.flow .code{border-width:1px 0 0;border-radius:0;margin:0 -12px;background:none}
+.md .flow-slot .card .unit:empty::before{content:"\a0"}
+.md .flow-again{margin:0 6px 6px}
+.flow-big{width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:var(--card);outline:0}
+.flow-big[open]{display:flex;flex-direction:column}
+.flow-bar{flex:none;display:flex;align-items:center;gap:4px;padding:calc(6px + env(safe-area-inset-top)) max(6px,env(safe-area-inset-right)) 6px max(16px,env(safe-area-inset-left));border-bottom:1px solid var(--line)}
+.flow-bar b{flex:1;font-weight:650}
+.flow-bar button{width:44px;height:44px;padding:0;border:0;border-radius:14px;background:none;color:var(--soft);font-size:20px}
+.flow-bar button:active:not(:disabled){background:var(--up)}
+.flow-size{min-width:44px;text-align:center;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.flow-room{flex:1;min-height:0;overflow:auto;display:flex;padding:16px max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));outline:0}
+.flow-room svg{margin:auto}
 /* The chat's quieter lines (docs/mobile-spec.md 11.5). */
 .msg.answer .head{display:flex;align-items:center;gap:8px}
 .msg .at{flex:none;margin-right:auto;font-size:12px;color:var(--muted)}

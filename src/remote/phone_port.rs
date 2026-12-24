@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, MutexGuard, PoisonError, Weak};
 
+use super::drawing::{self, Drawing, Drawings};
 use super::server::{PHONE_CONSOLE, console_response, response};
 use super::uploads::{MAX_CHUNK, Sending, Uploads};
 use super::*;
@@ -32,6 +33,7 @@ type Reply = tiny_http::Response<std::io::Cursor<Vec<u8>>>;
 pub struct PhonePort {
     link: PhoneLink,
     pub(super) uploads: Uploads,
+    drawings: Drawings,
     /// Taken before anything `link` locks.
     port: Mutex<Port>,
     changed: Condvar,
@@ -58,6 +60,7 @@ impl PhonePort {
         Arc::new(Self {
             link,
             uploads: Uploads::new(store),
+            drawings: Drawings::default(),
             port: Mutex::default(),
             changed: Condvar::new(),
             running: Arc::default(),
@@ -313,6 +316,10 @@ impl PhonePort {
                     let sending = self.uploads.begin_chunk(device).ok_or(No::BUSY)?;
                     Body::Chunk(read_chunk(&mut req)?, sending)
                 }
+                (Asked::Drawing, Some(device)) => {
+                    let place = self.drawings.begin(device).ok_or(No::BUSY)?;
+                    Body::Drawing(read_json(&mut req, &asked)?, place)
+                }
                 _ => Body::Json(read_json(&mut req, &asked)?),
             };
             turn = turn.take().or_else(|| Turn::take(&self.running));
@@ -403,7 +410,7 @@ impl PhonePort {
         body: &Body,
     ) -> Result<Value, No> {
         let (body, chunk) = match body {
-            Body::Json(body) => (body, None),
+            Body::Json(body) | Body::Drawing(body, _) => (body, None),
             Body::Chunk(bytes, _) => (&Value::Null, Some(bytes)),
         };
         let text = |key: &str| body[key].as_str().unwrap_or_default();
@@ -471,6 +478,7 @@ impl PhonePort {
                 let asked = LogQuery::parse(query)?.without_details();
                 Ok(log(&node_log(&loaded(hub, graph)?.rt, number(node)?, &asked)?))
             }
+            Asked::Drawing => Ok(drawing::flow(body)?),
             Asked::Do(graph, act) => self.change(&*loaded(hub, graph)?, device, act, body),
             Asked::NewUpload => self.uploads.create(
                 device,
@@ -629,6 +637,7 @@ enum Asked<'a> {
     Flow(&'a str, &'a str),
     Log(&'a str, &'a str),
     Do(&'a str, Act<'a>),
+    Drawing,
     NewUpload,
     Chunk(&'a str),
     DropUpload(&'a str),
@@ -671,6 +680,7 @@ impl<'a> Asked<'a> {
             (Post, ["api", "g", graph, "request", id, "retry"]) => Self::Do(graph, Act::Retry(id)),
             (Post, ["api", "g", graph, "stop_all"]) => Self::Do(graph, Act::StopAll),
             (Post, ["api", "g", graph, "continue"]) => Self::Do(graph, Act::Continue),
+            (Post, ["api", "drawing", "flow"]) => Self::Drawing,
             (Post, ["api", "uploads"]) => Self::NewUpload,
             (Put, ["api", "uploads", id]) => Self::Chunk(id),
             (Delete, ["api", "uploads", id]) => Self::DropUpload(id),
@@ -690,6 +700,8 @@ enum Body<'a> {
     Json(Value),
     /// A piece of a file, and its place among those of its device.
     Chunk(Vec<u8>, #[expect(dead_code, reason = "held until the answer is there")] Sending<'a>),
+    /// A flowchart, and its place among those of its device.
+    Drawing(Value, #[expect(dead_code, reason = "held until the answer is there")] Drawing<'a>),
 }
 
 /// A refusal, for the person (`text`) and for the page (`code`).
@@ -745,8 +757,12 @@ impl From<(u16, String)> for No {
         let for_user = text.chars().any(|c| ('가'..='힣').contains(&c));
         match status {
             404 => Self::missing(),
-            400 | 409 if for_user => {
-                let code = if status == 400 { "unreadable" } else { "conflict" };
+            400 | 409 | 422 if for_user => {
+                let code = match status {
+                    400 => "unreadable",
+                    409 => "conflict",
+                    _ => "not_drawn",
+                };
                 Self { status, code, text: text.into(), uploads: Vec::new() }
             }
             400 => Self::unreadable(),
