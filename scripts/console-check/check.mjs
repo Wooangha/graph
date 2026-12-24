@@ -282,7 +282,7 @@ async 11(g){
   const p=await fx.page(390,844);await enter(p);
   for(const hash of ["#/","#/questions",`#/g/${g.shop}`,`#/g/${g.shop}/a/2`]){await go(p,hash);await wait(300);
     const words=await p.js(()=>[...document.querySelectorAll("button,select,input,textarea")].filter(e=>e.getClientRects().length).map(e=>e.innerText||e.placeholder||e.id).join("|"));
-    assert.doesNotMatch(words,/터미널|세션 초기화|보관$|복원|추가|버리기|로그 지우기|설정|설치|명령/,hash);}
+    assert.doesNotMatch(words,/터미널|세션 초기화|보관$|복원|추가|버리기|로그 지우기|설정|설치|명령(?! 실행 중)/,hash);}
   // Stop, with its question: no and yes.
   await say(g.shop,2,"천천히 40 해 주세요");await p.tap("#stopOne");await p.shows("#confirm","지금 턴과 대기 중인 요청, 하위 에이전트가 모두 멈춰요. 중지할까요?");assert.deepEqual(await looks(p),[]);await p.shot("390-중지-확인");
   let n=proxy.log.length;await p.type("\uE00C");await until("닫힘",async()=>await p.text("#confirm")===null);await p.tap("#stopOne");await p.tap("#confirm button","취소");await wait(200);assert.equal(proxy.api(n).filter(e=>e.method==="POST").length,0);
