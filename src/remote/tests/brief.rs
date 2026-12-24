@@ -5,46 +5,46 @@ use super::*;
 use crate::runtime::health::FailureKind;
 use crate::runtime::{LogEntry, Request, RequestStatus, RetryState, Status};
 
-type Answer = Result<Value, (u16, String)>;
+pub(super) type Answer = Result<Value, (u16, String)>;
 
-fn call(f: &Fixture, method: &str, path: &str) -> Answer {
+pub(super) fn call(f: &Fixture, method: &str, path: &str) -> Answer {
     client(f).call(method, path, None).map_err(|e| {
         let e = e.downcast::<RemoteApiError>().expect("an answer");
         (e.status, e.message)
     })
 }
 
-fn gid(f: &Fixture) -> String {
+pub(super) fn gid(f: &Fixture) -> String {
     f.hub.active().unwrap().id.clone()
 }
 
 /// `brief` of the fixture's graph with `query` after the `?`.
-fn brief(f: &Fixture, query: &str) -> Value {
+pub(super) fn brief(f: &Fixture, query: &str) -> Value {
     call(f, "GET", &format!("/api/g/{}/brief?{query}", gid(f))).unwrap()
 }
 
 /// The fixture's agent as the list has it.
-fn boss(f: &Fixture) -> Value {
+pub(super) fn boss(f: &Fixture) -> Value {
     brief(f, "")["nodes"][0].clone()
 }
 
 /// Changes the fixture's agent.
-fn set(f: &Fixture, change: impl FnOnce(&mut crate::runtime::NodeState)) {
+pub(super) fn set(f: &Fixture, change: impl FnOnce(&mut crate::runtime::NodeState)) {
     change(f.rt.lock().nodes.get_mut(&f.node).unwrap());
 }
 
 /// A message to `id` that waits: an agent at work, as an idle one would refuse it (a fixture's
 /// agents have no turns).
-fn waits(f: &Fixture, id: u64, text: &str) -> u64 {
+pub(super) fn waits(f: &Fixture, id: u64, text: &str) -> u64 {
     f.rt.lock().nodes.get_mut(&id).unwrap().status = Status::Running;
     f.rt.user_message(id, text.into()).unwrap().request_id
 }
 
 /// The turn a fixture's agent runs when it is made to: it has finished none.
-const TURN: u64 = 0;
+pub(super) const TURN: u64 = 0;
 
 /// A turn runs and has written `lines`.
-fn running(f: &Fixture, lines: Vec<LogEntry>) {
+pub(super) fn running(f: &Fixture, lines: Vec<LogEntry>) {
     set(f, |st| {
         st.status = Status::Running;
         assert_eq!(st.running_turn(), Some(TURN));
@@ -55,7 +55,7 @@ fn running(f: &Fixture, lines: Vec<LogEntry>) {
     });
 }
 
-fn line(kind: LogKind, text: &str) -> LogEntry {
+pub(super) fn line(kind: LogKind, text: &str) -> LogEntry {
     LogEntry { kind, text: text.into(), turn_id: Some(TURN), ..Default::default() }
 }
 
@@ -65,7 +65,7 @@ fn now_ms() -> i64 {
 
 /// A fixture whose store has another graph that isn't open, `later`, with work left in it: a
 /// request that waits, and a question to the user.
-fn with_an_unopened_graph() -> (Fixture, String) {
+pub(super) fn with_an_unopened_graph() -> (Fixture, String) {
     let mut first = fixture();
     let later = {
         let store = crate::store::Store::in_dir(first.dir.clone());
@@ -136,7 +136,7 @@ fn only_open_opens_a_graph_with_work_left() {
 #[test]
 fn a_brief_shows_nothing_private() {
     let (f, others) = fixture_with_nodes(1);
-    let message = waits(&f, others[0], "SECRET request");
+    let message = waits(&f, others[0], "제목\nSECRET request");
     boss_asks(&f, 900, 901, &["SECRET option"]);
     {
         let mut s = f.rt.lock();
@@ -149,7 +149,7 @@ fn a_brief_shows_nothing_private() {
             s.nodes.get_mut(&id).unwrap().session_id = Some("SECRET-session".into());
         }
         for r in s.requests.values_mut() {
-            r.content = "SECRET request".into();
+            r.content = "제목\nSECRET request".into();
             r.reply = Some("SECRET reply".into());
         }
         s.requests.get_mut(&901).unwrap().ask.as_mut().unwrap().context = "SECRET context".into();
@@ -159,7 +159,9 @@ fn a_brief_shows_nothing_private() {
     running(&f, vec![line(LogKind::UserIn, "SECRET request"), tool, result, line(LogKind::System, "SECRET")]);
     let b = brief(&f, &format!("node={}", f.node));
     assert!(!b.to_string().contains("SECRET"), "{b}");
-    // The question's first line is there for the list, and nothing else of it.
+    // The question's first line is there for the list, and nothing else of it; and of a request
+    // its title.
+    assert_eq!((&b["jobs"][0]["title"], &b["jobs"][1]["title"]), (&json!("제목"), &json!("제목")));
     assert_eq!(b["nodes"][0]["asks"], "질문 901?");
     f.rt.lock().requests.get_mut(&901).unwrap().open = false;
     let b = brief(&f, &format!("node={}", f.node));
@@ -167,7 +169,7 @@ fn a_brief_shows_nothing_private() {
     assert_eq!(b["nodes"][0]["now"], "Bash");
     // Only the chat that is open has the user's own words that wait there.
     let b = brief(&f, &format!("node={}", others[0]));
-    assert_eq!(b["node"]["waiting"], json!([{ "id": message, "text": "SECRET request" }]));
+    assert_eq!(b["node"]["waiting"], json!([{ "id": message, "text": "제목\nSECRET request" }]));
     assert_eq!(b.to_string().matches("SECRET").count(), 1, "{b}");
 }
 
@@ -558,41 +560,4 @@ fn a_map_has_the_places_the_app_draws_and_a_new_rev_when_they_change() {
     assert_eq!(call(&f, "GET", &format!("/api/g/{later}/map")).unwrap_err().0, 409);
     assert_eq!(call(&f, "GET", "/api/g/nope/map").unwrap_err().0, 404);
     assert!(f.hub.loaded(&later).is_none(), "looking doesn't open it");
-}
-
-/// Criterion 1, and 가.3 of the 2nd round: 20 agents in 8 KB, all at work or all done, with long
-/// names, doings and answers, and every edge lit.
-#[test]
-fn twenty_agents_fit_in_eight_kilobytes() {
-    let (f, others) = fixture_with_nodes(19);
-    let ids: Vec<u64> = others.into_iter().chain([f.node]).collect();
-    {
-        let mut s = f.rt.lock();
-        for (i, id) in ids.iter().enumerate() {
-            // As long as names and doings get: 20 characters, 80 of Korean.
-            s.graph.node_mut(*id).unwrap().name = format!("웹 화면과 서버를 함께 보는 담당 {i:02}");
-            let st = s.nodes.get_mut(id).unwrap();
-            (st.status, st.turns) = (Status::Running, 120);
-            let note = Some("바뀐 모듈의 시험을 다시 돌려요 ".repeat(8));
-            st.log.push(LogEntry { note, ..line(LogKind::Tool, "$ cargo test") });
-        }
-        for (i, pair) in ids.windows(2).enumerate() {
-            let (from, to, id) = (Party::Node(pair[0]), pair[1], 1000 + i as u64);
-            s.requests.insert(id, Request { id, from, to, open: true, ..Default::default() });
-        }
-    }
-    let sizes = || (brief(&f, "").to_string().len(), brief(&f, &format!("node={}", f.node)).to_string().len());
-    let working = sizes();
-    for id in ids {
-        let text = "바뀐모듈의시험을다시돌려요".repeat(8);
-        let ms = now_ms() as u64;
-        let mut s = f.rt.lock();
-        let st = s.nodes.get_mut(&id).unwrap();
-        st.status = Status::Idle;
-        st.log.push(LogEntry { ms, seq: 9, ..line(LogKind::Assistant, &text) });
-    }
-    assert_eq!(boss(&f)["last"].as_str().unwrap().chars().count(), 60);
-    let done = sizes();
-    eprintln!("brief of 20 agents, without and with a chat: at work {working:?}, done {done:?}");
-    assert!([working.0, working.1, done.0, done.1].iter().all(|size| *size <= 8 * 1024), "{working:?} {done:?}");
 }

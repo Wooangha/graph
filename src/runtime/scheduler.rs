@@ -2427,6 +2427,8 @@ mod tests {
                     joined_into: None,
                     added: Vec::new(),
                     words_logged: false,
+                    title: None,
+                    kept: Default::default(),
                 },
             );
             s.nodes.get_mut(&id).unwrap().inbox.push_back(InboxItem::Request(7));

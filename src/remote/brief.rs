@@ -6,15 +6,18 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
-use crate::drawing::{fence, figure};
-use crate::inbox::{plain_text, shorten, view::line_glance};
+use crate::inbox::{plain_text, shorten};
 use crate::model::Graph;
-use crate::runtime::{JoinedMessages, LogKind, NodeState, Request, State};
+use crate::runtime::{JoinedMessages, LogEntry, LogKind, NodeState, Request, State, first_line, title_of};
 
 /// The running turn's last line, in characters.
 const NOW_CHARS: usize = 80;
-/// The first line of an agent's question or last answer.
+/// The first line of an agent's question, its last answer or what it said last in its turn.
 const LINE_CHARS: usize = 60;
+/// How many agents have `says`: those who spoke last (phone-screens spec 2.3).
+const SAYING: usize = 8;
+/// How much of a tool's note is cleaned.
+const NOTE_SEEN: usize = 400;
 /// The end of the text being written that the open chat gets.
 const DRAFT_CHARS: usize = 2000;
 /// How much of a waiting message and of a question the open chat gets.
@@ -29,8 +32,8 @@ const MAX_PAGE: usize = 200;
 
 /// `GET /api/g/{graph}/brief?tag=T&node=N` (spec 3.1). It never opens a graph: opening one can
 /// start its agents, and a screen that only looks must not do that. Nothing here is an agent's
-/// instructions, folder or session, nor a request's text but the user's own waiting messages in
-/// the chat that is open.
+/// instructions, folder or session; of a request's text there is its title, and the user's own
+/// waiting messages in the chat that is open.
 pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResult {
     let asked = query_get(query, "node").map(parse_id).transpose()?;
     let index = hub.index();
@@ -59,6 +62,7 @@ pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResu
         if !live.is_empty() {
             out["live"] = json!(live);
         }
+        super::jobs::add_jobs(&mut out, &s);
         if let Some(id) = asked {
             out["node"] = brief_chat(&s, id);
         }
@@ -82,6 +86,11 @@ fn brief_nodes(s: &State) -> Vec<Value> {
             asking.entry(id).and_modify(|q| *q = if r.id < q.id { r } else { *q }).or_insert(r);
         }
     }
+    let mut saying: Vec<(u64, u64, String)> =
+        s.graph.nodes.iter().filter_map(|n| says(s.nodes.get(&n.id)?).map(|(ms, text)| (ms, n.id, text))).collect();
+    // The larger number where two spoke at once: the same ones each time.
+    saying.sort_unstable_by_key(|(ms, id, _)| std::cmp::Reverse((*ms, *id)));
+    saying.truncate(SAYING);
     let row = |n: &crate::model::AgentNode| {
         let st = s.nodes.get(&n.id);
         // Whatever its length; `/api/graphs` counts only the long ones.
@@ -103,7 +112,10 @@ fn brief_nodes(s: &State) -> Vec<Value> {
         let Some(st) = st else { return v };
         // One line about it, the first of these there is.
         let line = if let Some(q) = asking.get(&n.id) {
-            q.ask.as_ref().and_then(|ask| first_line(&ask.question)).map(|text| ("asks", text, q.created_ms))
+            q.ask
+                .as_ref()
+                .and_then(|ask| first_line(&ask.question, LINE_CHARS))
+                .map(|text| ("asks", text, q.created_ms))
         } else if let Some(now) = doing(st) {
             Some(("now", now, 0))
         } else {
@@ -114,6 +126,12 @@ fn brief_nodes(s: &State) -> Vec<Value> {
             if ms > 0 {
                 v["line_ms"] = ms.into();
             }
+        }
+        if let Some(does) = does(st) {
+            v["does"] = does.into();
+        }
+        if let Some((_, _, says)) = saying.iter().find(|(_, id, _)| *id == n.id) {
+            v["says"] = says.as_str().into();
         }
         for (key, count) in [("queued", st.queued() as u64), ("turns", st.turns as u64)] {
             if count > 0 {
@@ -143,23 +161,86 @@ fn retry_at_ms(st: &NodeState) -> Option<i64> {
     }
 }
 
-/// What the running turn does now, in a few words; never what a tool was given or returned.
-/// `None` when no turn runs, or it has done nothing yet.
+/// The lines of turn `turn`, the newest first. Lines of no turn (a message that came meanwhile)
+/// are in between; before its first line nothing is looked at.
+fn lines_of(st: &NodeState, turn: u64) -> impl Iterator<Item = &LogEntry> {
+    let lines = st.log.iter().rev().take_while(move |e| e.turn_id.is_none_or(|of| of >= turn));
+    lines.filter(move |e| e.turn_id == Some(turn))
+}
+
+fn is_writing(st: &NodeState) -> bool {
+    st.draft.as_ref().is_some_and(|d| !d.text.trim().is_empty())
+}
+
+/// What the running turn does now, in a few words of the CLI's; never what a tool was given or
+/// returned. `None` when no turn runs, or it has done nothing yet. For the wide console: phones
+/// have [`does`].
 fn doing(st: &NodeState) -> Option<String> {
     let turn = st.running_turn()?;
     const WRITING: &str = "답을 쓰는 중";
-    if st.draft.as_ref().is_some_and(|d| !d.text.trim().is_empty()) {
+    if is_writing(st) {
         return Some(WRITING.into());
     }
-    // Lines of no turn (a message that came meanwhile) are in between.
-    let last = st.log.iter().rev().filter(|e| e.turn_id == Some(turn)).find_map(|e| match e.kind {
+    let last = lines_of(st, turn).find_map(|e| match e.kind {
         LogKind::Tool => Some(e.note.as_ref().or(e.tool_name.as_ref()).map_or("도구 사용 중", String::as_str)),
         LogKind::Thinking => Some("생각 중"),
         LogKind::Assistant => Some(WRITING),
         _ => None,
     })?;
-    let line = plain_text(last).split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = plain_text(cut(last, NOTE_SEEN).0).split_whitespace().collect::<Vec<_>>().join(" ");
     Some(shorten(&line, NOW_CHARS))
+}
+
+/// The same in the app's own words (phone-screens spec 2.3): nothing an agent or a CLI wrote.
+fn does(st: &NodeState) -> Option<&'static str> {
+    let turn = st.running_turn()?;
+    const WRITING: &str = "답 쓰는 중";
+    if is_writing(st) {
+        return Some(WRITING);
+    }
+    let last = lines_of(st, turn).find_map(|e| match e.kind {
+        LogKind::Tool => Some(use_of(e.tool_name.as_deref().unwrap_or_default())),
+        LogKind::Thinking => Some(THINKING),
+        LogKind::Assistant => Some(WRITING),
+        _ => None,
+    });
+    Some(last.unwrap_or(THINKING))
+}
+
+const THINKING: &str = "생각하는 중";
+
+/// What a tool is for, by its name. Antigravity puts an address after some.
+fn use_of(tool: &str) -> &'static str {
+    let name = tool.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    match name.strip_prefix("mcp__graph__").unwrap_or(&name) {
+        "bash" | "powershell" | "shell" | "run_command" | "command" | "exec_command" => "명령 실행 중",
+        "read" | "read_file" | "view_file" | "notebookread" => "파일 읽는 중",
+        "grep" | "glob" | "ls" | "grep_search" | "find_by_name" | "list_dir" => "파일 찾는 중",
+        "edit"
+        | "write"
+        | "write_file"
+        | "edit_file"
+        | "multiedit"
+        | "notebookedit"
+        | "replace_file_content"
+        | "apply_patch"
+        | "write_to_file" => "파일 고치는 중",
+        "send_message" | "post_group" => "일 맡기는 중",
+        "notify" => "소식 전하는 중",
+        "reply_message" => "답 보내는 중",
+        "ask" => "물어보는 중",
+        "spawn_node" | "spawn_group" | "add_member" | "archive_node" | "archive_group" | "create_graph"
+        | "edit_graph" => "그래프 고치는 중",
+        "websearch" | "webfetch" | "web_search" => "웹에서 찾는 중",
+        name if crate::runtime::names_web_tool(name) => "웹에서 찾는 중",
+        _ => "도구 쓰는 중",
+    }
+}
+
+/// When the agent said something in its running turn, and the first line of it: the last such.
+fn says(st: &NodeState) -> Option<(u64, String)> {
+    let said = lines_of(st, st.running_turn()?).filter(|e| e.kind == LogKind::Assistant);
+    said.filter_map(|e| Some((e.ms, first_line(&e.text, LINE_CHARS)?))).next()
 }
 
 /// The first line of what the agent said last, to whom it answers or in its chat, and when (0: an
@@ -175,19 +256,7 @@ fn last_answer(st: &NodeState) -> Option<(String, i64)> {
             return None;
         }
         let body = if e.kind == LogKind::ReplyOut { crate::runtime::reply_body(e) } else { &e.text };
-        Some((first_line(body)?, i64::try_from(e.ms).unwrap_or_default()))
-    })
-}
-
-/// The first line of `text` that has something on it, without the marks of its markdown.
-fn first_line(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    (0..lines.len()).find_map(|at| {
-        if let Some(code) = fence::block(&lines, at, false) {
-            let drawing = figure::Lang::of(code.lang, code.item.is_some()).is_some();
-            return Some(if drawing { "그림" } else { "코드" }.to_string());
-        }
-        line_glance(lines[at]).map(|line| shorten(&line, LINE_CHARS))
+        Some((first_line(body, LINE_CHARS)?, i64::try_from(e.ms).unwrap_or_default()))
     })
 }
 
@@ -348,6 +417,12 @@ fn request_card(s: &State, joined: &JoinedMessages, r: &Request) -> Value {
     });
     if let Party::Node(id) = r.from {
         v["from_id"] = id.into();
+    }
+    if let Some(title) = title_of(&s.graph, r) {
+        v["title"] = title.into();
+    }
+    if let Some(parent) = r.parent.filter(|p| s.requests.contains_key(p)) {
+        v["parent"] = parent.into();
     }
     if let Some(ms) = r.finished_ms {
         v["finished_ms"] = ms.into();

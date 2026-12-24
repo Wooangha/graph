@@ -39,19 +39,20 @@
 - 받는 에이전트에게는 전하지 않는다. 그래서 글의 뜻이 제목에만 있으면 안 되고, 도구의 설명이 그것을 말한다.
 - 다시 보내기(`/request/{id}/retry`)는 사용자의 새 요청이라 제목이 없다.
 - `ask`, `notify`, `spawn_node`에는 넣지 않는다. 질문은 질문의 첫 줄이 제목이다.
-- 도구 정의에서 `send_message`의 `required`는 `["target", "title", "content"]`다. **서버는 없어도 받는다.** 도구 정의를 옛것으로 가진 세션도 그대로 되고, 새 세션은 거의 늘 적게 된다. 업데이트를 넘어 이어진 세션에서 CLI가 스스로 막는지는 확인하지 못했다(2.7절 11). 막으면 `required`에서 뺀다. `post_group`은 `fyi`가 있어 `required`에 넣지 않는다.
+- 도구 정의의 `required`에는 `title`을 **넣지 않는다**(head의 결정, 요청 564). 제목이 빠졌을 때 CLI가 호출을 스스로 막는지 확인하려면 계정 사용량을 써야 하고, 막히면 에이전트끼리의 일이 끊긴다. 대신 설명의 첫머리에서 늘 적으라고 말한다. 없어도 받고, 그때는 2.2절로 고른다.
 
 도구의 글(영어, 그대로 쓴다):
 
 ```
 send_message.title:
-"What you ask for, in a few words: the user sees it as the name of this work. Name the work and
+"Always give one. What you ask for, in a few words: the user sees it as the name of this work. Name the work and
 what it is about, in the user's language, up to 30 characters, like \"첨부 올리기 검토\" or
 \"Fix the login test\". No request ids, paths, greetings or markdown. The peer doesn't see it, so
 say everything in `content` too."
 
 post_group.title:
-"What you ask for, in a few words, as the user will see it (see send_message). Not for `fyi`."
+"Always give one, but not with `fyi`. What you ask for, in a few words, as the user will see it
+(see send_message)."
 ```
 
 시스템 글(`system_text`)은 바꾸지 않는다. 바뀌면 이어지는 세션마다 지시사항이 다시 간다.
@@ -202,7 +203,7 @@ PC 앱에 넣을 자리(이번에는 하지 않는다): 타임라인 카드의 �
 ### 2.7 완료 기준 (단위 가)
 
 `자(CI)`는 자동 시험이다.
-1. 자(CI): `send_message`와 `post_group`의 제목이 저장되고 다시 켜도 남는다. 41자, 줄바꿈, 숨은 문자, `U+3164`뿐인 제목, `**`, 빈 글, 숫자, 빠진 것으로 불러도 요청이 만들어진다. 받는 에이전트의 프롬프트에 제목이 없다. 옛 상태 파일이 열리고, 제목 없는 요청을 저장한 파일에 `title` 칸이 없다. 도구 정의의 `required`에 `title`이 있다. `POST message`의 본문에 `title`을 넣어도 저장되지 않는다.
+1. 자(CI): `send_message`와 `post_group`의 제목이 저장되고 다시 켜도 남는다. 41자, 줄바꿈, 숨은 문자, `U+3164`뿐인 제목, `**`, 빈 글, 숫자, 빠진 것으로 불러도 요청이 만들어진다. 받는 에이전트의 프롬프트에 제목이 없다. 옛 상태 파일이 열리고, 제목 없는 요청을 저장한 파일에 `title` 칸이 없다. 두 도구의 정의에 `title`이 있고 `required`에는 없으며, 설명이 `Always give one`으로 시작한다. `POST message`의 본문에 `title`을 넣어도 저장되지 않는다.
 2. 자(CI): 2.2절 표의 일곱 줄. `*`, `[`, `**a _b `, `>`를 각각 1MB까지 되풀이한 글과 안 닫힌 코드 블록을 요청의 글, `title`, 한 말(`says`, `last`), 답(`first`), 질문에 넣어도 스택이 넘치지 않고, 글 하나에 시험 빌드로 0.5초 안에 끝난다 [추정]. 그런 글(4,000자가 모두 `[`인 여러 줄)의 요청 200개로 `requests`와 `flow`를 부르면 처음은 시험 빌드로 합쳐 10초, 두 번째부터는 1초 안이다 [추정]. 대기 중인 메시지의 `title`을 받은 뒤 글을 고치면 새 글의 제목이 나온다.
 3. 자(CI): 사용자 → A → B → C로 이어진 요청에서 `up`과 `root`가 맞고, C만 실행 중이면 C가 `running`, A와 B가 `waiting`이다. 대기열의 요청은 `queued`다. 시작한 뒤 한도나 다시 시도로 `inbox`에 돌아온 요청은 `waiting`이다. 부모가 `GONE`이면 `up`이 없고 `root`가 자기 번호다. `parent`가 고리여도 끝난다. 사용자에게 한 질문과 0번에게 간 옛 요청은 `jobs`에 없고 다른 에이전트에게 한 질문은 있다. 닫힌 뒤 `flow`의 `done`, `failed`, `stopped`가 맞고, `brief`에는 닫힌 것 가운데 `done`만 둘까지 있다.
 4. 자(CI): 열린 요청 40개에서 `jobs`가 14개 이하이고, 실행 중인 것과 사용자의 요청이 먼저 남고, `more_jobs`가 맞는다. 아무 일이 없으면 시간이 지나도 `tag`가 같다.
@@ -212,7 +213,7 @@ PC 앱에 넣을 자리(이번에는 하지 않는다): 타임라인 카드의 �
 8. 자(CI): 휴대폰 포트의 `replies[]`, `jobs[]`, `flow`의 칸 이름을 **정확히 같은 목록**으로 견준다. `replies[]`는 열린 그래프의 답, 열지 않은 그래프의 답(`who`가 없음), 기본값으로 정해진 질문의 세 경우를 본다. 그래프마다 10개까지이고 열지 않은 그래프는 열리지 않는다.
 9. 자(CI): `talk`이 마지막 사용자 요청의 에이전트이고, 그를 보관하면 그 앞의 에이전트다. 사용자의 요청이 없으면 칸이 없다.
 10. 자(CI): 4.4절의 시험이 새 길과 칸까지 통과한다. 열린 그래프와 **열지 않은 그래프**의 지시사항, 폴더, 세션 번호에 넣은 표식이 `brief`, `requests`, `flow`, `inbox` 어디에도 없다. `failed`인 요청의 오류 글에 넣은 표식은 `brief`, `flow`, `inbox`에 없다.
-11. 손(내보내기 전, 계정 사용량을 써서 사용자의 허락이 필요하다): 업데이트 앞에 시작한 세션을 이어서 Claude, Codex, Antigravity가 `send_message`를 한 번씩 부른다. 막히는 CLI가 있으면 `title`을 `required`에서 뺀다.
+11. (하지 않는다. `title`이 `required`에 없어서 업데이트를 넘어 이어진 세션도 막힐 것이 없다. 요청 564)
 
 ## 3. 함께 쓰는 모양 (단위 나가 먼저 만든다)
 
@@ -388,14 +389,14 @@ PC 앱에 넣을 자리(이번에는 하지 않는다): 타임라인 카드의 �
 | 2.5 질문 | 나의 질문 화면이 대신한다. 카드의 규칙(쓰던 글이 남음, 409의 글)은 남는다 |
 | 2.4 채팅 | 머리와 기다리는 동안의 모습은 단위 다가 대신한다. 띠, 입력 칸, 보내기의 규칙은 남는다 |
 | 11.2 그래프 보기 | 단위 라가 대신한다. `mapLayout`(위에서 아래로 놓기)은 지도로 놓을 수 없는 모양에 물러설 자리로 남는다 |
-| 3.1 `now`, 3.3과 완료 기준의 `brief` 8KB, 4.4 `inbox`의 `questions`만 | 단위 가가 들어가면 2.3·2.5·2.6절이 앞선다 |
+| 3.1 `now`, 3.3과 완료 기준의 `brief` 8KB, 4.4 `inbox`의 `questions`만 | 단위 가와 함께 2.3·2.5·2.6절에 맞게 고쳤다 |
 | 3.2~3.4, 4절 나머지, 5~7절, 11.3~11.6 | 그대로 |
 
 ## 7. 구현 단위와 남은 것
 
 | 단위 | 내용 | 이 문서 | 상태 |
 |---|---|---|---|
-| **가. 자료** | `title`, `jobs`, `talk`, `does`, `says`, `flow`, 최근 답 | 2절 | 시작해도 된다 |
+| **가. 자료** | `title`, `jobs`, `talk`, `does`, `says`, `flow`, 최근 답 | 2절 | 구현했다(요청 564) |
 | **나. 홈과 부품** | 3절의 부품, 홈, 바닥, 질문, `⋯`, 화면 전환 | 3·4절. 홈과 질문의 화면은 더 쓴다 | 3절은 확정 |
 | **다. 대화** | 살아 있는 카드, 첫 줄부터 열기, 보낸 사진 | 더 쓴다 | 나의 부품 뒤 |
 | **라. 지도와 흐름** | 지도로 놓는 규칙과 물러설 모양, 답의 흐름 | 더 쓴다 | 나의 부품 뒤 |

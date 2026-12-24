@@ -14,9 +14,12 @@ mod blocks;
 pub mod change_gate;
 mod cli;
 mod codex_guard;
+mod family;
 mod graph_change;
 mod limit_notice;
 mod log_fold;
+pub use acp::names_web_tool;
+pub use family::Family;
 #[allow(unused_imports)]
 pub use graph_change::{ChangeAuthor, ChangeSource, GraphChange, GraphHistory, MAX_GRAPH_CHANGES, SaveResult};
 #[allow(unused_imports)]
@@ -63,6 +66,8 @@ mod steer;
 pub use steer::{SavedSteer, SteerOutcome, SteerRefusal, steer_allowed};
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod timeline;
+mod title;
+pub use title::{REPLY_CHARS, TITLE_CHARS, first_line, first_of_reply, given_title, title_of};
 mod tools;
 mod trimmed;
 mod types;
@@ -788,6 +793,8 @@ impl AgentRuntime {
         let old = std::mem::replace(&mut req.content, content.clone());
         // The log has the words it came with, not these.
         req.words_logged = false;
+        // Its title came from the old words.
+        req.kept = Default::default();
         let sent_ms = req.created_ms;
         let sent_time = req.created_at.clone();
         if let Some(n) = s.nodes.get_mut(&to) {

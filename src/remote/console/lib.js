@@ -322,8 +322,11 @@ function requestsToRead(cards){
 // ── the graph and the list (mobile spec 11.2, 11.5) ──
 // `14분`: how long ago, for the end of a line.
 function agoShort(ms,now){const said=agoMin(ms,now);return said===null?"방금":said.replace(" 전","");}
+// What an agent does now: what it said last in its turn, else what it uses. A phone's port tells
+// `says` and `does` (phone-screens spec 2.3); `now` is all that a backend before them has.
+function doingOf(n){return n.says??n.does??n.now??null;}
 // What a phone's list says about an agent: its question, else what it does, else what it said last.
-function agentLine(n){return n.asks!=null?`질문: ${n.asks}`:n.now!=null?n.now:n.last!=null?n.last:null;}
+function agentLine(n){return n.asks!=null?`질문: ${n.asks}`:doingOf(n)??n.last??null;}
 // Which answers this phone has seen (`wovi.seen`): for each agent when the last one was made that
 // its chat showed. `since`: when this was first opened here; nothing from before it is new.
 function readSeen(text){

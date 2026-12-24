@@ -102,6 +102,27 @@ pub struct InboxReply {
     pub truncated: bool,
     /// For `Default`: the question, with the default it closed with.
     pub ask: Option<Ask>,
+    /// What was asked for, as [`crate::runtime::title_of`] has it, and the first line of the reply
+    /// (phone-screens spec 2.5). An older backend sends none of these.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// When it was asked for.
+    pub created_ms: i64,
+    /// The requests that came of it, and how many other agents they went to.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub jobs: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub agents: usize,
+    /// The first three of those agents. Only of a graph that is open: a screen has no list of the
+    /// names of another.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub who: Vec<u64>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// `GET /api/g/{graph}/request/{id}`: a request with its whole reply. 404 once it is pruned.
@@ -115,6 +136,8 @@ pub struct RequestText {
     /// The user's words that joined it while its agent worked on it (steer spec 3).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Whether `c` is left out of text an agent wrote: control characters but the line break,

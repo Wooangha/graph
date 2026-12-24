@@ -68,7 +68,8 @@ function renderAgents(){
     a.dataset.id=n.id;
     const t=el("div","nm"),waits=n.queued?`대기열 ${n.queued}`:null;
     if(!S.phone){
-      t.append(el("div","name",n.name),el("div","rt",[n.runtime_label,n.last!=null?null:agentLine(n),waits,n.turns?`${n.turns}턴`:null].filter(Boolean).join(" · ")));
+      // The wide list keeps `now`, in the CLI's own words.
+      t.append(el("div","name",n.name),el("div","rt",[n.runtime_label,n.last!=null?null:n.asks!=null?agentLine(n):n.now,waits,n.turns?`${n.turns}턴`:null].filter(Boolean).join(" · ")));
       a.append(t,badge(n));return a;
     }
     const top=el("div","l1"),low=el("div","l2");
@@ -111,7 +112,7 @@ function keepSeen(){try{localStorage.setItem("wovi.seen",JSON.stringify(seen));}
 function noteAnswers(){
   seenHere();
   const was=latest.get(S.route.graph)||new Map(),now=new Map();latest.set(S.route.graph,now);
-  for(const n of S.brief.nodes){const ms=n.last!=null?n.line_ms:n.now!=null||n.asks!=null?was.get(n.id):0;if(ms)now.set(n.id,ms);}
+  for(const n of S.brief.nodes){const ms=n.last!=null?n.line_ms:doingOf(n)!=null||n.asks!=null?was.get(n.id):0;if(ms)now.set(n.id,ms);}
 }
 function answeredAt(id){const of=latest.get(S.route.graph);return of&&of.get(id)||0;}
 function hasNews(n){const ms=answeredAt(n.id);return !!ms&&isNewAnswer(seenHere(),S.route.graph,n.id,ms);}
