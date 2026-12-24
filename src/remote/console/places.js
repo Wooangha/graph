@@ -25,8 +25,9 @@ function mapUnits(map,here){
 // `kind`: `one`, `none` (nobody is joined to anybody), `star` (one in the middle), `ring`, `rows`
 // (from top to bottom). `spots`: [{id, x, y, mid, room, folded}] in the order of `Tab`, of which
 // `room` is how wide its name may be; `apart`: the places under the picture, in columns; `at`:
-// Map(agent or place → the place it is shown at). `names(unit, folded)`: what stands under a place.
-function mapPlaces(map,here,width,names,height=MAP.high){
+// Map(agent or place → the place it is shown at). `names(unit, folded)`: what stands under a place;
+// `letters`: how much larger than ours the phone shows words.
+function mapPlaces(map,here,width,names,height=MAP.high,letters=1){
   const u=mapUnits(map,here),{near}=u,ids=[...u.units.keys()].sort((a,b)=>a-b);
   const seen=new Set(),parts=[];
   for(const id of ids){
@@ -47,8 +48,8 @@ function mapPlaces(map,here,width,names,height=MAP.high){
   const gone=new Set([...folded.values()].flat()),shown=main.filter(id=>!gone.has(id));
   const at=new Map();
   for(const id of [...shown,...apart])for(const m of [id,...u.units.get(id).members,...(folded.get(id)||[])])at.set(m,id);
-  const wide=new Map([...shown].map(id=>[id,nameWidth(names(u.units.get(id),(folded.get(id)||[]).length))]));
-  const room=id=>Math.max(MAP.least,Math.min(MAP.label,wide.get(id))),second=id=>wide.get(id)>MAP.label?MAP.line:0;
+  const wide=new Map(shown.map(id=>[id,letters*nameWidth(names(u.units.get(id),(folded.get(id)||[]).length))]));
+  const room=id=>Math.max(MAP.least,Math.min(MAP.label,wide.get(id))),under=id=>MAP.line*(letters*(wide.get(id)>MAP.label?2:1)-1);
   const spot=(id,x,y,more)=>({id,x,y,mid:false,room:room(id),folded:folded.get(id)||[],...more});
   const all={...u,width,at,apart,links:u.links.filter(([a,b])=>shown.includes(a)&&shown.includes(b)),middle:null};
   if(!shown.length)return {...all,kind:"none",height:0,spots:[]};
@@ -60,19 +61,19 @@ function mapPlaces(map,here,width,names,height=MAP.high){
   const pc=new Map(map.places.map(([id,x,y])=>[id,[x,y]])),seat=id=>pc.get(id)||[0,0];
   if(!line&&around.length<=MAP.around&&(clear||all.links.length>=shown.length)){
     const order=inCircle(clear?around:shown,all.links,seat,clear?seat(mid):null);
-    const placed=circle(order,clear?mid:null,width,height,spot,s=>second(s.id));
+    const placed=circle(order,clear?mid:null,width,height,spot,s=>under(s.id));
     if(placed)return {...all,...placed,kind:clear?"star":"ring"};
   }
   // From top to bottom, each as far down as it is steps away.
   const from=clear?mid:shown.find(id=>!u.into.has(id))??mid,deep=new Map([[from,0]]);
   for(const [id,d] of deep)for(const n of [...near.get(id)].sort((a,b)=>a-b))if(shown.includes(n)&&!deep.has(n))deep.set(n,d+1);
-  const inRow=width<350?3:4,spots=[];let y=14+MAP.face/2,end=0;
+  const inRow=width<350?3:4,step=MAP.step+MAP.line*2*(letters-1),spots=[];let y=14+MAP.face/2,end=0;
   for(let d=0;d<=Math.max(...deep.values());d++){
     const layer=shown.filter(id=>deep.get(id)===d).sort((a,b)=>seat(a)[1]-seat(b)[1]||a-b);
     for(let i=0;i<layer.length;i+=inRow){
       const row=layer.slice(i,i+inRow);
       row.forEach((id,k)=>spots.push(spot(id,width*(k+.5)/row.length,y,{room:Math.floor(width/inRow)-8})));
-      end=y+MAP.face/2+34+Math.max(...row.map(second));y+=MAP.step;
+      end=y+MAP.face/2+34+Math.max(...row.map(under));y+=step;
     }
   }
   return {...all,kind:"rows",height:end,spots};
@@ -105,9 +106,9 @@ function inCircle(ids,links,seat,middle){
   return order;
 }
 // Seats on an oval as high as it takes; `null`: they don't fit.
-function circle(order,mid,width,height,spot,second){
+function circle(order,mid,width,height,spot,under){
   const n=order.length,half=s=>Math.max(s.mid?MAP.mid:MAP.face,s.room)/2+3,face=s=>(s.mid?MAP.mid:MAP.face)/2;
-  const box=s=>[s.x-half(s),s.y-face(s)-6,s.x+half(s),s.y+face(s)+26+second(s)];
+  const box=s=>[s.x-half(s),s.y-face(s)-6,s.x+half(s),s.y+face(s)+26+under(s)];
   const hit=(a,b)=>a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3];
   for(let high=Math.max(MAP.low,Math.min(height,n<=2?MAP.low:n<=5?340:n<=7?400:460));high<=MAP.high;high+=20){
     const cx=width/2,cy=n<=2?high/2-16:high/2-8,ry=n<=2?0:high/2-MAP.face/2-22;
@@ -126,7 +127,7 @@ function linkWay(p,a,b){
   const of=new Map(p.spots.map(s=>[s.id,s])),A=of.get(a),B=of.get(b),from=[A.x,A.y],to=[B.x,B.y],mx=(A.x+B.x)/2,my=(A.y+B.y)/2;
   if(p.kind==="rows"){
     if(A.y===B.y)return [from,[mx,A.y-52],to];
-    if(Math.abs(A.y-B.y)<150)return [from,null,to];
+    if(!p.spots.some(s=>s.y>Math.min(A.y,B.y)&&s.y<Math.max(A.y,B.y)))return [from,null,to];
     return [from,[Math.max(12,Math.min(p.width-12,mx+(mx<p.width/2?-80:80))),my],to];
   }
   if(A.mid||B.mid||p.kind==="ring")return [from,null,to];
@@ -157,8 +158,9 @@ const COURSE={row:42,bar:18,least:7,near:40,day:864e5};
 // Who had a part in it: the one asked, then the others as they were first given something.
 function courseAgents(jobs){return [...new Set(jobs.map(j=>j.to))];}
 // The picture in time. {left, width, height, agents, whole: [x, w], bars: [{id, row, x, w, from
-// (row), look}], marks: [{x, ms}], days: whether the times need their dates}.
-function courseBars(jobs,now,width){
+// (row), look}], marks: [{x, y, ms, at}], days: whether the times need their dates}. With large
+// `letters` there is room for the first and the last mark only, one under the other.
+function courseBars(jobs,now,width,letters=1){
   const first=jobs[0],given=jobs.slice(1),agents=courseAgents(jobs),left=width<300?104:120,right=width-4;
   const begin=first.ms,end=Math.max(first.end??now,...given.map(j=>j.end??now),begin+1),x=ms=>left+(right-left)*Math.max(0,Math.min(1,(ms-begin)/(end-begin)));
   const span=(from,to,least)=>{const w=Math.max(least,x(to)-x(from));return [Math.min(x(from),right-w),w];};
@@ -166,8 +168,8 @@ function courseBars(jobs,now,width){
     const [at,w]=span(j.ms,j.end??now,COURSE.least),row=agents.indexOf(j.to),from=agents.indexOf(j.from);
     return {id:j.id,row,x:at,w,from:from<0||from===row?null:from,look:j.state==="failed"?"bad":j.state==="stopped"?"off":j.end==null?"live":"done"};
   });
-  const days=end-begin>=COURSE.day;
-  return {left,width,height:agents.length*COURSE.row+(days?40:24),agents,whole:span(begin,first.end??now,COURSE.least),bars,marks:[0,.5,1].map(k=>({x:left+(right-left)*k,ms:begin+(end-begin)*k})),days};
+  const days=end-begin>=COURSE.day,high=16*letters*(days?2:1),large=letters>1.15;
+  return {left,width,height:Math.ceil(agents.length*COURSE.row+8+high*(large?2:1)),agents,whole:span(begin,first.end??now,COURSE.least),bars,marks:(large?[0,1]:[0,.5,1]).map((k,i)=>({x:left+(right-left)*k,ms:begin+(end-begin)*k,at:["start","middle","end"][k*2],y:agents.length*COURSE.row+4+high*(large?i+1:1)})),days,line:16*letters};
 }
 // The bar a finger means: the nearest of that row, unless all are far.
 function barAt(c,x,y){

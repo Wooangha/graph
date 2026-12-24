@@ -22,15 +22,22 @@ function pageRoom(){
   box.hidden=was;
   return {all,inner:all-side};
 }
+// How much larger than ours the phone shows words: its own setting for them.
+function letterSize(){
+  const e=el("span","p-name","가"),box=$("screen");
+  e.style.position="absolute";e.style.visibility="hidden";box.append(e);
+  const high=e.offsetHeight||17;e.remove();
+  return Math.max(1,Math.round((high-2)/1.5)/10);
+}
 // Lying on its side a phone has the picture beside the cards.
 function lying(){return innerHeight<=500&&innerWidth>=600;}
 function mapView(here){
-  const beside=lying(),room=pageRoom(),width=Math.min(520,beside?Math.floor((room.inner-16)/2)+16:room.all);
-  const key=JSON.stringify([plan.map.rev,width,beside,here.map(n=>[n.id,n.name])]);
+  const beside=lying(),room=pageRoom(),letters=letterSize(),width=Math.min(520,beside?Math.floor((room.inner-16)/2)+16:room.all);
+  const key=JSON.stringify([plan.map.rev,width,beside,letters,here.map(n=>[n.id,n.name])]);
   if(plan.key!==key){
     plan.key=key;
     // The head and the floor are 46 and 52 high then.
-    plan.view=mapPlaces(plan.map,here.map(n=>n.id),width,(unit,folded)=>placeName(unit,nameOf,folded),beside?innerHeight-104:undefined);
+    plan.view=mapPlaces(plan.map,here.map(n=>n.id),width,(unit,folded)=>placeName(unit,nameOf,folded),beside?innerHeight-104:undefined,letters);
   }
   return plan.view;
 }
@@ -55,7 +62,7 @@ function mapPicture(p,b){
   const tips=lit.map(l=>{const at=wayPoint(linkWay(p,l.a,l.b),.55);return s("path",{key:`tip ${l.a} ${l.b}`,class:"p-tip"+how(l.a,l.b),d:"M-6-7L4 0L-6 7",transform:`translate(${at.x} ${at.y}) rotate(${at.turn})`});});
   // Two on a line while there are few, so that the cards below have some left.
   const runs=pick===null?lit.filter(l=>l.runs):[],drops=runs.flatMap((l,i)=>(runs.length>2?[.4]:[.4,1.5]).map(k=>[l,k+i*.6])).filter(()=>beads.room-->0);
-  return h("div",{class:"p-map"+(p.kind==="rows"?" p-rows":""),key:"map",css:{width:p.width+"px",height:p.height+"px"}},
+  return h("div",{class:"p-map"+(p.kind==="rows"?" p-rows":""),key:"map",css:{"--w":p.width+"px",height:p.height+"px"}},
     s("svg",{class:"p-lines",key:"lines",viewBox:`0 0 ${p.width} ${p.height}`,width:p.width,height:p.height,"aria-hidden":"true"},lines,tips),
     drops.map(([l,k])=>h("i",{class:"p-bead",key:`bead ${l.a} ${l.b} ${k}`,"aria-hidden":"true",css:{"offset-path":`path("${wayPath(linkWay(p,l.a,l.b))}")`,"animation-delay":`${-k}s`}})),
     p.spots.map(s=>placeButton(p,s)));

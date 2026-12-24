@@ -1495,17 +1495,17 @@ function mapOf({agents,groups,edges},rev="r1"){
 const turned=(list,k)=>list.map((x,i)=>[(i*7919+k*104729)%10007,x]).sort((a,b)=>a[0]-b[0]).map(x=>x[1]);
 // Whatever the graph: everybody is there once, nothing is over another or off the edge, a word of its
 // state fits under each, and it is the same however it is told.
-function laidOut(map,here,width,nameOf,why,height){
-  const names=(u,folded)=>lib.placeName(u,nameOf,folded),p=lib.mapPlaces(map,here,width,names,height);
+function laidOut(map,here,width,nameOf,why,height,letters=1){
+  const names=(u,folded)=>lib.placeName(u,nameOf,folded),p=lib.mapPlaces(map,here,width,names,height,letters);
   const who=[...p.spots.flatMap(s=>[s.id,...s.folded]),...p.apart].flatMap(id=>p.units.get(id).members).sort((a,b)=>a-b);
   same(who,[...here].sort((a,b)=>a-b),why+": everybody once");same([...who].filter(id=>!p.at.has(id)),[],why);
-  const boxes=p.spots.map(s=>{const f=s.mid?60:42,text=lib.nameWidth(names(p.units.get(s.id),s.folded.length)),w=Math.max(f,Math.min(text,s.room));return [s.x-w/2,s.y-f/2,s.x+w/2,s.y+f/2+22+(text>s.room?15:0)];});
+  const boxes=p.spots.map(s=>{const f=s.mid?60:42,text=letters*lib.nameWidth(names(p.units.get(s.id),s.folded.length)),w=Math.max(f,Math.min(text,s.room));return [s.x-w/2,s.y-f/2,s.x+w/2,s.y+f/2+7+15*letters*(text>s.room?2:1)];});
   boxes.forEach((x,i)=>{
     assert.ok(x[0]>=0&&x[2]<=width&&x[1]>=0&&x[3]<=p.height,`${why}: ${p.spots[i].id} sticks out`);
     boxes.forEach((y,j)=>assert.ok(j<=i||x[0]>=y[2]||y[0]>=x[2]||x[1]>=y[3]||y[1]>=x[3],`${why}: ${p.spots[i].id} and ${p.spots[j].id}`));
   });
   const seats=p=>[p.kind,p.height,p.spots.map(s=>[s.id,Math.round(s.x),Math.round(s.y),s.folded]).sort((a,b)=>a[0]-b[0]),p.apart,p.links];
-  for(let k=1;k<3;k++)same(seats(lib.mapPlaces({rev:map.rev,groups:turned(map.groups,k),edges:turned(map.edges,k),places:turned(map.places,k)},turned(here,k),width,names,height)),JSON.parse(JSON.stringify(seats(p))),why+": told in another order");
+  for(let k=1;k<3;k++)same(seats(lib.mapPlaces({rev:map.rev,groups:turned(map.groups,k),edges:turned(map.edges,k),places:turned(map.places,k)},turned(here,k),width,names,height,letters)),JSON.parse(JSON.stringify(seats(p))),why+": told in another order");
   return p;
 }
 
@@ -1513,6 +1513,8 @@ test("a graph of any shape has its places, as wide as the phone (10.6.1, 10.6.2)
   for(const [name,[shape,...want]] of Object.entries(SHAPES)){
     const here=peopleOf(shape).map(n=>n.id);
     [390,320].forEach((width,i)=>{const p=laidOut(shape.map,here,width,id=>nameIn(shape,id),name+" "+width);assert.equal(`${p.kind} ${p.height}`,want[i],name+" "+width);});
+    // Words twice as large, as the phone may be set to.
+    for(const width of [390,320])laidOut(shape.map,here,width,id=>nameIn(shape,id),`${name} ${width} 200%`,undefined,2);
     for(const width of [360,430,520])laidOut(shape.map,here,width,id=>nameIn(shape,id),name+" "+width);
   }
   const all=TWENTY.agents.map(a=>a[0]),names=new Map(TWENTY.agents.map(a=>[a[0],a[1]]));

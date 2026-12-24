@@ -8,19 +8,21 @@ import {Browser,until,wait} from "./world.mjs";
 import {Stage} from "./stage.mjs";
 const only=process.argv[2]?process.argv[2].split(","):null,done=[];
 const same=(a,b,...why)=>assert.deepEqual(JSON.parse(JSON.stringify(a??null)),b,...why);
+// Until nothing is on its way in any more.
+const still=p=>until("멈춤",()=>p.js(()=>!document.getAnimations().some(a=>a.playState==="running"&&a.effect.getTiming().iterations!==Infinity)));
 // A phone on a stage of its own, at `hash`.
 async function on(fx,state,hash="#/",{width=390,height=844,user,stage}={}){
   const s=stage||await new Stage(state).start(),p=await s.phone(fx,width,height,user);
-  await p.open(s.url+hash);await until("그려짐",()=>p.js(()=>!!document.querySelector("#topbar .p-top")&&!connect.on&&(!!document.querySelector("#page .p-hello,#page .p-ask")||!$("work").hidden||!$("v-map").hidden)));
+  await p.open(s.url+hash);await until("그려짐",()=>p.js(()=>!!document.querySelector("#topbar .p-top")&&!connect.on&&(!!document.querySelector("#page .p-hello,#page .p-ask")||!$("work").hidden||!!document.querySelector(".p-graph,.p-course1"))));
   await p.js(()=>document.fonts.ready.then(()=>new Promise(r=>setTimeout(r,320))));
   // Not while a sheet or a page is still coming in: what is pressed moves.
-  const press=p.press.bind(p),tap=p.tap,js=p.js.bind(p);p.press=async(...a)=>{await until("멈춤",()=>p.js(()=>!document.getAnimations().some(a=>a.playState==="running"&&a.effect.getTiming().iterations!==Infinity)));return tap.call({js,press},...a);};
+  const press=p.press.bind(p),tap=p.tap,js=p.js.bind(p);p.press=async(...a)=>{await still(p);return tap.call({js,press},...a);};
   p.at=()=>p.js(()=>location.hash);p.s=s;
   p.end=async()=>{await p.close();if(!stage)await s.stop();};
   return p;
 }
 const reach=(p,hash)=>until("주소 "+hash,async()=>await p.at()===hash).catch(async e=>{throw new Error(`${e.message} ${await p.at()} ${(await p.text("#app")||"").slice(0,500)}`);});
-const go=async(p,hash)=>{await p.js(h=>{location.hash=h;},hash);await wait(350);};
+const go=async(p,hash)=>{await p.js(h=>{location.hash=h;},hash);await wait(350);await still(p);};
 const back=async p=>{await p.js(()=>{history.back();});await wait(350);};
 const home=p=>p.shows("#page h1",/./);
 // What is wrong with what shows: too wide, too small for a finger, or words over words.
@@ -32,7 +34,7 @@ const looks=p=>p.js(()=>{
     if(!seen(e)||e.closest("svg"))continue;
     const r=e.getBoundingClientRect();
     if(r.right>innerWidth+1&&!cut(e))bad.push(`넘침 ${e.className} ${e.textContent.slice(0,16)}`);
-    if(e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).overflowX==="hidden"&&getComputedStyle(e).textOverflow!=="ellipsis"&&e.clientWidth&&/p-|page/.test(e.className+e.id))bad.push(`잘림 ${e.className||e.id} ${e.textContent.slice(0,16)}`);
+    if(e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).overflowX==="hidden"&&getComputedStyle(e).textOverflow!=="ellipsis"&&e.clientWidth>1&&/p-|page/.test(e.className+e.id))bad.push(`잘림 ${e.className||e.id} ${e.textContent.slice(0,16)}`);
     if(e.matches("button,textarea,input")&&r.height&&(r.height<43.5||r.width<43.5))bad.push(`작음 ${e.className} ${e.textContent.slice(0,16)} ${Math.round(r.width)}×${Math.round(r.height)}`);
   }
   // Words of two different places on the same spot.
@@ -201,7 +203,7 @@ const parts={
     await p.size(1200,800);await until("넓은 화면",()=>p.js(()=>!["page","bottom","topbar"].some(id=>$(id).getClientRects().length)));await p.size(390,844);await home(p);
     await p.press("#page .p-kid","design-lead");await reach(p,"#/g/g1/a/7");await p.press("#stopGo");await p.shows("#sheet","design-lead의 일을 중지할까요?");await p.shows("#sheet","손님이 결제를 끝내기까지");await p.press("#sheet button","모두 보기");await p.shows("#sheet","배송 날짜는 고르지 않아도");
     await p.press("#sheet button","계속하기");await wait(300);same(posts(),[]);await p.press("#moreGo");await p.shows("#sheet","실행 환경: Claude");await p.press("#sheet button","하던 일 중지");await p.press("#sheet .p-big","중지");await until("중지",()=>posts().includes("node/7/stop"));await p.shows("#toast","중지했어요");
-    await p.press("#moreGo");await p.press("#sheet button","그래프에서 보기");await reach(p,"#/g/g1/map");await p.shows("#mapPanel","design-lead");await p.press("#mapPanel button","채팅 열기");await reach(p,"#/g/g1/a/7");
+    await p.press("#moreGo");await p.press("#sheet button","그래프에서 보기");await reach(p,"#/g/g1/map");await p.shows(".p-picked","design-lead");await p.press(".p-picked .p-pal","design-lead");await reach(p,"#/g/g1/a/7");
     await go(p,"#/g/g1/a/20");await p.press("#queue button","내 메시지 1개가 기다려요");await p.press("#queue button","취소");await until("취소",()=>posts().includes("request/564/cancel"));
     await go(p,"#/g/g1/a/41");await p.press("#msg");await p.type("이것도 봐 주세요");await p.press("#steerBand button","지금 전하기");await until("전함",()=>posts().includes("node/41/steer"));
     await p.js(()=>document.activeElement.blur());same(await p.js(()=>!$("attach").hidden),true);await go(p,"#/g/g1");

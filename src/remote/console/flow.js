@@ -33,7 +33,7 @@ function flowPage(){
   // What the list was too long for, the answer still counts.
   const said=d.more&&repliesHere().find(r=>r.id===d.id),others=Math.max(courseAgents(d.jobs).length-1,said?said.agents||0:0);
   if(!given.length)return [greet("맡긴 일 없이 혼자 했어요")];
-  const bars=courseBars(d.jobs,now,Math.min(600,pageRoom().inner)),count=given.length+(d.more||0);
+  const bars=courseBars(d.jobs,now,Math.min(600,pageRoom().inner),letterSize()),count=given.length+(d.more||0);
   return [h("div",{class:"p-hello p-course",key:"hello"},h("h1",{tabindex:"-1"},courseWords(first,name,others))),
     coursePicture(bars),
     title(`맡긴 일 ${count}개`),
@@ -54,8 +54,8 @@ function coursePicture(c){
       b.look==="bad"&&s("path",{class:"p-cross",d:`M${px(x-r)} ${y-r}l${2*r} ${2*r}m0 ${-2*r}l${-2*r} ${2*r}`}));
   };
   const words=(m,i)=>{
-    const at={x:px(m.x),"text-anchor":["start","middle","end"][i]},[day,time]=momentWords(m.ms);
-    return [c.days&&s("text",{key:"day"+i,...at,y:c.height-20},day),s("text",{key:"time"+i,...at,y:c.height-4},time)];
+    const at={x:px(m.x),"text-anchor":m.at},[day,time]=momentWords(m.ms);
+    return [c.days&&s("text",{key:"day"+i,...at,y:px(m.y-c.line)},day),s("text",{key:"time"+i,...at,y:px(m.y)},time)];
   };
   return h("div",{class:"p-course1"+(c.bars.length>40?" p-many":""),key:"course","aria-hidden":"true",css:{height:c.height+"px"}},
     s("svg",{key:"bars",viewBox:`0 0 ${c.width} ${c.height}`,width:c.width,height:c.height,on:e=>{const at=e.currentTarget.getBoundingClientRect(),id=barAt(c,e.clientX-at.left,e.clientY-at.top);if(id!==null)pickStep(id,true);}},

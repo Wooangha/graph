@@ -95,7 +95,7 @@ async 4(g){
   const p=await fx.page(390,844);await enter(p);await p.shows("#topbar","웹 상점");
   for(const [w,h] of SIZES){
     await p.size(w,h);
-    const at=`#/g/${g.shop}`,S=[["홈",at,"#page","첫 화면에 무엇을"],["질문",`${at}/q/${id}`,"#page","지금과 같아요"],["그래프",at+"/map","#mapBox","head"],["타임라인",at+"/requests","#timeline","응답함"],["채팅",at+"/a/2","#log","다 했어요"],["채팅의 질문 띠",at+"/a/3","#askBand","질문에 답해요"],["큰 홈",`#/g/${g.big}`,"#page","지난 답"],["큰 채팅",`#/g/${g.big}/a/1`,"#log","정리한 답"]];
+    const at=`#/g/${g.shop}`,S=[["홈",at,"#page","첫 화면에 무엇을"],["질문",`${at}/q/${id}`,"#page","지금과 같아요"],["그래프",at+"/map","#page .p-map","head"],["타임라인",at+"/requests","#timeline","응답함"],["채팅",at+"/a/2","#log","다 했어요"],["채팅의 질문 띠",at+"/a/3","#askBand","질문에 답해요"],["큰 홈",`#/g/${g.big}`,"#page","지난 답"],["큰 채팅",`#/g/${g.big}/a/1`,"#log","정리한 답"]];
     if(w===390)await b.call("POST",`/api/g/${g.big}/open`,{});
     if(w===320)await b.call("POST",`/api/g/${g.big}/open`,{});
     for(const [name,hash,sel,text] of S){
@@ -177,7 +177,7 @@ async 5(g){
   await head();await p.history(-1);await reach(p,at);await head();
   const deep=await p.js(()=>history.length);await p.tap("#backGo");await reach(p,at);assert.equal(await p.js(()=>history.length),deep,"‹ makes no new entry");
   // The home and the graph take each other's place; the chat goes back to whichever it was.
-  await p.tap("[data-to=map]");await reach(p,at+"/map");await p.shows("#mapBox","head");
+  await p.tap("[data-to=map]");await reach(p,at+"/map");await p.shows("#page .p-map","head");
   await p.tap("#moreGo");await p.tap("#sheet button","주고받은 일 모두 보기");await reach(p,at+"/requests");await p.shows("#timeline","응답함");await p.tap("#backGo");await reach(p,at+"/map");
   const long=await p.js(()=>history.length);await p.tap("[data-to=home]");await reach(p,at);assert.equal(await p.js(()=>history.length),long);
   // Straight in by an address: `‹` still goes to the screen above, and that is the last one.

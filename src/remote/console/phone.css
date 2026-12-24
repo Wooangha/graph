@@ -133,7 +133,7 @@
 .phone .p-foot .p-plain{margin-bottom:-4px}
 /* the graph (10): the picture is as wide as the screen */
 .phone .p-unseen{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%)}
-.phone .p-map{position:relative;left:50%;transform:translateX(-50%)}
+.phone .p-map{position:relative;width:var(--w);margin-inline:calc((100% - var(--w))/2)}
 .phone .p-lines{position:absolute;left:0;top:0;display:block;fill:none;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
 .phone .p-ln{stroke:#4d4842;stroke-width:1.7;transition:opacity .2s}
 .phone .p-ln.p-far{stroke:#34312e}
@@ -228,7 +228,7 @@
 .typing .phone .p-foot .p-plain{display:none}
 @media (max-height:500px){.phone .p-top{min-height:46px}.phone .p-hello{padding:2px 0 10px}.phone .p-hello h1{font-size:22px}.phone .p-page{padding-left:max(var(--l),calc(50% - 300px));padding-right:max(var(--r),calc(50% - 300px))}
 .phone #bottom{padding-top:4px;padding-bottom:calc(4px + env(safe-area-inset-bottom))}.phone #bottom .p-tab2{width:auto;min-height:44px;padding:0 12px;flex-direction:row;gap:6px}.phone #bottom .p-talk,.phone #bottom .p-whom,.phone #bottom .p-say{height:44px;line-height:44px}
-.phone .p-page.p-full{padding-left:var(--l);padding-right:var(--r)}.phone .p-beside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;align-items:start}.phone .p-beside .p-map{left:-16px;transform:none}.phone .p-beside .p-side{position:sticky;top:0}
+.phone .p-page.p-full{padding-left:var(--l);padding-right:var(--r)}.phone .p-beside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;align-items:start}.phone .p-beside .p-map{margin-inline:-16px 0}.phone .p-beside .p-side{position:sticky;top:0}
 .phone .p-foot{display:flex;gap:8px;max-width:616px;margin:0 auto}.phone .p-foot .p-big{flex:1;min-height:44px}.phone .p-foot .p-plain{width:auto;margin:0;padding:0 14px}}
 @media (prefers-reduced-motion:reduce){.p-bead{display:none}.p-ring .p-rail{opacity:1!important}.p-ring.p-run .p-arc{stroke-dasharray:none!important}*,*::before,*::after,::backdrop{animation:none!important;transition:none!important}}
 }
