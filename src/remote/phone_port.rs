@@ -216,6 +216,17 @@ impl PhonePort {
         }
     }
 
+    /// The port that is open now.
+    #[cfg(test)]
+    pub fn number(&self) -> Option<u16> {
+        self.port().server.as_ref().and_then(|server| server.server_addr().to_ip()).map(|addr| addr.port())
+    }
+
+    #[cfg(test)]
+    pub fn link(&self) -> &PhoneLink {
+        &self.link
+    }
+
     // ───── requests from phones ─────
 
     fn serve(self: &Arc<Self>, server: &tiny_http::Server, hub: &Weak<Hub>) {

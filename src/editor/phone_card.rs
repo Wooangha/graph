@@ -282,14 +282,8 @@ pub(super) struct PhoneCard {
     focus: RefCell<HashMap<SharedString, FocusHandle>>,
 }
 
-/// Whether the card is there. Until the backend answers `/api/phone` (the next part of 2a) only as a
-/// preview.
-pub(super) fn phone_card_there() -> bool {
-    preview().is_some()
-}
-
 /// Which example to show instead of asking a backend: debug builds only.
-fn preview() -> Option<&'static str> {
+pub(super) fn preview() -> Option<&'static str> {
     static STATE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if !cfg!(debug_assertions) {
         return None;
@@ -446,9 +440,6 @@ impl GraphEditor {
 
     /// Called several times a second.
     pub(super) fn poll_phone(&mut self, cx: &mut Context<Self>) {
-        if !phone_card_there() {
-            return;
-        }
         let shown = self.selected.is_none() && self.overview_tab == OverviewTab::Settings;
         if shown != self.phone.shown {
             self.phone.shown = shown;
@@ -599,10 +590,7 @@ impl GraphEditor {
         list.into_any_element()
     }
 
-    pub(super) fn render_phone_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !phone_card_there() {
-            return None;
-        }
+    pub(super) fn render_phone_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let phone = &self.phone;
         let mut body = card().gap_3();
         if let Some(status) = &phone.status {
@@ -665,7 +653,7 @@ impl GraphEditor {
             }
         }
         let card = div().w_full().flex().flex_col().gap_2().child(section_label("휴대폰에서 보기")).child(body);
-        Some(card.into_any_element())
+        card.into_any_element()
     }
 }
 

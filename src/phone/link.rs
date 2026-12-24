@@ -184,6 +184,16 @@ impl PhoneLink {
         Self::with(root, World::real())
     }
 
+    /// With a Tailscale that answers `status` and `serve` with this JSON; `None`: it isn't there.
+    #[cfg(test)]
+    pub fn with_tailscale(root: &Path, says: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        let run = move |args: &[&str]| match says(args[0]) {
+            Some(json) => tailscale::Ran::Done { out: json.into_bytes(), mac_app: false },
+            None => tailscale::Ran::Missing,
+        };
+        Self::with(root, World { tailscale: Box::new(run), ..World::real() })
+    }
+
     pub(super) fn with(root: &Path, world: World) -> Self {
         let path = root.join(store::FILE);
         let (mut list_lost, mut original_there) = (false, false);

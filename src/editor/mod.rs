@@ -763,7 +763,7 @@ impl GraphEditor {
             editor.save_machine_cfgs();
         }
         // A preview: the card as it is in a narrow side panel.
-        if phone_card::phone_card_there() {
+        if phone_card::preview().is_some() {
             editor.overview_tab = OverviewTab::Settings;
             editor.sidebar_width = 380.;
             editor.nav_open = false;

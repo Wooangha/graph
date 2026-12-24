@@ -69,6 +69,8 @@ mod tests {
     mod body_cleanup;
     mod brief;
     mod log_parts;
+    mod phone;
+    mod phone_routes;
     mod sent_twice;
     mod stopping;
 
@@ -99,6 +101,11 @@ mod tests {
 
     /// The same, with `extra` more agents; returns their ids.
     fn fixture_with_nodes(extra: usize) -> (Fixture, Vec<u64>) {
+        fixture_opened(extra, |store| Hub::open(store).expect("hub"))
+    }
+
+    /// `open` opens the store, which has the graph by then.
+    fn fixture_opened(extra: usize, open: impl FnOnce(crate::store::Store) -> Arc<Hub>) -> (Fixture, Vec<u64>) {
         let mut g = Graph::default();
         let node = g.add_agent(Runtime::ClaudeCli, 0.0, 0.0);
         let n = g.node_mut(node).unwrap();
@@ -124,7 +131,7 @@ mod tests {
         let project = crate::model::Project { graph: g, ..Default::default() };
         let meta = store.create_graph(&mut index, "", "test", &project).unwrap();
         store.set_active(&mut index, Some(meta.id)).unwrap();
-        let hub = Hub::open(store).expect("hub");
+        let hub = open(store);
         let rt = hub.active().unwrap().rt.clone();
         let server = RemoteServer::start("127.0.0.1:0", None, hub.clone()).expect("server");
         (Fixture { rt, server, node, hub, dir }, others)
