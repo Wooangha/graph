@@ -134,7 +134,7 @@ async late(){
     const p=await phone(w,h);let hold=null;
     p.front.meddle=q=>q.url===PATH?hold:null;
     // The end of the log, followed: it stays the end.
-    hold=1200;await p.to(END);await p.shows("#log","그리는 중…");await p.shot(`순서도-${w}-받는-중`);await p.drawn();await settle(p);
+    hold=2500;await p.to(END);await p.shows("#log","그리는 중…");await p.shot(`순서도-${w}-받는-중`);await p.drawn();await settle(p);
     const end=await p.js(()=>{const l=document.querySelector("#log");return l.scrollHeight-l.clientHeight-l.scrollTop;});assert.ok(end<=1,`${w}: 끝에서 ${end}`);
     // Far from it nothing is asked for; near it is, and the line at the top doesn't move.
     const from=p.front.log.length;await p.to(LATE);await p.shows("#log","끝이에요");await wait(300);assert.equal(p.asked(from).length,0,"멀리 있을 때");
@@ -176,6 +176,9 @@ async big(){
   // The phone's own back, `×` and Esc, each back to where one was, and none of them twice.
   const shut={"뒤로":()=>p.history(-1),"×":()=>p.tap(".flow-bar button","×"),"Esc":()=>p.b.send("input.performActions",{context:p.context,actions:[{type:"key",id:"k",actions:[{type:"keyDown",value:"\uE00C"},{type:"keyUp",value:"\uE00C"}]}]})};
   for(const [name,close] of Object.entries(shut)){await show();const n=await p.js(()=>history.length);await close();await until(name,async()=>!await open());await wait(200);assert.deepEqual(await at(),was,name);assert.equal(await p.js(()=>!!(history.state&&history.state.flow)),false,name);assert.equal(await p.js(()=>history.length),n);}
+  // The address of a code, typed in while it is open, is heard all the same.
+  const other=await phone(320,640);await other.to(1);await other.drawn();await other.tap("#log .flow .more","크게 보기");await other.shows(".flow-big","100%");
+  await other.js(()=>{location.hash="#pair=K7QM3XWD";});await until("연결 화면",()=>other.js(()=>connect.on&&!!connect.code&&!location.hash.includes("pair")&&!document.querySelector(".flow-big[open]")));await other.close();
   await p.to(4);await p.drawn();await show();
   const view=()=>p.js(()=>{const r=document.querySelector(".flow-room");return [r.clientWidth,r.clientHeight,r.scrollWidth,r.scrollHeight,document.querySelector(".flow-size").textContent];});
   let v=await view();assert.ok(v[2]>v[0]&&v[3]>v[1]&&v[4]==="100%",v.join());await p.shot("순서도-390-크게");

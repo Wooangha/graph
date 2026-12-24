@@ -314,7 +314,11 @@ function flowShut(){
 }
 // Heard before the page's own (`app.js`), which doesn't get to hear of a step that was only this.
 window.addEventListener("popstate",e=>{
-  if(flowBig.picture)flowShut();
+  if(flowBig.picture){
+    flowShut();
+    // Somewhere else, as with the address of a code: that is the page's to see.
+    if(location.hash!==routeHash(S.route))return;
+  }
   else if(flowBig.stepping)flowBig.stepping=false;
   // Forward into one that was closed.
   else if(history.state&&history.state.flow){flowBig.stepping=true;history.back();}

@@ -146,7 +146,11 @@ fn the_worst_charts_are_done_soon() {
     let long = "긴 글이 들어 있는 선 ".repeat(9);
     let long: String = (0..41).map(|i| format!("n{} -->|\"{long}\"| n{}\n", i * 13 % 40, i * 29 % 40)).collect();
     let row: String = (1..40).map(|i| format!("n{} --> n{i}\n", i - 1)).collect();
-    let mut charts = vec![("back", chain()), ("long texts", format!("flowchart TD\n{row}{long}"))];
+    // Every edge with a text, and as many as there can be that go back.
+    let on = (0..39).map(|i| format!("n{i} -->|\"x\"| n{}\n", i + 1));
+    let back = (0..41).map(|i| format!("n{} -->|\"x\"| n{}\n", 39 - i % 8, i % 9));
+    let back = format!("flowchart TD\n{}", on.chain(back).collect::<String>());
+    let mut charts = vec![("back", back), ("chain", chain()), ("long texts", format!("flowchart TD\n{row}{long}"))];
     charts.extend(full_charts());
     for (name, code) in charts {
         let chart = flow(&code);
