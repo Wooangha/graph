@@ -95,7 +95,7 @@ async 4(g){
   const p=await fx.page(390,844);await enter(p);await p.shows("#topbar","웹 상점");
   for(const [w,h] of SIZES){
     await p.size(w,h);
-    const at=`#/g/${g.shop}`,S=[["홈",at,"#page","첫 화면에 무엇을"],["질문",`${at}/q/${id}`,"#page","지금과 같아요"],["그래프",at+"/map","#page .p-map","head"],["타임라인",at+"/requests","#timeline","응답함"],["채팅",at+"/a/2","#log","다 했어요"],["채팅의 질문 띠",at+"/a/3","#askBand","질문에 답해요"],["큰 홈",`#/g/${g.big}`,"#page","지난 답"],["큰 채팅",`#/g/${g.big}/a/1`,"#log","정리한 답"]];
+    const at=`#/g/${g.shop}`,S=[["홈",at,"#page","첫 화면에 무엇을"],["질문",`${at}/q/${id}`,"#page","지금과 같아요"],["그래프",at+"/map","#page .p-spot","head"],["타임라인",at+"/requests","#timeline","응답함"],["채팅",at+"/a/2","#log","다 했어요"],["채팅의 질문 띠",at+"/a/3","#askBand","질문에 답해요"],["큰 홈",`#/g/${g.big}`,"#page","지난 답"],["큰 채팅",`#/g/${g.big}/a/1`,"#log","정리한 답"]];
     if(w===390)await b.call("POST",`/api/g/${g.big}/open`,{});
     if(w===320)await b.call("POST",`/api/g/${g.big}/open`,{});
     for(const [name,hash,sel,text] of S){
@@ -141,7 +141,7 @@ async 5(g){
   let taps=0;const tap=async(...a)=>{taps++;await p.tap(...a);};
   // See: 0 who works and what each does, 1 the log.
   await say(g.shop,2,"천천히 60 해 주세요");
-  await p.shows("#page .p-hello","dev가 일하고 있어요",20000);await p.shows("#page .p-work","명령 실행 중",20000);assert.equal(taps,0);
+  await p.shows("#page .p-hello","dev가 일하고 있어요",20000);await p.shows("#page","dev · 명령 실행 중",20000);assert.equal(taps,0);
   await tap("#page .p-job","dev");await p.shows("#log",/작업 \d+단계/);assert.equal(taps,1);
   await p.size(320,640);assert.deepEqual(await looks(p),[]);await p.shot("320-실행-중-채팅");await p.size(390,844);
   // How many run is with the names of the graphs.
@@ -177,7 +177,7 @@ async 5(g){
   await head();await p.history(-1);await reach(p,at);await head();
   const deep=await p.js(()=>history.length);await p.tap("#backGo");await reach(p,at);assert.equal(await p.js(()=>history.length),deep,"‹ makes no new entry");
   // The home and the graph take each other's place; the chat goes back to whichever it was.
-  await p.tap("[data-to=map]");await reach(p,at+"/map");await p.shows("#page .p-map","head");
+  await p.tap("[data-to=map]");await reach(p,at+"/map");await p.shows("#page .p-spot","head");
   await p.tap("#moreGo");await p.tap("#sheet button","주고받은 일 모두 보기");await reach(p,at+"/requests");await p.shows("#timeline","응답함");await p.tap("#backGo");await reach(p,at+"/map");
   const long=await p.js(()=>history.length);await p.tap("[data-to=home]");await reach(p,at);assert.equal(await p.js(()=>history.length),long);
   // Straight in by an address: `‹` still goes to the screen above, and that is the last one.
@@ -336,7 +336,7 @@ async 11(g){
   await p.tap("#stopGo");await p.tap("#sheet .p-big","중지");await until("멈춤",async()=>await status(g.shop,2)!=="running");
   // The same from `⋯`.
   await until("중지 단추가 없음",async()=>await p.text("#stopGo")===null,20000);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#stopGo","",20000);await p.tap("#moreGo");await p.tap("#sheet button","하던 일 중지");await p.shows("#sheet","dev의 일을 중지할까요?");await p.tap("#sheet .p-big","중지");await until("멈춤",async()=>await status(g.shop,2)!=="running");
-  await p.tap("#backGo");await reach(p,at);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#page .p-work","명령 실행 중",20000);await p.tap("#moreGo");await p.tap("#sheet .p-line","모두 중지");await p.shows("#sheet","이 그래프의 에이전트를 모두 중지할까요?");await p.shows("#sheet","기다리던 메시지도 사라져요");n=proxy.log.length;await p.tap("#sheet .p-big","모두 중지");
+  await p.tap("#backGo");await reach(p,at);await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#page","dev · 명령 실행 중",20000);await p.tap("#moreGo");await p.tap("#sheet .p-line","모두 중지");await p.shows("#sheet","이 그래프의 에이전트를 모두 중지할까요?");await p.shows("#sheet","기다리던 메시지도 사라져요");n=proxy.log.length;await p.tap("#sheet .p-big","모두 중지");
   await until("모두 멈춤",async()=>await status(g.shop,2)!=="running");
   assert.equal(proxy.api(n).filter(e=>e.method==="POST").length,1);
   // Not opened: nothing but the button opens it, and there is nobody to speak to.

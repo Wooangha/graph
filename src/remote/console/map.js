@@ -78,10 +78,10 @@ function placeButton(p,at){
   return h("button",{class:"p-spot p-press"+(how<4||at.mid?"":" p-calm")+(dim?" p-dim":""),key:"at "+at.id,"data-at":at.id,"aria-pressed":String(pick===at.id),"aria-label":`${name}, ${again?"곧 다시 시도":PLACE_SAYS[how]}`,on:()=>pickPlace(at.id),
       ...(at.x==null?{}:{css:{left:px(at.x)+"px",top:px(at.y-(at.mid?MAP.mid:MAP.face)/2-8)+"px"}})},
     h("span",{class:"p-faces"+(ids.length>1?" p-pack":"")},face(who,at.mid?MAP.mid:MAP.face,{state:faceState(n),asks:how===0})),
-    h("span",{class:"p-name",css:at.room?{"max-width":at.room+"px"}:{}},parts?[h("span",{key:"name",class:"p-one"},parts[0]),h("span",{key:"many",class:"p-none"},parts[1])]:h("span",{class:word?"p-one":"p-two",whole:name},()=>broken(name)),word&&h("b",{class:how===1?"p-bad":"p-warn"},word)));
+    h("span",{class:"p-name",css:at.room?{"max-width":at.room+"px"}:{}},parts?[h("span",{key:"name",class:"p-one"},parts[0]),h("span",{key:"many",class:"p-none"},parts[1])]:h("span",{class:word?"p-one":"p-two",whole:name},()=>nameWords(name)),word&&h("b",{class:how===1?"p-bad":"p-warn"},word)));
 }
 // A name may go on in the next line after what joins its parts, not only after a space.
-function broken(name){return name.match(/[^-_./]*[-_./]|[^-_./]+/g).flatMap((part,i)=>i?[el("wbr"),part]:[part]);}
+function nameWords(name){return name.match(/[^-_./]*[-_./]|[^-_./]+/g).flatMap((part,i)=>i?[el("wbr"),part]:[part]);}
 
 // ── choosing ──
 function pickPlace(id){
