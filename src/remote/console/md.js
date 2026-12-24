@@ -469,7 +469,7 @@ function mdBlock(b,view){
   if(b.type==="table")return mdTable(b.head,b.rows,view);
   if(b.type==="item"){
     const row=el("div",`li i${b.indent}`),said=el("div","txt");
-    mdPut(said,b.text);row.append(el("span","mk",b.marker),said);return row;
+    mdPut(said,b.text);row.append(el("span",/^\d/.test(b.marker)?"mk":"mk pt",b.marker),said);return row;
   }
   const box=el("div",b.type==="heading"?`h h${Math.min(b.level,3)}`:b.type==="quote"?"txt quoted":"txt");
   if(b.type==="heading"){box.setAttribute("role","heading");box.setAttribute("aria-level",String(b.level));}
@@ -540,12 +540,12 @@ function mdCard(b,lang,view){
   return box;
 }
 // Copies `text` as it is, marks and all.
-function copyButton(text){
+function copyButton(text,name="복사"){
   let back=null;
-  const b=button("copy","복사",async()=>{
+  const b=button("copy",name,async()=>{
     try{await navigator.clipboard.writeText(text);}
     catch(e){toast("복사하지 못했어요. 글을 길게 눌러 골라 주세요");return;}
-    b.textContent="복사했어요";clearTimeout(back);back=setTimeout(()=>{b.textContent="복사";},2000);
+    b.textContent="복사했어요";clearTimeout(back);back=setTimeout(()=>{b.textContent=name;},2000);
   });
   return b;
 }

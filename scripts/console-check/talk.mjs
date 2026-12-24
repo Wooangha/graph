@@ -1,0 +1,114 @@
+// The `자(PC)` criteria of docs/phone-screens-spec.md 9.7 but for the photos (photos.mjs), in this
+// PC's Firefox:
+//   node scripts/console-check/talk.mjs [opens,busy,…]
+// As home.mjs: from the source, on a `Shop`, with no backend. Pictures go to ~/.cache/wovi-mobile-shots.
+import assert from "node:assert/strict";
+import {until,wait} from "./world.mjs";
+import {back,go,looks,on,reach,run,same} from "./hand.mjs";
+const HEAD="#/g/g1/a/1";
+const LONG="결제를 두 단계로 줄였어요.\n\n"+Array.from({length:40},(_,i)=>`${i+1}번째 문단이에요. 주소는 지난번 것이 먼저 보이고, 배송 날짜는 고르지 않아도 돼요. 손님은 두 번만 누르면 주문이 끝나요.`).join("\n\n")+"\n\n여기가 끝이에요.";
+// How far a line of the log is from its top; `null`: it isn't there.
+const from=(p,words,what=".p-answer")=>p.js((words,what)=>{
+  const e=[...document.querySelectorAll("#log "+what)].find(e=>e.textContent.includes(words));if(!e)return null;
+  const at=what.includes("p-answer")?e.previousElementSibling:e;return Math.round(at.getBoundingClientRect().top-$("log").getBoundingClientRect().top);
+},words,what);
+const where=p=>p.js(()=>Math.round($("log").scrollTop)),end=p=>p.js(()=>Math.round($("log").scrollHeight-$("log").scrollTop-$("log").clientHeight));
+const scroll=(p,to)=>p.js(async to=>{const b=$("log");b.scrollTop=to<0?b.scrollHeight:to;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));},to);
+const kick=async p=>{p.s.shop.tag++;await p.js(()=>{kick();});};
+const near=async(what,want,by=2)=>{let last;await until(`${want} 가까이`,async()=>{last=await what();return last!==null&&Math.abs(last-want)<=by;}).catch(()=>{throw new Error(`${want}이어야 하는데 ${last}`);});};
+
+const parts={
+  // 9.7.2: from the home, by its first line; the last line is far below.
+  async opens(fx){
+    const p=await on(fx,"quiet"),shop=p.s.shop;
+    shop.jobs=[shop.job(571,571,null,null,1,"결제 단계를 줄여 줘",30,"running")];shop.finish(1,571,LONG);await p.js(()=>{kick();});
+    await p.press("#page .p-item","결제를 두 단계로");await reach(p,HEAD+"?r=571");await near(()=>from(p,"결제를 두 단계로"),12);assert.ok(await end(p)>1500,"세 화면보다 긴 답");
+    same(await p.js(()=>getComputedStyle(document.querySelector("#log .p-lead")).fontSize),"20px");
+    // Nothing that comes later moves it, and the way down is one press.
+    await kick(p);await wait(300);await near(()=>from(p,"결제를 두 단계로"),12);
+    same(await p.js(()=>$("send").getAttribute("aria-label")),"맨 아래로");await p.press("#send");await until("맨 아래",async()=>await end(p)<3);await until("보내기",()=>p.js(()=>$("send").getAttribute("aria-label")==="보내기"));
+    // Folded and unfolded, what is read stays.
+    await scroll(p,await where(p)-30);const was=await from(p,"결제를 두 단계로");await p.js(()=>[...document.querySelectorAll("#log .p-tail .p-fold")].at(-1).click());await p.shows("#log","비용 $0.0123");same(await from(p,"결제를 두 단계로"),was);
+    // To another screen and back: where it was, not where it began.
+    await scroll(p,900);await go(p,"#/g/g1/a/20");await back(p);await near(()=>where(p),900);
+    // A short one with what it answers.
+    await go(p,HEAD+"?r=530");await near(()=>from(p,"사진을 여러 장",".p-mine"),12);await p.end();
+    return "긴 답은 머리가 위에서 12px, 짧은 답은 내 말부터, 뒤로 가면 보던 자리, 맨 아래로 한 번";
+  },
+  // 9.7.2: one that comes while its request is looked at, from the end and from further up.
+  async comes(fx){
+    const p=await on(fx,"busy",HEAD),shop=p.s.shop;await until("맨 아래",async()=>await end(p)<3);
+    await p.press("#msg");await p.type("그리고 이것");
+    // It is written first: from its beginning, though the end grows out of sight.
+    shop.set(1,{status:"running",does:"답을 쓰는 중"});shop.jobs=shop.jobs.filter(j=>j.id===553).map(j=>({...j,state:"running"}));
+    for(const n of [300,1500,2700]){shop.drafts[1]=LONG.slice(0,n).slice(-2000);await kick(p);await until("자람 "+n,()=>p.js(n=>(document.querySelector("#log .p-draft")?.textContent.length||0)>n*.8,n));}
+    await near(()=>from(p,"결제를 두 단계로"),12);
+    // Read on in it: it stays there while it grows.
+    await scroll(p,await where(p)+400);const at=await where(p);shop.drafts[1]=LONG.slice(0,3100).slice(-2000);await kick(p);await wait(300);await near(()=>where(p),at);await scroll(p,-1);
+    shop.finish(1,553,LONG);await p.js(()=>{kick();});await until("답이 됨",()=>p.js(()=>!document.querySelector("#log .p-draft,#log .p-nowcard")));await near(()=>from(p,"결제를 두 단계로"),12);
+    same(await p.js(()=>[document.activeElement.id,$("msg").value]),["msg","그리고 이것"]);await p.end();
+    // Looking further up: not a pixel, but the arrow has a dot, and a line above says so when it is read past.
+    const q=await on(fx,"busy",HEAD);await until("맨 아래",async()=>await end(q)<3);await scroll(q,200);const was=await where(q),seen=await from(q,"배송이 어디쯤",".p-mine");
+    q.s.shop.finish(1,553,LONG);await q.js(()=>{kick();});await until("답이 옴",async()=>await from(q,"결제를 두 단계로")!==null);await wait(300);
+    same([await where(q),await from(q,"배송이 어디쯤",".p-mine")],[was,seen]);same(await q.js(()=>[$("send").getAttribute("aria-label"),!!$("send").querySelector(".p-news")]),["맨 아래로",true]);
+    await q.end();return "보는 동안 온 답은 머리부터, 쓰는 중에도 첫 줄부터, 위를 보고 있으면 그대로이고 단추에 점, 쓰던 글과 초점이 남음";
+  },
+  // 9.7.3.
+  async far(fx){
+    const p=await on(fx,"distant","#/g/g1/a/1?r=300"),pages=()=>p.s.shop.log.filter(x=>/node\/1\/log\?.*before=/.test(x.url)).length;
+    await p.shows("#log","지금 대화 보기");await p.shows("#log","환불은 사흘 안에");await p.shows("#log","환불은 며칠");same([pages(),p.s.shop.log.filter(x=>x.url.endsWith("/request/300")).length],[5,1]);same(await looks(p),[]);
+    same(await p.js(()=>document.querySelectorAll("#log .p-answer").length),1);await p.press("#log button","지금 대화 보기");await p.shows("#log","배송이 어디쯤인지");await until("맨 아래",async()=>await end(p)<3);
+    await go(p,"#/g/g1/a/1?r=299");await p.shows("#log","정리된 답이라 볼 수 없어요");await p.press("#log button","지금 대화 보기");await p.shows("#log","배송이 어디쯤인지");await p.end();
+    return "600줄 앞의 답은 다섯 번 뒤에 요청 하나로, 정리된 요청이면 까닭을 말함";
+  },
+  // 9.7.4.
+  async busy(fx){
+    const p=await on(fx,"busy",HEAD),rows=()=>p.js(()=>[...document.querySelectorAll("#log .p-nowcard .p-kid")].map(e=>e.textContent)),names=async()=>(await rows()).map(t=>/[a-z]+-?[a-z]*/.exec(t.replace(/^[A-Z]+/,""))[0]);
+    await p.shows("#log .p-nowcard","4명의 답을 기다려요");await p.shows("#log .p-nowcard","시작한 지 13분");await p.shows("#log .p-nowcard","끝난 일 5개");same((await names()).sort(),["back-lead","design-lead","dev-lead","release"]);
+    same(await looks(p),[]);await scroll(p,await where(p)-60);const was=await where(p);
+    // One step at a time, and back the same way.
+    await p.press("#log .p-nowcard .p-kid","dev-lead");await reach(p,"#/g/g1/a/3");await p.shows("#log .p-gave","head가 맡긴 일");same((await names()).sort(),["dev-core","dev-ui","qa-lead"]);
+    await p.press("#log .p-nowcard .p-kid","qa-lead");await reach(p,"#/g/g1/a/10");await p.shows("#log .p-gave","dev-lead가 맡긴 일");same(await names(),["qa-test"]);
+    await p.press("#log .p-nowcard .p-kid","qa-test");await reach(p,"#/g/g1/a/11");await p.shows("#log .p-alone","결제 시험 34개");same(await p.js(()=>!!document.querySelector("#log .p-nowcard")),false);
+    await p.press("#log .p-alone button","중지");await p.shows("#sheet","중지할까요?");await p.press("#sheet button","계속하기");await wait(300);same(p.s.shop.posts,[]);
+    // Who gave it: up again, that way too.
+    await p.press("#log .p-peer");await reach(p,"#/g/g1/a/10");await back(p);await back(p);await back(p);await back(p);await reach(p,HEAD);await near(()=>where(p),was);await p.end();
+    const q=await on(fx,"base","#/g/g1/a/7");await q.press("#log .p-gave .p-fold","맡긴 글 모두 보기");await q.shows("#log .p-gave","배송 날짜는 고르지 않아도 되게 하기");same(await looks(q),[]);await q.press("#log .p-gave .p-fold","맡긴 글 접기");await until("접힘",async()=>!/고르지 않아도/.test(await q.text("#log .p-gave")));
+    await q.press("#log .p-between .p-fold");await q.shows("#log .p-steps","결제 화면을 고쳐요");same(await looks(q),[]);
+    await go(q,HEAD);await q.press("#log .p-asks button,#log .p-card button","주문할 수 있게 하기");same(q.s.shop.posts,[]);await q.end();
+    return "카드에 바로 맡긴 넷만, 한 단계씩 셋까지 내려가고, 뒤로 네 번이면 보던 자리, 맡긴 글이 그 자리에서 펼쳐짐";
+  },
+  // 9.7.6, and every state at three sizes.
+  async above(fx){
+    for(const [width,height] of [[390,844],[320,640],[844,390]]){
+      const p=await on(fx,"base",HEAD,{width,height}),edges=()=>p.js(()=>{const a=$("above").getBoundingClientRect(),l=$("log").getBoundingClientRect();return [Math.round(l.top-a.bottom),Math.round(a.height)];});
+      await p.shows("#above","새 답");const [gap,tall]=await edges();same(gap,0,`${width}`);assert.ok(tall>=44);same(await looks(p),[],`${width}`);await p.shot(`${width}-대화-새-답-줄`);
+      const top=await p.js(()=>$("log").getBoundingClientRect().top);await p.press("#above button");await near(()=>from(p,"배송 조회 화면을"),12);await until("줄이 없어짐",()=>p.js(()=>$("above").hidden));
+      same(Math.round(top-await p.js(()=>$("log").getBoundingClientRect().top)),tall);await p.end();
+    }
+    for(const [width,height] of [[320,640],[844,390]])for(const [state,hash] of [["busy",HEAD],["crowd","#/g/g1/a/7"],["busy","#/g/g1/a/20"],["busy","#/g/g1/a/12"],["fresh",HEAD+"?r=536"],["first",HEAD],["error",HEAD],["limit","#/g/g1/a/41"]]){
+      const p=await on(fx,state,hash,{width,height});same(await looks(p),[],`${width} ${state} ${hash}`);await p.end();
+    }
+    return "못 본 답의 줄은 글을 그 높이만큼 내림(390·320·844), 여덟 모습이 두 크기에서 넘치지 않음";
+  },
+  // 9.2 and 9.4: said, and what the box does.
+  async says(fx){
+    const p=await on(fx,"quiet");await p.press("#talkGo");await reach(p,HEAD);same(await p.js(()=>[document.activeElement.id,$("msg").placeholder]),["msg","head에게 말하기"]);
+    const tall=()=>p.js(()=>Math.round(document.querySelector("#composer .field, .field").getBoundingClientRect().height));same(await tall(),48);
+    await p.type(Array(8).fill("한 줄").join("\uE008\uE007\uE000"));const five=await tall();assert.ok(five>48&&five<=160,`${five}`);
+    await p.js(()=>{$("msg").value="선물 포장도 되게 해 줘";$("msg").oninput();});
+    // Shown before the answer is there; then its time.
+    let goOn=null;p.s.shop.hold=new Promise(r=>{goOn=r;});await p.tap("#send");await p.shows("#log",/선물 포장도[\s\S]*보내는 중…/);same(await p.value("#msg")===""||await p.js(()=>$("msg").classList.contains("p-gone")),true);goOn();p.s.shop.hold=0;
+    await until("시각",()=>p.js(()=>{const e=[...document.querySelectorAll("#log .p-mine")].at(-1);return e.textContent.includes("선물 포장")&&/(오전|오후)/.test(e.textContent);}));await wait(500);
+    same(await p.js(()=>[...document.querySelectorAll("#log .p-mine")].filter(e=>e.textContent.includes("선물 포장")).length),1);same([await p.value("#msg"),p.s.shop.posts.length],["",1]);assert.ok(await end(p)<3);
+    // One that doesn't go: the words are in the box again.
+    await p.press("#msg");await p.type("리본도");p.s.down=true;await p.tap("#send");await p.shows("#sendFail",/./);same(await p.value("#msg"),"리본도");same(await p.js(()=>[...document.querySelectorAll("#log .p-mine")].some(e=>e.textContent.includes("리본도"))),false);p.s.down=false;await p.end();
+    // `⋯`: all of it unfolded, and folded.
+    const q=await on(fx,"fresh",HEAD);await q.press("#moreGo");await q.shows("#sheet","그래프에서 보기");await q.press("#sheet button","접힌 줄 모두 펼치기");await until("펼쳐짐",()=>q.js(()=>document.querySelectorAll("#log .p-steps").length>0&&!$("sheet").open));
+    await wait(300);await q.press("#moreGo");await q.press("#sheet button","펼친 줄 모두 접기");await until("접힘",()=>q.js(()=>!document.querySelector("#log .p-steps")));await wait(300);
+    // Put away: read, and not spoken to.
+    q.s.shop.set(20,{archived:true});await go(q,"#/g/g1/a/20");await q.shows("#putAway","보관한 에이전트예요");same(await q.js(()=>!!$("msg").getClientRects().length),false);same(await looks(q),[]);await q.end();
+    return "보낸 말이 바로 서고 시각으로 바뀜, 못 보내면 칸으로 돌아옴, 다섯 줄까지, 모두 펼치기·접기, 보관한 에이전트";
+  },
+};
+await run(parts);

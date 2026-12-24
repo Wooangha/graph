@@ -37,6 +37,8 @@ const plainPage=fx.page.bind(fx);
 fx.page=async(...a)=>{const p=await plainPage(...a),{press}=p;p.press=async(...b)=>{await come(p);return press.apply(p,b);};return p;};
 const violations=[];
 const HEAD="#topbar h1";
+// What the round button is for, to one who can't see it.
+const says=p=>p.js(()=>document.querySelector("#send").getAttribute("aria-label"));
 async function chat(w,width=390,height=844,user){
   const p=await fx.page(width,height,`()=>{window.broken=[];document.addEventListener("securitypolicyviolation",e=>window.broken.push(e.violatedDirective+" "+e.blockedURI));}`,user);
   if(!user){
@@ -97,11 +99,11 @@ async early(){
     const p=await chat(w,leaves?320:390),text=leaves?"떠난 글":"머문 글";
     let slow=true;const was=w.front.meddle;w.front.meddle=q=>q.method==="PUT"?(slow?250:0):was(q);
     await write(p,text);await plain(p,[text+".bin",2*MB,leaves?3:4]);
-    await p.tap("#send");await until("기다림",async()=>/^올리는 중 \d+%$/.test(await p.text("#send")));
+    await p.tap("#send");await until("기다림",async()=>/^올리는 중 \d+%$/.test(await says(p))&&/^\d+%$/.test(await p.text("#send")));
     assert.deepEqual(await looks(p),[]);await p.shot(`${leaves?320:390}-올리는-중에-보내기`);
     if(leaves){await p.js(()=>{go({screen:"home",graph:S.route.graph,agent:null});});await p.shows("#topbar","첨부 시험");await p.tap("#talkGo","dev에게 말하기");await p.shows(HEAD,"dev");}
     slow=false;await until("다 올림",async()=>{const c=await chips(p);return leaves?/2\.0 MB/.test(c[0]):!c.length;},30000);
-    if(leaves){await wait(1500);assert.equal(await p.text("#send"),"보내기");assert.equal(await p.value("#msg"),text);assert.ok(!(await w.requests()).some(r=>r.content.startsWith(text)));}
+    if(leaves){await wait(1500);assert.equal(await says(p),"보내기");assert.equal(await p.value("#msg"),text);assert.ok(!(await w.requests()).some(r=>r.content.startsWith(text)));}
     else {assert.equal(await p.value("#msg"),"");await until("요청",async()=>(await w.requests()).filter(r=>r.content.startsWith(text)).length===1);}
     await p.close();
   }));
@@ -148,14 +150,14 @@ async photos(){
   await p.tap("#send");await until("보냄",async()=>!(await chips(p)).length);
   const of=end=>size(w.sent().find(f=>f.endsWith(end)));
   assert.deepEqual([of("풍경.jpg"),of("화면.png"),of("작은 사진.jpg")],[[2560,1920],[4000,500],[600,400]]);
-  await p.shows("#log","▣ 풍경.jpg");assert.doesNotMatch(await p.text("#log"),/file:|store-attachments/);
+  await until("작은 그림 셋",()=>p.js(()=>[...document.querySelectorAll("#log .p-photos img")].filter(i=>i.naturalWidth).length===3));assert.doesNotMatch(await p.text("#log"),/file:|store-attachments/);
   assert.deepEqual(await looks(p),[]);await p.shot("390-보낸-첨부");await p.size(320,640);await wait(200);await p.shot("320-보낸-첨부");
   // Ten of them: two rows, and the rest behind.
   await plain(p,...Array.from({length:11},(_,i)=>[`이름이 꽤 긴 파일 ${i}.pdf`,2000+i]));await p.shows("#sendFail","한 번에 10개까지");
   await until("열 개",async()=>(await chips(p)).filter(x=>/2 KB/.test(x)).length===10);assert.deepEqual(await looks(p),[]);
   assert.ok(await p.js(()=>{const c=document.querySelector("#chips");return c.scrollHeight>c.clientHeight&&c.clientHeight<=140&&new Set([...c.children].map(e=>e.offsetLeft)).size===2;}));await p.shot("320-열-개");
   await p.js(()=>{go({screen:"requests",graph:S.route.graph,agent:null});});await p.shows("#timeline","▣ 풍경.jpg");await p.size(390,844);await wait(200);assert.deepEqual(await looks(p),[]);await p.shot("390-타임라인의-첨부");
-  await p.close();ok("4,000px JPEG는 2,560px가 되고 PNG와 작은 사진은 그대로, 보낸 뒤에는 이름만 보임");
+  await p.close();ok("4,000px JPEG는 2,560px가 되고 PNG와 작은 사진은 그대로, 보낸 뒤에는 작은 그림이 보임");
 },
 async steer(){
   const w=await world(),p=await chat(w,320,640),path=`/api/g/${w.graph}/node/1/message`;

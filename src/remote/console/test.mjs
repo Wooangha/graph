@@ -717,7 +717,7 @@ test("a text sent is gone from the box also when its chat was left meanwhile (re
 test("steps unfolded aren't new lines; a line that came is",async()=>{
   const lines=[line(1,"UserIn","안녕"),line(2,"Tool","ls"),line(3,"Tool","cat"),line(4,"Assistant","답")];
   const b=backend({status:"idle"}),answer=b.answer;
-  const p=await openPage({hash:"#/g/g1/a/7",answer:(m,path,body)=>path.includes("/log?")?{body:{entries:lines,next_seq:lines.length+1,older:false,reset:false,dropped_entries:0}}:path.includes("/brief")?{body:{...answer(m,path,body).body,node:{id:7,log_next_seq:lines.length+1,running_from:null,usage:{},draft:"",waiting:[],questions:[]}}}:answer(m,path,body)});
+  const p=await openPage({hash:"#/g/g1/a/7",phone:false,answer:(m,path,body)=>path.includes("/log?")?{body:{entries:lines,next_seq:lines.length+1,older:false,reset:false,dropped_entries:0}}:path.includes("/brief")?{body:{...answer(m,path,body).body,node:{id:7,log_next_seq:lines.length+1,running_from:null,usage:{},draft:"",waiting:[],questions:[]}}}:answer(m,path,body)});
   const box=p.get("log");
   // Read further up.
   vm.runInContext("log.follow=false",p.world);
@@ -730,7 +730,7 @@ test("steps unfolded aren't new lines; a line that came is",async()=>{
 
 test("a line drawn anew leaves the others where they are: a selection in them stays",async()=>{
   const b=talking({7:[line(1,"Tool","ls"),line(2,"Assistant","앞"),line(3,"Tool","cat"),line(4,"Assistant","뒤"),line(5,"UserIn","네")]});
-  const p=await openPage({hash:"#/g/g1/a/7",answer:b.answer}),box=p.get("log"),was=[...box.childNodes],moved=[];
+  const p=await openPage({hash:"#/g/g1/a/7",phone:false,answer:b.answer}),box=p.get("log"),was=[...box.childNodes],moved=[];
   const put=box.insertBefore;box.insertBefore=function(e,at){moved.push(e);return put.call(this,e,at);};
   was[2].childNodes[0].onclick();
   same([box.childNodes.length,moved.length,moved[0]===box.childNodes[2],[0,1,3,4].every(i=>box.childNodes[i]===was[i]),box.childNodes.includes(was[2])],[5,1,true,true,false]);
@@ -751,7 +751,7 @@ function talking(logs,names={7:"lead",8:"qa",9:"둘",10:"둘"}){
 test("an answer has its marks, its text to copy, and how its turn ended (criterion 4)",async()=>{
   const text="# 다 했어요\n**세 곳**을 고쳤어요\n```rust\nfn a(){}\n```";
   const b=talking({7:[line(1,"UserIn","**이대로** [글](https://a.com/x) http://localhost:1",{turn_id:1}),line(2,"Tool","ls",{turn_id:1,note:"파일 보기"}),line(3,"ReplyOut",`→ qa (req 5): ${text}`,{turn_id:1,peer:"qa",req_id:5}),line(4,"System","턴 종료 · Opus 5.6 · 비용 $0.0123",{turn_id:1}),line(5,"System","■ 중지됨",{turn_id:2})]});
-  const p=await openPage({hash:"#/g/g1/a/7",answer:b.answer}),box=p.get("log"),rows=()=>box.childNodes.map(c=>c.textContent);
+  const p=await openPage({hash:"#/g/g1/a/7",phone:false,answer:b.answer}),box=p.get("log"),rows=()=>box.childNodes.map(c=>c.textContent);
   same(rows(),["**이대로** [글](https://a.com/x) http://localhost:1전체 보기 ▾10:00","10:00파일 보기▸","→ qa에게 답장 · 10:00복사다 했어요세 곳을 고쳤어요rust복사fn a(){}","10:00■ 중지됨▸"]);
   same(everyOne(box.childNodes[0]).filter(x=>x.tag==="a").map(a=>[a.textContent,a.href,a.rel]),[["https://a.com/x","https://a.com/x","noopener noreferrer"]]);
   let got=[];p.world.navigator.clipboard={writeText:async t=>{got.push(t);}};
@@ -774,7 +774,7 @@ test("an answer has its marks, its text to copy, and how its turn ended (criteri
 test("another agent's words lead to its chat, and back to the place",async()=>{
   const long="## 봐 주세요\n**꼭** `a.rs`\n- 하나";
   const b=talking({7:[line(1,"SendOut",`→ qa (req 5): ${long}`,{peer:"qa",req_id:5}),line(2,"RequestIn","← 둘 (req 6): 이름이 겹쳐요",{peer:"둘",req_id:6}),line(3,"ReplyIn","← 없음 (req 7): 지운 에이전트",{peer:"없음",req_id:7})],8:[line(1,"Assistant","qa의 말")]});
-  const p=await openPage({hash:"#/g/g1",answer:b.answer});await goTo(p,"#/g/g1/a/7");
+  const p=await openPage({hash:"#/g/g1",phone:false,answer:b.answer});await goTo(p,"#/g/g1/a/7");
   const box=p.get("log"),at=i=>box.childNodes[i];
   // Folded without marks, opened with them.
   assert.equal(at(0).textContent,"→ qa · 10:00봐 주세요\n꼭 a.rs\n- 하나전체 보기 ▾");
@@ -1296,11 +1296,11 @@ test("pressed too early, it goes by itself when all is there, unless one looks a
     await p.write("봐 줘");await attach(p,file("a.txt",100));
     same(chipsOf(p),["TXT|a.txt|×|올리는 중 0%"]);
     await p.press("send");
-    same([p.get("send").textContent,p.get("send").disabled,p.get("msg").readOnly,p.get("attach").disabled],["올리는 중 0%",false,true,true]);
+    same([p.get("send").attrs["aria-label"],p.get("send").disabled,p.get("msg").readOnly,p.get("attach").disabled],["올리는 중 0%",false,true,true]);
     if(away==="another screen"){await goTo(p,"#/g/g1");await goTo(p,"#/g/g1/a/7");}
     if(away==="dark"){await p.hide(true);await p.hide(false);}
     if(away==="pressed again")await p.press("send");
-    if(away!=="stays")same([p.get("send").textContent,p.get("msg").readOnly,p.get("msg").value],["보내기",false,"봐 줘"],away);
+    if(away!=="stays")same([p.get("send").attrs["aria-label"],p.get("msg").readOnly,p.get("msg").value],["보내기",false,"봐 줘"],away);
     go();await p.settle();
     assert.equal(b.sent.length,away==="stays"?1:0,away);
     if(away!=="stays"){same(chipsOf(p),["TXT|a.txt|×|100 B"],away);await p.press("send");same(b.sent.map(m=>[m.content,m.attachments]),[["봐 줘",["u1"]]],away);}
@@ -1461,9 +1461,9 @@ test("while `지금 전하기` waits for a file, or goes, the band says so (11.4
   await p.press("send");assert.equal(band(),"일하는 중이라 끝난 뒤에 읽어요");
   await p.press("send");assert.equal(band(),"일하는 중이라 끝난 뒤에 읽어요지금 전하기");
   await p.get("steerBand").find("지금 전하기").onclick();await p.settle();
-  same([band(),p.get("send").textContent],["첨부가 다 올라가면 바로 전해요","올리는 중 0%"]);
+  same([band(),p.get("send").attrs["aria-label"]],["첨부가 다 올라가면 바로 전해요","올리는 중 0%"]);
   up();await p.settle();await p.settle();
-  same([band(),p.get("send").textContent],["전하는 중이에요","보내는 중…"]);
+  same([band(),p.get("send").attrs["aria-label"]],["전하는 중이에요","보내는 중…"]);
   sent();await p.settle();await p.settle();
   same([band(),b.sent.map(m=>[m.working_on,m.attachments])],["",[[3,["u1"]]]]);
 });
@@ -1772,7 +1772,7 @@ test("what a request of the user's waits for (4)",()=>{
 });
 
 test("every picture that is asked for is there",()=>{
-  const names=["parts.js","home.js","chat.js","app.js","net.js","lists.js","attach.js"].flatMap(f=>[...read(f).matchAll(/\bicon\("(\w+)"/g)].map(m=>m[1]));
+  const names=["parts.js","home.js","chat.js","talk.js","app.js","net.js","lists.js","attach.js"].flatMap(f=>[...read(f).matchAll(/\bicon\("(\w+)"/g)].map(m=>m[1]));
   const have=new Set([...read("parts.js").split("const ICON={")[1].split("};")[0].matchAll(/(\w+):"M/g)].map(m=>m[1]));
   assert.ok(names.length>5);same(names.filter(n=>!have.has(n)),[]);
 });
@@ -1987,6 +1987,101 @@ test("photos are gone with the device they were sent from, and are never in the 
     const d=uploading(),r=await photoPhone(d,bad);await send(r,d,40);
     same([d.sent.length,chipsOf(r),r.get("sendFail").textContent,r.get("toast").textContent,photosIn(r,sentLine(40,["a.jpg"]))],[1,[],"","",null]);
   }
+});
+
+// ── the chat by its requests (phone screens spec 9.1, 9.7) ──
+// A log in short: [kind, turn, turn_req, req_id, more]; its groups as `번호 [parts]`.
+const talk=(rows,o={})=>{
+  const entries=rows.map(([kind,turn_id,turn_req,req_id,more={}],i)=>({seq:i+1,kind,text:kind+(i+1),ms:NOW+i,...(turn_id!=null?{turn_id}:{}),...(turn_req!=null?{turn_req}:{}),...(req_id!=null?{req_id}:{}),...more}));
+  const groups=lib.talkGroups(entries,{open:new Set(o.open||[]),alone:o.alone??null,running:!!o.running});
+  return groups.map(g=>`${g.request}${g.open?" open":""}: ${g.parts.map(p=>p.type==="between"?`(${p.lines.map(e=>e.seq).join(" ")})`:`${p.type}${p.entry.seq}`+(p.ended?` [${p.ended}]`:"")+(p.notes&&p.notes.length?` +${p.notes.map(e=>e.seq)}`:"")+(p.folds&&p.folds.length?` /${p.folds.map(e=>e.seq)}`:"")).join(" ")}`);
+};
+const END={text:"턴 종료 · Opus 5.6"},SENT=(into,to="user")=>({text:`→ ${to} (req 1): 답`,peer:to,folded_into:into,fold_kind:"delivered"});
+test("a chat goes by its requests: the words, what was done meanwhile, the answer (9.7.1)",()=>{
+  // Nothing in between, and several.
+  same(talk([["UserIn",1,1,1],["Assistant",1],["System",1,1,null,END],["ReplyOut",1,1,1,SENT(2)]]),["1: user1 answer2 [Opus 5.6]"]);
+  same(talk([["UserIn",1,1,1],["Assistant",1],["Tool",1],["ToolResult",1],["Assistant",1],["Tool",1],["Assistant",1],["System",1,1,null,END],["ReplyOut",1,1,1,SENT(7)]]),["1: user1 (2 3 4 5 6) answer7 [Opus 5.6]"]);
+  // An error stands between, and is told once though the request ends with the same words.
+  same(talk([["UserIn",1,1,1],["Assistant",1],["Error",1,null,null,{text:"연결이 끊겼어요"}],["Tool",2,1],["Assistant",2],["ReplyOut",2,1,1,SENT(5)]]),["1: user1 (2) error3 (4) answer5"]);
+  same(talk([["UserIn",1,1,1],["Tool",1],["Error",1,null,null,{text:"너무 길어요"}],["Error",1,1,1,{text:"→ user (req 1): [system_error] 너무 길어요",peer:"user"}]]),["1: user1 (2) error3"]);
+  // Two requests at a time: the turn that reads an answer is the request's, whatever number its lines have. The one that is open comes last.
+  const two=[["UserIn",1,1,1],["SendOut",1,null,7,{peer:"qa"}],["Assistant",1],["System",1,1,null,END],["UserIn",2,2,2],["Assistant",2],["ReplyOut",2,2,2,SENT(6)],["ReplyIn",3,1,7,{peer:"qa"}],["Tool",3]];
+  same(talk(two,{open:[1]}),["2: user5 answer6","1 open: user1 (2 4 8 9) words3"]);
+  same(talk([...two,["Assistant",3],["ReplyOut",3,1,1,SENT(10)]]),["2: user5 answer6","1: user1 (2 3 4 8 9) answer10"]);
+  same(talk(two.slice(0,5),{open:[1,2]}),["1 open: user1 (2 4) words3","2 open: user5"],"in the order they were asked");
+  // Words added while it worked, and the answer of a question, are the user's too.
+  same(talk([["UserIn",1,1,1],["Tool",1],["UserIn",2,1,null,{joined:true}],["Assistant",2],["ReplyOut",2,1,1,SENT(4)]]),["1: user1 (2) user3 answer4"]);
+  const asked=lib.talkGroups([[1,"UserIn","해 줘",{req_id:1}],[2,"SendOut","→ 사용자 (req 5): 바꿀까요?",{peer:"사용자",req_id:5}],[3,"ReplyIn","← 사용자 답장 (req 5): 네",{peer:"사용자",req_id:5}]].map(([seq,kind,text,x])=>({seq,kind,text,turn_id:1,turn_req:1,...x})),{open:new Set([1])})[0].parts.at(-1);
+  same([asked.type,asked.text,asked.asked],["user","네","바꿀까요?"]);
+  // Over without an answer: stopped before it said anything, or at work after it did.
+  same(talk([["UserIn",1,1,1],["Tool",1],["System",1,1,null,{text:"■ 중지됨"}]]),["1: user1 (2) stop3"]);
+  same(talk([["UserIn",1,1,1],["Assistant",1],["Tool",1]]),["1: user1 (2 3)"]);
+  same(talk([["UserIn",1,1,1]]),["1: user1"]);
+  // Said again after the answer was sent: under it (`folded_into`); the same words, not at all.
+  same(talk([["RequestIn",1,1,1,{peer:"lead"}],["ReplyOut",1,1,1,{peer:"lead"}],["Assistant",1,null,null,{folded_into:2,fold_kind:"closing"}]]),["1: given1 answer2 /3"]);
+  same(talk([["RequestIn",1,1,1,{peer:"lead"}],["ReplyOut",1,1,1,{peer:"lead"}],["Assistant",1,null,null,{folded_into:2,fold_kind:"same"}]]),["1: given1 answer2"]);
+  // Work given after all was answered comes back in a turn of its own.
+  same(talk([["UserIn",1,1,1],["Assistant",1],["ReplyOut",1,1,1,SENT(2)],["ReplyIn",2,1,7,{peer:"qa"}],["Assistant",2]]),["1: user1 answer2","null: (4) answer5"]);
+  // Its beginning isn't here, and a log from before turns had their requests.
+  same(talk([["Tool",1],["Assistant",1],["System",1,1,null,END],["ReplyOut",1,1,1,SENT(2)]]),["1: (1) answer2 [Opus 5.6]"]);
+  same(talk([["UserIn"],["Tool"],["Assistant"],["UserIn"],["Assistant"]]),["null: user1 (2) answer3","null: user4 answer5"]);
+  same(talk([["UserIn"],["Tool"],["Assistant"]],{running:true}),["null open: user1 (2) words3"]);
+  // By itself at it, its last words are told beside its face.
+  same(talk([["UserIn",1,1,1],["Tool",1],["Assistant",1]],{open:[1],alone:1}),["1 open: user1 (2 3)"]);
+  // A waiting message that was changed, and what the app noted beside an answer.
+  same(talk([["UserIn",null,null,1],["UserIn",1,1,1],["System",1],["Assistant",1]]),["1: user2 answer4 +3"]);
+});
+
+test("the words of a chat: what was done meanwhile, the first sentence, the days (9.1)",()=>{
+  const words=kinds=>lib.betweenWords(lib.talkGroups([{seq:0,kind:"UserIn",text:"x",turn_id:1},...kinds.map((kind,i)=>({seq:i+1,kind,text:"x",turn_id:1}))],{open:new Set(),running:false})[0].parts.at(-1));
+  same([["Assistant","Tool","ToolResult","Tool"],["Tool"],["Assistant","SendOut"],["SendOut","ReplyIn"],["Thinking","System"]].map(words),["그 사이에 한 말 1개 · 작업 2단계","작업 1단계","그 사이에 한 말 1개","주고받은 말 2개","생각 1번"]);
+  same(["다 됐어요.","다 됐어요","1.8.0을 내보냈어요!","됐어요. 이제 봐 주세요.","두 줄\n이에요","가".repeat(60),"가".repeat(61),""," "].map(t=>lib.oneSentence(t)),[true,true,true,false,false,true,false,false,false]);
+  const now=new Date(2026,11,25,9,0).getTime();
+  same([now,now-864e5,now-2*864e5].map(ms=>lib.daySaid(ms,now)),["오늘","어제","12월 23일"]);
+  same(["head","qa-lead","김"].map(n=>lib.withWords(n)),["head와","qa-lead와","김과"]);
+  same([lib.shortTitle("\n## 화면 고치기\n본문"),lib.shortTitle("- 하나"),lib.shortTitle("")],["화면 고치기","하나","맡긴 일"]);
+});
+
+test("a chat on the phone: its groups, what goes on, and only what differs is made anew (9.1, 9.2)",async()=>{
+  const p=await openShop("busy","#/g/g1/a/1"),box=p.get("log"),said=()=>box.childNodes.map(e=>e.textContent),has=t=>said().find(x=>x.includes(t));
+  assert.match(said()[0],/^(오늘|어제|\d+월 \d+일)$/);
+  assert.ok(has("head와 7명이 3시간 9분 동안 했어요"));assert.ok(has("그 사이에 한 말 2개 · 작업 12단계"));
+  // Only what it gave itself; who is at it further down is told in its row.
+  const card=has("4명의 답을 기다려요");assert.match(card,/^4명의 답을 기다려요시작한 지 13분DSdesign-lead · 12분/);assert.match(card,/dev-lead · 9분결제 화면 구현하기[^가-힣]*qa-test 외 2명이 하는 중/);assert.doesNotMatch(card,/dev-core ·/);assert.match(card,/끝난 일 5개$/);
+  const was=[...box.childNodes];p.shop.set(7,{says:"새로 한 말"});await p.look();
+  assert.ok(box.childNodes.every((e,i)=>e===was[i]));assert.ok(has("새로 한 말"));
+  await p.push("그 사이에 한 말 2개","log");assert.ok(has("규칙이 나와서 화면을 만들기 시작해요"));assert.equal(box.childNodes.filter((e,i)=>e!==was[i]).length,1);
+  // One step further down, and back by the browser.
+  await p.push("결제 화면을 두 단계로","log");assert.equal(p.hash(),"#/g/g1/a/7");
+  assert.ok(has("head가 맡긴 일"));assert.match(has("12분 · 6단계"),/^DS새로 한 말12분 · 6단계 · 파일 고치는 중중지$/);
+  p.world.history.back();await p.settle();await p.settle();
+  assert.equal(p.hash(),"#/g/g1/a/1");assert.ok(has("규칙이 나와서 화면을 만들기 시작해요"),"as it was left");
+  // All of it at once, from the sheet of its name.
+  await p.push("head","topbar");await p.push("접힌 줄 모두 펼치기","sheet");await p.settle();assert.ok(has("지금 결제 화면부터 볼게요."));
+});
+
+test("what was just sent stands there at once, and the box is as before if it doesn't go (9.2)",async()=>{
+  const p=await openShop("quiet","#/g/g1/a/1"),last=()=>p.get("log").childNodes.at(-1).textContent;
+  let go=null;const call=p.shop.call.bind(p.shop);p.shop.call=async(m,path,b)=>{if(m==="POST")await new Promise(r=>go=r);return call(m,path,b);};
+  await p.write("배송비도 보여 줘");p.get("send").onclick();await p.settle();
+  assert.match(last(),/^배송비도 보여 줘(전체 보기 ▾)?보내는 중…$/);assert.equal(p.get("msg").classList.contains("p-gone"),true);assert.equal(p.get("msg").value,"배송비도 보여 줘");
+  go();await p.settle();await p.settle();assert.match(last(),/^배송비도 보여 줘(전체 보기 ▾)?오(전|후) \d+:\d\d$/);
+  same([p.get("msg").value,p.get("msg").classList.contains("p-gone"),p.get("log").childNodes.filter(e=>e.textContent.startsWith("배송비도")).length],["",false,1]);
+  p.shop.call=async()=>{throw new TypeError("network");};
+  await p.write("이것도");await p.press("send");
+  same([p.get("msg").value,p.get("msg").classList.contains("p-gone"),p.get("log").childNodes.some(e=>e.textContent.startsWith("이것도"))],["이것도",false,false]);
+  assert.match(p.get("sendFail").textContent,/보내지 못했어요/);
+});
+
+test("an answer that isn't in the log is shown by itself, or why not (9.3)",async()=>{
+  const p=await openShop("distant","#/g/g1/a/1?r=300"),said=()=>p.get("log").textContent;
+  assert.match(said(),/환불은 며칠 걸려\?.*환불은 사흘 안에 돼요\..*지금 대화 보기$/);
+  same(p.shop.log.filter(c=>/before=/.test(c.url)).length,5);
+  await p.push("지금 대화 보기","log");assert.match(said(),/^이전 내용 보기/);
+  const q=await openShop("distant","#/g/g1/a/1?r=299");assert.equal(q.get("log").textContent,"정리된 답이라 볼 수 없어요지금 대화 보기");
+  // One put away has no box to write in.
+  const r=await openShop("quiet","#/g/g1/a/20");same([r.get("composer").hidden,r.get("putAway").hidden],[false,true]);
+  r.shop.set(20,{archived:true});await r.look();same([r.get("composer").hidden,r.get("putAway").hidden],[true,false]);
 });
 
 test("the phone's style is for the phone's sizes only, and no two files name the same (3.7.5)",()=>{

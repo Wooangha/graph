@@ -145,7 +145,7 @@ function workRows(rows,lines=1){
   const w=26,y=33,turn=`M9 0V${y-12}Q9 ${y} 21 ${y}H${w}`;
   return h("div",{class:"p-tree",key:"tree"},rows.map((r,i)=>{
     const n=nodeOf(r.to),over=r.end!=null,state=over?null:faceState(n),runs=state==="run",held=!over&&heldWords(n,pcNow());
-    const below=rows.slice(i+1),color=over?"done":held?"held":runs?"live":"idle",next=below.some(x=>x.end==null)?"live":"done";
+    const below=rows.slice(i+1),color=over?"done":held?"held":runs||r.state==="waiting"?"live":"idle",next=below.some(x=>x.end==null)?"live":"done";
     const bead=runs&&beads.room-->0;
     return h("button",{class:"p-kid p-press",key:r.id,on:()=>openAgent(S.route.graph,r.to)},
       s("svg",{class:"p-thread",width:w+4,height:"100%"},below.length>0&&s("path",{class:"p-"+next,d:"M9 0V400"}),s("path",{class:"p-"+color,d:turn})),

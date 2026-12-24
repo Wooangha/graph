@@ -50,6 +50,7 @@ function enter(r,back){
   S.depth=depth();
   if(was.agent!==null)saveDraft();
   if(was.graph!==null)leavePage(was);
+  if(S.phone&&was.agent!==null&&log.loaded&&(r.agent!==was.agent||r.graph!==was.graph))leaveChat();
   r=fitting(r);
   S.route=r;
   if(r.graph!==was.graph){leaveGraph(was.graph);S.brief=null;S.tag="";S.closed=null;timeline=emptyTimeline();plan=emptyPlan();tops.clear();archivedOpen=false;knownGraph(r.graph);}
@@ -144,7 +145,7 @@ function clearScreen(){
   openChat();
   for(const id of ["askBand","steerBand","chatBand","mapBand"])band($(id),null);
   for(const id of ["questions","graphPick","v-closed","agents","timeline","mapBox","mapPanel","nodeBar","queue","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
-  for(const id of ["topbar","page","bottom","sheet"])wipe($(id));
+  for(const id of ["topbar","page","bottom","sheet","above"])wipe($(id));
   render();
 }
 
