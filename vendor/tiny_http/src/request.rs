@@ -54,7 +54,6 @@ use chunked_transfer::Decoder;
 pub struct Request {
     limited: bool,
     closed: Arc<AtomicBool>,
-    socket: Option<Arc<crate::limits::SocketGuard>>,
 
     // where to read the body from
     data_reader: Option<Box<dyn Read + Send + 'static>>,
@@ -281,7 +280,6 @@ where
     Ok(Request {
         limited: max_discard.is_some(),
         closed: request_closed,
-        socket: None,
         data_reader: Some(reader),
         response_writer: Some(Box::new(writer) as Box<dyn Write + Send + 'static>),
         remote_addr,
@@ -573,15 +571,8 @@ impl Request {
         let result = self.respond_impl(response);
         drop(self.data_reader.take());
         self.closed.store(true, Ordering::Release);
-        if let Some(socket) = &self.socket {
-            socket.shutdown();
-        }
+        // `limits::serve` hears that this request is gone, and closes.
         result
-    }
-
-    pub(crate) fn with_socket(mut self, socket: Arc<crate::limits::SocketGuard>) -> Self {
-        self.socket = Some(socket);
-        self
     }
 
     fn respond_impl<R>(&mut self, response: Response<R>) -> Result<(), IoError>
@@ -642,11 +633,6 @@ impl Drop for Request {
         }
         if self.limited {
             drop(self.data_reader.take());
-            if self.closed.load(Ordering::Acquire) {
-                if let Some(socket) = &self.socket {
-                    socket.shutdown();
-                }
-            }
             if let Some(sender) = self.notify_when_responded.take() {
                 let _ = sender.send(());
             }

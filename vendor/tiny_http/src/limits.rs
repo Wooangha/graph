@@ -21,6 +21,11 @@ pub struct Limits {
     pub max_discard: usize,
 }
 
+/// How long, and for how much more input, a connection stays after its last answer (see
+/// [`linger`]).
+const LINGER: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 1024 * 1024;
+
 #[derive(Default)]
 pub(crate) struct Connections {
     inner: Mutex<ConnectionsInner>,
@@ -252,6 +257,24 @@ fn head(
     }
 }
 
+/// Ends a connection so that its last answer arrives. Closing a socket over input nobody read
+/// resets the connection, and Windows then throws away what the client has received but not read
+/// yet. So only our side ends here, and what still comes is dropped until the client ends too.
+fn linger(input: &mut Input, socket: &Connection, registry: &Connections) {
+    if socket.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + LINGER;
+    let mut dropped = [0; 4096];
+    let mut left = LINGER_BYTES;
+    while left > 0 && !registry.is_closed() {
+        match input.read_until(&mut dropped, deadline) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+}
+
 pub(crate) fn serve(
     socket: Connection,
     guard: Arc<SocketGuard>,
@@ -267,6 +290,8 @@ pub(crate) fn serve(
         reader: BufReader::with_capacity(1024, socket),
         buffered_at: Instant::now(),
     }));
+    // Whether the last thing on the connection was an answer.
+    let mut answered = false;
     while !registry.is_closed() {
         let parsed = head(
             &mut input.lock().unwrap_or_else(|e| e.into_inner()),
@@ -283,8 +308,12 @@ pub(crate) fn serve(
         };
         let (method, path, version, headers) = match parsed {
             Ok(Some(head)) => head,
-            Ok(None) => break,
+            Ok(None) => {
+                answered = false;
+                break;
+            }
             Err(status) => {
+                answered = true;
                 let _ =
                     Response::empty(status).raw_print(writer, HTTPVersion(1, 1), &[], false, None);
                 break;
@@ -337,6 +366,7 @@ pub(crate) fn serve(
                     }
                     _ => 400,
                 };
+                answered = true;
                 if let Ok(socket) = guard.socket.try_clone() {
                     let writer = Output {
                         socket,
@@ -356,12 +386,7 @@ pub(crate) fn serve(
             }
         };
         let (tx, rx) = mpsc::channel();
-        messages.push(
-            request
-                .with_socket(guard.clone())
-                .with_notify_sender(tx)
-                .into(),
-        );
+        messages.push(request.with_notify_sender(tx).into());
         loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -369,9 +394,18 @@ pub(crate) fn serve(
                 Err(_) => (),
             }
         }
+        answered = true;
         if close_after || closed.load(Ordering::Acquire) {
             break;
         }
+    }
+    // Not after `close`: a request still handed out may hold the input.
+    if answered && !registry.is_closed() {
+        linger(
+            &mut input.lock().unwrap_or_else(|e| e.into_inner()),
+            &guard.socket,
+            &registry,
+        );
     }
     guard.shutdown();
 }

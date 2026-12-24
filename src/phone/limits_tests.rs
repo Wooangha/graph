@@ -191,6 +191,54 @@ fn head_deadlines_are_total_and_oversized_heads_get_431() {
     wire.closed();
 }
 
+/// A socket closed over input nobody read resets the connection, and Windows then drops the answer
+/// that the client already has but hasn't read. So the client here reads late, and wants a whole
+/// answer with an orderly end after it. Linux keeps the answer, so only Windows shows the loss.
+#[test]
+fn an_answer_before_the_whole_request_is_read_still_arrives() {
+    let server = Harness::limited(roomy(), |request| {
+        if request.url() == "/reject" {
+            return request.reject(Response::empty(413)).unwrap();
+        }
+        request.respond(Response::empty(403)).unwrap();
+    });
+    let long_head = format!("GET / HTTP/1.1\r\nHost: localhost\r\nLong: {}\r\n\r\n", "x".repeat(40_000));
+    let over_discard = |path: &str| {
+        let size = 90_000;
+        format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {size}\r\n\r\n{}", "x".repeat(size))
+    };
+    for (request, status) in [(long_head, "431"), (over_discard("/reject"), "413"), (over_discard("/"), "403")] {
+        let mut wire = server.wire();
+        wire.send(request.as_bytes());
+        thread::sleep(Duration::from_millis(300));
+        let mut answer = String::new();
+        let end = wire.0.read_to_string(&mut answer);
+        assert!(end.is_ok(), "{status}: {end:?} after {answer:?}");
+        assert_eq!(answer.split_whitespace().nth(1), Some(status), "{answer:?}");
+        assert!(answer.ends_with("\r\n\r\n"), "{answer:?}");
+    }
+}
+
+/// Waiting for the client's end after the last answer has a limit: one that stays, silent or
+/// sending, doesn't keep its slot.
+#[test]
+fn a_client_that_stays_after_the_last_answer_loses_its_slot() {
+    for sends_on in [false, true] {
+        let server = Harness::limited(tiny_http::Limits { max_connections: 1, ..roomy() }, echo);
+        let mut wire = server.wire();
+        wire.send(b"nonsense\r\n\r\n");
+        let sender = sends_on.then(|| drip(wire.0.get_ref(), vec![b'x'; 60]));
+        assert_eq!(wire.response().0, 400);
+        let start = Instant::now();
+        wire.closed();
+        assert!(start.elapsed() < SOON, "the client hears of the end at once");
+        assert_eq!(once_there_is_room(&server, "/"), 200);
+        if let Some(sender) = sender {
+            sender.join().unwrap();
+        }
+    }
+}
+
 #[test]
 fn body_deadlines_cover_eager_large_and_chunked_bodies() {
     let server = Harness::limited(tiny_http::Limits { body: SHORT, ..roomy() }, echo);

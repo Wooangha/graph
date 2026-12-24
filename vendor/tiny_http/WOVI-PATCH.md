@@ -47,6 +47,11 @@ Phone-server limits (opt-in; the existing HTTP server remains unlimited):
   small-body expiry send 408; non-eager body readers receive `TimedOut` and the
   connection is retired. Writes, including internal error responses, have the
   same total write budget and shut down the socket on failure.
+- After its last answer a limited connection ends only its own side, then drops
+  what the client still sends until the client ends too, for at most 1 s and
+  1 MiB, and only then closes. Closing over unread input resets the connection,
+  and on Windows the client then loses an answer it hasn't read yet (seen in CI
+  as a 431 cut off after its status line). `Server::close` doesn't wait for it.
 - `Request::reject` flushes its response before bounded body cleanup and always
   closes. Limited ordinary unread fixed/chunked bodies use the same discard
   budget and body deadline, including chunk framing bytes. Upgrade headers do
