@@ -784,7 +784,9 @@ fn slow_pieces_take_two_places_and_ten_seconds_at_most() {
         wire.write_all(b"x").unwrap();
     }
     let began = Instant::now();
-    wait_until("the two are in", || p.put(&id, 0, b"").status == 503);
+    // Counted, not asked for: a piece to find out would take a place of its own.
+    wait_until("the two are in", || p.uploads().pieces(&p.device) == 2);
+    assert_eq!(p.put(&id, 0, b"").status, 503);
     let more: Vec<TcpStream> = (0..14)
         .map(|_| {
             let mut wire = p.start_piece(&p.token, &id, 0, 2000);

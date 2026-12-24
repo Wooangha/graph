@@ -173,7 +173,8 @@ fn gone(uploads: Vec<String>) -> No {
     No::new(409, "upload_gone", "첨부한 파일이 PC에 없어요. 다시 붙여 주세요").about(uploads)
 }
 
-/// `why` says what the disk did, without any path: names of files stay out of the log.
+/// `why` says what the disk did. A folder's path may be in it, but no file's name or number: those
+/// stay out of the log.
 fn not_stored(why: &dyn std::fmt::Display) -> No {
     crate::daemon_log::line(&format!("휴대폰이 보낸 첨부를 저장하지 못했어요: {why}"));
     No::new(500, "storage", "PC에 파일을 저장하지 못했어요. PC의 디스크가 찼는지 확인해 주세요")
@@ -540,6 +541,11 @@ impl Drop for Taken<'_> {
 impl Uploads {
     pub(super) fn folders(&self) -> [&Path; 2] {
         [&self.own, &self.shared]
+    }
+
+    /// How many pieces of this phone are being read or written.
+    pub(super) fn pieces(&self, device: &str) -> usize {
+        self.table().chunks.get(device).copied().unwrap_or(0)
     }
 
     /// Whether a message is taking this one along.

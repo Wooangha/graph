@@ -1,13 +1,13 @@
 // The `자(PC)` criterion 나.9 of docs/mobile-spec.md 11.9, on this PC's Firefox, with a backend of
 // its own, its real port for phones, and a stand-in for Tailscale (fakebin):
 //   cargo build --no-default-features && node scripts/console-check/attach.mjs target/debug/ai-graph [part,…]
-// WOVI_SHOTS: where the pictures go.
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import {Backend,Browser,until,wait} from "./world.mjs";
-import {Front,RealPort} from "./phoneport.mjs";
+process.env.SHOTS||="wovi-phone2-shots";
+const {Backend,Browser,until,wait}=await import("./world.mjs");
+const {Front,RealPort}=await import("./phoneport.mjs");
 const [bin,names]=process.argv.slice(2),only=names?names.split(","):null;
 const HOST="pc.tail1.ts.net",MB=1024*1024;
 const all=[];

@@ -419,7 +419,8 @@ function uploadFailure(e){
 function attachmentParts(text,cut){
   const parts=[];let at=0;
   const say=t=>{if(t)parts.push(t);};
-  for(const m of text.matchAll(/(!?)\[((?:\\.|[^\\[\]\n])*)\]\(<([^<>\r\n]*)>\)/g)){
+  // Most texts have none, and the search is slow in one that is full of brackets.
+  for(const m of !/\]\(<file:/i.test(text)?[]:text.matchAll(/(!?)\[((?:\\.|[^\\[\]\n])*)\]\(<([^<>\r\n]*)>\)/g)){
     const image=!!m[1],copy=isCopy(m[3]);
     if(!(copy||image&&/^file:/i.test(m[3])))continue;
     say(text.slice(at,m.index));at=m.index+m[0].length;

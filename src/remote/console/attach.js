@@ -3,7 +3,8 @@
 //
 // A file is {key, name, size, image, state, offset, id, file, thumb, why, maybe, gone}. `state`:
 // `prepare` (being made smaller), `wait`, `up`, `done`, `failed`. `id`: its number on the PC.
-// `file`: gone once the page was opened anew. `maybe`: a message with it got no answer.
+// `file`: gone once the page was opened anew. `maybe`: a message with it got no answer,
+// or the page was closed before one came.
 // `gone`: it was all there, and the PC has it no more.
 const PHOTO=/^image\/(jpe?g|hei[cf])$/i,PHOTO_NAME=/\.(jpe?g|hei[cf])$/i;
 // What is written, by `draftKey`, as long as files that only this page has belong to it.
@@ -33,7 +34,7 @@ function draftAt(key){
   const here=written.get(key);if(here)return here;
   const v=drafts.get(key)||{text:""};
   const d={text:String(v.text||""),asNew:v.asNew,closed:v.closed,tried:v.tried,files:[]};
-  if(Array.isArray(v.files))d.files=v.files.map(f=>({key:"f"+(++fileCount),name:f.name,size:f.size,image:f.image,id:f.id,maybe:f.maybe,offset:f.size,state:"done"}));
+  if(Array.isArray(v.files))d.files=v.files.map(f=>({key:"f"+(++fileCount),name:f.name,size:f.size,image:f.image,id:f.id,maybe:f.maybe||!!v.tried,offset:f.size,state:"done"}));
   d.said=lostWords(!!v.camera,v.lost);
   return d;
 }

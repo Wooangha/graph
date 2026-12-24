@@ -844,7 +844,7 @@ test("attachments show by their names, wherever the text was cut",()=>{
   same(["글\n\n","글\n\n\n","\n\n","글\n","글",""].map(lib.oneBreak),["글\n","글\n","\n","글\n","글",""]);
   // Nothing in it takes long.
   const began=Date.now();
-  for(const text of ["[".repeat(1e5),"\\".repeat(1e5),"[a](<".repeat(2e4),"![".repeat(5e4)])lib.attachmentParts(text,true);
+  for(const text of ["[".repeat(1e5),"\\".repeat(1e5),"[a](<".repeat(2e4),"![".repeat(5e4),"\\[".repeat(5e4)])lib.attachmentParts(text,true);
   assert.ok(Date.now()-began<1000);
 });
 
@@ -1029,6 +1029,19 @@ test("only the answer was lost, or the message was: told apart after the text ch
   }
 });
 
+test("a page closed before the answer came still knows that the message may be there",async()=>{
+  const b=uploading(),p=await openPhone(b,inChat);
+  await attach(p,file("a.txt"));await p.write("글");
+  // It arrived, and the page went before the answer.
+  b.after=()=>new Promise(()=>{});await p.press("send");b.after=null;assert.equal(b.sent.length,1);
+  const clock={now:p.clock.now+11*6e4},back=await openPhone(b,{...inChat,local:p.local,clock});
+  await back.press("send");
+  assert.equal(back.get("sendFail").textContent,"이미 갔을 수 있어요. 대화를 확인해 주세요그래도 보내기");
+  await back.get("sendFail").find("그래도 보내기").onclick();await back.settle();
+  same([back.get("sendFail").textContent,chipsOf(back)],["이미 갔을 수 있어요. 대화를 확인해 주세요",["TXT|a.txt|×|다시 붙여 주세요"]]);
+  assert.equal(b.sent.length,1);
+});
+
 test("the text and what is all there come back with a new page (나.9)",async()=>{
   let stuck=false;const b=uploading({piece:async m=>{if(m==="PUT"&&stuck)await new Promise(()=>{});return null;}}),p=await openPhone(b,inChat);
   await p.write("쓰던 글");await attach(p,file("a.txt"));stuck=true;await attach(p,file("b.txt"));stuck=false;
@@ -1047,7 +1060,7 @@ test("the text and what is all there come back with a new page (나.9)",async()=
   const back=await openPhone(b,{...inChat,local:p.local,clock});
   same([back.get("msg").value,back.get("sendFail").textContent],["사진과 함께","사진을 받지 못했어요. 다시 찍어 주세요"]);
   // And with others on their way.
-  stuck=true;await attach(back,file("c.txt"));vm.runInContext("pick('fromCamera')",back.world);
+  stuck=true;await attach(back,file("c.txt"));vm.runInContext("openInput('fromCamera')",back.world);
   const both=await openPhone(b,{...inChat,local:p.local,clock});stuck=false;
   same([chipsOf(both),both.get("sendFail").textContent],[[],"사진을 받지 못했고, 올리다 만 첨부 1개도 빠졌어요. 다시 붙여 주세요"]);
   // A week later it is forgotten.
