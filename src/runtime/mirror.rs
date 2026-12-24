@@ -74,8 +74,8 @@ const FIRST_LOG_BYTES: usize = 2 << 20;
 /// The first answer, which is by far the largest. When nothing comes in time it is asked for
 /// again, twice, waiting longer: a busy computer may need more than the usual limit to begin.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-fn first_mirror(client: &RemoteClient, path: &str) -> anyhow::Result<Value> {
-    let body = json!({ "wait_ms": 0, "log_bytes": FIRST_LOG_BYTES, "requests_have": {} });
+fn first_mirror(client: &RemoteClient, path: &str, log_bytes: usize) -> anyhow::Result<Value> {
+    let body = json!({ "wait_ms": 0, "log_bytes": log_bytes, "requests_have": {} });
     let mut answer = client.call("POST", path, Some(&body));
     for _ in 0..2 {
         match &answer {
@@ -162,6 +162,8 @@ pub struct Binding {
     outbox_ready: Condvar,
     /// A job taken from the outbox is being sent.
     sending: AtomicBool,
+    /// That job is something the user did, not the asking for ids.
+    sending_work: AtomicBool,
     /// Saves the backend refused (not lost on the way): the editor drops its undo history.
     graph_rejections: AtomicU64,
     edits: Mutex<Edits>,
@@ -234,6 +236,7 @@ impl Binding {
             let connected = self.connected.load(Ordering::Relaxed) && !held;
             if connected && let Some(job) = out.jobs.pop_front() {
                 self.sending.store(true, Ordering::Relaxed);
+                self.sending_work.store(!matches!(job, Job::Reserve), Ordering::Relaxed);
                 return Some(job);
             }
             if self.stop.load(Ordering::Relaxed) && (!connected || out.jobs.is_empty()) {
@@ -264,6 +267,56 @@ impl Binding {
     pub fn unsent(&self) -> bool {
         let out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         !out.jobs.is_empty() || !self.edits.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+    }
+
+    /// [`Binding::unsent`] without the ids it asks for, and with what is being sent right now:
+    /// something the user did may still be lost.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn unsent_work(&self) -> bool {
+        let out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        self.sending_work.load(Ordering::Relaxed)
+            || out.jobs.iter().any(|j| !matches!(j, Job::Reserve))
+            || !self.edits.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn is_sending(&self) -> bool {
+        self.sending.load(Ordering::Relaxed)
+    }
+
+    /// What of the user's is unsent, in a few words: the agents and groups edited, or how much.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn unsent_summary(&self) -> Option<String> {
+        let out = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let actions = out.jobs.iter().filter(|j| matches!(j, Job::Post(..))).count();
+        let e = self.edits.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<&str> = Vec::new();
+        for p in &e.pending {
+            let nodes = p.diff.node_changes().iter().filter_map(|(_, was, is)| is.as_ref().or(was.as_ref()));
+            let groups = p.diff.group_changes().iter().filter_map(|(_, was, is)| is.as_ref().or(was.as_ref()));
+            for name in nodes.map(|n| n.name.as_str()).chain(groups.map(|g| g.name.as_str())) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        match names.len() {
+            0 if e.pending.is_empty() => {}
+            0 => parts.push("연결이나 설정".to_string()),
+            1..=3 => parts.push(names.join(", ")),
+            n => parts.push(format!("{} 외 {}개", names[..2].join(", "), n - 2)),
+        }
+        if actions > 0 {
+            parts.push(format!("동작 {actions}개"));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// Keeps the sender from sending anything.
+    #[cfg(test)]
+    pub fn hold_sending(&self, on: bool) {
+        self.hold.store(on, Ordering::Relaxed);
     }
 
     /// The editor took `graph` (the one on screen) as its own.
@@ -421,6 +474,17 @@ impl AgentRuntime {
     /// snapshot so callers start with real data.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn attach(client: RemoteClient, graph_id: &str) -> anyhow::Result<Self> {
+        Self::attach_with(client, graph_id, FIRST_LOG_BYTES)
+    }
+
+    /// The same for a graph no one looks at, to send what an earlier mirror of it couldn't.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn attach_to_send(client: RemoteClient, graph_id: &str) -> anyhow::Result<Self> {
+        Self::attach_with(client, graph_id, 0)
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    fn attach_with(client: RemoteClient, graph_id: &str, log_bytes: usize) -> anyhow::Result<Self> {
         let binding = Arc::new(Binding {
             client,
             graph_id: graph_id.to_string(),
@@ -432,6 +496,7 @@ impl AgentRuntime {
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
+            sending_work: AtomicBool::new(false),
             graph_rejections: AtomicU64::new(0),
             edits: Mutex::new(Edits::default()),
             session: super::new_token().chars().take(12).collect(),
@@ -476,7 +541,7 @@ impl AgentRuntime {
             #[cfg(test)]
             threads: Arc::new(Mutex::new(Vec::new())),
         };
-        let first = first_mirror(&binding.client, &binding.path("/mirror"))?;
+        let first = first_mirror(&binding.client, &binding.path("/mirror"), log_bytes)?;
         let mut backend_version = rt.apply_mirror(&first);
         binding.connected.store(true, Ordering::Relaxed);
         if first["graph_changes"].as_bool() == Some(true) {
@@ -503,6 +568,7 @@ impl AgentRuntime {
                     b.requeue_front(job);
                     std::thread::sleep(with_jitter(RESEND_WAIT, roll()));
                 }
+                b.sending_work.store(false, Ordering::Relaxed);
                 b.sending.store(false, Ordering::Relaxed);
             }
         });
@@ -795,8 +861,13 @@ impl AgentRuntime {
                     s.graph_rev = s.graph_rev.max(rev);
                 }
                 answered(&mut s, &mut e);
+                // More than one request takes: the rest goes next.
+                let more = !e.pending.is_empty();
                 drop(e);
                 drop(s);
+                if more {
+                    b.enqueue(Job::PushGraph);
+                }
                 self.bump();
                 false
             }
@@ -1523,6 +1594,7 @@ mod tests {
             outbox: Mutex::new(Outbox::default()),
             outbox_ready: Condvar::new(),
             sending: AtomicBool::new(false),
+            sending_work: AtomicBool::new(false),
             graph_rejections: AtomicU64::new(0),
             edits: Mutex::new(Edits::default()),
             session: super::super::new_token().chars().take(12).collect(),

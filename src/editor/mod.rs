@@ -249,6 +249,10 @@ pub struct GraphEditor {
     settled_view: Option<machines_ui::ViewState>,
     /// The graph of the machine on screen that didn't open, while the view says so.
     failed_graph: Option<String>,
+    /// Graphs left with something unsent.
+    left: crate::runtime::left::LeftGraphs,
+    /// When closing the window was held back as something isn't saved: closing again closes it.
+    close_warned: Option<std::time::Instant>,
     machine_dialog: Option<machine_dialog::MachineDialog>,
     remote_folder_picker: Option<remote_fs_modal::RemoteFolderPicker>,
     /// A remote folder picker to open at the next render (opening needs the window).
@@ -626,6 +630,8 @@ impl GraphEditor {
             view: machines_ui::ViewState::Loading("그래프 여는 중…".into()),
             settled_view: None,
             failed_graph: None,
+            left: Default::default(),
+            close_warned: None,
             machine_dialog: None,
             remote_folder_picker: None,
             folder_picker_request: None,
@@ -1236,6 +1242,7 @@ impl GraphEditor {
                     this.notice(format!("그래프 삭제 실패: {}", crate::remote::plain_error(&e)));
                     return;
                 }
+                this.left.forget_graph(&target, &deleted);
                 if target == this.active_machine {
                     this.graph_status.remove(&deleted);
                     this.unread.remove_graph(&deleted);

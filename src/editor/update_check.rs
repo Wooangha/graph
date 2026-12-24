@@ -863,7 +863,7 @@ impl GraphEditor {
     /// PC's backend): false while swapping ([`may_close`]), with a toast saying to wait.
     pub fn may_close_now(&mut self, cx: &mut Context<Self>) -> bool {
         if may_close(&self.update.state) {
-            return true;
+            return self.may_lose_unsent(cx);
         }
         self.notice_warn(CLOSE_WHILE_SWAPPING);
         cx.notify();

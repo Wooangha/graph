@@ -18,6 +18,7 @@ use crate::machines::conn::{PollAction, Reconnect};
 use crate::machines::{self, ConnState, ConnectInfo, ConnectStep, MachineCfg, MachineId};
 use crate::remote::{RemoteApiError, SshTunnel, plain_error};
 use crate::runtime::AgentRuntime;
+use crate::runtime::left::{LeftNote, Shown};
 use crate::store::StoreIndex;
 use crate::terminal::SshShell;
 
@@ -617,6 +618,9 @@ impl GraphEditor {
 
     /// Lost connection: keep showing what we had (read-only) and try again later.
     fn mark_dropped(&mut self, id: &MachineId, why: &str) {
+        for note in self.left.disconnected(id) {
+            self.notice_warn(note);
+        }
         let Some(m) = self.machine_mut(id).filter(|m| m.state != ConnState::Installing) else { return };
         m.epoch = next_machine_epoch();
         m.stop_tunnel();
@@ -777,6 +781,81 @@ impl GraphEditor {
         for id in refresh {
             self.refresh_machine_status(id, cx);
         }
+        self.send_left(cx);
+    }
+
+    /// Sends what graphs no longer on screen still had to send, over their machine's present
+    /// connection, and tells what became of it.
+    fn send_left(&mut self, cx: &mut Context<Self>) {
+        for note in self.left.settle() {
+            self.tell_left(note);
+            cx.notify();
+        }
+        // A graph the user waits for comes first.
+        if matches!(self.view, ViewState::Loading(_)) {
+            return;
+        }
+        let machines = &self.machines;
+        let client = |id: &MachineId| {
+            let m = machines.iter().find(|m| m.id == *id && m.connected())?;
+            m.backend.as_ref().map(|b| b.client.clone())
+        };
+        for due in self.left.due(Instant::now(), |id| client(id).map(|c| c.port())) {
+            let Some(client) = client(&due.machine) else { continue };
+            cx.spawn(async move |this, cx| {
+                let graph = due.graph;
+                let got =
+                    cx.background_executor().spawn(async move { AgentRuntime::attach_to_send(client, &graph) }).await;
+                this.update(cx, |this, cx| {
+                    if let Some(note) = this.left.opened(due.key, got, Instant::now()) {
+                        this.tell_left(note);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn tell_left(&mut self, note: LeftNote) {
+        match note {
+            LeftNote::Saved(said) => self.notice(said),
+            LeftNote::Problem(said) => self.notice_error(said),
+        }
+    }
+
+    /// The graph on screen, as [`crate::runtime::left`] keeps it.
+    fn shown_graph(&self) -> Shown {
+        Shown {
+            machine: self.active_machine.clone(),
+            label: self.machine(&self.active_machine).map_or_else(String::new, |m| m.label().to_string()),
+            graph: self.active_graph_id.clone(),
+            name: self.active_graph_name(),
+            rt: self.runtime.clone(),
+        }
+    }
+
+    /// Whether the window may close: not the first time when something can't be saved now.
+    pub(super) fn may_lose_unsent(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut unsaved = self.left.unsaved();
+        if let Some(what) = self.runtime.binding().filter(|b| !b.is_connected()).and_then(|b| b.unsent_summary()) {
+            // The one on screen may be kept there already.
+            let shown = format!("'{}' ({what})", self.active_graph_name());
+            if !unsaved.contains(&shown) {
+                unsaved.push(shown);
+            }
+        }
+        if unsaved.is_empty() || self.close_warned.is_some_and(|t| t.elapsed() < CLOSE_AGAIN) {
+            return true;
+        }
+        self.close_warned = Some(Instant::now());
+        self.notice_warn(format!(
+            "아직 저장하지 못한 변경이 있어요: {}. 지금 닫으면 사라져요. 그래도 닫으려면 한 번 더 닫아 주세요.",
+            unsaved.join(", ")
+        ));
+        cx.notify();
+        false
     }
 
     /// Fetches one machine's per-graph activity and graph list, off the UI thread.
@@ -879,6 +958,9 @@ impl GraphEditor {
         if let Some(m) = self.machine_mut(&id) {
             m.disconnect();
         }
+        for note in self.left.disconnected(&id) {
+            self.notice_warn(note);
+        }
         self.terminals.remove(&id);
         if self.pending_open.as_ref().is_some_and(|p| p.machine == id) {
             self.pending_open = None;
@@ -888,6 +970,9 @@ impl GraphEditor {
 
     pub(super) fn remove_machine(&mut self, id: MachineId, cx: &mut Context<Self>) {
         self.disconnect_machine(id.clone(), cx);
+        for note in self.left.forget_machine(&id) {
+            self.notice_error(note);
+        }
         self.machines.retain(|m| m.id != id || m.is_local());
         self.attention.forget_machine(&id);
         self.inbox_forget_machine(&id, cx);
@@ -1087,6 +1172,15 @@ impl GraphEditor {
         if machine == self.active_machine {
             self.view = ViewState::Unavailable(msg);
             self.failed_graph = Some(target);
+            // The graph before it hangs on a connection that is gone: what it didn't send goes out
+            // over the new one, however long this one takes to open.
+            let port = self.backend().map(|b| b.client.port());
+            if self.runtime.binding().is_some_and(|b| Some(b.client.port()) != port) {
+                let shown = self.shown_graph();
+                if let Some(note) = self.left.keep(shown) {
+                    self.notice_warn(note);
+                }
+            }
         } else {
             // Stay where we were; the other machine's graph just didn't open.
             self.view = self.view_to_return_to();
@@ -1155,12 +1249,12 @@ impl GraphEditor {
             None => (String::new(), AgentRuntime::inert(), ViewState::Empty),
         };
         let Some(i) = self.machines.iter().position(|m| m.id == machine) else { return };
+        let before = self.shown_graph();
         self.renaming_graph = None;
         self.stash_chat_draft(cx);
         let same_machine = machine == self.active_machine;
         let prev_machine = std::mem::replace(&mut self.active_machine, machine.clone());
         let prev_graph = std::mem::replace(&mut self.active_graph_id, target.clone());
-        let prev_graph_id = prev_graph.clone();
         if !prev_graph.is_empty() {
             self.viewports.insert((prev_machine.clone(), prev_graph.clone()), self.viewport);
         }
@@ -1184,14 +1278,12 @@ impl GraphEditor {
         let label = m.label().to_string();
         let local = m.is_local();
         let backend = m.backend.clone();
-        let prev = std::mem::replace(&mut self.runtime, runtime);
+        self.runtime = runtime;
         // A new connection counts its own refused pushes from zero.
         self.graph_rejections_seen = self.runtime.binding().map_or(0, |b| b.graph_rejections());
-        if same_machine && target == prev_graph_id {
-            // Same graph on a new connection: what didn't get out on the old one goes now.
-            self.runtime.adopt_unsent(&prev);
-        }
-        prev.shutdown();
+        // What didn't get out of the graph before goes now if this is the same one on a new
+        // connection; otherwise as soon as its machine can be reached (`send_left`).
+        let unsaved = self.left.switch(before, &machine, &target, &self.runtime);
         self.view = view;
         self.failed_graph = None;
         if let Some(b) = &backend {
@@ -1241,6 +1333,9 @@ impl GraphEditor {
             } else {
                 format!("{label}의 그래프를 보고 있어요.")
             });
+        }
+        if let Some(note) = unsaved {
+            self.notice_warn(note);
         }
         self.complete_pending_toast_nav(cx);
         self.complete_pending_budget_action(cx);
@@ -1472,6 +1567,9 @@ impl GraphEditor {
             .child(label)
     }
 }
+
+/// How long after the warning closing the window again closes it.
+const CLOSE_AGAIN: Duration = Duration::from_secs(30);
 
 /// See `GraphEditor::graph_to_open_again`: the graph that failed while the view says so, not the one
 /// shown before it.

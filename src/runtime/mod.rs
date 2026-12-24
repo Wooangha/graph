@@ -16,6 +16,8 @@ mod cli;
 mod codex_guard;
 mod family;
 mod graph_change;
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub mod left;
 mod limit_notice;
 mod log_fold;
 pub use acp::names_web_tool;
