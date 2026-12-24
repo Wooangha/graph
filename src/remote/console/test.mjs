@@ -9,13 +9,15 @@ import vm from "node:vm";
 
 const here=path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/,"$1"));
 const read=(n,port=false)=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__",port?"":"b1").replaceAll("__PHONE_PORT__",String(port));
+// The files of the script, in the order the page has them (`CONSOLE_SCRIPT`).
+const FILES=[...fs.readFileSync(path.join(here,"../server.rs"),"utf8").matchAll(/include_str!\("console\/(\w+\.js)"\)/g)].map(m=>m[1]);
 // Values made in the script's own world compare by what they hold.
 const same=(got,want,why)=>assert.deepEqual(got===undefined?undefined:JSON.parse(JSON.stringify(got)),want,...(why?[why]:[]));
 const tests=[];
 const test=(name,run)=>tests.push([name,run]);
 
-const lib=vm.createContext({TextEncoder});
-vm.runInContext(read("lib.js"),lib);
+const lib=vm.createContext({TextEncoder,Intl});
+vm.runInContext(read("lib.js")+read("work.js"),lib);
 
 test("a screen's address leads back to it, and up",()=>{
   for(const [hash,want] of [
@@ -461,7 +463,7 @@ test("what is said on the phones' port when the PC can't be reached (2.10)",()=>
 
 // ── the whole script on a page of plain objects ──
 class FakeElement{
-  constructor(tag){this.tag=tag;this.childNodes=[];this.dataset={};this.style={setProperty(){}};this.className="";this.value="";this.hidden=false;this.parent=null;this.own=null;this.scrollTop=this.scrollHeight=this.clientHeight=this.offsetHeight=0;
+  constructor(tag){this.tag=tag;this.childNodes=[];this.dataset={};this.style=Object.defineProperties({},{setProperty:{value(k,v){this[k]=String(v);}},removeProperty:{value(k){delete this[k];}}});this.attrs={};this.className="";this.value="";this.hidden=false;this.parent=null;this.own=null;this.scrollTop=this.scrollHeight=this.clientHeight=this.offsetHeight=0;
     const names=()=>this.className.split(" ").filter(Boolean);
     this.classList={contains:c=>names().includes(c),add:c=>this.classList.toggle(c,true),remove:c=>this.classList.toggle(c,false),toggle:(c,on=!names().includes(c))=>{this.className=names().filter(x=>x!==c).concat(on?[c]:[]).join(" ");}};}
   get children(){return this.childNodes;}
@@ -475,10 +477,12 @@ class FakeElement{
   prepend(e){this.insertBefore(e,this.firstChild);}
   replaceChildren(...all){this.childNodes=[];this.own=null;this.append(...all);}
   remove(){if(this.parent){this.parent.childNodes=this.parent.childNodes.filter(c=>c!==this);this.parent=null;}}
+  replaceWith(e){this.parent.insertBefore(e,this);this.remove();}
+  get isConnected(){return true;}
   contains(){return false;}
   querySelector(){return null;}
   querySelectorAll(){return [];}
-  click(){} setAttribute(k,v){if(k==="class")this.className=v;else this.attrs={...this.attrs,[k]:v};} removeAttribute(){} addEventListener(){} focus(){} blur(){}
+  click(){} setAttribute(k,v){if(k==="class")this.className=v;else this.attrs={...this.attrs,[k]:v};} removeAttribute(k){if(k==="class")this.className="";else delete this.attrs[k];} addEventListener(){} focus(){} blur(){}
   // Every button in it, in the order Tab goes.
   buttons(){return this.childNodes.flatMap(c=>c.tag==="button"?[c]:c.buttons());}
   showModal(){this.open=true;}
@@ -507,7 +511,7 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
   };
   world.window=world;
   vm.createContext(world);
-  vm.runInContext(["lib.js","net.js","md.js","lists.js","map.js","attach.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
+  vm.runInContext(FILES.map(n=>read(n,port)).join(""),world);
   // `subtle` answers from another thread.
   const settle=async()=>{for(let k=0;k<(port?12:1);k++){for(let i=0;i<60;i++)await null;await new Promise(r=>port?setTimeout(r,1):setImmediate(r));}};
   await settle();
@@ -1675,6 +1679,128 @@ test("a new answer has its mark until its chat was seen (criterion 6)",async()=>
   same(marks(await openPage({hash:"#/g/g1",answer:b.answer,local,clock})),[4]);
   same(marks(await openPage({hash:"#/g/g1",answer:b.answer,clock})),[]);
   assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===5).textContent,"dev-ui대기Claude");
+});
+
+// ── the parts of the phone's screens (phone screens spec 3, 4) ──
+const letters=agents=>[...lib.faceLetters(agents).values()];
+const named=names=>names.map((name,i)=>({id:i+1,name}));
+test("each agent has letters of its own, the same whoever comes after (3.7.1)",()=>{
+  const twenty=["head","dev-lead","dev-core","dev-ui","design-lead","design-spec","qa-lead","qa-test","release","claude-2","moderator","idea-claude","idea-codex","idea-gemini","critic","finance-crew","scout","b-lead","b-dev","b-review"];
+  assert.equal(letters(named(twenty)).join(" "),"H DL DC DU DS DE QL QT R C2 M IC IO IG C FC S BL BD BR");
+  same(letters(named(["agent-10","디자인 검토","디자인","가","가","123","🙂","🙂","","é"])),["A10","디검","디자","가","가2","12","🙂","🙂2","?","É"]);
+  const many=Array.from({length:60},(_,i)=>["agent","dev-lead","디자인","테스트 담당","7","🚀","x"][i%7]+(i%4===3?`-${i}`:""));
+  const all=named(many),was=lib.faceLetters(all);
+  assert.equal(new Set([...was.values()].map(x=>x.toUpperCase())).size,60);
+  // Another, with a larger number: nobody's change. In what order they come doesn't matter.
+  const more=lib.faceLetters([{id:99,name:"dev-lead"},...all].reverse());
+  for(const [id,at] of was)assert.equal(more.get(id),at,String(id));
+  // A colour is of a number only: its group's, or its own.
+  const groups=[{id:3,members:[2,7]}];
+  same([2,7,5].map(id=>lib.faceHue(lib.unitOf(id,groups))),[330,330,262]);
+});
+
+test("times are said as people say them (3.6)",()=>{
+  const at=new Date(2026,11,24,22,24).getTime(),MIN=60000;
+  same([-5,0,.9,1,59,60,200,1439,1440,7200].map(m=>lib.pastWords(at-m*MIN,at)),["방금","방금","방금","1분 전","59분 전","1시간 전","3시간 전","23시간 전","1일 전","5일 전"]);
+  assert.equal(lib.answeredWords(at-26*60*MIN,at),"12월 23일");
+  same([0,38e3,59999,60e3,12*MIN+9e3,60*MIN,188*MIN,49*60*MIN].map(ms=>lib.tookWords(ms)),["1초","38초","59초","1분","12분","1시간","3시간 8분","2일"]);
+  same([[at,at],[at-24*60*MIN,at],[new Date(2026,11,24,0,5).getTime(),at],[new Date(2026,11,24,12,0).getTime(),at]].map(a=>lib.timeWords(...a)),["오후 10:24","12월 23일 오후 10:24","오전 12:05","오후 12:00"]);
+  same(["head","dev-lead","qa","claude-2","디자인","검토자","web","node-1"].map(n=>lib.subject(n)),["head가","dev-lead가","qa가","claude-2가","디자인이","검토자가","web가","node-1이"]);
+});
+
+// `jobs` in short: [id, to, state, {up, root, from, ms, end, …}].
+const NOW=1e12;
+function work(nodes,jobs,more={}){
+  const by=new Map(jobs.map(([id,,,o={}])=>[id,o]));
+  const root=id=>{const o=by.get(id);return o&&o.up!=null?root(o.up):id;};
+  return {nodes:nodes.map(([id,name,status="idle",o])=>({id,name,status,...o})),jobs:jobs.map(([id,to,state,o={}])=>({id,to,state,title:"일 "+id,ms:NOW-600000+id,root:root(id),...o})),...more};
+}
+const seenWork=w=>({cards:w.cards.map(c=>[c.id,c.sub,c.rows.map(r=>[r.to,r.from??0,r.end?"끝":r.doing??""].join(" ").trim()),c.more]),other:w.other&&[w.other.rows.map(r=>r.to),w.other.more],rest:w.rest});
+test("whoever is at the work is shown, however many hands it went through (4)",()=>{
+  const see=b=>seenWork(lib.workNow(b,NOW)),kids=(b,agent,under)=>lib.givenWork(b,agent,NOW,under).map(r=>[r.to,r.state,r.doing??""]);
+  const people=[[1,"head","waiting"],[7,"design-lead","running",{says:"보고 있어요"}],[23,"claude-2","running",{does:"명령 실행 중",now:"Bash"}],[3,"dev-lead","waiting"],[10,"qa-lead","running"],[4,"dev-core","running"]];
+  // ① two given at once, and one that was just done.
+  const one=work(people,[[1,1,"waiting",{done:2}],[2,7,"running",{up:1,from:1}],[3,23,"running",{up:1,from:1}],[4,10,"done",{up:1,from:1,end:NOW-5000}]]);
+  same(see(one),{cards:[[1,"2명의 답을 기다려요",["7 0 보고 있어요","23 0 명령 실행 중","10 0 끝"],0]],other:null,rest:0});
+  same(kids(one,1),[[7,"running","보고 있어요"],[23,"running","명령 실행 중"]]);
+  // ② head → dev-lead → qa-lead: the last is at it, and it says who asked.
+  const deep=work(people,[[1,1,"waiting"],[2,3,"waiting",{up:1,from:1}],[3,10,"running",{up:2,from:3,title:"파일 첨부 검토"}]]);
+  same(see(deep).cards,[[1,"1명의 답을 기다려요",["10 3"],0]]);
+  same(kids(deep,1),[[3,"waiting","qa-lead가 하는 중 · 파일 첨부 검토"]]);
+  same(kids(deep,3,2),[[10,"running",""]]);same(kids(deep,3,9),[]);
+  const both=work(people,[[1,1,"waiting"],[2,3,"waiting",{up:1,from:1}],[3,10,"running",{up:2,from:3}],[4,4,"running",{up:2,from:3}],[5,23,"queued",{up:1,from:1}]]);
+  same(kids(both,1),[[3,"waiting","qa-lead 외 1명이 하는 중"],[23,"queued","앞의 일이 끝나면 시작해요"]]);
+  // ③ seven at once: the three that began first, never what is over.
+  const seven=work([[1,"head","waiting"],...[2,3,4,5,6,7,8].map(id=>[id,"a"+id,"running"])],[[1,1,"waiting"],...[2,3,4,5,6,7,8].map(id=>[id,id,"running",{up:1,from:1,ms:NOW-id*1000}]),[9,2,"done",{up:1,from:1,end:NOW}]]);
+  same(see(seven).cards.map(c=>[c[2].map(r=>+r.split(" ")[0]),c[3]]),[[[8,7,6],4]]);
+  // ④ inside a group, and ⑤ a question to another agent: work like any other.
+  const group=work(people,[[1,3,"waiting"],[2,4,"running",{up:1,from:3}],[3,10,"running",{up:2,from:4,title:"어느 쪽이 나을까요?"}]]);
+  same(see(group).cards,[[1,"1명의 답을 기다려요",["4 0","10 4"],0]]);
+  // ⑥ three of the user's, the newest not begun: two cards, the second of one line.
+  const three=work(people,[[1,1,"waiting"],[2,7,"running",{up:1,from:1}],[3,23,"running",{up:1,from:1}],[4,3,"running"],[5,1,"queued"]]);
+  same(see(three),{cards:[[5,"앞의 일이 끝나면 시작해요",[],0],[4,"일하는 중",[],0]],other:null,rest:1});
+  const two=work(people,[[1,1,"waiting"],[2,7,"running",{up:1,from:1}],[3,23,"running",{up:1,from:1}],[5,1,"queued"]]);
+  same(see(two).cards[1],[1,"2명의 답을 기다려요",["7 0 보고 있어요"],1]);
+  // ⑦ nobody's request of the user's over it.
+  const loose=work(people,[[8,3,"waiting",{from:7}],[9,10,"running",{up:8,from:3}],[10,4,"running",{from:1}]]);
+  same(see(loose),{cards:[],other:[[10,4],0],rest:0});
+  // ⑧ not all of it came: those at work are counted by the agents.
+  const missing=work([...people,[30,"x","running"],[31,"y","running"]],[[1,1,"waiting"],[2,7,"running",{up:1,from:1}]],{more_jobs:9});
+  same(see(missing).cards[0][3],5);
+  same(see(work(people,[])),{cards:[],other:null,rest:0});same(lib.workNow({nodes:[]},NOW),{cards:[],other:null,rest:0});
+});
+
+test("what a request of the user's waits for (4)",()=>{
+  const sub=(n,job={},more=[])=>lib.workNow(work([[1,"head","waiting",n],[2,"qa","running"]],[[1,1,"waiting",job],...more]),NOW).cards[0].sub;
+  assert.equal(sub({}),"곧 이어서 해요");
+  assert.equal(sub({waiting_for_user:true},{},[[2,2,"running",{up:1,from:1}]]),"답을 기다리고 있어요");
+  assert.equal(sub({limited:true}),"한도를 다 썼어요. 풀리면 이어서 해요");
+  const at=new Date(2026,11,24,23,50).getTime();
+  assert.equal(lib.heldWords({limited:true,retry_at_ms:at},at-60000),"한도를 다 썼어요. 오후 11:50에 이어서 해요");
+  same([{status:"error"},{status:"error",retry_at_ms:NOW},{status:"running"},null].map(n=>[lib.faceState(n),lib.heldWords(n,NOW)]),[["error","오류로 멈췄어요"],["held","곧 다시 시도해요"],["run",null],[null,null]]);
+  same([["a"],["a","b","c"],[]].map(n=>lib.busyWords(n)),["a","a 외 2명",null]);
+});
+
+test("a screen drawn again changes only what differs (3.5)",async()=>{
+  const p=await openPage({hash:"#/",answer:backend().answer}),box=p.world.box=new FakeElement("div");
+  const draw=code=>{vm.runInContext(`show(box,${code})`,p.world);return box.childNodes;};
+  const [one,two]=draw(`[h("button",{key:1,class:"a",on:()=>1},"하나"),h("p",{key:2,title:"x"},"둘 ",h("b",null,"셋"))]`);
+  const bold=two.childNodes[1];
+  const again=draw(`[h("p",{key:2,class:"n"},"둘 ",h("b",null,"넷")),h("i",{key:3},"새것"),h("button",{key:1,class:"a on",on:()=>2},"하나")]`);
+  same(again.map(e=>e.textContent),["둘 넷","새것","하나"]);
+  assert.equal(again[0],two);assert.equal(again[2],one);assert.equal(two.childNodes[1],bold);
+  same([one.className,one.onclick(),two.attrs,two.className],["a on",2,{},"n"]);
+  // Another kind of thing in its place is made anew, and words become parts and back.
+  assert.notEqual(draw(`h("div",{key:1},"하나")`)[0],one);
+  draw(`h("div",{key:1},h("b",null,"둘"),"셋")`);assert.equal(box.textContent,"둘셋");
+  draw(`h("div",{key:1},"넷")`);assert.equal(box.textContent,"넷");
+  draw(`[null,false,""]`);assert.equal(box.childNodes.length,0);
+  // `whole`: made by hand, and again only when its word for it changes.
+  p.world.made=0;const whole=k=>draw(`h("div",{key:"w",whole:${k}},()=>{made++;return h("b",null,"m")})`)[0].childNodes[0];
+  const kept=whole(1);assert.equal(whole(1),kept);assert.notEqual(whole(2),kept);
+});
+
+test("the time is the PC's, and stands still while it can't be reached (3.6)",async()=>{
+  const clock={now:NOW},p=await openPage({hash:"#/",answer:backend().answer,clock}),pc=()=>vm.runInContext("pcNow()",p.world)-NOW;
+  vm.runInContext("conn.since=null;conn.okAt=Date.now()",p.world);
+  assert.equal(pc(),0);
+  p.world.when=new Date(NOW-90000).toUTCString();vm.runInContext("noteClock(when);noteClock(null);noteClock('x')",p.world);
+  assert.equal(pc(),-90000);
+  // A header has whole seconds: that is no other clock.
+  p.world.when=new Date(NOW-91000).toUTCString();vm.runInContext("noteClock(when)",p.world);assert.equal(pc(),-90000);
+  p.world.box=new FakeElement("div");vm.runInContext("show(box,h('span',{live:()=>tookWords(pcNow())}))",p.world);
+  const said=()=>p.world.box.textContent,was=said();
+  clock.now+=2*864e5;vm.runInContext("tick()",p.world);assert.notEqual(said(),was);
+  vm.runInContext("conn.since=Date.now()",p.world);const stood=pc();clock.now+=60000;assert.equal(pc(),stood);
+});
+
+test("the phone's style is for the phone's sizes only, and no two files name the same (3.7.5)",()=>{
+  const css=read("phone.css").replace(/\/\*[^]*?\*\//g,"").trim(),query="@media (max-width:760px),(max-height:500px){";
+  assert.ok(css.startsWith(query));
+  let depth=0,ends=[];[...css].forEach((c,i)=>{if(c==="{")depth++;else if(c==="}"&&--depth===0)ends.push(i);});
+  same(ends,[css.length-1]);
+  const names=FILES.flatMap(f=>[...read(f).matchAll(/^(?:async )?(?:function|const|let|class) (\w+)/gm)].map(m=>m[1]));
+  same(names.filter((n,i)=>names.indexOf(n)!==i),[]);
 });
 
 let failed=0;

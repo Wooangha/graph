@@ -362,7 +362,7 @@ impl Page {
             .replace("__PHONE_PORT__", if phone { "true" } else { "false" })
             .replace("__BUILD__", &build);
         let html = include_str!("console/page.html")
-            .replace("/*STYLE*/\n", include_str!("console/style.css"))
+            .replace("/*STYLE*/\n", concat!(include_str!("console/style.css"), include_str!("console/phone.css")))
             .replace("<!--HOME-->\n", if phone { HOME_LINKS } else { "" })
             .replace("\n/*SCRIPT*/\n", &script);
         let hash = encode_base64(&<sha2::Sha256 as sha2::Digest>::digest(script.as_bytes()));
@@ -380,10 +380,12 @@ const HOME_LINKS: &str = "<link rel=\"manifest\" href=\"/manifest.webmanifest\">
      <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n";
 
 /// The console's script, in the order it runs.
-const CONSOLE_SCRIPT: [&str; 8] = [
+const CONSOLE_SCRIPT: [&str; 10] = [
     include_str!("console/lib.js"),
+    include_str!("console/work.js"),
     include_str!("console/net.js"),
     include_str!("console/md.js"),
+    include_str!("console/parts.js"),
     include_str!("console/lists.js"),
     include_str!("console/map.js"),
     include_str!("console/attach.js"),

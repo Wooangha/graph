@@ -1,0 +1,123 @@
+/* The phone's screens (docs/phone-screens-spec.md 3). All of it is within the phone's own sizes: a wide page
+   looks as `style.css` says. */
+@media (max-width:760px),(max-height:500px){
+:root{--card:#262522;--up:#302e2b;--text:#efebe5;--soft:#c9c3ba;--muted:#a19a90;--ease:cubic-bezier(.2,.8,.2,1);--l:max(16px,env(safe-area-inset-left));--r:max(16px,env(safe-area-inset-right))}
+.phone{font-size:16px;-webkit-tap-highlight-color:transparent}
+.phone #screen{display:flex;flex-direction:column;flex:1;min-height:0;position:relative}
+.phone .p-push{animation:push .26s var(--ease)}.phone .p-pop{animation:pop .22s var(--ease)}.phone .p-fade{animation:fade .16s ease-out}
+.phone .p-by{display:block;font-size:13px;line-height:1.45;color:var(--muted)}
+.phone .p-b{font-weight:650}
+.phone .p-one{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.phone .p-two{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.phone .p-two,.phone h1,.phone h2,.phone p{word-break:keep-all;overflow-wrap:anywhere;text-wrap:pretty}
+.phone .p-grow{flex:1;min-width:0}
+.phone .p-num{font-variant-numeric:tabular-nums}
+.phone .p-live{color:var(--accent);font-weight:600}.phone .p-ok{color:var(--ok)}.phone .p-warn{color:var(--warn)}.phone .p-bad{color:var(--err)}
+.phone .p-ico{flex:none;display:block}
+.phone .p-swapped{animation:swap .3s ease-out}
+/* What is pressed: no frames, and it gives way a little. */
+.phone .p-press,.phone .p-big,.phone .p-icon,.phone .p-grab{font-size:inherit;border:0;background:none;padding:0;text-align:left;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+.phone .p-press{transition:transform .12s,background-color .12s}
+.phone .p-press:active:not(:disabled){transform:scale(.975);background-color:var(--up)}
+.phone #screen button:focus-visible,.phone #sheet button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.phone .p-icon{width:44px;height:44px;display:grid;place-items:center;border-radius:14px;color:var(--soft);flex:none}
+/* faces */
+.phone .p-av{position:relative;flex:none;display:grid;place-items:center;border-radius:32%;width:var(--s);height:var(--s);background:var(--b,var(--up));color:var(--c,var(--soft));font-size:calc(var(--s)*.37);letter-spacing:-.02em;line-height:1}
+.phone .p-av b{font-weight:700}.phone .p-av.p-wide{font-size:calc(var(--s)*.3)}
+.phone .p-ring{position:absolute;inset:-4px;width:calc(100% + 8px);height:calc(100% + 8px);fill:none;stroke-width:2.6;stroke-linecap:round}
+.phone .p-ring circle{stroke:var(--accent)}
+.phone .p-ring .p-rail{opacity:.28}
+.phone .p-ring.p-run{animation:spin 2.4s linear infinite}.phone .p-ring.p-run .p-arc{stroke-dasharray:96 51}
+.phone .p-ring.p-held circle{stroke:var(--warn);stroke-dasharray:3 6}
+.phone .p-ring.p-error circle{stroke:var(--err)}
+.phone .p-av .p-tag{position:absolute;right:-13px;top:-9px;height:22px;padding:0 6px;display:grid;place-items:center;border-radius:11px;border:2px solid var(--bg);background:var(--warn);color:#211a07;font:800 11.5px/1 system-ui,sans-serif;letter-spacing:0}
+/* the head */
+.phone #topbar{display:block;flex:none;padding-top:env(safe-area-inset-top)}
+.phone .p-top{display:flex;align-items:center;gap:8px;min-height:56px;padding:0 max(8px,env(safe-area-inset-right)) 0 var(--l)}
+.phone .p-top.p-in{padding-left:max(4px,env(safe-area-inset-left));box-shadow:0 1px 0 var(--line)}
+.phone .p-where{display:flex;align-items:center;gap:9px;min-height:44px;min-width:0;max-width:calc(100% - 52px);padding-right:8px;border-radius:12px;font-weight:650}
+.phone .p-who{flex:1;min-width:0}
+.phone .p-who .p-n{margin:0;font-size:16px;font-weight:650;line-height:1.25}
+.phone .p-who .p-s{font-size:13px;line-height:1.3;color:var(--muted)}
+/* the floor */
+.phone #bottom{display:flex;align-items:center;gap:4px;border:0;box-shadow:0 -1px 0 var(--line);background:var(--panel);padding:8px max(8px,env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
+.phone #bottom .p-tab2{flex:none;width:62px;min-height:52px;border-radius:16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.phone #bottom .p-tab2[aria-current]{color:var(--text);font-weight:650}
+.phone #bottom .p-talk{flex:1;min-width:0;min-height:48px;display:flex;align-items:center;gap:9px;padding:0 14px 0 7px;border-radius:24px;background:var(--up);color:var(--soft);font-size:15px}
+.phone #bottom .p-talk:active{background:#3b3834}
+.phone #bottom .p-talk:disabled{padding-left:18px}
+/* a screen of our own */
+.phone .p-page{flex:1;min-height:0;overflow:hidden auto;overscroll-behavior:contain;scrollbar-width:none;padding:0 var(--r) 24px var(--l)}
+.phone .p-hello{padding:8px 0 16px}
+.phone .p-hello h1{margin:0;font-size:27px;line-height:1.28;font-weight:700;letter-spacing:-.025em}
+.phone .p-hello p{margin:6px 0 0;color:var(--muted);font-size:15px}
+.phone .p-sec{margin:20px 0 8px;font-size:14px;line-height:1.5;font-weight:650;color:var(--muted)}
+.phone .p-card{background:var(--card);border-radius:20px;padding:16px}
+.phone .p-card.p-list{padding:2px 10px}
+.phone .p-card.p-work{padding:14px 10px 8px 14px}
+.phone .p-card+.p-card{margin-top:12px}
+.phone .p-job{display:flex;align-items:center;gap:12px;width:100%;border-radius:14px}
+.phone .p-job .p-t{font-size:16.5px;line-height:1.5;font-weight:650}
+/* work, and the thread it hangs on */
+.phone .p-tree{position:relative;margin-top:6px}
+.phone .p-kid{position:relative;display:flex;align-items:flex-start;gap:13px;width:100%;padding:11px 8px 11px 0;border-radius:14px;overflow:hidden}
+.phone .p-kid .p-av{margin-left:26px}
+.phone .p-kid .p-what{font-size:15.5px;line-height:1.4;font-weight:650}
+.phone .p-kid .p-by.p-two{display:-webkit-box}
+.phone .p-thread{position:absolute;left:0;top:0;height:100%;overflow:visible;pointer-events:none;fill:none;stroke-width:2.5;stroke-linecap:round}
+.phone .p-thread .p-live{stroke:var(--accent)}.phone .p-thread .p-done{stroke:#4b6b4d}.phone .p-thread .p-held{stroke:#8f7434}.phone .p-thread .p-idle{stroke:#5a544d}
+.phone .p-bead{position:absolute;left:0;top:0;width:7px;height:7px;border-radius:50%;background:#ffc3a8;box-shadow:0 0 8px 1px var(--accent);offset-rotate:0deg;animation:run 2.2s linear infinite}
+.phone .p-rest{display:flex;align-items:center;gap:6px;width:100%;min-height:44px;padding:0 8px;border-radius:14px;color:var(--soft);font-size:14px}
+/* answers and people */
+.phone .p-item{display:flex;align-items:flex-start;gap:13px;width:100%;padding:13px 6px;border-radius:14px}
+.phone .p-item+.p-item{box-shadow:0 -1px 0 #2a2826}
+.phone .p-item .p-said{font-size:16px;line-height:1.4}.phone .p-item .p-by{margin-top:2px}
+.phone .p-news{width:9px;height:9px;border-radius:50%;background:var(--accent);flex:none;margin-top:8px}
+.phone .p-pal{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:6px;border-radius:14px}
+.phone .p-none{flex:none}
+/* questions */
+.phone .p-card.p-asks{background:#2f291b;box-shadow:inset 0 0 0 1px #57471f}
+.phone .p-card.p-asks .p-by{color:var(--soft)}
+.phone .p-pills{display:flex;flex-wrap:wrap;gap:8px}
+.phone .p-pill{display:flex;align-items:center;gap:7px;min-height:44px;max-width:100%;padding:8px 15px;border-radius:22px;background:#433a24;font-size:15px;line-height:1.35;font-weight:550;overflow-wrap:anywhere}
+.phone .p-pill[aria-pressed=true]{background:var(--warn);color:#211a07}
+.phone .p-best{flex:none;font-size:12px;font-weight:700;color:var(--warn)}
+.phone [aria-pressed=true] .p-best{color:#4e3c0c}
+.phone .p-big{width:100%;min-height:50px;padding:8px 14px;border-radius:16px;background:var(--accent);color:#24110a;font-size:16px;font-weight:700;text-align:center;transition:transform .12s,background-color .12s}
+.phone .p-big:active:not(:disabled){transform:scale(.975);background:#c56547}
+.phone .p-big.p-bad{background:var(--err);color:#24110a}
+.phone .p-big:disabled{background:var(--up);color:var(--muted);opacity:1}
+.phone .p-unfold{display:grid;grid-template-rows:0fr;transition:grid-template-rows .22s var(--ease)}
+.phone .p-unfold.p-on{grid-template-rows:1fr}.phone .p-unfold>*{overflow:hidden;min-height:0}
+/* the sheet */
+.phone #sheet{position:fixed;inset:auto 0 0;width:auto;max-width:520px;max-height:86%;margin:0 auto;padding:0;border:0;border-radius:26px 26px 0 0;background:var(--card);color:var(--text);overflow:hidden auto;overscroll-behavior:contain}
+.phone #sheet[open]{display:block;animation:up .28s var(--ease)}
+.phone #sheet::backdrop{background:#0009;animation:fade .18s}
+.phone #sheet .p-grab{position:sticky;top:0;z-index:1;display:grid;place-items:center;width:100%;min-height:44px;margin-bottom:-14px;background:linear-gradient(var(--card) 60%,transparent);touch-action:none}
+.phone #sheet .p-grab::after{content:"";width:38px;height:4px;border-radius:2px;background:#59544d}
+.phone #sheet .p-in{padding:0 max(18px,env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
+.phone #sheet h2{margin:4px 0 8px;font-size:19px;line-height:1.4;font-weight:700}
+.phone #sheet p{margin:0 0 12px;color:var(--soft)}
+.phone #sheet .p-line{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;padding:6px;border-radius:14px}
+.phone #sheet .p-plain{display:block;width:100%;min-height:48px;margin-top:6px;border-radius:16px;color:var(--soft);text-align:center}
+.phone #sheet .p-given{margin:0 0 6px;padding:12px 14px;border-radius:14px;background:var(--up);color:var(--soft);font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere}
+.phone #sheet .p-given.p-cut{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;padding-bottom:0;border-bottom:12px solid var(--up)}
+/* what is said for a moment */
+.phone #toast{left:12px;right:12px;bottom:auto;top:auto;max-width:496px;margin:0 auto;padding:12px 14px;border:0;border-radius:18px;background:var(--up);box-shadow:0 8px 30px #000a;text-align:left;z-index:9}
+.phone #toast.on{display:flex;align-items:center;gap:12px;animation:drop .3s var(--ease)}
+/* the strips under the head */
+.phone .band{font-size:14px;line-height:1.4;padding:6px var(--r) 6px var(--l);border-bottom:0;background:#3a3220}
+.phone .band.conn{background:#3a2a26;color:#f0c8bd}
+.phone .band button{border:0;background:#ffffff14;border-radius:22px;padding:0 14px}
+@keyframes push{from{transform:translateX(56px);opacity:0}}
+@keyframes pop{from{transform:translateX(-32px);opacity:0}}
+@keyframes fade{from{opacity:0}}
+@keyframes swap{from{transform:translateY(5px);opacity:0}}
+@keyframes spin{to{transform:rotate(1turn)}}
+@keyframes run{from{offset-distance:0%;opacity:0}22%{opacity:1}85%{opacity:1}to{offset-distance:100%;opacity:0}}
+@keyframes up{from{transform:translateY(100%)}}
+@keyframes drop{from{transform:translateY(60px);opacity:0}}
+.phone.p-asleep *{animation-play-state:paused!important}.phone.p-asleep .p-bead{display:none}
+@media (max-width:340px){.phone .p-hello h1{font-size:24px}.phone #bottom .p-tab2{width:52px}}
+@media (prefers-reduced-motion:reduce){.p-bead{display:none}.p-ring .p-rail{opacity:1!important}.p-ring.p-run .p-arc{stroke-dasharray:none!important}*,*::before,*::after,::backdrop{animation:none!important;transition:none!important}}
+}

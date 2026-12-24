@@ -66,6 +66,7 @@ async function call(method,path,body,headers){
   let r,text;
   try{
     r=await fetch(path,{method,headers:h,body:body===undefined||bytes?body:JSON.stringify(body),cache:"no-store",redirect:PHONE_PORT?"error":"follow",signal:stop.signal});
+    noteClock(r.headers&&r.headers.get("Date"));
     text=await r.text();
   }catch(e){throw navigator.onLine===false?new CallError("offline","휴대폰이 인터넷에 연결되어 있지 않아요"):new CallError("none","PC에서 답이 없어요");}
   finally{clearTimeout(timer);}
