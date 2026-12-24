@@ -32,7 +32,7 @@ function letterSize(){
 // Lying on its side a phone has the picture beside the cards.
 function lying(){return innerHeight<=500&&innerWidth>=600;}
 function mapView(here){
-  const beside=lying(),room=pageRoom(),letters=letterSize(),width=Math.min(520,beside?Math.floor((room.inner-16)/2)+16:room.all);
+  const beside=lying(),room=pageRoom(),letters=plan.letters=letterSize(),width=Math.min(520,beside?Math.floor((room.inner-16)/2)+16:room.all);
   const key=JSON.stringify([plan.map.rev,width,beside,letters,here.map(n=>[n.id,n.name])]);
   if(plan.key!==key){
     plan.key=key;
@@ -45,7 +45,7 @@ function mapView(here){
 // ── the screen ──
 function mapPage(b){
   const here=b.nodes.filter(n=>!n.archived),head=h("h1",{class:"p-unseen",key:"head",tabindex:"-1"},"그래프");
-  if(!here.length)return [greet("에이전트가 없어요","PC의 Wovi에서 추가하면 여기에 보여요")];
+  if(!here.length)return [greet("에이전트가 없어요","PC의 Wovi에서 추가하면 여기에 보여요"),keptOnes(b)];
   if(!plan.map)return [head,h("div",{class:"p-wait",key:"none"},h("p",null,plan.failed?"그래프를 받지 못했어요":"불러오는 중…"),plan.failed&&h("button",{class:"p-again p-press",on:()=>kick()},"다시 시도")),calmCards(b)];
   const p=mapView(here);
   if(plan.pick!==null)plan.pick=p.at.get(plan.pick)??null;
@@ -73,7 +73,7 @@ function urgency(n){return !n?4:n.waiting_for_user?0:{error:1,run:2,held:3}[face
 function placeButton(p,at){
   const ids=p.units.get(at.id).members.concat(at.folded),who=ids.reduce((a,b)=>urgency(nodeOf(b))<urgency(nodeOf(a))?b:a),n=nodeOf(who),how=urgency(n);
   const name=placeName(p.units.get(at.id),nameOf,at.folded.length),again=how===3&&!n.limited,word=how===1?"오류":again?"재시도":how===3?"한도":null,pick=plan.pick;
-  const parts=word||p.units.get(at.id).members.length+at.folded.length<2?null:nameParts(name,letterSize());
+  const parts=word||p.units.get(at.id).members.length+at.folded.length<2?null:nameParts(name,plan.letters);
   const dim=pick!==null&&pick!==at.id&&!p.near.get(pick).has(at.id);
   return h("button",{class:"p-spot p-press"+(how<4||at.mid?"":" p-calm")+(dim?" p-dim":""),key:"at "+at.id,"data-at":at.id,"aria-pressed":String(pick===at.id),"aria-label":`${name}, ${again?"곧 다시 시도":PLACE_SAYS[how]}`,on:()=>pickPlace(at.id),
       ...(at.x==null?{}:{css:{left:px(at.x)+"px",top:px(at.y-(at.mid?MAP.mid:MAP.face)/2-8)+"px"}})},
@@ -124,13 +124,19 @@ function pickedCard(p){
 }
 // Given work of its own, which others are at.
 function waitsWords(n){return faceState(n)===null&&n.asks==null&&(S.brief.jobs||[]).some(j=>j.to===n.id&&j.end==null)?stateLine(n,S.brief.jobs,pcNow()):null;}
+function foldRow(n){return personRow(n,toAgent(n),{said:waitsWords(n)});}
+function fold(key,text,on,press){return h("button",{class:"p-rest p-press",key,"aria-expanded":String(on),on:()=>{press();render();}},h("span",{class:"p-grow"},text),icon(on?"less":"down",18,2.2));}
+// The only place where the archived ones are (8.8), also when there is nobody else.
+function keptOnes(b){
+  const kept=b.nodes.filter(n=>n.archived);
+  return kept.length>0&&[fold("kept",`보관한 에이전트 ${kept.length}명`,plan.kept,()=>{plan.kept=!plan.kept;}),h("div",{key:"the archived"},unfold(plan.kept,plan.kept&&kept.map(foldRow)))];
+}
 function calmCards(b){
-  const now=workNow(b,pcNow(),true),last=repliesHere()[0],rest=b.nodes.filter(n=>!n.archived&&urgency(n)===4),kept=b.nodes.filter(n=>n.archived);
+  const now=workNow(b,pcNow(),true),last=repliesHere()[0],rest=b.nodes.filter(n=>!n.archived&&urgency(n)===4);
   const lately=list=>[...list].sort((a,b)=>(b.line_ms||0)-(a.line_ms||0)||a.id-b.id).map(n=>n.id);
-  const seats=plan.rest&&new Map(plan.rest.map((id,i)=>[id,i])),seat=n=>seats.get(n.id)??Infinity,row=n=>personRow(n,toAgent(n),{said:waitsWords(n)});
-  const fold=(key,text,on,press)=>h("button",{class:"p-rest p-press",key,"aria-expanded":String(on),on:()=>{press();render();}},h("span",{class:"p-grow"},text),icon(on?"less":"down",18,2.2));
+  const seats=plan.rest&&new Map(plan.rest.map((id,i)=>[id,i])),seat=n=>seats.get(n.id)??Infinity;
   return [now.cards.map(workCard),now.other&&workCard(now.other),
     !now.cards.length&&!now.other&&last&&h("section",{class:"p-card p-list",key:"last"},replyRow(last)),
-    rest.length>0&&[fold("rest",`쉬는 에이전트 ${rest.length}명`,!!plan.rest,()=>{plan.rest=plan.rest?null:lately(rest);}),h("div",{key:"those at rest"},unfold(!!plan.rest,plan.rest&&[...rest].sort((a,b)=>{const x=seat(a),y=seat(b);return x===y?a.id-b.id:x-y;}).map(row)))],
-    kept.length>0&&[fold("kept",`보관한 에이전트 ${kept.length}명`,plan.kept,()=>{plan.kept=!plan.kept;}),h("div",{key:"the archived"},unfold(plan.kept,plan.kept&&kept.map(row)))]];
+    rest.length>0&&[fold("rest",`쉬는 에이전트 ${rest.length}명`,!!plan.rest,()=>{plan.rest=plan.rest?null:lately(rest);}),h("div",{key:"those at rest"},unfold(!!plan.rest,plan.rest&&[...rest].sort((a,b)=>{const x=seat(a),y=seat(b);return x===y?a.id-b.id:x-y;}).map(foldRow)))],
+    keptOnes(b)];
 }

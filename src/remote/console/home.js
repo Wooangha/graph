@@ -110,7 +110,7 @@ for(const kind of ["touchstart","touchend","touchcancel"])window.addEventListene
 let pageOf=null;
 function renderPhone(){
   $("topbar").hidden=!S.phone;
-  if(!S.phone){$("page").hidden=$("bottom").hidden=true;hideSheet();return;}
+  if(!S.phone){$("page").hidden=$("bottom").hidden=true;band($("mapBand"),null);hideSheet();return;}
   facesOf(S.brief?S.brief.nodes:[],plan.map?plan.map.groups:[]);
   beads.room=8;
   const route=routeHash(S.route),held=finger.on&&pageOf===route;
@@ -161,7 +161,7 @@ function headNow(){
     return topInside({key:"ask",quiet:true,who:q?askFace(q,36):null,name:q?q.name:"질문",sub:q&&(q.path&&q.path.first_line?`“${q.path.first_line}”`:q.graph_name),press:q?()=>openAgent(q.graph,q.node):null,
       side:list.length>1&&at>=0&&h("span",{class:"p-by p-num p-none p-at",key:"at","aria-label":`질문 ${list.length}개 가운데 ${at+1}번째`},`${at+1}/${list.length}`)});
   }
-  if(r.screen==="flow")return flowHead();
+  if(r.screen==="flow")return courseHead();
   if(r.screen==="requests")return topInside({key:"requests",name:"주고받은 일",sub:graphName()});
   const other=S.inbox?S.inbox.replies.filter(x=>x.graph!==r.graph&&isNews(x)).length:0;
   return topHome(graphName(),openGraphs,openMore,other);

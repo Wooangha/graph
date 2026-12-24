@@ -19,7 +19,7 @@ async function lookAtFlow(){
 function courseShown(){const r=S.route;return course.graph===r.graph&&course.id===r.flow?course:emptyCourse();}
 // Up from here is the answer it is of (8.1).
 function flowParent(){const d=courseShown().data;return d&&nodeOf(d.jobs[0].to)?{screen:"chat",graph:S.route.graph,agent:d.jobs[0].to,at:d.id}:null;}
-function flowHead(){
+function courseHead(){
   const d=courseShown().data,first=d&&d.jobs[0];
   return topInside({key:"flow",quiet:true,name:first?`“${first.title||"맡긴 일"}”`:"답의 흐름",sub:first?`${timeWords(first.ms,pcNow())}에 부탁했어요`:graphName()});
 }

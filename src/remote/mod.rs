@@ -46,6 +46,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod brief;
 mod client;
+mod drawing;
 mod jobs;
 mod mirror_log;
 mod once;
@@ -71,6 +72,7 @@ pub use tunnel::*;
 mod tests {
     mod body_cleanup;
     mod brief;
+    mod drawing;
     mod jobs;
     mod log_parts;
     mod phone;
@@ -925,6 +927,56 @@ mod tests {
         }
         // The full log is still on the backend.
         assert_eq!(f.rt.lock().nodes[&f.node].log.len(), backend_len, "asking does not change the backend's log");
+    }
+
+    /// Request 597: opening asks for less, and a poll brings only the requests that changed.
+    #[test]
+    fn a_client_gets_less_log_when_it_asks_and_only_the_requests_it_lacks() {
+        let (f, ids) = fixture_with_a_huge_log();
+        for id in 901..=903 {
+            let r = crate::runtime::Request { id, content: format!("{id} {}", "x".repeat(5000)), ..Default::default() };
+            f.rt.lock().requests.insert(id, r);
+        }
+        let old = mirror(&f, json!({ "wait_ms": 0 }));
+        assert!(old.get("requests_same").is_none() && old.get("request_tags").is_none(), "an older app sees no change");
+        let all = old["requests"].as_array().unwrap().len();
+
+        let first = mirror(&f, json!({ "wait_ms": 0, "log_bytes": 1 << 20, "requests_have": {} }));
+        assert!(wire_len(&old) > 4_000_000 && wire_len(&first) < 1_500_000, "{} {}", wire_len(&old), wire_len(&first));
+        for &id in &ids {
+            assert!(
+                !seqs(node_of(&first, id)).is_empty() && node_of(&first, id)["omitted_older"].as_u64().unwrap() > 0
+            );
+        }
+        assert_eq!(first["requests"], old["requests"]);
+        assert_eq!(first["request_tags"].as_object().unwrap().len(), all);
+
+        let ask = |have: &Value| mirror(&f, json!({ "wait_ms": 0, "requests_have": have }));
+        let same = ask(&first["request_tags"]);
+        assert_eq!(same["requests"], json!([]));
+        assert_eq!(same["requests_same"].as_array().unwrap().len(), all);
+        f.rt.lock().requests.get_mut(&902).unwrap().reply = Some("done".into());
+        f.rt.lock().requests.remove(&901);
+        let next = ask(&first["request_tags"]);
+        assert_eq!(next["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(next["requests"][0]["reply"], "done");
+        assert!(!next["requests_same"].as_array().unwrap().contains(&json!(901)), "pruned");
+        assert_ne!(next["request_tags"]["902"], first["request_tags"]["902"]);
+
+        // A mirror follows all of it.
+        let mirror = AgentRuntime::attach(client(&f), &f.hub.active().unwrap().id).unwrap();
+        f.rt.lock().requests.get_mut(&903).unwrap().reply = Some("later".into());
+        f.rt.bump();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while mirror.lock().requests[&903].reply.is_none() {
+            assert!(Instant::now() < deadline, "the change came");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let s = mirror.lock();
+        assert!(s.requests[&902].content.starts_with("902 ") && s.requests[&902].reply.as_deref() == Some("done"));
+        assert!(!s.requests.contains_key(&901));
+        drop(s);
+        mirror.shutdown();
     }
 
     #[test]

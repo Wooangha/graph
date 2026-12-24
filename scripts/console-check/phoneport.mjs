@@ -16,7 +16,7 @@ export function phonePage(){
   const hash=createHash("sha256").update(script).digest("base64");
   return {html,policy:`default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`};
 }
-const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+(\/flow)?|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|steer|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/],["POST",/^\/api\/uploads$/],["PUT",/^\/api\/uploads\/\w+$/],["DELETE",/^\/api\/uploads\/\w+$/]];
+const ALLOWED=[["GET",/^\/api\/(ping|graphs|inbox)$/],["GET",/^\/api\/g\/[^/]+\/(brief|map|requests|request\/\d+(\/flow)?|node\/\d+\/log)$/],["POST",/^\/api\/g\/[^/]+\/(open|node\/\d+\/(message|steer|stop)|question\/\d+\/answer|request\/\d+\/(cancel|retry)|stop_all|continue)$/],["POST",/^\/api\/(uploads|drawing\/flow)$/],["PUT",/^\/api\/uploads\/\w+$/],["DELETE",/^\/api\/uploads\/\w+$/]];
 const STATUS=["running","questions","errors","retrying","limited","paused"];
 const only=(o,keys)=>Object.fromEntries(keys.filter(k=>k in o).map(k=>[k,o[k]]));
 const listen=(server,port)=>new Promise((ok,no)=>{server.once("error",no);server.listen(port,"127.0.0.1",()=>ok(server.address().port));});
@@ -86,7 +86,7 @@ export const OTHERS={
 };
 export class Front{
   // `meddle(q)` may answer what becomes of a request: `lose` (done, but its answer never comes),
-  // `cut` (it never arrives), or a number: it is held up that many ms.
+  // `cut` (it never arrives), a number: it is held up that many ms, or [status, body]: that is the answer.
   constructor(port){this.to=port;this.log=[];this.strange=[];this.meddle=()=>null;}
   async start(){this.server=http.createServer((q,s)=>this.pass(q,s));this.port=await listen(this.server,this.port||0);this.url=`http://127.0.0.1:${this.port}/`;}
   stop(){const s=this.server;this.server=null;return s?shut(s):null;}
@@ -101,6 +101,7 @@ export class Front{
   async pass(q,s){
     const how=this.meddle(q);
     if(how==="cut"){q.socket.destroy();return;}
+    if(Array.isArray(how)){this.log.push({at:Date.now(),method:q.method,path:q.url,auth:!!q.headers.authorization});q.resume();q.on("end",()=>{s.writeHead(how[0],{"Content-Type":"application/json"});s.end(JSON.stringify(how[1]));});return;}
     if(typeof how==="number")await new Promise(r=>setTimeout(r,how));
     this.log.push({at:Date.now(),method:q.method,path:q.url,auth:!!q.headers.authorization});
     const [host,port]=(this.to.upstream||this.to.host).split(":");

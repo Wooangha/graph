@@ -452,7 +452,8 @@ function mdBare(text){return text.replace(/^[ \t]{0,12}#{1,6} +/gm,"").replace(/
 
 // ── on the page ──
 // `view`: {open, key, around}: which parts are open, under which name, and what is done around a
-// change of one. The caller keeps `open`, so that a text shown anew has the same parts open.
+// change of one. `writing`: more of the text is coming. The caller keeps `open`, so that a text
+// shown anew has the same parts open.
 function mdElement(text,view={open:new Set(),key:"",around:f=>f()}){
   const root=el("div","md");
   mdBlocks(text).forEach((b,i)=>root.append(mdBlock(b,{...view,key:`${view.key}/${i}`})));
@@ -464,6 +465,9 @@ function mdBlock(b,view){
   if(b.type==="code"){
     if(b.chart)return mdChartTable(b.chart,b,view);
     const lang=b.item?"":b.lang.toLowerCase();
+    // On a phone's screens a flowchart is a picture (`drawing.js`).
+    // Which kind it will be is known once its first line is written.
+    if(lang==="mermaid"&&S.phone)return flowIsOther(b.code)&&(b.closed||!view.writing||b.code.includes("\n"))?mdCodeBox(b,view):flowBlock(b,view);
     return lang==="chart"||lang==="mermaid"?mdCard(b,lang,view):mdCodeBox(b,view);
   }
   if(b.type==="table")return mdTable(b.head,b.rows,view);
@@ -531,12 +535,12 @@ function mdChartTable(c,b,view){
   box.append(mdToggle(view,"source",["원문 보기","원문 접기"],open=>source.replaceChildren(...(open?[mdCodeBox(b,{...view,key:view.key+"/code"})]:[]))),source);
   return box;
 }
-// A drawing that isn't drawn here, in one line that opens to what is written.
-function mdCard(b,lang,view){
+// A drawing that isn't drawn here, in one line that opens to what is written. `why`: that, below.
+function mdCard(b,lang,view,why){
   const box=el("div","card"),row=el("div","top"),source=el("div"),n=b.code?b.code.split("\n").length:0;
   row.append(el("span","lang",`${lang==="chart"?"차트":"순서도"} · ${n}줄`),mdToggle(view,"source",["원문 보기","원문 접기"],open=>source.replaceChildren(...(open?[mdCodeBox(b,{...view,key:view.key+"/code"})]:[]))));
   box.append(row,source);
-  if(lang==="mermaid")box.append(el("div","unit","그림은 PC의 Wovi에서 볼 수 있어요"));
+  if(lang==="mermaid")box.append(el("div","unit",why??"그림은 PC의 Wovi에서 볼 수 있어요"));
   return box;
 }
 // Copies `text` as it is, marks and all.

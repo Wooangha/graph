@@ -93,7 +93,7 @@ impl GraphEditor {
                         view.error = None;
                     }
                     Err(error) => {
-                        view.error = Some(format!("{error:#}"));
+                        view.error = Some(crate::remote::plain_error(&error));
                     }
                 }
                 cx.notify();

@@ -213,16 +213,18 @@ function buzz(pattern){if(navigator.vibrate)try{navigator.vibrate(pattern);}catc
 // A step of the history, so that the phone's own back closes it. `render` makes what is in it, and
 // again while it is open when something changed; `over` is called once it is closed and the history
 // is where it was.
+// `stepping`: one was closed here, and the step back is on its way.
 const sheet={render:null,over:null,stepping:false};
 function openSheet(label,render,over){
   const d=$("sheet"),open=sheet.render!==null,was=sheet.over;
   sheet.render=render;sheet.over=over||null;if(was)was();
   d.setAttribute("aria-label",label);wipe(d);
-  if(!open)history.pushState({...history.state,d:depth()+1,sheet:true},"");
+  if(!open&&!sheet.stepping)pushSheet();
   renderSheet();
   if(open)d.scrollTop=0;else d.showModal();
   d.focus({preventScroll:true});
 }
+function pushSheet(){history.pushState({...history.state,d:depth()+1,sheet:true},"");}
 function renderSheet(){
   if(sheet.render===null)return;
   show($("sheet"),h("button",{class:"p-grab",key:"grab","aria-label":"닫기",on:closeSheet}),h("div",{class:"p-in",key:"in"},sheet.render()));
@@ -231,22 +233,29 @@ function depth(){return history.state&&history.state.d||0;}
 function closeSheet(){
   if(sheet.render===null)return;
   hideSheet();
+  if(sheet.stepping)return;
   if(history.state&&history.state.sheet){sheet.stepping=true;history.back();}else sheetOver();
 }
 // The history is moved by whoever calls this.
 function hideSheet(){sheet.render=null;const d=$("sheet");d.style.transform="";if(d.open)d.close();}
 function sheetOver(){const over=sheet.over;sheet.over=null;if(over)over();}
-// The history moved: whether that was the sheet's own step.
+// The history moved: whether that was no more than the sheet's own step. Somewhere else, as with the
+// address of a code, is the page's to see.
 function sheetStep(){
-  if(sheet.render!==null){hideSheet();sheetOver();return true;}
-  if(sheet.stepping){sheet.stepping=false;sheetOver();return true;}
+  if(sheet.stepping){
+    sheet.stepping=false;
+    // Another was opened before the step back was done: it gets one of its own.
+    if(sheet.render!==null)pushSheet();else sheetOver();
+    return location.hash===routeHash(S.route);
+  }
+  if(sheet.render!==null){hideSheet();sheetOver();return location.hash===routeHash(S.route);}
   // Forward into one that was closed, or a page opened anew on one.
   if(history.state&&history.state.sheet){sheet.stepping=true;history.back();return true;}
   return false;
 }
 // Closed by the browser: Esc, or the back of a phone that closes dialogs by itself.
 $("sheet").addEventListener("cancel",e=>{if(sheet.render!==null){e.preventDefault();closeSheet();}});
-$("sheet").addEventListener("close",()=>closeSheet());
+$("sheet").addEventListener("close",()=>{if(!$("sheet").open)closeSheet();});
 $("sheet").addEventListener("click",e=>{if(e.target===$("sheet"))closeSheet();});
 // Pulled down by its handle; a press on the handle closes it as well.
 let pull=null;

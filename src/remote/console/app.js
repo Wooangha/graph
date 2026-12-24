@@ -181,7 +181,7 @@ function render(){
   if(timelineShown())renderTimeline();
   backToPlace();
   if(!S.phone)renderNodeBar();
-  if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();keepEnd();}
+  if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();if(!S.phone)keepEnd();}
   seatToast();
   watchAnswers();
 }

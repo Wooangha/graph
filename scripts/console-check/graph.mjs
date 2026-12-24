@@ -72,7 +72,7 @@ const parts={
   async states(fx){
     for(const [state,name] of [["base","지도"],["busy","지도-7명이-함께"],["quiet","지도-조용함"],["limit","지도-한도"],["error","지도-오류"],["halt","지도-멈춤"],["crowd","지도-붐빔"]]){
       const p=await on(fx,state);same(await looks(p),[],state);await p.shot(`390-${name}`);
-      if(state==="halt"){await p.shows("#mapBand","그래프가 멈춰 있어요");same(await turning(p),0);await p.press("#mapBand button","이어서 진행");await until("진행",()=>p.s.shop.posts.some(x=>x.path==="continue"));await until("띠가 없어짐",()=>p.js(()=>!$("mapBand").classList.contains("on")));}
+      if(state==="halt"){const on=()=>p.js(()=>$("mapBand").classList.contains("on"));await p.shows("#mapBand","그래프가 멈춰 있어요");await p.size(1200,900);await until("넓은 화면에는 띠가 없음",async()=>!await on());await p.size(390,844);await hand.go(p,"#/g/g1/map");await until("띠가 다시 있음",on);same(await turning(p),0);await p.press("#mapBand button","이어서 진행");await until("진행",()=>p.s.shop.posts.some(x=>x.path==="continue"));await until("띠가 없어짐",()=>p.js(()=>!$("mapBand").classList.contains("on")));}
       if(state==="base")for(const [who,file] of [["qa 2명","지도-고름"],["researcher 4명","지도-접은-곳-고름"]]){await p.press(spot(who));await p.shows(".p-picked",who);await wait(300);same(await looks(p),[],who);await p.shot(`390-${file}`);}
       await p.end();
     }

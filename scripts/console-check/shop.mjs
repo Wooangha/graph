@@ -15,11 +15,20 @@ const ANSWER="배송 조회 화면을 가게에 올렸어요.\n\n주문 내역�
 const FAR="환불은 사흘 안에 돼요.\n\n카드사에 따라 하루가 더 걸릴 때가 있어요.";
 const runs=(does,says)=>({status:"running",does,says,last:undefined,line_ms:undefined});
 
+// Places for a flowchart written simply, one box after the other: down, or to the side with `LR`.
+function pictureOf(code){
+  const names=[...code.matchAll(/"([^"]+)"/g)].map(m=>m[1]),side=/^flowchart LR/.test(code),w=170,h=40,at=i=>side?[4+i*(w+40),4]:[4,4+i*(h+40)],end=at(names.length-1);
+  return {width:end[0]+w+4,height:end[1]+h+4,nodes:names.map((name,i)=>({x:at(i)[0],y:at(i)[1],w,h,lines:[name],...(i?{}:{shape:"round"})})),
+    edges:names.slice(1).map((_,i)=>{const [x,y]=at(i);return {points:side?[[x+w,y+h/2],[x+w+40,y+h/2]]:[[x+w/2,y+h],[x+w/2,y+h+40]]};})};
+}
+
 export class Shop{
   constructor(state="base"){
     this.now=Date.now();this.tag=0;this.rev=1;this.posts=[];this.log=[];this.hold=0;
     // What was sent up, by its number, and the lines of what was said to somebody here.
     this.ups=new Map();this.said=[];this.nextId=600;this.kept=new Map();this.far=[];this.drafts={};
+    // A picture comes once this promise is kept.
+    this.easel=null;
     const ago=m=>this.now-m*MIN,job=(id,root,up,from,to,title,min,state,x={})=>({id,root,...(up?{up}:{}),...(from?{from}:{}),to,title,ms:ago(min),state,...x});
     this.ago=ago;this.job=job;
     const reply=(id,node,name,asked,done,title,first,more="g1",graph=typeof more==="string"?more:"g1")=>({...(typeof more==="string"?{}:more),graph,graph_name:{g1:"온라인 가게",g2:"여름 할인 준비",g3:"새 이름 짓기"}[graph],id,node,name,kind:"reply",created_ms:ago(asked),finished_ms:ago(done),title,first});
@@ -116,6 +125,7 @@ export class Shop{
     const [path,query]=url.split("?"),ask=new URLSearchParams(query);this.log.push({method,url,body});
     if(path==="/api/ping")return {ok:true,started_ms:5,build_id:"",app_version:"0.3.10"};
     if(path==="/api/graphs")return {index:{graphs:this.graphs},status:this.status(),inbox_rev:this.rev,started_ms:5};
+    if(path==="/api/drawing/flow"){if(this.easel)await this.easel;return pictureOf(body.code);}
     if(path==="/api/inbox")return {questions:this.asks,replies:this.replies};
     if(path.startsWith("/api/uploads"))return this.upload(method,path.split("/")[3],body);
     const [,graph,rest]=/^\/api\/g\/([^/]+)\/(.+)$/.exec(path);

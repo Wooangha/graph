@@ -233,7 +233,7 @@ test("a chart is read as one, or not at all",()=>{
 
 // Every element in `e`, itself first.
 const everyOne=e=>[e,...e.childNodes.flatMap(everyOne)];
-const shown=async(text,more="")=>{const p=await openPage({hash:"#/",answer:backend().answer});p.world.text=text;return [vm.runInContext(`mdElement(text${more})`,p.world),p];};
+const shown=async(text,more="",how)=>{const p=await openPage({hash:"#/",answer:backend().answer,...how});p.world.text=text;return [vm.runInContext(`mdElement(text${more})`,p.world),p];};
 test("an answer goes on the page as text, and its links open apart",async()=>{
   const [e]=await shown('<script>alert(1)</script> <img src=x onerror=1> [a](javascript:x) [b](data:x) [c](https://a@b)\n\n<iframe>\n\n# 제목\n- [ ] 할 일\n> **인용** [글](https://a.com "t")\n\n| a | b |\n|--|--|\n| <b>x</b> | 2 |');
   const all=everyOne(e);
@@ -263,8 +263,9 @@ test("long code and tables open to all of it, and code is copied without its fra
 
 test("a chart is a table, and what isn't drawn is a line that opens (criterion 4)",async()=>{
   const chart='{"type":"line","title":"시간","unit":"초","x":["가","나"],"series":[{"name":"앞","values":[1200,null]},{"name":"뒤","values":[3,4]}]}';
+  // On the wide page: a phone has the flowchart as a picture.
   const text=["```Chart",chart,"```","```chart",'{"type":"pie",',"}","```","```mermaid","flowchart TD","a-->b","```","- ```mermaid","  a","  ```"].join("\n");
-  const [e]=await shown(text),rows=()=>everyOne(e).filter(x=>x.tag==="tr").map(r=>r.childNodes.map(c=>c.textContent));
+  const [e]=await shown(text,"",{phone:false}),rows=()=>everyOne(e).filter(x=>x.tag==="tr").map(r=>r.childNodes.map(c=>c.textContent));
   same(rows(),[["","앞","뒤"],["가","1,200","3"],["나","–","4"]]);
   assert.match(e.textContent,/^시간단위: 초/);
   assert.match(e.textContent,/차트 · 2줄원문 보기.*순서도 · 2줄원문 보기그림은 PC의 Wovi에서 볼 수 있어요•mermaid복사a$/);
@@ -275,13 +276,124 @@ test("a chart is a table, and what isn't drawn is a line that opens (criterion 4
 });
 
 test("what was opened in a text stays open when it is shown anew",async()=>{
-  const p=await openPage({hash:"#/",answer:backend().answer});p.world.text="```mermaid\na\n```\n\n```\n"+"줄\n".repeat(30)+"```";
+  const p=await openPage({hash:"#/",phone:false,answer:backend().answer});p.world.text="```mermaid\na\n```\n\n```\n"+"줄\n".repeat(30)+"```";
   const make=()=>vm.runInContext("mdElement(text,view)",p.world),state=e=>e.buttons().map(b=>b.textContent);
   vm.runInContext("var turns=0,view={open:new Set(),key:'7',around:f=>{turns++;f();}}",p.world);
   const e=make();e.buttons().filter(b=>b.className==="more").forEach(b=>b.onclick());
   same(state(e),["원문 접기","복사","복사","접기 ▴"]);
   same(state(make()),state(e));assert.equal(p.world.turns,2);
   vm.runInContext("view={...view,key:'8'}",p.world);same(state(make()),["원문 보기","복사","전체 보기 ▾"]);
+});
+
+// ── a flowchart on the phone (`drawing.js`, docs/phone-screens-spec.md 12) ──
+const FLOW="flowchart TD\n a[\"<b>하나</b>\"] -->|\"예\"| b{\"javascript:둘\"}\n b --- a";
+const PICTURE={width:300,height:200,nodes:[{x:4,y:4,w:100,h:36,lines:["<b>하나</b>"],shape:"round"},{x:4,y:120,w:120,h:60,lines:["javascript:둘","\u202e셋"],shape:"diamond"}],
+  edges:[{points:[[54,40],[54,120]],text:{x:48,y:70,w:13,h:16,lines:["예"]}},{points:[[64,120],[64,40]],kind:"plain"}]};
+const fence=code=>"```mermaid\n"+code+"\n```";
+// A page with `text` shown in a card that is `width` wide inside; `flow(body)` answers for the pictures.
+async function drawn(text,flow,{width=334,...how}={}){
+  const s=backend(),p=await openPage({hash:"#/",...how,answer:(m,path,body)=>path==="/api/drawing/flow"?flow(body):s.answer(m,path,body)});
+  p.make=(more={})=>{
+    p.world.text=text;p.world.more=more;
+    const e=vm.runInContext("mdElement(text,{open:new Set(),key:'1',around:f=>f(),...more})",p.world);
+    for(const box of everyOne(e))if(box.className==="flow-slot")box.clientWidth=width+24;
+    return e;
+  };
+  p.e=p.make();
+  p.asked=()=>p.calls.filter(c=>c.path==="/api/drawing/flow");
+  // `api` waits for a thread of its own on the phones' port.
+  p.due=async ms=>{for(const t of p.timers.filter(t=>t[0]&&t[1]===ms)){const f=t[0];t[0]=null;f();}await p.settle();};
+  return p;
+}
+const svgOf=e=>everyOne(e).find(x=>x.tag==="svg");
+
+test("a flowchart is drawn from the places it gets, and its words are only words",async()=>{
+  const p=await drawn("앞\n\n"+fence(FLOW)+"\n\n뒤",()=>({body:PICTURE}));
+  // Nothing is asked for before it is near.
+  assert.equal(p.asked().length,0);assert.match(p.e.textContent,/순서도 · 3줄원문 보기/);assert.ok(!/그리는 중|PC의/.test(p.e.textContent));
+  await p.near();
+  same(p.asked().map(c=>[c.method,c.body]),[["POST",{code:FLOW,width:334}]]);
+  const svg=svgOf(p.e),all=everyOne(svg);
+  same([...new Set(all.map(x=>x.tag))].sort(),["path","rect","svg","text"]);
+  same(all.filter(x=>x.tag==="text").map(x=>x.textContent),["예","<b>하나</b>","javascript:둘","\u202e셋"]);
+  // No word is in an attribute, but in the picture's name.
+  for(const x of all)for(const [k,v] of Object.entries(x.attrs||{}))if(k!=="aria-label")assert.ok(!/하나|둘|셋|예/.test(v),`${k}=${v}`);
+  assert.equal(svg.attrs["aria-label"],"순서도. <b>하나</b>에서 javascript:둘 \u202e셋으로: 예. javascript:둘 \u202e셋에서 <b>하나</b>로.");
+  same([svg.attrs.viewBox,svg.style.maxWidth,svg.style.minWidth,svg.attrs.role],["0 0 300 200","300px","240px","img"]);
+  same(p.e.buttons().map(b=>b.textContent),["원문 보기","크게 보기"]);
+  p.e.find("원문 보기").onclick();assert.equal(everyOne(p.e).find(x=>x.tag==="pre").textContent,FLOW);
+  // Two lines, one of them without an arrow.
+  assert.equal(all.filter(x=>x.attrs.d==="M-7 -4.5L0 0L-7 4.5").length,1);
+  // Shown anew it is there at once, and not asked for again.
+  assert.ok(svgOf(p.make()));await p.near();assert.equal(p.asked().length,1);
+});
+
+test("why there is no picture is said, with the source",async()=>{
+  const no=(status,code,error="글")=>({status,body:{error,code}});
+  const say=async(flow,how)=>{const p=await drawn(fence(FLOW),flow,how);await p.near();return p;};
+  // It can't be drawn: remembered as well.
+  let p=await say(()=>no(422,"not_drawn","3번째 줄: 까닭"));
+  assert.match(p.e.textContent,/^순서도 · 3줄원문 보기3번째 줄: 까닭$/);
+  p.make();await p.near();assert.equal(p.asked().length,1);
+  p.e.find("원문 보기").onclick();assert.equal(everyOne(p.e).find(x=>x.tag==="pre").textContent,FLOW);
+  // An older backend: nothing to try again.
+  for(const old of [no(404,"missing"),no(403,"not_allowed")]){
+    p=await say(()=>old);assert.equal(p.asked().length,1);
+    same(p.e.buttons().map(b=>b.textContent),["원문 보기"]);assert.ok(!p.e.textContent.includes("받지 못했어요"));
+  }
+  // Cut off, broken, or nonsense: once more by hand.
+  let left=1;
+  for(const bad of [()=>{throw new Error("cut");},()=>no(500,"failed"),()=>({body:{...PICTURE,width:"300"}}),()=>({body:{...PICTURE,nodes:[{...PICTURE.nodes[0],x:null}]}}),()=>({body:{...PICTURE,edges:[{points:[[1,2]]}]}}),()=>({body:{}})]){
+    left=1;p=await say(()=>left-->0?bad():{body:PICTURE});
+    assert.match(p.e.textContent,/그림을 받지 못했어요다시 시도$/);assert.equal(svgOf(p.e),undefined);
+    p.e.find("다시 시도").onclick();await p.settle();assert.ok(svgOf(p.e));
+  }
+  // Busy: once more by itself after a second, then as cut off.
+  left=1;p=await say(()=>left-->0?no(503,"busy"):{body:PICTURE});
+  assert.equal(p.asked().length,1);await p.due(1000);assert.equal(p.asked().length,2);assert.ok(svgOf(p.e));
+  p=await say(()=>no(503,"busy"));await p.due(1000);await p.due(1000);
+  assert.equal(p.asked().length,2);assert.match(p.e.textContent,/그림을 받지 못했어요다시 시도$/);
+  // What the backend would refuse for its length isn't sent.
+  const long=await drawn(fence("flowchart TD\n%% "+"가".repeat(6000)),()=>({body:PICTURE}));await long.near();
+  assert.equal(long.asked().length,0);assert.match(long.e.textContent,/그림 원문은 16,384바이트까지예요$/);
+});
+
+test("two are asked for at a time, one text once, and thirty are remembered",async()=>{
+  const wait=[],texts=n=>Array.from({length:n},(_,i)=>fence(`flowchart TD\na${i}`)).join("\n\n");
+  let p=await drawn(texts(5)+"\n\n"+fence("flowchart TD\na0"),()=>new Promise(done=>wait.push(()=>done({body:PICTURE}))));
+  await p.near();assert.equal(p.asked().length,2);
+  // Slow: only now is that said.
+  assert.ok(!p.e.textContent.includes("그리는 중"));
+  for(let i=0;i<5;i++){while(wait.length)wait.shift()();await p.settle();}
+  assert.equal(p.asked().length,5);assert.equal(everyOne(p.e).filter(x=>x.tag==="svg").length,6);
+  p=await drawn(texts(31),()=>({body:PICTURE}));await p.near();for(let i=0;i<20;i++)await p.settle();
+  assert.equal(p.asked().length,31);
+  // The first is forgotten, the last isn't.
+  p.world.text=fence("flowchart TD\na30");assert.ok(svgOf(vm.runInContext("mdElement(text)",p.world)));
+  p.world.text=fence("flowchart TD\na0");assert.ok(!svgOf(vm.runInContext("mdElement(text)",p.world)));
+  // With the connection all of it goes.
+  vm.runInContext("dropFlows()",p.world);
+  p.world.text=fence("flowchart TD\na30");assert.ok(!svgOf(vm.runInContext("mdElement(text)",p.world)));
+});
+
+test("an answer being written has no picture yet, and other diagrams stay code",async()=>{
+  const p=await drawn("```mermaid\nflowchart TD\na",()=>({body:PICTURE}));
+  assert.match(p.e.textContent,/^순서도 · 2줄원문 보기/);
+  assert.equal(p.make({writing:true}).textContent,"순서도를 쓰는 중…");
+  await p.near();assert.equal(p.asked().length,0);
+  const other=code=>vm.runInContext("flowIsOther(text)",Object.assign(p.world,{text:code}));
+  for(const code of ["sequenceDiagram\nA->>B: x","\n%% 말\npie title x","%%{init: {}}%%\nclassDiagram","stateDiagram-v2\nGraph --> x"])assert.equal(other(code),true,code);
+  for(const code of ["","%% 말","flowchart TD\na","graph LR;a-->b","  Flowchart TB\na","---\ntitle: x\n---\nflowchart TD\na","%%{init: {\n}}%%\ngraph TD\na"])assert.equal(other(code),false,code);
+  p.world.text=fence("sequenceDiagram\nA->>B: x");assert.match(vm.runInContext("mdElement(text)",p.world).textContent,/^mermaid복사sequence/);
+});
+
+test("the picture's name has twenty lines at most",async()=>{
+  const node=i=>({x:4,y:i*50,w:60,h:36,lines:[`일 ${i}`]});
+  const many={width:100,height:2000,nodes:Array.from({length:33},(_,i)=>node(i)),edges:Array.from({length:32},(_,i)=>({points:[[30,i*50+36],[30,i*50+50]]}))};
+  const p=await drawn(fence(FLOW),()=>({body:many}));await p.near();
+  const name=svgOf(p.e).attrs["aria-label"];
+  assert.ok(name.startsWith("순서도. 일 0에서 일 1로. 일 1에서 일 2로. ")&&name.endsWith("일 19에서 일 20으로. 외 12개."),name);
+  same(["서울","창고","확인","A","10","7"].map(w=>vm.runInContext(`flowToward(${JSON.stringify(w)})`,p.world)),["로","로","으로","로","으로","로"]);
 });
 
 const line=(seq,kind,text,more)=>({seq,kind,text,time:"10:00:00",...more});
@@ -466,11 +578,12 @@ test("what is said on the phones' port when the PC can't be reached (2.10)",()=>
 
 // ── the whole script on a page of plain objects ──
 class FakeElement{
-  constructor(tag){this.tag=tag;this.childNodes=[];this.dataset={};this.style=Object.defineProperties({},{setProperty:{value(k,v){this[k]=String(v);}},removeProperty:{value(k){delete this[k];}}});this.attrs={};this.className="";this.value="";this.hidden=false;this.parent=null;this.own=null;this.scrollTop=this.scrollHeight=this.clientHeight=this.offsetHeight=0;
+  constructor(tag){this.tag=tag;this.childNodes=[];this.dataset={};this.style=Object.defineProperties({},{setProperty:{value(k,v){this[k]=String(v);}},removeProperty:{value(k){delete this[k];}}});this.attrs={};this.className="";this.value="";this.hidden=false;this.parent=null;this.own=null;this.clientWidth=0;this.scrollTop=this.scrollHeight=this.clientHeight=this.offsetHeight=0;
     const names=()=>this.className.split(" ").filter(Boolean);
     this.classList={contains:c=>names().includes(c),add:c=>this.classList.toggle(c,true),remove:c=>this.classList.toggle(c,false),toggle:(c,on=!names().includes(c))=>{this.className=names().filter(x=>x!==c).concat(on?[c]:[]).join(" ");}};}
   get children(){return this.childNodes;}
   get firstChild(){return this.childNodes[0]||null;}
+  get lastChild(){return this.childNodes[this.childNodes.length-1]||null;}
   get nextSibling(){return this.parent.childNodes[this.parent.childNodes.indexOf(this)+1]||null;}
   get previousSibling(){return this.parent.childNodes[this.parent.childNodes.indexOf(this)-1]||null;}
   get textContent(){return this.own??this.childNodes.map(c=>c.textContent).join("");}
@@ -500,7 +613,7 @@ const PLAIN={graphs:{index:{graphs:[{id:"g1",name:"그래프"},{id:"g2",name:"�
 // `port`: the page of the phones' port; `local`: its `localStorage`, shared by a browser's tabs;
 // `more`: what else its world has.
 async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(),clock={now:1e12},port=false,more={}}){
-  const ids=new Map(),calls=[],timers=[],went=[],heard={};
+  const near=[],ids=new Map(),calls=[],timers=[],went=[],heard={};
   const listen=(what,f)=>{(heard[what]=heard[what]||[]).push(f);};
   const get=id=>{if(!ids.has(id))ids.set(id,new FakeElement("div"));return ids.get(id);};
   const storage=m=>({get length(){return m.size;},key:i=>[...m.keys()][i]??null,getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>m.set(k,v),removeItem:k=>m.delete(k)});
@@ -519,8 +632,11 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
     sessionStorage:storage(session),localStorage:storage(local),navigator:{onLine:true,userAgent:"Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0",maxTouchPoints:0},innerWidth:390,
     setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length;},clearTimeout:t=>{if(timers[t-1])timers[t-1][0]=null;},
     matchMedia:q=>({matches:q.includes("max-width")?phone:false,addEventListener(){}}),
-    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),createElementNS:(_,t)=>new FakeElement(t),querySelector:()=>null,querySelectorAll:()=>[],addEventListener:listen},
+    document:{hidden:false,activeElement:null,scrollingElement:new FakeElement("html"),body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),createElementNS:(_,t)=>new FakeElement(t),querySelector:()=>null,querySelectorAll:()=>[],addEventListener:listen},
     addEventListener:listen,
+    // What is watched is near as soon as `near()` says so.
+    requestAnimationFrame:f=>{near.push(f);},getComputedStyle:()=>({overflowY:"auto",paddingLeft:"16px",paddingRight:"16px"}),
+    IntersectionObserver:class{constructor(f){this.f=f;}observe(target){near.push(()=>this.f([{target,isIntersecting:true}],this));}unobserve(){}},
     fetch:async(url,o)=>{const body=typeof o.body==="string"?JSON.parse(o.body):o.body;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});let a;try{a=await answer(o.method,url,body,o.headers.Authorization);}catch(e){if(!/^unexpected/.test(e.message)||!PLAIN[url.replace(/^.*\//,"")])throw e;a={body:PLAIN[url.replace(/^.*\//,"")]};}return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
   };
   Object.assign(world,more);world.window=world;
@@ -529,7 +645,7 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
   // `subtle` answers from another thread.
   const settle=async()=>{for(let k=0;k<(port?12:1);k++){for(let i=0;i<60;i++)await null;await new Promise(r=>port?setTimeout(r,1):setImmediate(r));}};
   await settle();
-  return {get,calls,timers,settle,world,session,local,clock,went,
+  return {get,calls,timers,settle,world,async near(){while(near.length)near.shift()();await settle();},session,local,clock,went,
     async hear(what,event={}){for(const f of heard[what]||[])f(event);await settle();},
     async hide(yes){world.document.hidden=yes;await this.hear("visibilitychange");},
     posts:()=>calls.filter(c=>c.method==="POST"),
@@ -1706,8 +1822,12 @@ test("the graph while it can't be had, and with nobody joined (10.4)",async()=>{
   b.fail=null;b.map={...b.map,rev:"r3",edges:[]};await p.look();await press(p,inMap(p,"head"));
   assert.match(text(),/이어진 곳이 없어요$/);assert.doesNotMatch(text(),/따로 있는 에이전트/);
   b.archived=TWENTY.agents.map(a=>a[0]);await p.look();
-  assert.match(text(),/^에이전트가 없어요/);
+  // There is no other place where the archived ones are.
+  assert.match(text(),/^에이전트가 없어요.*보관한 에이전트 20명/);await press(p,everyOne(p.get("page")).find(e=>e.onclick&&e.textContent.startsWith("보관한 에이전트")));assert.match(text(),/보관한 에이전트 20명.*release/);
   await goTo(p,"#/g/g1");assert.equal(p.get("mapBand").textContent,"");
+  // As wide as a computer there is no map, and nothing is left of it.
+  await goTo(p,"#/g/g1/map");assert.match(p.get("mapBand").textContent,/이어서 진행/);
+  vm.runInContext("S.phone=false;render()",p.world);assert.equal(p.get("mapBand").textContent,"");assert.ok(!p.get("mapBand").classList.contains("on"));
 });
 
 test("the course of an answer on its screen (11)",async()=>{
@@ -2222,6 +2342,36 @@ test("a long turn, the days, the beads and what is being written (review 592)",a
   whole(long.slice(0,2500));assert.equal(whole(long.slice(1000,3000)),long.slice(0,3000));
 });
 async function openPageAgain(q){vm.runInContext("log=emptyLog();leftChats.clear();kick()",q.world);await q.settle();await q.look();return q.get("log").childNodes.map(e=>e.textContent);}
+test("a flowchart in what is being written, and what of it stays as it is (12.4)",async()=>{
+  const p=await openShop("busy","#/g/g1/a/1"),draft=()=>p.get("log").childNodes.find(e=>/p-draft/.test(e.className)),body=()=>draft().firstChild.childNodes;
+  p.shop.set(1,{status:"running"});p.shop.jobs=p.shop.jobs.filter(j=>j.id===553).map(j=>({...j,state:"running"}));
+  const write=async t=>{p.shop.drafts[1]=t;p.shop.tag++;await p.look();return body().map(e=>e.textContent);};
+  // Of which kind it is isn't known yet, nor is it whole.
+  for(const t of ["```mermaid\nseq","```mermaid\nflowchart TD\n a"])same(await write("먼저요.\n\n"+t),["먼저요.","순서도를 쓰는 중…"]);
+  assert.match((await write("먼저요.\n\n```mermaid\nsequenceDiagram\n A"))[1],/^mermaid복사sequenceDiagram/);
+  const whole="먼저요.\n\n```mermaid\nflowchart TD\n a\n```\n\n";assert.match((await write(whole+"그다음"))[1],/^순서도 · 2줄/);
+  // More of it: only the last is another.
+  const was=[...body()],box=draft();await write(whole+"그다음은 표\n\n| 가 | 나 |\n|---|---|\n| 1 | 2 |");
+  same(body().map((e,i)=>e===was[i]),[true,true,false,false]);assert.equal(draft(),box);assert.equal(body()[3].textContent,"표를 그리는 중…");
+  // Another text altogether.
+  same(await write("다시 쓸게요."),["다시 쓸게요."]);
+});
+
+test("one sheet after the other: the history is where it was, however fast (3.4)",async()=>{
+  const p=await openShop("busy","#/g/g1"),run=s=>vm.runInContext(s,p.world),at=()=>[p.hash(),run("history.now"),run("sheet.render!==null"),run("sheet.stepping")];
+  await run("openAgent('g1',1)");await p.settle();const was=at();run("var over=[],put=n=>openSheet(n,()=>[],()=>over.push(n))");
+  const rest=async()=>{await p.settle();await p.settle();};
+  run("put('a')");same(at(),[was[0],was[1]+1,true,false]);p.world.history.back();await rest();same(at(),was);
+  run("put('b');closeSheet()");await rest();same(at(),was);
+  // Before the step back is done: it has a step of its own, and closed at once none is left.
+  run("put('c');closeSheet();put('d')");await rest();same(at(),[was[0],was[1]+1,true,false]);run("closeSheet()");await rest();same(at(),was);
+  run("put('e');closeSheet();put('f');closeSheet()");await rest();same(at(),was);same(run("over"),["a","b","c","d","e","f"]);
+  // The address of another place while one is open, and back from there over its step.
+  run("put('g');location.hash='#/g/g1/a/7';history.pushState(null,'')");await p.hear("popstate");same([run("S.route.agent"),run("sheet.render")],[7,null]);
+  p.world.history.back();await rest();await rest();same([at(),run("S.route.agent")],[was,1]);
+  p.world.history.back();await rest();same([p.hash(),run("S.route.agent")],["#/g/g1",null]);
+});
+
 test("what was just sent stands there at once, and the box is as before if it doesn't go (9.2)",async()=>{
   const p=await openShop("quiet","#/g/g1/a/1"),last=()=>p.get("log").childNodes.at(-1).textContent;
   let go=null;const call=p.shop.call.bind(p.shop);p.shop.call=async(m,path,b)=>{if(m==="POST")await new Promise(r=>go=r);return call(m,path,b);};

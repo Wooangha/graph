@@ -2,8 +2,9 @@
 // Of a phone's (`talk.js`): `jump`: the request to go to, `fresh`: nobody was shown it yet, `say`:
 // opened to write, `talk`: its groups, `wasOpen`: those that weren't over, `went`: what was just
 // sent, `single`: one request by itself, `came`: something new is further down, `free`: what is
-// being written is followed to its end.
-function emptyLog(){return {fresh:true,say:false,talk:null,wasOpen:new Set(),went:null,single:null,came:false,free:false,readOn:false,loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:null,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
+// being written is followed to its end, `landed`: it shows an answer from its first line, and nobody
+// moved it since.
+function emptyLog(){return {fresh:true,say:false,talk:null,wasOpen:new Set(),went:null,single:null,came:false,free:false,landed:false,readOn:false,loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,jump:null,open:new Set(),groups:new Set(),ends:new Set(),parts:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
 // files}. `tried`: this went out and no answer came. `files`: see attach.js.
@@ -107,12 +108,12 @@ function noteScroll(){
   if(width!==logWidth){logWidth=width;layAgain();return;}
   const top=b.scrollTop;
   if(log.top===null||top===log.top)return;
-  log.top=top;log.follow=atBottom();log.free=true;
+  log.top=top;log.follow=atBottom();log.free=true;log.landed=false;
   if(log.follow){log.came=false;$("newLines").hidden=true;}else noteReading();
   if(S.phone){renderAbove();syncSend();}
 }
 function toBottom(){
-  const b=$("log");log.follow=true;log.came=false;log.free=true;$("newLines").hidden=true;
+  const b=$("log");log.follow=true;log.came=false;log.free=true;log.landed=false;$("newLines").hidden=true;
   if(b.offsetWidth){b.scrollTop=b.scrollHeight;log.top=b.scrollTop;}
 }
 // The piece at the top of what is read, and where it stands: pixels below the edge, or the part
@@ -127,7 +128,7 @@ function noteReading(){
 // Folded text is measured, so at another width all of it is made again. What was read stays.
 function layAgain(){
   const b=$("log"),more=$("newLines").hidden,was=log.reading;
-  log.top=null;log.shown=new Map();b.replaceChildren();renderLog();
+  log.top=null;log.landed=false;log.shown=new Map();b.replaceChildren();renderLog();
   if(log.follow)return;
   if(!S.phone)$("newLines").hidden=more;
   const at=was&&log.shown.get(was.key);

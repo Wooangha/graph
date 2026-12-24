@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::backoff::{roll, with_jitter};
 use crate::graph_diff::GraphDiff;
 use crate::model::Graph;
-use crate::remote::{RemoteApiError, RemoteClient};
+use crate::remote::{RemoteApiError, RemoteClient, log_original, no_answer_reason, plain_error, timed_out};
 
 use super::types::{InboxItem, KillReason, LogEntry, LogKind, NodeState, Notice, Request, Status, drop_superseded};
 use super::{AgentRuntime, State};
@@ -59,17 +59,32 @@ fn is_sent_again(error: &anyhow::Error) -> bool {
 }
 
 pub(super) fn action_error(error: &anyhow::Error) -> String {
-    if let Some(api) = error.downcast_ref::<RemoteApiError>() {
-        // How a backend answers a call it doesn't know. A missing graph, node or request is named.
-        if api.status == 404 && api.message == "not found" {
-            return "연결된 백엔드가 오래된 버전이라 이 기능을 지원하지 않아요. 백엔드를 업데이트해 주세요".into();
+    if error.is::<RemoteApiError>() {
+        return plain_error(error);
+    }
+    log_original(error);
+    no_answer_reason(error).into()
+}
+
+/// The most log text the first answer brings: the newest of every agent. The rest comes when the
+/// user asks for older entries. An older backend sends up to 4 MB, as it did.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+const FIRST_LOG_BYTES: usize = 2 << 20;
+
+/// The first answer, which is by far the largest. When nothing comes in time it is asked for
+/// again, twice, waiting longer: a busy computer may need more than the usual limit to begin.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn first_mirror(client: &RemoteClient, path: &str) -> anyhow::Result<Value> {
+    let body = json!({ "wait_ms": 0, "log_bytes": FIRST_LOG_BYTES, "requests_have": {} });
+    let mut answer = client.call("POST", path, Some(&body));
+    for _ in 0..2 {
+        match &answer {
+            Err(e) if timed_out(e) => log_original(e),
+            _ => break,
         }
-        return api.message.clone();
+        answer = client.clone().with_timeout(client.timeout() * 2).call("POST", path, Some(&body));
     }
-    if let Some(io) = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
-        return format!("백엔드에 연결할 수 없어요: {io}");
-    }
-    format!("백엔드 응답을 읽을 수 없어요: {}", error.root_cause())
+    answer
 }
 
 /// Most diffs one save request carries: the backend takes bodies up to 5 MB.
@@ -163,6 +178,8 @@ pub struct Binding {
     /// The backend's agents have `no_sandbox`: it knows the switch and runs Codex by it
     /// (`docs/security-gaps-spec.md` 8). An older one would drop it; the screen hides it.
     no_sandbox_api: AtomicBool,
+    /// The backend's tag of each request here: it sends only those that changed since.
+    request_tags: Mutex<HashMap<u64, String>>,
 }
 
 /// Queued work for the backend, sent in order. One queued graph push sends every diff waiting.
@@ -423,6 +440,7 @@ impl AgentRuntime {
             new_backend: AtomicBool::new(false),
             standin_api: AtomicBool::new(false),
             no_sandbox_api: AtomicBool::new(false),
+            request_tags: Mutex::default(),
         });
         let rt = Self {
             state: Arc::new(Mutex::new(State {
@@ -458,7 +476,7 @@ impl AgentRuntime {
             #[cfg(test)]
             threads: Arc::new(Mutex::new(Vec::new())),
         };
-        let first = binding.client.call("POST", &binding.path("/mirror"), Some(&json!({ "wait_ms": 0 })))?;
+        let first = first_mirror(&binding.client, &binding.path("/mirror"))?;
         let mut backend_version = rt.apply_mirror(&first);
         binding.connected.store(true, Ordering::Relaxed);
         if first["graph_changes"].as_bool() == Some(true) {
@@ -499,7 +517,10 @@ impl AgentRuntime {
                 }
                 let logs: serde_json::Map<String, Value> =
                     poller.lock().nodes.iter().map(|(id, n)| (id.to_string(), json!(n.log_next_seq()))).collect();
-                let body = json!({ "version": backend_version, "wait_ms": MIRROR_WAIT_S * 1000, "logs": logs });
+                let have = b.request_tags.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let body = json!({
+                    "version": backend_version, "wait_ms": MIRROR_WAIT_S * 1000, "logs": logs, "requests_have": have,
+                });
                 match long.call("POST", &b.path("/mirror"), Some(&body)) {
                     Ok(v) => {
                         if b.stop.load(Ordering::Relaxed) {
@@ -514,7 +535,7 @@ impl AgentRuntime {
                     Err(e) => {
                         if b.connected.swap(false, Ordering::Relaxed) {
                             *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(format!("백엔드 연결 끊김: {e:#}"));
+                                Some(format!("백엔드 연결 끊김: {}", action_error(&e)));
                             poller.bump();
                         }
                         std::thread::sleep(with_jitter(REPOLL_WAIT, roll()));
@@ -586,7 +607,7 @@ impl AgentRuntime {
         let binding = self.remote.as_ref().ok_or("no backend")?;
         let client = binding.client.clone().with_timeout(Duration::from_secs(30));
         let path = binding.path(&format!("/node/{node}/full_log?before={before}&limit={limit}"));
-        let (status, body) = client.request_raw("GET", &path, None).map_err(|error| format!("{error:#}"))?;
+        let (status, body) = client.request_raw("GET", &path, None).map_err(|error| plain_error(&error))?;
         decode_older_page(status, &body)
     }
 
@@ -780,7 +801,8 @@ impl AgentRuntime {
                 false
             }
             Err(err) => {
-                *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("그래프 저장 실패: {err:#}"));
+                *b.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("그래프 저장 실패: {}", action_error(&err)));
                 let again = is_sent_again(&err);
                 if !again {
                     // Refused as a whole (an older backend, or one that took none of it): what was
@@ -825,6 +847,10 @@ impl AgentRuntime {
             let last = reqs.iter().map(|r| r.id).max().unwrap_or(0);
             (last, reqs.into_iter().map(|r| (r.id, r)).collect::<HashMap<_, _>>())
         });
+        // What the backend didn't send again, as this has it already.
+        let same: Vec<u64> = decode(&v["requests_same"]);
+        let mut tags: HashMap<u64, String> = decode(&v["request_tags"]);
+        let mut lost_some = false;
         let nodes: Vec<MirrorNode> =
             v["nodes"].as_array().into_iter().flatten().filter_map(MirrorNode::decode).collect();
         // `None` from a backend without agents' graph edits.
@@ -873,6 +899,13 @@ impl AgentRuntime {
         s.max_total_turns = v["max_total_turns"].as_u64().unwrap_or(200) as u32;
         s.group_turns = group_turns;
         if let Some((last, reqs)) = &mut requests {
+            for id in same {
+                match s.requests.remove(&id) {
+                    Some(r) => drop(reqs.insert(id, r)),
+                    None => lost_some = true,
+                }
+                *last = (*last).max(id);
+            }
             s.next_req = *last;
             // The old map is freed after the lock is released.
             std::mem::swap(&mut s.requests, reqs);
@@ -889,10 +922,26 @@ impl AgentRuntime {
         let held = locked_at.elapsed();
         drop(s);
         record_mirror_lock(held);
+        if let Some(b) = &self.remote {
+            let mut known = b.request_tags.lock().unwrap_or_else(|e| e.into_inner());
+            // Unreadable ones (of a newer backend) are asked for again too, but with the next news:
+            // at once would be over and over.
+            if lost_some || requests.is_none() {
+                tags.clear();
+            } else {
+                for id in decode::<Vec<u64>>(&v["requests_same"]) {
+                    if let Some(tag) = known.remove(&id) {
+                        tags.insert(id, tag);
+                    }
+                }
+            }
+            *known = tags;
+        }
         if news {
             self.bump();
         }
-        version
+        // One it should have isn't here: ask for all of them, without waiting for news.
+        if lost_some && self.remote.is_some() { 0 } else { version }
     }
 
     /// The longest time a mirror update held the state lock, and how many updates there were,
@@ -1179,6 +1228,168 @@ mod tests {
         RemoteClient::new(port, token).with_timeout(TEST_TIMEOUT)
     }
 
+    /// The wait in ms before each piece, and the piece.
+    type Pieces = Vec<(u64, Vec<u8>)>;
+
+    /// A backend on a port of its own that answers each request in turn with `answer`: pieces, each
+    /// sent after its wait. After them the connection stays open and silent if `stall`.
+    fn slow_backend(answers: Vec<(Pieces, bool)>) -> (u16, Arc<AtomicU64>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicU64::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (pieces, stall) in answers {
+                let Ok((mut c, _)) = listener.accept() else { return };
+                count.fetch_add(1, Ordering::Relaxed);
+                // The whole request: closing on unread bytes would reset the connection.
+                c.set_read_timeout(Some(Duration::from_millis(50))).ok();
+                let mut request = [0; 4096];
+                while c.read(&mut request).is_ok_and(|n| n > 0) {}
+                for (wait_ms, piece) in pieces {
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                    if c.write_all(&piece).is_err() {
+                        break;
+                    }
+                }
+                if stall {
+                    held.push(c);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(20));
+            drop(held);
+        });
+        (port, asked)
+    }
+
+    /// `usage_snapshot` as an HTTP answer in ten pieces, 100 ms apart.
+    fn slow_snapshot() -> Pieces {
+        let body = usage_snapshot(1, 5).to_string();
+        let whole = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        whole.chunks(whole.len().div_ceil(10)).map(|p| (100, p.to_vec())).collect()
+    }
+
+    /// Request 597: a large graph over a slow line. The answer takes twice the limit in all, and
+    /// something comes all the time.
+    #[test]
+    fn a_graph_that_comes_slowly_but_steadily_opens() {
+        let (port, asked) = slow_backend(vec![(slow_snapshot(), false)]);
+        let client = RemoteClient::new(port, "t".into()).with_timeout(Duration::from_millis(500));
+        let start = Instant::now();
+        let rt = AgentRuntime::attach(client, "g").unwrap();
+        assert!(start.elapsed() > Duration::from_millis(900), "it took longer than the limit");
+        assert_eq!(rt.lock().total_usage.input_tokens, 5);
+        assert!(asked.load(Ordering::Relaxed) >= 1);
+        rt.shutdown();
+    }
+
+    #[test]
+    fn a_backend_that_stops_halfway_is_noticed_in_time_and_told_in_plain_words() {
+        let half = || (slow_snapshot().into_iter().take(3).collect::<Vec<_>>(), true);
+        let (port, _) = slow_backend(vec![half()]);
+        let client = RemoteClient::new(port, "secret".into()).with_timeout(Duration::from_millis(500));
+        let start = Instant::now();
+        let e = client.call("POST", "/api/g/g/mirror", None).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        assert!(timed_out(&e) && is_sent_again(&e), "{e:#}");
+        assert_eq!(plain_error(&e), "백엔드의 응답이 너무 늦어요. 잠시 뒤 다시 시도해 주세요");
+        // The log has the rest.
+        assert!(format!("{e:#}").contains("/api/g/g/mirror") && !format!("{e:#}").contains("secret"));
+    }
+
+    #[test]
+    fn opening_a_graph_asks_again_when_nothing_came_in_time_and_gives_up_after_the_third() {
+        let silent = || (Vec::new(), true);
+        let limit = Duration::from_millis(400);
+        let (port, asked) = slow_backend(vec![silent(), silent(), (slow_snapshot(), false)]);
+        let rt = AgentRuntime::attach(RemoteClient::new(port, "t".into()).with_timeout(limit), "g").unwrap();
+        assert!(asked.load(Ordering::Relaxed) >= 3);
+        rt.shutdown();
+
+        let (port, asked) = slow_backend((0..9).map(|_| silent()).collect());
+        let e = AgentRuntime::attach(RemoteClient::new(port, "t".into()).with_timeout(limit), "g").err().unwrap();
+        assert!(timed_out(&e));
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+
+        // What the backend refused is not asked again.
+        let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\n\r\n{\"error\":\"gone\"}".to_vec();
+        let (port, asked) = slow_backend((0..3).map(|_| (vec![(0, gone.clone())], false)).collect());
+        let e =
+            AgentRuntime::attach(RemoteClient::new(port, "t".into()).with_timeout(TEST_TIMEOUT), "g").err().unwrap();
+        assert_eq!((plain_error(&e).as_str(), asked.load(Ordering::Relaxed)), ("gone", 1));
+    }
+
+    #[test]
+    fn an_answer_has_an_upper_limit_and_a_part_of_one_is_not_taken_for_it() {
+        let (port, _) = slow_backend(vec![(slow_snapshot(), false)]);
+        let client = RemoteClient::new(port, "t".into())
+            .with_timeout(Duration::from_millis(300))
+            .with_whole_limit(Duration::from_millis(500));
+        let e = client.call("GET", "/x", None).unwrap_err();
+        assert!(format!("{e:#}").contains("longer than"), "{e:#}");
+        assert!(!timed_out(&e), "opening a graph doesn't start such an answer over");
+        assert!(plain_error(&e).starts_with("백엔드의 응답이 너무 늦어요"));
+
+        let cut = slow_snapshot().into_iter().take(9).collect();
+        let (port, _) = slow_backend(vec![(cut, false)]);
+        let before = Instant::now();
+        let client = RemoteClient::new(port, "t".into()).with_timeout(TEST_TIMEOUT);
+        let e = client.request_raw_bytes("GET", "/x", None).unwrap_err();
+        assert!(format!("{e:#}").contains("cut off"), "{e:#}");
+        // A status poll that failed meanwhile: held up by that answer, or really failed.
+        let late = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert!(client.clone().held_up(&late, before) && !client.held_up(&late, Instant::now()));
+        assert!(!client.held_up(&RemoteApiError::refused(401, "no").into(), before), "answered, but refused");
+    }
+
+    /// Requests the backend says are the same stay as they are here; one that isn't here has the
+    /// mirror ask for all of them.
+    #[test]
+    fn requests_that_did_not_change_are_kept_and_a_missing_one_is_asked_for() {
+        let mut rt = AgentRuntime::inert();
+        let b = Arc::new(binding("g"));
+        rt.remote = Some(b.clone());
+        let request = |id: u64, text: &str| Request { id, content: text.into(), ..Default::default() };
+        let tags = || b.request_tags.lock().unwrap().clone();
+        let mut v = usage_snapshot(100, 0);
+        v["requests"] = json!([request(1, "one"), request(2, "two")]);
+        v["request_tags"] = json!({ "1": "a", "2": "b" });
+        assert_eq!(rt.apply_mirror(&v), 100);
+
+        let mut v = usage_snapshot(101, 0);
+        v["requests"] = json!([request(1, "changed")]);
+        v["request_tags"] = json!({ "1": "c" });
+        v["requests_same"] = json!([2]);
+        assert_eq!(rt.apply_mirror(&v), 101);
+        let text = |id: u64| rt.lock().requests[&id].content.clone();
+        assert_eq!((text(1), text(2)), ("changed".into(), "two".into()));
+        assert_eq!(rt.lock().next_req, 2);
+        assert_eq!(tags(), HashMap::from([(1, "c".into()), (2, "b".into())]));
+
+        // 1 was pruned there; 9 never came here.
+        let mut v = usage_snapshot(102, 0);
+        v["requests_same"] = json!([2, 9]);
+        assert_eq!(rt.apply_mirror(&v), 0, "the next poll is answered at once");
+        assert!(tags().is_empty(), "and with all requests");
+        assert!(!rt.lock().requests.contains_key(&1));
+
+        // A newer backend's that this app can't read: no rush, as asking again won't help.
+        let mut v = usage_snapshot(103, 0);
+        v["requests"] = json!([{ "id": "not a number" }]);
+        v["request_tags"] = json!({ "1": "a" });
+        assert_eq!(rt.apply_mirror(&v), 103);
+        assert!(tags().is_empty());
+
+        // An older backend sends them all, without tags.
+        let mut v = usage_snapshot(103, 0);
+        v["requests"] = json!([request(3, "three")]);
+        assert_eq!(rt.apply_mirror(&v), 103);
+        assert_eq!(rt.lock().requests.keys().copied().collect::<Vec<_>>(), [3]);
+        assert!(tags().is_empty());
+    }
+
     #[test]
     fn older_log_client_decodes_pages_and_recognizes_old_backends() {
         let entry = LogEntry { seq: 7, text: "entry".into(), ..Default::default() };
@@ -1320,6 +1531,7 @@ mod tests {
             new_backend: AtomicBool::new(false),
             standin_api: AtomicBool::new(false),
             no_sandbox_api: AtomicBool::new(false),
+            request_tags: Mutex::default(),
         }
     }
 

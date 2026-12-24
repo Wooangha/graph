@@ -16,7 +16,7 @@ use crate::capabilities::SeenModel;
 use crate::client::{Backend, StoreClient};
 use crate::machines::conn::{PollAction, Reconnect};
 use crate::machines::{self, ConnState, ConnectInfo, ConnectStep, MachineCfg, MachineId};
-use crate::remote::{RemoteApiError, SshTunnel};
+use crate::remote::{RemoteApiError, SshTunnel, plain_error};
 use crate::runtime::AgentRuntime;
 use crate::store::StoreIndex;
 use crate::terminal::SshShell;
@@ -471,19 +471,18 @@ impl GraphEditor {
         let askpass = self.askpass.as_ref().map(|a| a.env().with_machine(label));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let got = cx
-                .background_executor()
-                .spawn(async move {
-                    let on_step = |s| *step.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-                    let (backend, tunnel, info, found_cmd) =
-                        machines::bootstrap_with_options(&cfg, on_step, askpass.as_ref(), Some(&cancel))?;
-                    let index = backend
-                        .store()
-                        .load_index()
-                        .map_err(|e| ConnState::Error(format!("그래프 목록을 읽지 못했어요: {e:#}")))?;
-                    Ok::<_, ConnState>((backend, tunnel, info, found_cmd, index))
-                })
-                .await;
+            let got =
+                cx.background_executor()
+                    .spawn(async move {
+                        let on_step = |s| *step.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                        let (backend, tunnel, info, found_cmd) =
+                            machines::bootstrap_with_options(&cfg, on_step, askpass.as_ref(), Some(&cancel))?;
+                        let index = backend.store().load_index().map_err(|e| {
+                            ConnState::Error(format!("그래프 목록을 읽지 못했어요: {}", plain_error(&e)))
+                        })?;
+                        Ok::<_, ConnState>((backend, tunnel, info, found_cmd, index))
+                    })
+                    .await;
             this.update(cx, |this, cx| this.finish_machine_connect(id, epoch, got, cx)).ok();
         })
         .detach();
@@ -598,7 +597,7 @@ impl GraphEditor {
                     _ => {
                         // The machine on screen is back on a new tunnel: follow the same graph there.
                         if active && !matches!(self.view, ViewState::Loading(_)) {
-                            let graph = Some(self.active_graph_id.clone()).filter(|g| !g.is_empty());
+                            let graph = self.graph_to_open_again();
                             self.open_graph(id, graph, cx);
                         }
                     }
@@ -735,7 +734,7 @@ impl GraphEditor {
                     }
                     Err(e) => {
                         m.state = ConnState::Off;
-                        this.notice_error(format!("{label} 업데이트 실패: {e:#}"));
+                        this.notice_error(format!("{label} 업데이트 실패: {}", plain_error(&e)));
                     }
                 }
                 this.connect_machine(id, cx);
@@ -803,6 +802,8 @@ impl GraphEditor {
                         m.rtt_ms = Some(took.as_millis().min(u32::MAX as u128) as u32);
                         v
                     }
+                    // Something else of it is coming in (a large graph): slow, not gone.
+                    Err(e) if m.backend.as_ref().is_some_and(|b| b.client.held_up(&e, sent)) => return,
                     Err(_) => {
                         let remote = !m.is_local();
                         if m.reconnect.poll_failed(remote) {
@@ -975,6 +976,10 @@ impl GraphEditor {
                 self.connect_machine(machine, cx);
             }
             self.notice(format!("{label}에 연결하는 중이에요. 연결되면 바로 열어요."));
+            // The graph that was being opened isn't any more.
+            if matches!(self.view, ViewState::Loading(_)) {
+                self.view = self.view_to_return_to();
+            }
             cx.notify();
             return;
         };
@@ -995,29 +1000,37 @@ impl GraphEditor {
         if on_screen && target == self.active_graph_id && self.view == ViewState::Ready && bound_here {
             return;
         }
-        let before = self.view.clone();
         let name = index.graph(&target).map_or_else(|| "그래프".to_string(), |g| g.name.clone());
-        self.view = ViewState::Loading(if on_screen {
+        let loading = ViewState::Loading(if on_screen {
             format!("'{name}' 여는 중…")
         } else {
             format!("{label} · '{name}' 여는 중…")
         });
-        cx.notify();
         let client = backend.client.clone();
+        // What to go back to if it doesn't open: never another graph's "여는 중…", which this ends.
+        let left = std::mem::replace(&mut self.view, loading);
+        if !matches!(left, ViewState::Loading(_)) {
+            self.settled_view = Some(left);
+        }
+        cx.notify();
         let wanted = target.clone();
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { AgentRuntime::attach(client, &wanted) }).await;
             this.update(cx, |this, cx| {
-                let still_wanted = this.nav_gen == nav_gen && this.machine(&machine).is_some_and(|m| m.epoch == epoch);
-                if !still_wanted {
+                let wanted = this.nav_gen == nav_gen;
+                let same_connection = this.machine(&machine).is_some_and(|m| m.epoch == epoch);
+                if !wanted || !same_connection {
                     if let Ok(rt) = got {
                         rt.shutdown();
+                    }
+                    if wanted {
+                        this.reopen_on_new_connection(machine, target, cx);
                     }
                     return;
                 }
                 match got {
                     Ok(rt) => this.commit_view(machine, Some((target, rt)), cx),
-                    Err(e) => this.open_failed(machine, target, before, e, cx),
+                    Err(e) => this.open_failed(machine, target, e, cx),
                 }
             })
             .ok();
@@ -1025,16 +1038,35 @@ impl GraphEditor {
         .detach();
     }
 
+    /// The view to show when the graph being opened doesn't come.
+    fn view_to_return_to(&self) -> ViewState {
+        self.settled_view
+            .clone()
+            .unwrap_or_else(|| ViewState::Unavailable("여는 도중에 멈췄어요. 다시 시도해 주세요".into()))
+    }
+
+    /// The connection was lost or replaced while `graph` was being opened over it: opens it over the
+    /// next one, unless none is coming (the user disconnected the machine).
+    fn reopen_on_new_connection(&mut self, machine: MachineId, graph: String, cx: &mut Context<Self>) {
+        self.view = self.view_to_return_to();
+        cx.notify();
+        let Some(m) = self.machine(&machine) else { return };
+        if m.connected() {
+            self.open_graph(machine, Some(graph), cx);
+        } else if m.reconnect.retry_in(Instant::now()).is_some()
+            || matches!(m.state, ConnState::Connecting | ConnState::Installing)
+        {
+            let label = m.label().to_string();
+            self.pending_open = Some(PendingOpen { nav_gen: self.nav_gen, machine, graph: Some(graph) });
+            self.notice(format!("{label}에 다시 연결하는 중이에요. 연결되면 바로 열어요."));
+        } else if m.state != ConnState::Off {
+            self.notice_error("그래프를 불러오지 못했어요: 연결이 끊겼어요. 다시 연결한 뒤 열어 주세요");
+        }
+    }
+
     /// Opening a graph failed: a deleted graph falls back to another one (or the empty view);
     /// anything else leaves an "unavailable" view on that machine with a retry.
-    fn open_failed(
-        &mut self,
-        machine: MachineId,
-        target: String,
-        before: ViewState,
-        e: anyhow::Error,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_failed(&mut self, machine: MachineId, target: String, e: anyhow::Error, cx: &mut Context<Self>) {
         let gone = e.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 404);
         if gone {
             let on_screen = machine == self.active_machine;
@@ -1051,12 +1083,13 @@ impl GraphEditor {
             }
             return;
         }
-        let msg = format!("그래프를 불러오지 못했어요: {e:#}");
+        let msg = format!("그래프를 불러오지 못했어요: {}", plain_error(&e));
         if machine == self.active_machine {
             self.view = ViewState::Unavailable(msg);
+            self.failed_graph = Some(target);
         } else {
             // Stay where we were; the other machine's graph just didn't open.
-            self.view = before;
+            self.view = self.view_to_return_to();
             self.notice_error(msg);
         }
         cx.notify();
@@ -1079,7 +1112,7 @@ impl GraphEditor {
                             graph = Some(id);
                             notes.push(format!("워크스페이스를 열었어요: {ws}"));
                         }
-                        Err(e) => notes.push(format!("워크스페이스를 열지 못했어요: {e:#}")),
+                        Err(e) => notes.push(format!("워크스페이스를 열지 못했어요: {}", plain_error(&e))),
                     }
                 }
                 Ok((graph, notes))
@@ -1093,7 +1126,7 @@ impl GraphEditor {
                         graph
                     }
                     Err(e) => {
-                        this.notice_error(format!("그래프 목록을 읽지 못했어요: {e:#}"));
+                        this.notice_error(format!("그래프 목록을 읽지 못했어요: {}", plain_error(&e)));
                         None
                     }
                 };
@@ -1105,8 +1138,13 @@ impl GraphEditor {
 
     /// "다시 시도" on an unavailable view.
     pub(super) fn retry_view(&mut self, cx: &mut Context<Self>) {
-        let graph = Some(self.active_graph_id.clone()).filter(|g| !g.is_empty());
+        let graph = self.graph_to_open_again();
         self.open_graph(self.active_machine.clone(), graph, cx);
+    }
+
+    /// The graph `다시 시도` or a new connection of the machine on screen opens.
+    fn graph_to_open_again(&self) -> Option<String> {
+        graph_to_open_again(&self.view, self.failed_graph.as_deref(), &self.active_graph_id)
     }
 
     /// Puts `machine` on screen in one step: its backend, store, graph list, runtime and view
@@ -1155,6 +1193,7 @@ impl GraphEditor {
         }
         prev.shutdown();
         self.view = view;
+        self.failed_graph = None;
         if let Some(b) = &backend {
             self.store = b.store();
         }
@@ -1434,9 +1473,26 @@ impl GraphEditor {
     }
 }
 
+/// See `GraphEditor::graph_to_open_again`: the graph that failed while the view says so, not the one
+/// shown before it.
+fn graph_to_open_again(view: &ViewState, failed: Option<&str>, shown: &str) -> Option<String> {
+    let failed = failed.filter(|_| matches!(view, ViewState::Unavailable(_)));
+    Some(failed.unwrap_or(shown)).filter(|g| !g.is_empty()).map(String::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Request 597: `다시 시도` is about the graph that didn't open.
+    #[test]
+    fn trying_again_opens_the_graph_that_failed_not_the_one_before() {
+        let gone = ViewState::Unavailable("x".into());
+        assert_eq!(graph_to_open_again(&gone, Some("b"), "a").as_deref(), Some("b"));
+        assert_eq!(graph_to_open_again(&gone, None, "a").as_deref(), Some("a"));
+        assert_eq!(graph_to_open_again(&ViewState::Ready, Some("b"), "a").as_deref(), Some("a"));
+        assert_eq!(graph_to_open_again(&gone, None, ""), None, "the machine's own choice");
+    }
 
     #[test]
     fn renaming_or_folding_a_machine_keeps_its_connection() {

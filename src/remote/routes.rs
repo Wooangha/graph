@@ -29,9 +29,11 @@ pub(super) fn changes_state(method: &tiny_http::Method, segs: &[&str]) -> bool {
     // Waits for changes and makes none; hears of the stop by itself.
     let polls = matches!(segs, ["api", "mirror"] | ["api", "g", _, "mirror"]);
     // Nothing of these is in the last save: the stop itself, the CLIs and their check, the
-    // terminal, and files that are on the disk when the call answers.
-    let not_saved =
-        matches!(segs, ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments" | "phone", ..]);
+    // terminal, files that are on the disk when the call answers, and drawings, which nothing keeps.
+    let not_saved = matches!(
+        segs,
+        ["api", "shutdown" | "health" | "runtime" | "terminal" | "fs" | "attachments" | "phone" | "drawing", ..]
+    );
     !polls && !not_saved
 }
 
@@ -51,6 +53,10 @@ pub(super) fn route<'a>(
     use tiny_http::Method::{Get, Post, Put};
     if matches!((method, segs), (Get, ["api", "models"])) {
         return serde_json::to_value(crate::model::model_catalog()).map_err(|e| api_err(500, e.to_string()));
+    }
+    // Words in, places out: it needs no graph, and holds up nobody.
+    if matches!((method, segs), (Post, ["api", "drawing", "flow"])) {
+        return super::drawing::flow(body);
     }
     let hub = hub();
     let internal = |e: anyhow::Error| api_err(400, format!("{e:#}"));
@@ -478,6 +484,10 @@ fn client_is_behind(rt: &AgentRuntime, body: &Value) -> bool {
 /// runtime version differs from `version`, then returns everything a UI shows. Logs are sent
 /// incrementally from each node's `logs[id]` (next seq the client lacks); `reset` means the client
 /// must replace that node's log.
+///
+/// A client that sends `requests_have` (its tag of each request it has) gets only the requests it
+/// lacks or that changed, with their `request_tags`, and the ids of the others in `requests_same`.
+/// `log_bytes` asks for less log than one answer may carry.
 pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
     let known = body["version"].as_u64();
     let wait = Duration::from_millis(body["wait_ms"].as_u64().unwrap_or(0).min(25_000));
@@ -553,6 +563,19 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
         .collect();
     let mut requests: Vec<&crate::runtime::Request> = s.requests.values().collect();
     requests.sort_by_key(|r| r.id);
+    let have = body["requests_have"].as_object();
+    let (mut same, mut tags) = (Vec::new(), serde_json::Map::new());
+    if let Some(have) = have {
+        requests.retain(|r| {
+            let (id, tag) = (r.id.to_string(), request_tag(r));
+            if have.get(&id).and_then(Value::as_str) == Some(tag.as_str()) {
+                same.push(r.id);
+                return false;
+            }
+            tags.insert(id, tag.into());
+            true
+        });
+    }
     let mut out = json!({
         "version": version,
         "graph_rev": s.graph_rev,
@@ -570,21 +593,37 @@ pub(super) fn mirror_json(rt: &AgentRuntime, body: &Value) -> Value {
         "nodes": nodes,
         "requests": requests,
     });
-    fill_mirror_logs(&mut out, &missing);
+    if have.is_some() {
+        out["requests_same"] = json!(same);
+        out["request_tags"] = tags.into();
+    }
+    let log_bytes = body["log_bytes"].as_u64().map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    fill_mirror_logs(&mut out, &missing, log_bytes);
     out
+}
+
+/// Changes whenever anything of the request as a mirror gets it does. Clients only send it back.
+fn request_tag(r: &crate::runtime::Request) -> String {
+    use std::hash::Hasher as _;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(&serde_json::to_vec(r).unwrap_or_default());
+    format!("{:016x}", h.finish())
 }
 
 /// Puts each node's missing log entries into the answer, within a total size shared fairly
 /// between the nodes. A node that starts over gets its newest entries; one that is catching up
 /// gets the oldest it is missing, with `next_seq` at the end of what was sent so that its next
 /// poll continues there. Older clients read exactly that.
-fn fill_mirror_logs(out: &mut Value, missing: &[(bool, Vec<&crate::runtime::LogEntry>)]) {
-    use super::mirror_log::{LOG_BUDGET_MAX, fair_shares, log_budget, pick, shrink_entry, upper_bound, wire_size};
-    let small = missing.iter().map(|(_, entries)| upper_bound(entries)).sum::<usize>() <= LOG_BUDGET_MAX;
+fn fill_mirror_logs(out: &mut Value, missing: &[(bool, Vec<&crate::runtime::LogEntry>)], most: usize) {
+    use super::mirror_log::{
+        LOG_BUDGET_MAX, LOG_BUDGET_MIN, fair_shares, log_budget, pick, shrink_entry, upper_bound, wire_size,
+    };
+    let most = most.clamp(LOG_BUDGET_MIN, LOG_BUDGET_MAX);
+    let small = missing.iter().map(|(_, entries)| upper_bound(entries)).sum::<usize>() <= most;
     let picked: Vec<std::ops::Range<usize>> = if small {
         missing.iter().map(|(_, entries)| 0..entries.len()).collect()
     } else {
-        let budget = log_budget(serde_json::to_vec(&*out).map_or(0, |bytes| bytes.len()));
+        let budget = log_budget(serde_json::to_vec(&*out).map_or(0, |bytes| bytes.len())).min(most);
         let sizes: Vec<Vec<usize>> =
             missing.iter().map(|(_, entries)| entries.iter().map(|e| wire_size(&shrink_entry(e))).collect()).collect();
         let needs: Vec<usize> = sizes.iter().map(|s| s.iter().sum()).collect();

@@ -1056,13 +1056,7 @@ pub fn bootstrap_with_options<F: FnMut(ConnectStep)>(
     }
     on_step(ConnectStep::Verify);
     let label = if cfg.label.trim().is_empty() { target } else { cfg.label.clone() };
-    let backend = connect_remote(tunnel.local_port(), info.token.clone(), label).map_err(|e| {
-        if e.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 401 || e.status == 403) {
-            ConnState::AuthErr(format!("{e:#}"))
-        } else {
-            ConnState::Error(format!("{e:#}"))
-        }
-    })?;
+    let backend = connect_remote(tunnel.local_port(), info.token.clone(), label).map_err(|e| no_backend(&e))?;
     if manual {
         info.pid = backend.info.pid;
         info.build_id = backend.info.version.clone();
@@ -1192,8 +1186,32 @@ fn discovered_daemon_path(stdout: &str) -> Option<String> {
     })
 }
 
+/// The state after the tunnel is up but the backend behind it couldn't be asked.
+fn no_backend(e: &anyhow::Error) -> ConnState {
+    if e.downcast_ref::<RemoteApiError>().is_some_and(|e| e.status == 401 || e.status == 403) {
+        crate::remote::log_original(e);
+        return ConnState::AuthErr("원격 백엔드가 접속 토큰을 받아들이지 않았어요. 다시 연결해 주세요".into());
+    }
+    ConnState::Error(format!("원격 백엔드에 연결하지 못했어요: {}", crate::remote::plain_error(e)))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Request 597: the machine's row has no system error and no address.
+    #[test]
+    fn a_backend_that_cannot_be_asked_is_told_in_plain_words() {
+        use super::{ConnState, no_backend};
+        // A port nobody listens on any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let e = crate::client::connect_remote(port, "t".into(), "box".into()).unwrap_err();
+        assert!(format!("{e:#}").contains("/api/ping"), "{e:#}");
+        let ConnState::Error(said) = no_backend(&e) else { panic!("tried again on its own") };
+        assert!(said.starts_with("원격 백엔드에 연결하지 못했어요: 백엔드"), "{said}");
+        assert!(!said.contains("os error") && !said.contains("/api") && !said.contains("127.0.0.1"), "{said}");
+        let refused = crate::remote::RemoteApiError::refused(401, "unauthorized");
+        assert!(matches!(no_backend(&refused.into()), ConnState::AuthErr(said) if !said.contains("unauthorized")));
+    }
+
     /// 8.12: `machine install` reads `--version` first; only a clean version line counts.
     #[test]
     fn the_version_probe_takes_only_one_version_line() {

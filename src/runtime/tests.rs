@@ -166,10 +166,10 @@ fn legacy_duplicate_names_do_not_block_moving_nodes_or_fixing_names() {
 }
 
 #[test]
-fn mirror_network_errors_have_a_short_user_facing_prefix() {
+fn mirror_network_errors_are_told_without_the_systems_words() {
     let error = anyhow::Error::new(io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused"))
         .context("POST /api/g/1/node/3/message");
-    assert_eq!(super::mirror::action_error(&error), "백엔드에 연결할 수 없어요: connection refused");
+    assert_eq!(super::mirror::action_error(&error), "백엔드에 연결할 수 없어요");
 }
 
 #[test]
