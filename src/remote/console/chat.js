@@ -249,10 +249,12 @@ function renderLog(keep){
   const writing=running&&node&&node.draft;
   if(writing)row.push(piece("draft",node.draft,()=>{const d=el("div","msg answer draft");d.append(el("div","txt",node.draft));return d;}));
   if(!row.length)row.push(piece("empty","",()=>el("div","empty","아직 나눈 말이 없어요. 아래에 할 일을 적어 보세요")));
-  // Put in place without touching what already is: a selection or an open part stays.
-  let at=box.firstChild;
-  for(const e of row){if(e===at)at=at.nextSibling;else box.insertBefore(e,at);}
-  while(at){const next=at.nextSibling;at.remove();at=next;}
+  // Put in place without touching what already is: a selection or an open part stays. What goes is
+  // stepped over and taken out last; if it held its place, all that follows it would be moved.
+  const stays=new Set(row),staying=e=>{while(e&&!stays.has(e))e=e.nextSibling;return e;};
+  let at=staying(box.firstChild);
+  for(const e of row){if(e===at)at=staying(at.nextSibling);else box.insertBefore(e,at);}
+  for(const e of [...box.childNodes])if(!stays.has(e))e.remove();
   log.shown=shown;
   for(const e of made)fitFolds(e);
   if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}

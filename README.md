@@ -272,6 +272,8 @@ The phone opens Wovi in its browser. Nothing of Wovi is put on the public intern
 - **그래프**: who is connected to whom, laid out again to fit the phone: left to right on the PC is top to bottom here. Lines with work going on are orange. Tap an agent or a group for what it sends to and gets from, and **채팅 열기**. Editing the graph stays on the PC.
 - **타임라인**: the requests, newest first.
 
+Answers show headings, lists, tables and code as in the app. **복사** next to an answer copies all of it, and the one on a code block only the code. Charts show as a table, and flowcharts as their source text; the drawings are on the PC. Tap the time of an answer for the model and the cost. Only links to web pages open; pictures from the web are links too, so that nothing is loaded from other servers until you tap. In Chrome on Android, **⋯ → 홈 화면에 추가** puts Wovi on the home screen.
+
 **A connected phone can run commands on the PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
 
 - **Sending files:** **＋** next to the message box takes a photo, or attaches photos and files: up to 10 in a message, 20 MB each and 50 MB together. Large photos are made smaller first; **파일 고르기** sends them as they are. They go to the PC in small pieces while you write, and go on after the connection was lost. The phone can't open files of the PC: attachments show by name only.
@@ -345,6 +347,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 홈 · 목록 · 그래프 (phone) | The list of graphs · a graph's agents as a list · the same as boxes and lines |
 | 연결하기 · 이 기기 연결 끊기 | On the phone: connect · disconnect this device |
 | 사진 찍기 · 사진 고르기 · 파일 고르기 | On the phone (＋): take a photo · choose photos · choose files |
+| 복사 · 원문 보기 · 홈 화면에 추가 | On the phone: copy an answer or its code · show the source text · add Wovi to the home screen |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 | 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |
 

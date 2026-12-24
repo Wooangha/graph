@@ -709,6 +709,14 @@ test("steps unfolded aren't new lines; a line that came is",async()=>{
   assert.equal(p.get("newLines").hidden,false);
 });
 
+test("a line drawn anew leaves the others where they are: a selection in them stays",async()=>{
+  const b=talking({7:[line(1,"Tool","ls"),line(2,"Assistant","앞"),line(3,"Tool","cat"),line(4,"Assistant","뒤"),line(5,"UserIn","네")]});
+  const p=await openPage({hash:"#/g/g1/a/7",answer:b.answer}),box=p.get("log"),was=[...box.childNodes],moved=[];
+  const put=box.insertBefore;box.insertBefore=function(e,at){moved.push(e);return put.call(this,e,at);};
+  was[2].childNodes[0].onclick();
+  same([box.childNodes.length,moved.length,moved[0]===box.childNodes[2],[0,1,3,4].every(i=>box.childNodes[i]===was[i]),box.childNodes.includes(was[2])],[5,1,true,true,false]);
+});
+
 // Agents that talk: `logs` are their lines, by number.
 function talking(logs,names={7:"lead",8:"qa",9:"둘",10:"둘"}){
   const s={logs,asked:[]};

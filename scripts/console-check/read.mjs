@@ -76,6 +76,8 @@ const looks=p=>p.js(()=>{
   }
   return bad;
 });
+// Pressed where it can be seen: a tap doesn't know that the message box covers the end of the log.
+const press=async(p,sel,what)=>{await p.js(sel=>{document.querySelector(sel).scrollIntoView({block:"center"});},sel);await wait(100);await p.tap(sel,what);};
 const last=".msg.answer:last-child ",answer=`#log ${last}`;
 let failed=0;const t0=Date.now();
 async function look(g,[w,h]){
@@ -94,15 +96,15 @@ async function look(g,[w,h]){
   assert.deepEqual(await p.js(()=>[document.querySelectorAll("#log img,#log script").length,document.querySelector(".msg.user:nth-last-child(2) a").textContent]),[0,"https://example.com/mine"]);
   // Really a copy, and of what was received.
   await p.js(()=>{window.copied=[];const real=navigator.clipboard.writeText.bind(navigator.clipboard);navigator.clipboard.writeText=t=>{copied.push(t);return real(t);};});
-  await p.tap(answer+".head .copy");await p.shows(answer+".head .copy","복사했어요");
-  await p.tap(answer+".code .copy");await p.shows(answer+".code .copy","복사했어요");
+  await press(p,answer+".head .copy");await p.shows(answer+".head .copy","복사했어요");
+  await press(p,answer+".code .copy");await p.shows(answer+".code .copy","복사했어요");
   assert.deepEqual(await p.js(()=>window.copied),[ANSWER,CODE]);
   await p.shows(answer+".head .copy",/^복사$/,4000);
   // How the turn ended, at the answer's time.
-  await p.tap(answer+".at");await p.shows(answer+".mark","Opus 5.6 · 비용 $0.0123");await see(answer,"턴-끝");
+  await press(p,answer+".at");await p.shows(answer+".mark","Opus 5.6 · 비용 $0.0123");await see(answer,"턴-끝");
   // Opened parts, a selection and the place stay when new lines come.
-  await p.tap(answer+".code .more","전체 보기");await p.tap(answer+".card .more","원문 보기");await p.shows(answer+".card pre","flowchart TD");await see(answer+".card","순서도-원문");
-  await p.tap("#log .steps.one .group","파일을 살펴봤어요");await p.shows("#log .steps.one .step","$ ls");await see("#log .steps.one","한-단계-펼침");
+  await press(p,answer+".code .more","전체 보기");await press(p,answer+".card .more","원문 보기");await p.shows(answer+".card pre","flowchart TD");await see(answer+".card","순서도-원문");
+  await press(p,"#log .steps.one .group","파일을 살펴봤어요");await p.shows("#log .steps.one .step","$ ls");await see("#log .steps.one","한-단계-펼침");
   const state=()=>p.js(sel=>({top:document.querySelector("#log").scrollTop,said:String(getSelection()),code:document.querySelector(sel+".code pre").textContent.split("\n").length,open:document.querySelectorAll("#log .more[aria-expanded=true]").length,step:document.querySelector("#log .steps.one .step").textContent}),answer.replace(":last-child","[data-seq='"+(LINES.length-2)+"']"));
   await p.js(sel=>{const q=document.querySelector(sel+".quoted");q.scrollIntoView({block:"center"});getSelection().selectAllChildren(q);},answer);await wait(150);
   const was=await state();
