@@ -156,14 +156,17 @@ fn a_long_text_takes_no_long_time() {
     texts.push(full(&format!("{}\n", "**a _b ".repeat(57))));
     let mut slowest = (Duration::ZERO, "");
     for text in &texts {
-        let began = Instant::now();
-        request_title(text, Party::Node(1), "dev");
-        request_title(text, Party::User, "dev");
-        given_title(text);
-        first_line(text, 60);
-        let took = began.elapsed();
-        println!("{took:?} {:?}", head(text, 12));
-        assert!(took < Duration::from_millis(1500), "{took:?} for {:?}", head(text, 40));
+        let once = || {
+            let began = Instant::now();
+            request_title(text, Party::Node(1), "dev");
+            request_title(text, Party::User, "dev");
+            given_title(text);
+            first_line(text, 60);
+            began.elapsed()
+        };
+        // The computer may be busy; what is slow by itself is so each time.
+        let took = [once(), once(), once()].into_iter().min().unwrap();
+        assert!(took < Duration::from_millis(500), "{took:?} for {:?}", head(text, 40));
         slowest = slowest.max((took, head(text, 12)));
     }
     println!("the slowest: {slowest:?}");
