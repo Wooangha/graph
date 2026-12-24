@@ -90,6 +90,17 @@ section{display:flex;flex-direction:column;min-height:0;min-width:0}
 #queue{border-top:1px solid var(--line);padding:2px 6px;max-height:40%;overflow:auto;flex:none}
 #queue .row{display:flex;gap:10px;align-items:center;padding:4px 10px}
 #queue .row .txt{flex:1;min-width:0}
+.limited .pc-only{display:none!important}
+.connecting main,.connecting #subTabs,.connecting #bottom,.connecting header button,.connecting #titleBadge,.connecting #stats{display:none!important}
+#connect{display:flex}
+#connect .box{margin:auto;width:min(420px,100%);display:flex;flex-direction:column;gap:12px}
+#connect h2{font-size:17px;margin:0}
+#connect p{margin:0;font-size:13px;color:var(--muted)}
+#connect .box>div{display:flex;flex-direction:column;gap:4px}
+#connect label{font-size:13px}
+#connect .fail{color:var(--err)}
+#connect .fail:empty{display:none}
+#pairCode{font-family:ui-monospace,Consolas,monospace;letter-spacing:.08em}
 .closed{margin:auto;padding:24px;text-align:center;display:flex;flex-direction:column;gap:10px}
 .closed p{margin:0}
 .composer{display:flex;gap:8px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel)}

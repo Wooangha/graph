@@ -24,7 +24,13 @@ function back(){
   if(history.state&&history.state.from===to)history.back();
   else{history.replaceState(null,"",to);enter(up);}
 }
-window.addEventListener("popstate",()=>{closeDialogs();enter(parseRoute(location.hash));});
+window.addEventListener("popstate",()=>{
+  closeDialogs();
+  // Another code opened in this tab: only the address changed.
+  const pair=PHONE_PORT?takePair():null;
+  if(pair){history.replaceState(null,"",routeHash(S.route));showConnect({code:pair.code});return;}
+  enter(parseRoute(location.hash));
+});
 function enter(r){
   const was=S.route;
   if(was.agent!==null)saveDraft();
@@ -52,8 +58,8 @@ async function lookAtGraphs(){
   const g=await api("GET","/api/graphs");
   const restarted=S.graphs&&S.graphs.started_ms!==g.started_ms;
   S.graphs=g;S.graphsAt=Date.now();
-  // The lists have no `build`; a new backend started.
-  if(restarted)checkBuild((await api("GET","/api/ping")).build_id);
+  // The lists have no `build`; a new backend started, or the page doesn't know its own yet.
+  if(restarted||!builtAs)await ping();
 }
 async function lookAtInbox(){
   const key=`${S.graphs.started_ms}:${S.graphs.inbox_rev}`;
@@ -87,8 +93,10 @@ async function lookAtScreen(){
   if(lists)await lookAtInbox();
   if(!S.phone&&S.route.graph===null){
     const g=S.graphs.index.graphs;
-    $("setupModal").classList.toggle("on",!g.length);
-    if(g.length)go({screen:"agents",graph:g.some(x=>x.id===S.graphs.index.active_graph)?S.graphs.index.active_graph:g[0].id,agent:null},true);
+    $("setupModal").classList.toggle("on",!g.length&&!limited());
+    // A phone isn't told which graph is the PC's: the first that is open.
+    const first=g.find(x=>x.id===S.graphs.index.active_graph)||g.find(x=>S.graphs.status[x.id])||g[0];
+    if(first)go({screen:"agents",graph:first.id,agent:null},true);
   }else $("setupModal").classList.remove("on");
   // The terminal is read every second; the rest keeps its pace beside it.
   const term=!S.phone&&S.tab==="term",due=!term||!S.brief||Date.now()-S.briefAt>=5000;
@@ -104,16 +112,28 @@ async function lookAtScreen(){
   return chatShown()&&n&&n.status==="running"?2000:5000;
 }
 
+// Nothing of the graphs stays, on the screen or behind it.
+function clearScreen(){
+  closeDialogs();
+  S.route={screen:"graphs",graph:null,agent:null};history.replaceState(null,"","#/");
+  Object.assign(S,{tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0,asks:0});
+  timeline=emptyTimeline();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();
+  openChat();
+  for(const id of ["askBand","chatBand"])band($(id),null);
+  for(const id of ["questions","v-graphs","graphPick","v-closed","agents","timeline","nodeBar","queue","sheet","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
+  render();
+}
+
 // ── showing ──
 function setHead(){
   const r=S.route,title=$("title"),n=agentShown();
   const name=S.brief?S.brief.name:S.closed?S.closed.name:"";
-  const text=!S.phone||r.screen==="graphs"||r.screen==="questions"?null:r.screen==="chat"?(n?n.name:name):name;
+  const text=connect.on||!S.phone||r.screen==="graphs"||r.screen==="questions"?null:r.screen==="chat"?(n?n.name:name):name;
   const key=JSON.stringify([S.phone,text]);
   if(title.dataset.key!==key){title.dataset.key=key;if(text===null)title.replaceChildren("Wovi ",el("span",null,S.phone?"":"원격"));else title.replaceChildren(text);}
   $("titleBadge").replaceChildren(...(S.phone&&r.screen==="chat"&&n?[badge(n)]:[]));
   $("back").hidden=!S.phone||r.screen==="graphs"||r.screen==="questions";
-  $("more").hidden=!S.phone||r.screen==="chat"||r.screen==="questions";
+  $("more").hidden=S.phone?r.screen==="chat"||r.screen==="questions":!limited();
   $("stopOne").hidden=!(S.phone&&r.screen==="chat"&&n&&n.status==="running");
   $("stopAll").hidden=S.phone;
   $("stats").textContent=S.phone||!S.brief?"":`에이전트 ${S.brief.nodes.length} · 실행 중 ${S.brief.nodes.filter(x=>x.status==="running").length} · 턴 ${S.brief.max_total_turns===__UNLIMITED__?S.brief.total_turns:`${S.brief.total_turns}/${S.brief.max_total_turns}`}`;
@@ -135,10 +155,12 @@ function showViews(){
   for(const b of document.querySelectorAll("#bottom button")){const on=(b.dataset.to==="questions")===(r.screen==="questions");b.classList.toggle("on",on);if(on)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");}
 }
 function render(){
-  document.body.className=(S.phone?"phone":"wide")+(online()?"":" offline");
+  document.body.className=(S.phone?"phone":"wide")+(online()?"":" offline")+(limited()?" limited":"")+(connect.on?" connecting":"");
+  $("connect").hidden=!connect.on;
   setHead();showViews();showCount(S.asks);
   if(S.phone&&S.route.screen==="graphs")renderGraphs();
   if(!S.phone)renderPick();
+  if(questionsShown())openCards();
   renderClosed();renderAgents();
   band($("pausedBand"),S.phone&&S.brief&&S.brief.paused?{text:"그래프가 멈춰 있어요",button:"이어서 진행"}:null,goOn);
   if(timelineShown())renderTimeline();
@@ -156,7 +178,8 @@ function renderNodeBar(){
   if(usage)bar.append(el("span","stat",`토큰 ${usage.input_tokens}/${usage.output_tokens}`+(usage.has_cost?` · $${usage.cost_usd.toFixed(3)}`:"")));
   const path=rest=>graphPath(S.route.graph,`node/${n.id}/${rest}`);
   bar.append(el("span","spacer"),
-    needs(button("danger","■ 중지",()=>act("POST",path("stop"),{},"중지했어요"))),
+    needs(button("danger","■ 중지",()=>act("POST",path("stop"),{},"중지했어요"))));
+  if(!limited())bar.append(
     needs(button(null,"세션 초기화",async()=>{if(await confirmBox(n.name+"의 세션을 초기화할까요?","세션 초기화"))act("POST",path("reset"),{},"세션을 초기화했어요");})),
     needs(button(null,n.archived?"복원":"보관",()=>act("POST",path("archive"),{archived:!n.archived}))));
 }
@@ -182,12 +205,21 @@ $("stopOne").onclick=async()=>{
 };
 $("more").onclick=()=>{
   const d=$("sheet");d.replaceChildren();
-  if(S.route.screen==="agents"&&!S.closed)d.append(needs(button("danger","■ 모두 중지",()=>{d.close();stopAll();})));
+  if(S.phone&&S.route.screen==="agents"&&!S.closed)d.append(needs(button("danger","■ 모두 중지",()=>{d.close();stopAll();})));
   d.append(el("p",null,"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"));
+  // Also while the PC can't be reached: then only this phone forgets.
+  if(PHONE_PORT)d.append(button("danger","이 기기 연결 끊기",()=>{d.close();disconnect();}));
   const v=el("p","rt","");d.append(v,button(null,"닫기",()=>d.close()));
   d.showModal();
-  api("GET","/api/ping").then(j=>{v.textContent=`Wovi ${j.app_version}`;},()=>{});
+  ping().then(j=>{v.textContent=`Wovi ${j.app_version}`;},()=>{});
 };
+async function disconnect(){
+  if(!await confirmBox("이 기기의 연결을 끊을까요? 다시 쓰려면 PC의 Wovi에서 새 코드를 만들어야 해요","연결 끊기"))return;
+  const was=life;let told=true;
+  try{await api("DELETE","/api/phone/me");}catch(e){told=e.kind==="auth";}
+  // Known as disconnected already, here or in another tab: that has been said.
+  if(was===life)forget(told?"이 기기의 연결을 끊었어요":LEFT_ON_PC);
+}
 for(const id of ["stopAll","stopOne","addAgent"])needs($(id));
 $("back").onclick=back;
 for(const b of document.querySelectorAll("#bottom button"))b.onclick=()=>go({screen:b.dataset.to,graph:null,agent:null});
@@ -261,6 +293,9 @@ if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);
 
 (function start(){
   S.phone=PHONE.matches;
+  // What an earlier connection left in this tab isn't for the next one.
+  if(PHONE_PORT&&!device)forget(null);
+  if(openedWith)showConnect({code:openedWith.code});
   if(location.hash){enter(parseRoute(location.hash));return;}
   // Back to the last screen, with the ones above it to step back to.
   const last=lastRoute();

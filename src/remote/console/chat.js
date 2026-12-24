@@ -1,5 +1,5 @@
 // The chat: an agent's log, what waits, the bands and the composer.
-function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
+function emptyLog(){return {loaded:false,entries:[],next:0,foldFrom:null,older:false,dropped:false,follow:true,top:null,reading:null,end:-1,open:new Set(),groups:new Set(),shown:new Map(),loadingOlder:false};}
 let log=emptyLog();
 // What is written for the agent shown, kept per agent for as long as the tab lives:
 // {text, asNew, closed, tried}. `tried`: this text went out and no answer came.
@@ -167,6 +167,8 @@ function renderLog(keep){
   const box=$("log"),node=nodeShown();
   if(S.route.agent===null){box.replaceChildren(el("div","empty","선택된 에이전트가 없어요"));return;}
   if(!log.loaded){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
+  // Steps unfolded, or a line in full, make the log longer too: that is nothing new.
+  const end=log.entries.length?log.entries[log.entries.length-1].seq:-1,came=end>log.end;log.end=end;
   noteScroll();const follow=log.follow;
   const height=box.scrollHeight,top=box.scrollTop;
   const agent=agentShown();
@@ -194,7 +196,7 @@ function renderLog(keep){
   for(const e of made)fitFolds(e);
   if(keep){box.scrollTop=top+box.scrollHeight-height;noteScroll();}
   else if(follow)toBottom();
-  else if(made.length&&box.scrollHeight>height)$("newLines").hidden=false;
+  else if(came)$("newLines").hidden=false;
   if(!log.follow&&log.top!==null)noteReading();
 }
 $("log").addEventListener("scroll",noteScroll,{passive:true});
@@ -285,7 +287,7 @@ $("send").onclick=()=>send();
 async function send(anyway){
   const text=$("msg").value;
   if(!text.trim()||sending||!canSend())return;
-  const {graph,agent}=S.route,key=draftKey(),mine=draft;
+  const {graph,agent}=S.route,key=draftKey(),mine=draft,was=life;
   if(anyway)mine.tried=null;
   let started=S.startedMs;
   if(mine.tried){
@@ -299,12 +301,15 @@ async function send(anyway){
   }
   const plan=sendPlan(mine.tried,messageFor(text,questionsHere(),!!mine.asNew),Date.now(),started,newId);
   if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(true));return;}
+  const before=mine.tried;
   mine.tried=plan.tried;store.set(key,mine);
   sending=true;fail(null);syncSend();
   let error=null;
   try{await api("POST",graphPath(graph,`node/${agent}/message`),{...mine.tried.body,client_id:mine.tried.client_id});}
   catch(e){error=e;}
   sending=false;
+  // Disconnected meanwhile, and everything erased: it stays so.
+  if(was!==life){syncSend();return;}
   // The chat may have been left, and come back to, meanwhile: what counts is what is written for
   // the agent now.
   const here=S.route.agent!==null&&draftKey()===key,now=here?draft:store.get(key)||mine;
@@ -314,6 +319,7 @@ async function send(anyway){
     if(now.text===text){now.text="";if(here)$("msg").value="";}
     now.asNew=false;now.closed=false;if(ours)now.tried=null;
   }else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요")){now.closed=true;now.tried=null;}
+  else if(neverDone(error)){if(ours)now.tried=before;}
   else if(!maybeDone(error)&&ours)now.tried=null;
   store.set(key,now.text||now.tried?now:null);
   if(here){

@@ -3,6 +3,7 @@ function short(s,n){s=s||"";return s.length>n?s.slice(0,n)+"…":s;}
 function badge(n){const [cls,text]=agentBadge(n);return el("span","badge "+cls,text);}
 
 // ── graphs ──
+const NO_GRAPHS="아직 그래프가 없어요. PC의 Wovi에서 만들어 주세요";
 function renderGraphs(){
   const box=$("v-graphs");
   if(!S.graphs){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));return;}
@@ -10,7 +11,7 @@ function renderGraphs(){
   const key=JSON.stringify(list.map(g=>[g.id,g.name,graphLine(S.graphs.status[g.id])]));
   if(box.dataset.key===key)return;
   box.dataset.key=key;box.replaceChildren();
-  if(!list.length){box.append(el("div","empty","아직 그래프가 없어요. PC의 Wovi에서 만들어 주세요"));return;}
+  if(!list.length){box.append(el("div","empty",NO_GRAPHS));return;}
   for(const g of list){
     const s=S.graphs.status[g.id];
     const b=button("rowbtn",null,()=>go({screen:"agents",graph:g.id,agent:null}));
@@ -50,6 +51,7 @@ function renderClosed(){
 let archivedOpen=false;
 function renderAgents(){
   const box=$("agents"),b=S.brief;
+  if(!b&&limited()&&S.graphs&&!S.graphs.index.graphs.length){box.replaceChildren(el("div","empty",NO_GRAPHS));delete box.dataset.key;return;}
   if(!b){if(!S.closed&&S.route.graph!==null){if(!box.childNodes.length)box.append(el("div","empty","받는 중…"));}else{box.replaceChildren();delete box.dataset.key;}return;}
   if(S.phone)S.order=keepOrder(S.order||agentOrder(b.nodes),b.nodes);
   const by=new Map(b.nodes.map(n=>[n.id,n]));
@@ -173,7 +175,13 @@ function questionCard(q){
   const free=button(null,"알아서 해 주세요");
   const send=button("primary","보내기");send.title="답은 에이전트에게 글로만 전해져요. 앱의 권한은 바뀌지 않아요";
   const fail=el("div","fail");
-  acts.append(free,el("span","spacer"),send);c.append(acts,fail);
+  acts.append(free,el("span","spacer"),send);
+  // A phone can't answer for a graph that isn't open (mobile spec 4.4): it opens it first.
+  const shut=el("div","acts shut"),open=button("primary","열기",async()=>{needs(open,true);await act("POST",graphPath(q.graph,"open"),{});needs(open);});
+  shut.append(el("span","txt","아직 열지 않은 그래프예요"),el("span","spacer"),needs(open));shut.hidden=true;
+  c.shut=yes=>{acts.hidden=yes;shut.hidden=!yes;};
+  c.graph=q.graph;
+  c.append(acts,shut,fail);
   function sync(){needs(send,!(choice||ta.value.trim()));}
   needs(free);
   sync();
@@ -188,7 +196,8 @@ function questionCard(q){
       c.replaceChildren(hd,done);c.dataset.answered="1";inboxKey=null;kick();
     }catch(e){
       send.textContent="보내기";needs(free);ta.disabled=false;sync();
-      if(e.kind!=="auth")fail.textContent=`보내지 못했어요. 다시 보내 주세요: ${e.message}`;
+      if(e.code==="graph_closed"){delete S.graphs.status[q.graph];c.shut(true);kick();}
+      else if(e.kind!=="auth")fail.textContent=`보내지 못했어요. 다시 보내 주세요: ${e.message}`;
     }
   }
   send.onclick=()=>{const text=ta.value.trim();const body={};if(choice)body.choice=choice;if(text)body.text=text;answer(body,[choice,text].filter(Boolean).join(" · "));};
@@ -212,5 +221,6 @@ function renderQuestions(list){
   if(!cards.size){box.append(el("div","empty","확인할 것이 없어요"),el("div","empty","에이전트가 물으면 여기에 모여요"));}
   else box.prepend(el("div","qsec",`질문 ${blocking}`+(defaults?` · 기본값으로 진행 중 ${defaults}`:"")));
 }
+function openCards(){for(const c of cards.values())c.shut(limited()&&!!S.graphs&&!S.graphs.status[c.graph]);}
 function dropDoneCards(){for(const [k,c] of cards)if(c.dataset.answered||c.dataset.closed){c.remove();cards.delete(k);}}
 function showCount(n){for(const id of ["askCount","askCountPhone"])$(id).textContent=n?String(n):"";}
