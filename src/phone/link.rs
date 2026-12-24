@@ -190,7 +190,7 @@ impl PhoneLink {
     #[cfg(test)]
     pub fn with_tailscale(root: &Path, says: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         let run = move |args: &[&str]| match says(args[0]) {
-            Some(json) => tailscale::Ran::Done { out: json.into_bytes(), mac_app: false },
+            Some(json) => tailscale::Ran::Done { out: json.into_bytes(), cli: Default::default() },
             None => tailscale::Ran::Missing,
         };
         Self::with(root, World { tailscale: Box::new(run), ..World::real() })
@@ -614,7 +614,7 @@ impl PhoneLink {
         let verdict = s.verdict();
         status.name = verdict.name;
         if !saved.enabled {
-            status.close_command = verdict.way.map(|way| tailscale::close_command(verdict.mac_app, way.https_port));
+            status.close_command = verdict.way.map(|way| tailscale::close_command(verdict.cli, way.https_port));
             return status;
         }
         status.url = saved.url.clone();
@@ -622,14 +622,14 @@ impl PhoneLink {
         status.address_changed = saved.address_changed && !status.devices.is_empty();
         status.other_paths = verdict.other_paths;
         if verdict.public && !verdict.ours_to_close {
-            status.look_command = Some(tailscale::look_command(verdict.mac_app));
+            status.look_command = Some(tailscale::look_command(verdict.cli));
         }
         status.command = match status.link {
             // It can be private already, and wait for the second reading that says so.
             Link::Public if verdict.public && verdict.ours_to_close => {
                 let to = s.open_port;
                 let way = verdict.way.zip(to).map(|(way, to)| Way { to, ..way });
-                way.map(|way| tailscale::open_command(verdict.mac_app, way))
+                way.map(|way| tailscale::open_command(verdict.cli, way))
             }
             Link::Public | Link::OpeningPort => None,
             _ => verdict.command,

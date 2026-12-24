@@ -36,7 +36,7 @@ impl Drop for Rig {
 }
 
 fn done(v: &Value) -> Ran {
-    Ran::Done { out: v.to_string().into_bytes(), mac_app: false }
+    Ran::Done { out: v.to_string().into_bytes(), cli: Default::default() }
 }
 
 /// `/` on each HTTPS port, and where it leads.
@@ -989,7 +989,7 @@ fn the_next_reading_is_due_as_spec_5_says() {
 
     // Never read since the start: a way that is public wouldn't be known.
     let mut rig = Rig::ready();
-    rig.runs(|_| Ran::Failed);
+    rig.runs(|_| Ran::Failed(Default::default()));
     rig.read();
     assert_eq!(due(&rig, false), Some(600), "it was read before");
     rig.restart();
@@ -1013,7 +1013,7 @@ fn a_public_way_stops_everything_until_it_is_private_again() {
     let a = rig.connect("a");
     let code = rig.link.new_code().unwrap().code;
     assert!(rig.link.accepting());
-    rig.runs(|_| Ran::Failed);
+    rig.runs(|_| Ran::Failed(Default::default()));
     rig.read();
     assert!(rig.link.accepting(), "not read is not public");
 
@@ -1028,7 +1028,7 @@ fn a_public_way_stops_everything_until_it_is_private_again() {
 
     rig.restart();
     assert!(rig.link.port_opened(7879));
-    for ran in [|| Ran::Missing, || Ran::Failed, || Ran::Unusable("x")] {
+    for ran in [|| Ran::Missing, || Ran::Failed(Default::default()), || Ran::Unusable("x")] {
         rig.runs(move |_| ran());
         for _ in 0..3 {
             assert_eq!(rig.read(), Link::Public);
@@ -1042,7 +1042,7 @@ fn a_public_way_stops_everything_until_it_is_private_again() {
     assert!(!rig.link.accepting(), "once is not enough");
     let nothing_to_do = |rig: &Rig| (rig.link.status().command, rig.link.status().look_command) == (None, None);
     assert!(nothing_to_do(&rig), "it is private already");
-    rig.runs(|_| Ran::Failed);
+    rig.runs(|_| Ran::Failed(Default::default()));
     rig.read();
     rig.serve(ways(&[(443, 7879)]));
     assert_eq!(rig.read(), Link::Public, "not in a row");
@@ -1103,7 +1103,7 @@ fn turning_it_off_and_on_ends_a_stop_after_one_look() {
     // Ended before the look: still stopped.
     rig.restart();
     assert!(rig.link.port_opened(7879));
-    rig.runs(|_| Ran::Failed);
+    rig.runs(|_| Ran::Failed(Default::default()));
     rig.read();
     assert!(!rig.link.accepting());
     again(&rig);
@@ -1131,7 +1131,7 @@ fn nothing_is_answered_before_the_first_look_has_ended() {
     assert_eq!(rig.link.check(), Err(Refusal::Preparing));
     assert!(rig.link.port_opened(7879));
     assert_eq!(rig.link.check(), Err(Refusal::Preparing));
-    rig.runs(|_| Ran::Failed);
+    rig.runs(|_| Ran::Failed(Default::default()));
     rig.read();
     assert_eq!(rig.link.check(), Ok(()), "not read is not public");
     rig.link.set_enabled(false).unwrap();

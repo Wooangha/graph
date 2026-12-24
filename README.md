@@ -260,17 +260,20 @@ Installing the backend on a Linux or macOS machine uses the release of the same 
 
 The phone opens Wovi in its browser. Nothing of Wovi is put on the public internet: the way in is [Tailscale](https://tailscale.com), a private network between your own devices. **Wovi doesn't install Tailscale, log in or change its settings; you do that.** The card **휴대폰에서 보기** (overview → 설정) says what is missing at each step.
 
-1. Install Tailscale on this PC and log in. Install the Tailscale app on the phone and log in **with the same account**.
-2. On the card, press **켜기**. It shows one command, like `tailscale serve --bg --https=443 http://127.0.0.1:7879`. Copy it and run it once in a terminal. The first time, Tailscale may ask you to allow HTTPS; **this PC's name is then in a public certificate log**, so rename the PC in Tailscale first if the name tells too much.
+**The card is about the computer you are looking at.** If your agents run on another PC that you open over SSH, open one of its graphs first: the card then says **원격 PC** and its name, and turns the phone link on there. That PC needs no desktop app. Tailscale goes on that PC and on the phone; the computer you sit at doesn't need it. Below, "the PC" is the one the card is about.
+
+1. Install Tailscale on the PC and log in (on Linux the card shows the command, `sudo tailscale up`). Install the Tailscale app on the phone and log in **with the same account**.
+2. On the card, press **켜기**. It shows one command, like `tailscale serve --bg --https=443 http://127.0.0.1:7879`, with `sudo` in front on Linux, where Tailscale lets only root change this. Copy it and run it once in a terminal **on the PC**: **터미널 열기** opens one there, also over SSH. The first time, Tailscale may ask you to allow HTTPS; **the PC's name is then in a public certificate log**, so rename it in Tailscale first if the name tells too much.
 3. When the card says **준비됐어요**, press **휴대폰 연결** and point the phone's camera at the QR code. On the phone, press **연결하기**. The code works once, for five minutes. You can also open the address on the phone and type the eight letters.
 
-**A connected phone can run commands on this PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
+**A connected phone can run commands on the PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
 
 - **Disconnecting:** **끊기** next to the phone on the card works at once. On the phone it is **⋯ → 이 기기 연결 끊기**. What the phone already did stays done, and messages it left waiting still run. A phone that isn't used for 30 days is disconnected.
 - **Lost phone:** the card's **도움말** has the steps.
 - **Turning it off:** **끄기** closes the port. Run the command that the card then shows, too: otherwise the way stays open in your Tailscale network for whatever program uses that port next.
-- **How it is kept apart:** phones get a port of their own (`127.0.0.1:7879`), which is open only while this is on. It takes the tokens of connected phones, never the access token of this PC, and answers only what the phone's screens need. If Tailscale opens that address to the internet (Funnel), Wovi refuses every request and says so on the card.
-- The PC must be awake, and Tailscale on at both ends.
+- **How it is kept apart:** phones get a port of their own (`127.0.0.1:7879`), which is open only while this is on. It takes the tokens of connected phones, never the access token of the PC, and answers only what the phone's screens need. If Tailscale opens that address to the internet (Funnel), Wovi refuses every request and says so on the card.
+- **Messages in the app:** a new phone, an address open to the internet and a port that changed are told for the computer on screen and for this PC, not for other remote PCs. Phones of those are still refused if their address opens to the internet.
+- The PC must be awake, and Tailscale on at both ends. The app can be closed.
 
 ### Build from source
 

@@ -20,18 +20,45 @@ const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
 // ---- Running it ----
 
+/// How the user types `tailscale` on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Cli {
+    #[default]
+    Plain,
+    /// Where there may be no app to turn it on in, as on Linux. It lets everybody read, but only
+    /// root change anything (or an operator, whom root names).
+    Unix { root: bool },
+    /// It is the one inside the macOS app, not on PATH.
+    MacApp,
+}
+
+impl Cli {
+    /// For the one on PATH. `ipn/ipnauth` of Tailscale: on macOS administrators may change it too,
+    /// and on Windows whoever is logged in.
+    fn on_path(os: &str, root: bool) -> Self {
+        if matches!(os, "macos" | "windows") { Self::Plain } else { Self::Unix { root } }
+    }
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    false
+}
+
 /// How a run of `tailscale` ended.
 pub(super) enum Ran {
     /// There is no `tailscale` here.
     Missing,
     /// It ended with an error.
-    Failed,
+    Failed(Cli),
     /// It gave nothing to go by, for this reason.
     Unusable(&'static str),
     Done {
         out: Vec<u8>,
-        /// It is the one inside the macOS app, not on PATH.
-        mac_app: bool,
+        cli: Cli,
     },
 }
 
@@ -47,7 +74,7 @@ pub(super) fn run(args: &[&str]) -> Ran {
 
 struct Found {
     path: PathBuf,
-    mac_app: bool,
+    cli: Cli,
 }
 
 fn find(path_var: &OsStr) -> Option<Found> {
@@ -55,16 +82,16 @@ fn find(path_var: &OsStr) -> Option<Found> {
     // An empty or relative folder on PATH means the current one, where anybody's file can lie.
     let dirs = std::env::split_paths(path_var).filter(|dir| dir.is_absolute());
     if let Some(path) = crate::runtime::health::find_in("tailscale", dirs, &[ext.into()]) {
-        return Some(Found { path, mac_app: false });
+        return Some(Found { path, cli: Cli::on_path(std::env::consts::OS, is_root()) });
     }
-    let (path, mac_app) = if cfg!(target_os = "macos") {
-        (MAC_APP, true)
+    let (path, cli) = if cfg!(target_os = "macos") {
+        (MAC_APP, Cli::MacApp)
     } else if cfg!(windows) {
-        (r"C:\Program Files\Tailscale\tailscale.exe", false)
+        (r"C:\Program Files\Tailscale\tailscale.exe", Cli::Plain)
     } else {
         return None;
     };
-    Some(Found { path: path.into(), mac_app }).filter(|found| found.path.is_file())
+    Some(Found { path: path.into(), cli }).filter(|found| found.path.is_file())
 }
 
 fn run_found(found: &Found, args: &[&str], limit: Duration) -> Ran {
@@ -97,8 +124,8 @@ fn run_found(found: &Found, args: &[&str], limit: Duration) -> Ran {
     let why = match rx.recv_timeout(limit) {
         Ok(Some(out)) if out.len() <= MAX_OUTPUT => loop {
             match tree.try_wait() {
-                Ok(Some(status)) if status.success() => return Ran::Done { out, mac_app: found.mac_app },
-                Ok(Some(_)) => return Ran::Failed,
+                Ok(Some(status)) if status.success() => return Ran::Done { out, cli: found.cli },
+                Ok(Some(_)) => return Ran::Failed(found.cli),
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                 _ => break TOO_SLOW,
             }
@@ -121,7 +148,7 @@ const TOO_SLOW: &str = "Tailscale이 제때 답하지 않았어요";
 /// change after it.
 pub(super) enum Reading {
     /// Missing, stopped and the like: there is no way in now.
-    NoWay(Link),
+    NoWay(Link, Cli),
     /// Why it says nothing.
     Unread(&'static str),
     Running(Running),
@@ -133,48 +160,48 @@ pub(super) struct Running {
     /// No certificate for that name, as far as can be told.
     https_off: bool,
     serve: Value,
-    mac_app: bool,
+    cli: Cli,
 }
 
 /// Takes up to twice the time limit of one command.
 pub(super) fn read(run: &Run) -> Reading {
-    let (out, mac_app) = match run(&["status", "--json", "--peers=false"]) {
-        Ran::Done { out, mac_app } => (out, mac_app),
-        Ran::Missing => return Reading::NoWay(Link::Missing),
+    let (out, cli) = match run(&["status", "--json", "--peers=false"]) {
+        Ran::Done { out, cli } => (out, cli),
+        Ran::Missing => return Reading::NoWay(Link::Missing, Cli::Plain),
         // Its service isn't there to answer.
-        Ran::Failed => return Reading::NoWay(Link::Stopped),
+        Ran::Failed(cli) => return Reading::NoWay(Link::Stopped, cli),
         Ran::Unusable(why) => return Reading::Unread(why),
     };
-    let (name, https_off) = match read_status(&out) {
+    let (name, https_off) = match read_status(&out, cli) {
         Ok(status) => status,
         Err(reading) => return reading,
     };
     match run(&["serve", "status", "--json"]) {
         Ran::Done { out, .. } => match serde_json::from_slice(&out) {
-            Ok(serve) if public::readable(&serve) => Reading::Running(Running { name, https_off, serve, mac_app }),
+            Ok(serve) if public::readable(&serve) => Reading::Running(Running { name, https_off, serve, cli }),
             _ => Reading::Unread("Tailscale의 Serve 설정을 알아보지 못했어요"),
         },
-        Ran::Missing => Reading::NoWay(Link::Missing),
-        Ran::Failed => Reading::Unread("Tailscale의 Serve 설정을 읽지 못했어요"),
+        Ran::Missing => Reading::NoWay(Link::Missing, Cli::Plain),
+        Ran::Failed(_) => Reading::Unread("Tailscale의 Serve 설정을 읽지 못했어요"),
         Ran::Unusable(why) => Reading::Unread(why),
     }
 }
 
 /// This computer's name, and whether HTTPS looks off.
-fn read_status(out: &[u8]) -> Result<(String, bool), Reading> {
+fn read_status(out: &[u8], cli: Cli) -> Result<(String, bool), Reading> {
     let status: Value =
         serde_json::from_slice(out).map_err(|_| Reading::Unread("Tailscale의 답을 알아보지 못했어요"))?;
     match status["BackendState"].as_str() {
         Some("Running") => {}
-        Some("Stopped") => return Err(Reading::NoWay(Link::Stopped)),
-        Some("NeedsLogin" | "NoState") => return Err(Reading::NoWay(Link::LoggedOut)),
-        Some("NeedsMachineAuth") => return Err(Reading::NoWay(Link::NeedsApproval)),
-        Some("Starting") => return Err(Reading::NoWay(Link::Starting)),
+        Some("Stopped") => return Err(Reading::NoWay(Link::Stopped, cli)),
+        Some("NeedsLogin" | "NoState") => return Err(Reading::NoWay(Link::LoggedOut, cli)),
+        Some("NeedsMachineAuth") => return Err(Reading::NoWay(Link::NeedsApproval, cli)),
+        Some("Starting") => return Err(Reading::NoWay(Link::Starting, cli)),
         _ => return Err(Reading::Unread("Tailscale이 모르는 상태를 알려줬어요")),
     }
     let name = status["Self"]["DNSName"].as_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
     if !sound_name(&name) {
-        return Err(Reading::Unread("이 PC의 Tailscale 이름을 읽지 못했어요"));
+        return Err(Reading::Unread("Tailscale에서 이 컴퓨터의 이름을 읽지 못했어요"));
     }
     // Not there at all is another version's answer, and says nothing.
     let https_off = match status.get("CertDomains") {
@@ -231,12 +258,16 @@ pub(super) struct Verdict {
     pub url: Option<String>,
     pub command: Option<String>,
     pub other_paths: Vec<String>,
-    pub mac_app: bool,
+    pub cli: Cli,
 }
 
 pub(super) fn judge(reading: &Reading, ours: &Ours) -> Verdict {
     let running = match reading {
-        Reading::NoWay(link) => return Verdict { link: *link, ..Default::default() },
+        Reading::NoWay(link, cli) => {
+            let off = matches!(link, Link::Stopped | Link::LoggedOut);
+            let command = up_command(*cli).filter(|_| off);
+            return Verdict { link: *link, command, cli: *cli, ..Default::default() };
+        }
         Reading::Unread(why) => return Verdict { link: Link::Unknown, reason: Some(*why), ..Default::default() },
         Reading::Running(running) => running,
     };
@@ -271,11 +302,9 @@ pub(super) fn judge(reading: &Reading, ours: &Ours) -> Verdict {
         way,
         name: running.name.split('.').next().map(String::from),
         url: way.map(|way| address(&running.name, way.https_port)),
-        command: https_port
-            .zip(ours.port)
-            .map(|(https_port, to)| open_command(running.mac_app, Way { https_port, to })),
+        command: https_port.zip(ours.port).map(|(https_port, to)| open_command(running.cli, Way { https_port, to })),
         other_paths: way.map(|way| running.other_paths(way.https_port)).unwrap_or_default(),
-        mac_app: running.mac_app,
+        cli: running.cli,
     }
 }
 
@@ -358,24 +387,34 @@ fn address(name: &str, https_port: u16) -> String {
 // The commands are only fixed text and numbers: the user pastes them into a terminal.
 
 /// As it can be typed: the one inside the macOS app isn't on PATH, and opens the app unless told
-/// otherwise.
-fn typed(mac_app: bool) -> String {
-    if mac_app { format!("TAILSCALE_BE_CLI=1 {MAC_APP}") } else { "tailscale".into() }
+/// otherwise. `changes`: something, which may take root.
+fn typed(cli: Cli, changes: bool) -> String {
+    match cli {
+        Cli::MacApp => format!("TAILSCALE_BE_CLI=1 {MAC_APP}"),
+        Cli::Unix { root: false } if changes => "sudo tailscale".into(),
+        Cli::Plain | Cli::Unix { .. } => "tailscale".into(),
+    }
 }
 
 /// Opens the way, and makes its HTTPS port private.
-pub(super) fn open_command(mac_app: bool, way: Way) -> String {
-    format!("{} serve --bg --https={} http://127.0.0.1:{}", typed(mac_app), way.https_port, way.to)
+pub(super) fn open_command(cli: Cli, way: Way) -> String {
+    format!("{} serve --bg --https={} http://127.0.0.1:{}", typed(cli, true), way.https_port, way.to)
 }
 
 /// Closes the way. Without `--set-path=/` it would close every path on the port.
-pub(super) fn close_command(mac_app: bool, https_port: u16) -> String {
-    format!("{} serve --https={https_port} --set-path=/ off", typed(mac_app))
+pub(super) fn close_command(cli: Cli, https_port: u16) -> String {
+    format!("{} serve --https={https_port} --set-path=/ off", typed(cli, true))
+}
+
+/// Turns Tailscale on, and logs in first if need be: only where the user may have nothing else to
+/// do it with.
+fn up_command(cli: Cli) -> Option<String> {
+    matches!(cli, Cli::Unix { .. }).then(|| format!("{} up", typed(cli, true)))
 }
 
 /// Shows every way there is.
-pub(super) fn look_command(mac_app: bool) -> String {
-    format!("{} serve status", typed(mac_app))
+pub(super) fn look_command(cli: Cli) -> String {
+    format!("{} serve status", typed(cli, false))
 }
 
 #[cfg(test)]

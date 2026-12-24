@@ -61,7 +61,8 @@ pub struct NodeRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // Variants are consumed by upcoming O4/V2/R3/O2 callers.
 pub enum ToastAction {
-    DisconnectPhone(String),
+    /// [끊기] of a phone, on the card with this number.
+    DisconnectPhone(u64, String),
     /// Switches to the node's backend/graph if needed and selects the node.
     Open(NodeRef),
     /// Opens the inbox on the card of this agent's question (docs/ask-user-spec.md 4.8).

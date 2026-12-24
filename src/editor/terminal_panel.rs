@@ -71,6 +71,15 @@ impl GraphEditor {
         cx.notify();
     }
 
+    /// The shell of the computer on screen, whatever the drawer showed: opened, or only focused.
+    pub(super) fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup_terminal = None;
+        self.terminal_open = true;
+        let focus = self.terminal(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     /// Runs a one-shot interactive SSH command (such as key registration) in the bottom drawer.
     pub(super) fn run_ssh_setup_in_terminal(
         &mut self,

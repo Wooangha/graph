@@ -264,7 +264,7 @@ pub struct GraphEditor {
     askpass_dialog: Option<askpass_ui::AskpassDialog>,
     /// The remote backend card's daemon log.
     remote_log: Option<remote_backend_card::RemoteLogView>,
-    phone: phone_card::PhoneCard,
+    phone: phone_card::PhoneUi,
     /// A remote machine whose daemon update waits for a second click (agents are running).
     pub(super) confirm_remote_update: Option<MachineId>,
     /// Wall clock at the last tick: a big jump means the PC slept.
@@ -631,7 +631,7 @@ impl GraphEditor {
             askpass_next: None,
             askpass_dialog: None,
             remote_log: None,
-            phone: phone_card::PhoneCard::default(),
+            phone: phone_card::PhoneUi::default(),
             confirm_remote_update: None,
             last_wall: std::time::SystemTime::now(),
             last_mono: std::time::Instant::now(),
@@ -1424,8 +1424,8 @@ impl GraphEditor {
     pub(super) fn run_toast_action(&mut self, id: u64, action: &toast::ToastAction, cx: &mut Context<Self>) {
         self.toasts.dismiss(id);
         match action {
-            toast::ToastAction::DisconnectPhone(id) => {
-                self.phone_command(phone_card::Command::Disconnect(id.clone()), cx)
+            toast::ToastAction::DisconnectPhone(card, id) => {
+                self.phone_command(*card, phone_card::Command::Disconnect(id.clone()), cx)
             }
             toast::ToastAction::Undo(entry) => self.undo_entry(*entry, cx),
             toast::ToastAction::Copy(text) => {

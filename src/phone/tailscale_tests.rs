@@ -31,7 +31,7 @@ fn judged(status: &str, serve: &str) -> Verdict {
     let (status, serve) = (status.to_string(), serve.to_string());
     let run: Run = Box::new(move |args: &[&str]| Ran::Done {
         out: if args[0] == "status" { status.clone() } else { serve.clone() }.into_bytes(),
-        mac_app: false,
+        cli: Cli::Plain,
     });
     judge(&read(&run), &ours())
 }
@@ -209,12 +209,12 @@ fn a_command_that_does_not_answer_is_told_by_how_it_ended() {
         let v = judge(&read(&run), &ours());
         (v.link, v.reason)
     };
-    let done = || Ran::Done { out: status().to_string().into_bytes(), mac_app: false };
+    let done = || Ran::Done { out: status().to_string().into_bytes(), cli: Cli::Plain };
     assert_eq!(judged(|| Ran::Missing, || panic!("not asked")), (Link::Missing, None));
-    assert_eq!(judged(|| Ran::Failed, || panic!("not asked")), (Link::Stopped, None));
+    assert_eq!(judged(|| Ran::Failed(Default::default()), || panic!("not asked")), (Link::Stopped, None));
     assert_eq!(judged(|| Ran::Unusable("왜"), || panic!("not asked")), (Link::Unknown, Some("왜")));
     assert_eq!(judged(done, || Ran::Unusable("왜")), (Link::Unknown, Some("왜")));
-    assert_eq!(judged(done, || Ran::Failed).0, Link::Unknown);
+    assert_eq!(judged(done, || Ran::Failed(Default::default())).0, Link::Unknown);
     assert_eq!(judged(done, || Ran::Missing).0, Link::Missing);
 }
 
@@ -225,20 +225,61 @@ fn tailscale_is_only_asked_never_told() {
     read(
         &(Box::new(move |args: &[&str]| {
             seen.lock().unwrap().push(args.join(" "));
-            Ran::Done { out: status().to_string().into_bytes(), mac_app: false }
+            Ran::Done { out: status().to_string().into_bytes(), cli: Cli::Plain }
         }) as Run),
     );
     assert_eq!(*asked.lock().unwrap(), ["status --json --peers=false", "serve status --json"]);
 }
 
+/// What fits where the backend runs. On Linux only root may change anything, and all may look.
 #[test]
-fn the_commands_are_fixed_text_and_numbers() {
-    let way = Way { https_port: 443, to: 7879 };
-    assert_eq!(open_command(false, way), "tailscale serve --bg --https=443 http://127.0.0.1:7879");
-    assert_eq!(close_command(false, 8443), "tailscale serve --https=8443 --set-path=/ off");
+fn the_commands_are_fixed_text_and_numbers_that_fit_the_system() {
     let app = "TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale";
-    assert_eq!(open_command(true, way), format!("{app} serve --bg --https=443 http://127.0.0.1:7879"));
-    assert_eq!(close_command(true, 443), format!("{app} serve --https=443 --set-path=/ off"));
+    let table = [
+        ("Linux", Cli::on_path("linux", false), "sudo tailscale", "tailscale"),
+        ("Linux, as root", Cli::on_path("linux", true), "tailscale", "tailscale"),
+        ("macOS", Cli::on_path("macos", false), "tailscale", "tailscale"),
+        ("macOS, in the app", Cli::MacApp, app, app),
+        ("Windows", Cli::on_path("windows", false), "tailscale", "tailscale"),
+    ];
+    for (system, cli, changes, looks) in table {
+        let way = Way { https_port: 443, to: 7879 };
+        let open = format!("{changes} serve --bg --https=443 http://127.0.0.1:7879");
+        assert_eq!(open_command(cli, way), open, "{system}");
+        assert_eq!(close_command(cli, 8443), format!("{changes} serve --https=8443 --set-path=/ off"), "{system}");
+        assert_eq!(look_command(cli), format!("{looks} serve status"), "{system}");
+
+        // Only where there may be no app to do it in.
+        let up = system.starts_with("Linux").then(|| format!("{changes} up"));
+        for (state, link, command) in [
+            ("Stopped", Link::Stopped, &up),
+            ("NeedsLogin", Link::LoggedOut, &up),
+            ("NeedsMachineAuth", Link::NeedsApproval, &None),
+        ] {
+            let run: Run = Box::new(move |_: &[&str]| Ran::Done {
+                out: json!({ "BackendState": state }).to_string().into_bytes(),
+                cli,
+            });
+            let v = judge(&read(&run), &ours());
+            assert_eq!((v.link, &v.command), (link, command), "{system}");
+        }
+        let v = judge(&read(&(Box::new(move |_: &[&str]| Ran::Failed(cli)) as Run)), &ours());
+        assert_eq!((v.link, v.command), (Link::Stopped, up), "{system}: its service doesn't run");
+
+        // The one that opens the way is also the one that makes it private, all the way to the card.
+        let says = |serve: Value| {
+            let run: Run = Box::new(move |args: &[&str]| Ran::Done {
+                out: if args[0] == "status" { status().to_string() } else { serve.to_string() }.into_bytes(),
+                cli,
+            });
+            judge(&read(&run), &ours())
+        };
+        assert_eq!(says(json!({})).command.as_deref(), Some(&*open), "{system}");
+        let mut funnel = serve(&[(443, &[("/", "http://127.0.0.1:7879")])]);
+        funnel["AllowFunnel"] = json!({ format!("{NAME}:443"): true });
+        let public = says(funnel);
+        assert_eq!((public.link, public.command.as_deref(), public.cli), (Link::Public, Some(&*open), cli), "{system}");
+    }
 }
 
 /// A folder of a test, gone when it ends.
@@ -283,7 +324,7 @@ fn it_is_looked_for_on_path_but_never_in_the_current_folder() {
 
 #[test]
 fn a_program_that_is_not_there_is_missing() {
-    let gone = Found { path: std::env::temp_dir().join("wovi-no-such-tailscale"), mac_app: false };
+    let gone = Found { path: std::env::temp_dir().join("wovi-no-such-tailscale"), cli: Cli::Plain };
     assert!(matches!(run_found(&gone, &["status"], TIMEOUT), Ran::Missing));
 }
 
@@ -299,14 +340,14 @@ mod fake {
         let write = r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 700 "$2""#;
         let done = Command::new("/bin/sh").args(["-c", write, "sh", script]).arg(&path).status().unwrap();
         assert!(done.success());
-        Found { path, mac_app: false }
+        Found { path, cli: Cli::Plain }
     }
 
     fn out(ran: Ran) -> String {
         match ran {
             Ran::Done { out, .. } => String::from_utf8(out).unwrap(),
             Ran::Missing => "missing".into(),
-            Ran::Failed => "failed".into(),
+            Ran::Failed(_) => "failed".into(),
             Ran::Unusable(why) => why.into(),
         }
     }

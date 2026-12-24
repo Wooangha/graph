@@ -874,6 +874,7 @@ impl GraphEditor {
             self.commit_view(MachineId::Local, None, cx);
             self.open_graph(MachineId::Local, None, cx);
         }
+        self.forget_phone(&id, cx);
         if let Some(m) = self.machine_mut(&id) {
             m.disconnect();
         }

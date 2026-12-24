@@ -47,7 +47,7 @@ pub struct PhoneStatus {
     pub url: Option<String>,
     /// This computer's name on the tailnet (`{이름}`), which HTTPS makes public.
     pub name: Option<String>,
-    /// The command the user is to run now: to open the way, to move it to the new port, or to make
+    /// The command the user is to run now: to turn Tailscale on, to open the way, to move it to the new port, or to make
     /// it private again. With [`Link::Public`] and neither this nor `look_command`, it isn't seen to
     /// be public now, and waits to be seen private twice.
     pub command: Option<String>,
