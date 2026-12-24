@@ -1,143 +1,128 @@
-// The graph as a phone shows it (mobile spec 11.2): laid out again for its width, top to bottom.
-// `map` is what `GET …/map` said, asked for again only when `brief` names another `rev`. The boxes
-// are made once for a layout, and a change of state is written into them: nothing moves, and what
-// a finger or the keyboard is on stays there. `pick`: the box chosen, and the agent in it (`null`:
-// the group's head).
-function emptyPlan(){return {map:null,failed:false,pick:null,drawn:null,layout:null,rows:new Map(),boxes:new Map(),lines:[],panel:null};}
+// The graph as a phone shows it (phone screens spec 10): faces where `mapPlaces` puts them, the
+// lines between them, and under it who does what. `map` is what `GET …/map` said, asked for again
+// only when `brief` names another `rev`. `view`: where everything is, worked out again only for
+// another `rev`, width or name (`key`), so that no work moves anything. `pick`: the place chosen, or
+// an agent in it; `rest`: those at rest in the order they had when they were unfolded; `kept`: the
+// archived are unfolded.
+function emptyPlan(){return {map:null,failed:false,key:null,view:null,pick:null,rest:null,kept:false};}
 let plan=emptyPlan();
 function mapShown(){return S.phone&&S.route.screen==="map"&&!S.closed;}
-// A failure here is the map's own: the screen still has its states, and the next look tries again.
+// A failure here is the map's own: the screen still has its cards, and the next look tries again.
 async function lookAtMap(){
   if(plan.map&&plan.map.rev===S.brief.map)return;
   const mine=plan;
   try{const j=await api("GET",graphPath(S.route.graph,"map"));if(mine===plan){plan.map=j;plan.failed=false;}}
   catch(e){if(e.kind==="auth")throw e;if(mine===plan)plan.failed=true;}
 }
-function svg(tag,cls,look){const e=document.createElementNS("http://www.w3.org/2000/svg",tag);e.setAttribute("class",cls);for(const k in look)e.setAttribute(k,look[k]);return e;}
-function setText(e,text){if(e.textContent!==text)e.textContent=text;}
-function renderMap(){
-  if(!mapShown())return;
-  const b=S.brief,box=$("mapBox"),here=new Set(b?b.nodes.filter(n=>!n.archived).map(n=>n.id):[]);
-  band($("mapBand"),b&&b.paused?{text:"그래프가 멈춰 있어요",button:"이어서 진행"}:null,goOn);
-  const none=b&&!here.size?"에이전트가 없어요":!b||!plan.map&&!plan.failed?"받는 중…":plan.map?null:"그래프를 받지 못했어요";
-  if(none!==null){
-    if(plan.drawn!==none){
-      const said=el("div","empty");said.append(el("div",null,none));
-      if(plan.failed&&!plan.map&&here.size)said.append(button(null,"다시 시도",()=>kick()));
-      plan.drawn=none;plan.layout=null;box.style.height="";box.replaceChildren(said);
-    }
-    plan.pick=null;renderPanel();return;
-  }
-  const width=box.clientWidth;
-  if(!width)return;
-  const turned=!!plan.layout&&plan.layout.width!==width,key=JSON.stringify([plan.map.rev,width,[...here].sort((x,y)=>x-y)]);
-  if(plan.drawn!==key){plan.drawn=key;drawMap(mapLayout(plan.map,width,here));}
-  const by=new Map(b.nodes.map(n=>[n.id,n]));
-  keepPick();writeRows(by);markMap(b.live||[]);renderPanel();
-  // Turned around: what is chosen shows again, once `fitKeyboard` has set the new height.
-  if(turned)requestAnimationFrame(reveal);
+// How wide what is in the page may be, also before it shows.
+function pageRoom(){
+  const box=$("page"),was=box.hidden;
+  box.hidden=false;
+  const all=box.clientWidth||390,s=typeof getComputedStyle==="function"?getComputedStyle(box):null,side=s?parseFloat(s.paddingLeft)+parseFloat(s.paddingRight):32;
+  box.hidden=was;
+  return {all,inner:all-side};
 }
-function drawMap(layout){
-  const box=$("mapBox"),held=box.contains(document.activeElement)?document.activeElement.dataset.row:null;
-  plan.layout=layout;plan.rows=new Map();plan.boxes=new Map();
-  const lines=svg("svg","lines",{width:layout.width,height:layout.height,"aria-hidden":"true"});
-  plan.lines=layout.edges.map(e=>{const g=svg("g","edge",{});g.append(svg("path","line",{d:e.line}),svg("path","tip",{d:e.heads}));lines.append(g);return {edge:e,g};});
-  box.style.height=layout.height+"px";box.replaceChildren(lines);
-  if(layout.title!==null){const t=el("h2",null,"연결 없음");t.style.top=layout.title+"px";box.append(t);}
-  for(const b of layout.boxes){
-    const card=el("div","mbox");
-    for(const k of ["left","top","width","height"])card.style[k]={left:b.x,top:b.y,width:b.w,height:b.h}[k]+"px";
-    if(b.name!==null){
-      const head=button("mhead",`${b.name} · ${b.members.length}명`,()=>pick(b.id,null));
-      head.dataset.row="g"+b.id;head.setAttribute("aria-label",`${b.name} 그룹, ${b.members.length}명`);
-      plan.rows.set(head.dataset.row,{row:head,box:b,agent:null});card.append(head);
-    }
-    for(const id of b.members){
-      const row=button("mrow",null,()=>pick(b.id,id)),top=el("span","top"),name=el("span","name"),state=el("span"),now=el("span","now");
-      top.append(name,state);row.append(top,now);row.dataset.row="a"+id;
-      plan.rows.set(row.dataset.row,{row,box:b,agent:id,name,state,now});card.append(row);
-    }
-    plan.boxes.set(b.id,card);box.append(card);
+// Lying on its side a phone has the picture beside the cards.
+function lying(){return innerHeight<=500&&innerWidth>=600;}
+function mapView(here){
+  const beside=lying(),room=pageRoom(),width=Math.min(520,beside?Math.floor((room.inner-16)/2)+16:room.all);
+  const key=JSON.stringify([plan.map.rev,width,beside,here.map(n=>[n.id,n.name])]);
+  if(plan.key!==key){
+    plan.key=key;
+    // The head and the floor are 46 and 52 high then.
+    plan.view=mapPlaces(plan.map,here.map(n=>n.id),width,(unit,folded)=>placeName(unit,nameOf,folded),beside?innerHeight-104:undefined);
   }
-  if(held&&plan.rows.has(held))plan.rows.get(held).row.focus({preventScroll:true});
-}
-// The row the pick is on, its agent possibly in another box by now; one that is gone is let go.
-function rowOf(p){return p&&plan.rows.get(p.agent===null?"g"+p.box:"a"+p.agent)||null;}
-function keepPick(){const r=rowOf(plan.pick);plan.pick=r?{box:r.box.id,agent:r.agent}:null;}
-function writeRows(by){
-  for(const [id,card] of plan.boxes){
-    const members=plan.layout.boxes.find(b=>b.id===id).members;
-    card.classList.toggle("running",members.some(m=>by.get(m).status==="running"));
-  }
-  for(const r of plan.rows.values()){
-    const on=!!plan.pick&&plan.pick.box===r.box.id&&plan.pick.agent===r.agent;
-    r.row.setAttribute("aria-pressed",String(on));
-    if(r.agent===null)continue;
-    const n=by.get(r.agent),[cls,text]=agentBadge(n),now=n.status==="running"&&doingOf(n)||"";
-    setText(r.name,(r.box.leader===r.agent?"★ ":"")+n.name);setText(r.state,text);r.state.className="st "+cls;
-    setText(r.now,now);r.now.hidden=!now;
-    r.row.setAttribute("aria-label",[n.name,text,r.box.name!==null?r.box.name+" 그룹":null].filter(Boolean).join(", "));
-  }
-}
-// What is chosen, what it is joined to, and the edges with a request that is open.
-function markMap(live){
-  const at=plan.pick?plan.pick.box:null,near=new Set([at]),lit=new Set(live.map(([a,b])=>a+" "+b));
-  for(const {edge:e} of plan.lines)if(e.from===at||e.to===at)near.add(e.from).add(e.to);
-  for(const [id,card] of plan.boxes){card.classList.toggle("sel",id===at);card.classList.toggle("dim",at!==null&&!near.has(id));}
-  for(const {edge:e,g} of plan.lines){
-    const own=e.from===at||e.to===at,busy=lit.has(e.from+" "+e.to)||e.two&&lit.has(e.to+" "+e.from);
-    g.setAttribute("class","edge"+(own?" on":at!==null?" dim":"")+(busy?" live":""));
-  }
+  return plan.view;
 }
 
-// ── the panel of what is chosen ──
-function pick(box,agent){plan.pick={box,agent};renderMap();reveal();}
+// ── the screen ──
+function mapPage(b){
+  const here=b.nodes.filter(n=>!n.archived),head=h("h1",{class:"p-unseen",key:"head",tabindex:"-1"},"그래프");
+  if(!here.length)return [greet("에이전트가 없어요","PC의 Wovi에서 추가하면 여기에 보여요")];
+  if(!plan.map)return [head,h("div",{class:"p-wait",key:"none"},h("p",null,plan.failed?"그래프를 받지 못했어요":"불러오는 중…"),plan.failed&&h("button",{class:"p-again p-press",on:()=>kick()},"다시 시도")),calmCards(b)];
+  const p=mapView(here);
+  if(plan.pick!==null)plan.pick=p.at.get(plan.pick)??null;
+  const picture=p.spots.length>0&&mapPicture(p,b),grid=p.apart.length>0&&[p.kind!=="none"&&title("따로 있는 에이전트"),h("div",{class:"p-apart",key:"apart",css:{"--n":p.width<=340?3:4}},p.apart.map(id=>placeButton(p,{id,folded:[]})))];
+  return [head,h("div",{class:"p-graph"+(lying()?" p-beside":""),key:"graph"},
+    // A press beside the faces lets go.
+    h("div",{key:"picture",on:e=>{if(plan.pick!==null&&!e.target.closest("button"))unpick();}},picture,grid),
+    h("div",{class:"p-side",key:"side"},plan.pick===null?calmCards(b):pickedCard(p)))];
+}
+function mapPicture(p,b){
+  const lit=mapLinks(p,b),pick=plan.pick,on=new Set(lit.flatMap(l=>[`${l.a} ${l.b}`,`${l.b} ${l.a}`])),mid=new Set(p.spots.filter(s=>s.mid).map(s=>s.id));
+  const how=(a,b)=>pick===null?"":a===pick||b===pick?" p-sel":" p-dim";
+  const lines=p.links.map(([a,b])=>s("path",{key:`${a} ${b}`,class:"p-ln"+(on.has(`${a} ${b}`)?" p-hot":p.kind==="star"&&!mid.has(a)&&!mid.has(b)?" p-far":"")+how(a,b),d:wayPath(linkWay(p,a,b))}));
+  const tips=lit.map(l=>{const at=wayPoint(linkWay(p,l.a,l.b),.55);return s("path",{key:`tip ${l.a} ${l.b}`,class:"p-tip"+how(l.a,l.b),d:"M-6-7L4 0L-6 7",transform:`translate(${at.x} ${at.y}) rotate(${at.turn})`});});
+  // Two on a line while there are few, so that the cards below have some left.
+  const runs=pick===null?lit.filter(l=>l.runs):[],drops=runs.flatMap((l,i)=>(runs.length>2?[.4]:[.4,1.5]).map(k=>[l,k+i*.6])).filter(()=>beads.room-->0);
+  return h("div",{class:"p-map"+(p.kind==="rows"?" p-rows":""),key:"map",css:{width:p.width+"px",height:p.height+"px"}},
+    s("svg",{class:"p-lines",key:"lines",viewBox:`0 0 ${p.width} ${p.height}`,width:p.width,height:p.height,"aria-hidden":"true"},lines,tips),
+    drops.map(([l,k])=>h("i",{class:"p-bead",key:`bead ${l.a} ${l.b} ${k}`,"aria-hidden":"true",css:{"offset-path":`path("${wayPath(linkWay(p,l.a,l.b))}")`,"animation-delay":`${-k}s`}})),
+    p.spots.map(s=>placeButton(p,s)));
+}
+// Whom a place shows: who asks, then who failed, who works, who is held up, else its first.
+const PLACE_SAYS=["질문이 있어요","오류","일하는 중","한도 대기","쉬는 중"];
+function urgency(n){return !n?4:n.waiting_for_user?0:{error:1,run:2,held:3}[faceState(n)]??4;}
+function placeButton(p,at){
+  const ids=p.units.get(at.id).members.concat(at.folded),who=ids.reduce((a,b)=>urgency(nodeOf(b))<urgency(nodeOf(a))?b:a),n=nodeOf(who),how=urgency(n);
+  const name=placeName(p.units.get(at.id),nameOf,at.folded.length),again=how===3&&!n.limited,word=how===1?"오류":again?"재시도":how===3?"한도":null,pick=plan.pick;
+  const dim=pick!==null&&pick!==at.id&&!p.near.get(pick).has(at.id);
+  return h("button",{class:"p-spot p-press"+(how<4||at.mid?"":" p-calm")+(dim?" p-dim":""),key:"at "+at.id,"data-at":at.id,"aria-pressed":String(pick===at.id),"aria-label":`${name}, ${again?"곧 다시 시도":PLACE_SAYS[how]}`,on:()=>pickPlace(at.id),
+      ...(at.x==null?{}:{css:{left:px(at.x)+"px",top:px(at.y-(at.mid?MAP.mid:MAP.face)/2-8)+"px"}})},
+    h("span",{class:"p-faces"+(ids.length>1?" p-pack":"")},face(who,at.mid?MAP.mid:MAP.face,{state:faceState(n),asks:how===0})),
+    h("span",{class:"p-name",css:at.room?{"max-width":at.room+"px"}:{}},h("span",{class:word?"p-one":"p-two",whole:name},()=>broken(name)),word&&h("b",{class:how===1?"p-bad":"p-warn"},word)));
+}
+// A name may go on in the next line after what joins its parts, not only after a space.
+function broken(name){return name.match(/[^-_./]*[-_./]|[^-_./]+/g).flatMap((part,i)=>i?[el("wbr"),part]:[part]);}
+
+// ── choosing ──
+function pickPlace(id){
+  plan.pick=plan.pick===id?null:id;buzz(8);render();
+  if(plan.pick!==null)showPicked();
+}
 function unpick(){
-  const r=rowOf(plan.pick);if(!r)return;
-  plan.pick=null;renderMap();r.row.focus({preventScroll:true});
+  const at=$("page").querySelector(`[data-at="${plan.pick}"]`);
+  plan.pick=null;render();
+  if(at)at.focus({preventScroll:true});
 }
-// The chosen box in full where there is room, else its row.
-function reveal(){
-  const r=rowOf(plan.pick),view=$("mapScroll");if(!r)return;
-  const room=view.clientHeight,edge=8,at=r.agent===null?0:(r.box.name===null?0:MAP.head)+r.box.members.indexOf(r.agent)*MAP.agent;
-  const whole=r.box.h+2*edge<=room,top=whole?r.box.y:r.box.y+at,bottom=whole?top+r.box.h:top+(r.agent===null?MAP.head:MAP.agent);
-  if(top-edge<view.scrollTop)view.scrollTop=top-edge;
-  else if(bottom+edge>view.scrollTop+room)view.scrollTop=bottom+edge-room;
+function glide(){return matchMedia("(prefers-reduced-motion:reduce)").matches?"auto":"smooth";}
+// Under a high picture the card may be out of sight: as much of it comes up as leaves what was
+// chosen there.
+function showPicked(){
+  const box=$("page"),card=box.querySelector(".p-picked"),at=box.querySelector(`[data-at="${plan.pick}"]`);
+  if(!card||!at)return;
+  const view=box.getBoundingClientRect(),c=card.getBoundingClientRect(),by=Math.min(c.top+Math.min(c.height,170)+12-view.bottom,at.getBoundingClientRect().top-view.top-8);
+  if(by>0)box.scrollBy({top:by,behavior:glide()});
 }
-function renderPanel(){
-  const box=$("mapPanel"),p=plan.pick,r=rowOf(p);
-  box.hidden=!r;
-  if(!r){plan.panel=null;if(box.childNodes.length)box.replaceChildren();return;}
-  const by=new Map(S.brief.nodes.map(n=>[n.id,n])),n=p.agent===null?null:by.get(p.agent);
-  const called=id=>{const b=plan.layout.boxes.find(b=>b.id===id);return b.name!==null?b.name:by.get(id).name;};
-  const out=[],into=[];
-  for(const {edge:e} of plan.lines){
-    if(e.from===p.box||e.two&&e.to===p.box)out.push(e.from===p.box?e.to:e.from);
-    if(e.to===p.box||e.two&&e.from===p.box)into.push(e.to===p.box?e.from:e.to);
-  }
-  const names=ids=>ids.map(id=>[id,called(id)]);
-  const members=n?[]:r.box.members.map(id=>[id,by.get(id).name]);
-  const key=JSON.stringify([S.route.graph,p,n?n.name:null,r.box.name,members,names(out),names(into)]);
-  if(!plan.panel||plan.panel.key!==key){
-    const held=box.contains(document.activeElement),state=el("span"),sub=el("p","sub"),line=el("p","line");
-    const x=button("x","×",unpick);x.setAttribute("aria-label","닫기");
-    const head=el("div","hd");head.append(el("b",null,n?n.name:r.box.name),state,el("span","spacer"),x);
-    box.replaceChildren(head,sub,line);
-    // A name leads to its box: to the agent, or to the group's head.
-    const go=id=>{pick(id,plan.layout.boxes.find(b=>b.id===id).name!==null?null:id);rowOf(plan.pick).row.focus({preventScroll:true});};
-    const list=(what,ids)=>{if(!ids.length)return;const d=el("div","to");d.append(el("span","lbl",what),...names(ids).map(([id,name])=>button("chip",name,()=>go(id))));box.append(d);};
-    list("보내는 곳",out);list("받는 곳",into);
-    if(!out.length&&!into.length)box.append(el("p","sub","연결된 곳이 없어요"));
-    if(n)box.append(button("primary","채팅 열기",()=>openAgent(S.route.graph,n.id)));
-    else{const d=el("div","to");d.append(el("span","lbl","멤버"),...members.map(([id,name])=>button("chip",name,()=>{pick(p.box,id);rowOf(plan.pick).row.focus({preventScroll:true});})));box.append(d);}
-    box.setAttribute("aria-label",n?n.name:r.box.name+" 그룹");
-    plan.panel={key,state,sub,line};box.scrollTop=0;
-    if(held&&!box.contains(document.activeElement)&&document.activeElement!==r.row)x.focus({preventScroll:true});
-  }
-  const {state,sub,line}=plan.panel,said=n?agentLine(n):null;
-  const [cls,text]=n?agentBadge(n):["",`${r.box.members.length}명`];
-  setText(state,text);state.className="st "+cls;
-  setText(sub,n?[n.runtime_label,r.box.name!==null?r.box.name+" 그룹":null].filter(Boolean).join(" · "):"그룹");
-  setText(line,said||"");line.hidden=!said;
+// From a chat: the graph with this agent's place chosen.
+function showOnMap(agent){
+  go({screen:"map",graph:S.route.graph,agent:null});plan.pick=agent;render();
+  const at=$("page").querySelector('[aria-pressed="true"]');
+  if(at)at.scrollIntoView({block:"nearest"});
+  showPicked();
 }
-$("mapScroll").onclick=e=>{if(plan.pick&&!(e.target.closest&&e.target.closest("button")))unpick();};
+
+// ── under the picture ──
+function toAgent(n){return ()=>openAgent(S.route.graph,n.id);}
+function pickedCard(p){
+  const id=plan.pick,unit=p.units.get(id),spot=p.spots.find(s=>s.id===id),folded=spot?spot.folded:[],name=placeName(unit,nameOf,folded.length);
+  // By their names alone, and none that is in this place itself.
+  const called=ids=>[...new Set(ids)].filter(x=>x!==id&&p.units.has(x)&&!folded.includes(x)).sort((a,b)=>a-b).map(x=>placeName({...p.units.get(x),members:[x]},nameOf)).join(" · ");
+  const from=called(plan.map.edges.filter(e=>e[1]===id).map(e=>e[0])),to=called(plan.map.edges.filter(e=>e[0]===id).map(e=>e[1]));
+  return h("section",{class:"p-card p-picked",key:"pick "+id,"aria-label":name},
+    h("div",{class:"p-headline"},h("h2",{class:"p-grow p-one"},name),h("button",{class:"p-icon p-press","aria-label":"닫기",on:unpick},icon("close",20,2.2))),
+    unit.members.concat(folded).map(nodeOf).filter(Boolean).map(n=>personRow(n,toAgent(n),{said:waitsWords(n)})),
+    h("p",{class:"p-by p-ways"},from&&h("span",null,`일을 받는 곳  ${from}`),to&&h("span",null,`일을 맡기는 곳  ${to}`),!from&&!to&&h("span",null,"이어진 곳이 없어요")));
+}
+// Given work of its own, which others are at.
+function waitsWords(n){return faceState(n)===null&&n.asks==null&&(S.brief.jobs||[]).some(j=>j.to===n.id&&j.end==null)?stateLine(n,S.brief.jobs,pcNow()):null;}
+function calmCards(b){
+  const now=workNow(b,pcNow(),true),last=repliesHere()[0],rest=b.nodes.filter(n=>!n.archived&&urgency(n)===4),kept=b.nodes.filter(n=>n.archived);
+  const lately=list=>[...list].sort((a,b)=>(b.line_ms||0)-(a.line_ms||0)||a.id-b.id).map(n=>n.id);
+  const seats=plan.rest&&new Map(plan.rest.map((id,i)=>[id,i])),seat=n=>seats.get(n.id)??Infinity,row=n=>personRow(n,toAgent(n),{said:waitsWords(n)});
+  const fold=(key,text,on,press)=>h("button",{class:"p-rest p-press",key,"aria-expanded":String(on),on:()=>{press();render();}},h("span",{class:"p-grow"},text),icon(on?"less":"down",18,2.2));
+  return [now.cards.map(workCard),now.other&&workCard(now.other),
+    !now.cards.length&&!now.other&&last&&h("section",{class:"p-card p-list",key:"last"},replyRow(last)),
+    rest.length>0&&[fold("rest",`쉬는 에이전트 ${rest.length}명`,!!plan.rest,()=>{plan.rest=plan.rest?null:lately(rest);}),h("div",{key:"those at rest"},unfold(!!plan.rest,plan.rest&&[...rest].sort((a,b)=>{const x=seat(a),y=seat(b);return x===y?a.id-b.id:x-y;}).map(row)))],
+    kept.length>0&&[fold("kept",`보관한 에이전트 ${kept.length}명`,plan.kept,()=>{plan.kept=!plan.kept;}),h("div",{key:"the archived"},unfold(plan.kept,plan.kept&&kept.map(row)))]];
+}

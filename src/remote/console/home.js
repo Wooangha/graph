@@ -20,6 +20,7 @@ async function lookOnPhone(){
   if(S.brief&&here()){
     await lookAtMap();
     if(r.screen==="requests")await lookAtTimeline();
+    if(r.screen==="flow")await lookAtFlow();
     if(r.screen==="chat"&&nodeShown()){await lookAtLog(nodeShown());if(here())await reachAnswer();}
   }
   render();
@@ -123,9 +124,11 @@ function renderPhone(){
   if(!held){
     pageOf=route;
     show($("topbar"),headNow());
+    $("page").classList.toggle("p-full",mapShown());
     const page=pageNow(),floor=floorNow();
     $("page").hidden=page===null;if(page)inPlace(()=>show($("page"),page));
     $("bottom").hidden=floor===null;show($("bottom"),floor);
+    band($("mapBand"),mapShown()&&S.brief&&S.brief.paused?{text:"그래프가 멈춰 있어요",button:"이어서 진행"}:null,goOn);
   }
   renderSheet();
   if(!S.titled)focusTitle();
@@ -138,7 +141,7 @@ function inPlace(change){
   change();
   if(held&&held.isConnected){const by=held.getBoundingClientRect().top-was;if(by)box.scrollTop+=by;}
 }
-const KEEPS=".p-item,.p-kid,.p-job,.p-sec,.p-q,.p-pills,.p-rest,.p-first,.p-option,.p-field";
+const KEEPS=".p-map,.p-item,.p-pal,.p-kid,.p-job,.p-sec,.p-q,.p-pills,.p-rest,.p-first,.p-option,.p-field";
 // For one who listens: what the new screen is. Not when something else took the focus already.
 function focusTitle(){
   const title=document.querySelector("#screen h1"),on=document.activeElement;
@@ -164,6 +167,7 @@ function headNow(){
     return topInside({key:"ask",quiet:true,who:q?askFace(q,36):null,name:q?q.name:"질문",sub:q&&(q.path&&q.path.first_line?`“${q.path.first_line}”`:q.graph_name),press:q?()=>openAgent(q.graph,q.node):null,
       side:list.length>1&&at>=0&&h("span",{class:"p-by p-num p-none p-at",key:"at","aria-label":`질문 ${list.length}개 가운데 ${at+1}번째`},`${at+1}/${list.length}`)});
   }
+  if(r.screen==="flow")return flowHead();
   if(r.screen==="requests")return topInside({key:"requests",name:"주고받은 일",sub:graphName()});
   const other=S.inbox?S.inbox.replies.filter(x=>x.graph!==r.graph&&isNews(x)).length:0;
   return topHome(graphName(),openGraphs,openMore,other);
@@ -179,7 +183,7 @@ function openFloor(to){
   const r=S.route;
   if(to==="who"){openWho();return;}
   if(to==="talk"){speakTo(talkTo(S.brief,plan.map));return;}
-  if(to===r.screen||r.graph===null){const at=to==="home"?$("page"):$("mapScroll");at.scrollTo({top:0,behavior:"smooth"});return;}
+  if(to===r.screen||r.graph===null){$("page").scrollTo({top:0,behavior:glide()});return;}
   // The one takes the place of the other: from both the phone's back leaves.
   if(r.graph!==null)go({screen:to,graph:r.graph,agent:null},true);
 }
@@ -191,6 +195,7 @@ function pageNow(){
   if(r.screen==="ask")return askPage();
   if(S.graphs&&!S.graphs.index.graphs.length)return [greet("아직 그래프가 없어요","PC의 Wovi에서 만들면 여기에 보여요")];
   if(S.closed)return closedPage(S.closed);
+  if(r.screen==="map"||r.screen==="flow")return S.brief?r.screen==="map"?mapPage(S.brief):flowPage():[h("p",{class:"p-wait",key:"wait"},"불러오는 중…")];
   if(r.screen!=="home"&&r.graph!==null)return null;
   return S.brief?homePage(S.brief):[h("p",{class:"p-wait",key:"wait"},"불러오는 중…")];
 }
@@ -398,7 +403,7 @@ function openMore(){
   ping().then(j=>{version=`Wovi ${j.app_version}`;renderSheet();},()=>{});
   openSheet(who?who.name:"더 보기",()=>{const n=who&&(nodeOf(who.id)||who),busy=S.brief&&S.brief.nodes.some(n=>n.status==="running"||n.queued);return [
     n&&h("div",{class:"p-line",key:"who"},faceOf(n.id,52),h("span",{class:"p-grow"},h("span",{class:"p-n2 p-one"},n.name),h("span",{class:"p-by",live:()=>stateLine(n,S.brief?S.brief.jobs:[],pcNow())}))),
-    n&&sheetRow("map","그래프에서 보기",()=>{go({screen:"map",graph:S.route.graph,agent:null});plan.pick={box:unitOf(n.id,plan.map?plan.map.groups:[]),agent:n.id};render();}),
+    n&&sheetRow("map","그래프에서 보기",()=>showOnMap(n.id)),
     S.brief&&!chat&&sheetRow("requests","주고받은 일 모두 보기",openRequests),
     n&&n.status==="running"&&sheetRow("stop","하던 일 중지",()=>stopAgent(n),{bad:true,needs:true}),
     busy&&!chat&&sheetRow("all","모두 중지",stopAll,{bad:true,needs:true}),
@@ -437,7 +442,7 @@ function atPlace(r,back){$("page").scrollTop=back&&places.get(routeHash(r))||0;}
 // chosen): the buttons there stay in reach.
 function seatToast(){
   if(!S.phone)return;
-  const tops=["mapPanel","queue","askBand","steerBand","sendFail","chips","composer","bottom"].map(id=>$(id).getBoundingClientRect()).filter(r=>r.height).map(r=>r.top);
+  const tops=["queue","askBand","steerBand","sendFail","chips","composer","bottom"].map(id=>$(id).getBoundingClientRect()).filter(r=>r.height).map(r=>r.top);
   $("toast").style.bottom=(tops.length?Math.max(0,innerHeight-Math.min(...tops)):0)+10+"px";
 }
 function dressToast(t,text,more){
@@ -459,7 +464,7 @@ document.addEventListener("keydown",e=>{
   if(!S.phone||e.key!=="Escape"||e.isComposing||e.defaultPrevented||connect.on||sheet.render!==null||$("sheet").open)return;
   const on=document.activeElement,q=S.route.screen==="ask"?askShown():S.route.screen==="home"?holding()[0]:null,a=q&&answers.get(qKey(q));
   if(on&&on.tagName==="TEXTAREA")on.blur();
-  else if(mapShown()&&plan.pick)unpick();
+  else if(mapShown()&&plan.pick!==null)unpick();
   else if(a&&a.pick!==null&&!a.busy){a.pick=null;render();}
   else if(S.route.graph!==null&&S.route.screen!=="home")back();
 });

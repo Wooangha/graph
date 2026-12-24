@@ -120,16 +120,20 @@ function boxLinks(map,here){
   for(const [a,b] of map.edges)if(a!==b&&near.has(a)&&near.has(b)){near.get(a).add(b);near.get(b).add(a);}
   return near;
 }
+// The one in the middle of `ids` (10.2): joined to most of those that are joined to others
+// themselves, and never an end while there is another.
+function middleOf(near,into,ids){
+  const rank=id=>{const n=[...near.get(id)];return [n.length<2?-1:n.filter(x=>near.get(x).size>1).length,n.length,into.has(id)?0:1,-id];};
+  return ids.map(id=>({id,rank:rank(id)})).sort((a,b)=>{const i=a.rank.findIndex((v,k)=>v!==b.rank[k]);return i<0?0:b.rank[i]-a.rank[i];}).map(x=>x.id)[0]??null;
+}
 // The agent the middle of the floor leads to: whom the user spoke to last, else the one in the
-// middle of the graph (10.2): joined to most of those that are joined to others themselves, and never
-// an end while there is another; of a graph in one line, the one it begins with.
+// middle of the graph; of a graph in one line, the one it begins with.
 function talkTo(brief,map){
   const here=brief.nodes.filter(n=>!n.archived).map(n=>n.id);
   if(brief.talk!=null&&here.includes(brief.talk))return brief.talk;
   if(!map||!here.length)return here.length?Math.min(...here):null;
-  const near=boxLinks(map,here),into=new Set(map.edges.map(e=>e[1]));
-  const rank=id=>{const n=[...near.get(id)];return [n.length<2?-1:n.filter(x=>near.get(x).size>1).length,n.length,into.has(id)?0:1,-id];};
-  let best=[...near.keys()].sort((a,b)=>{const x=rank(a),y=rank(b),i=x.findIndex((v,k)=>v!==y[k]);return i<0?0:y[i]-x[i];})[0];
+  const near=boxLinks(map,here),into=new Set(map.edges.filter(([a,b])=>a!==b).map(e=>e[1]));
+  let best=middleOf(near,into,[...near.keys()]);
   const ends=[...near.keys()].filter(id=>near.get(id).size===1),joints=[...near.values()].reduce((n,x)=>n+x.size,0)/2;
   if(near.size>2&&ends.length===2&&joints===near.size-1&&[...near.values()].every(n=>n.size===1||n.size===2))best=ends.find(id=>!into.has(id))??best;
   const g=map.groups.find(g=>g.id===best);
@@ -141,23 +145,24 @@ function talkTo(brief,map){
 // {cards: [{id, to, title, ms, state, sub, rows, more}], other, rest}: `other`, the same without a
 // request of the user's over it; `rest`, how many more requests of the user's are open. A row is
 // one at work, or held up at it ({id, to, from, title, ms, doing}), or one just done ({…, end}).
+// `all`: every card, and in each every row that is at work (10.4).
 const WORK={cards:2,rows:[3,1]};
-function workNow(brief,now){
+function workNow(brief,now,all){
   const jobs=brief.jobs||[],by=new Map(brief.nodes.map(n=>[n.id,n]));
   const asked=jobs.filter(j=>j.from==null&&j.end==null).sort((a,b)=>(a.state==="queued")-(b.state==="queued")||b.id-a.id),mine=new Set(asked.map(j=>j.id));
   const works=j=>j.state==="running",stuck=j=>j.state==="waiting"&&j.end==null&&/held|error/.test(faceState(by.get(j.to)));
   const atWork=jobs.filter(j=>(works(j)||stuck(j))&&!mine.has(j.id)).sort((a,b)=>works(b)-works(a)||a.ms-b.ms||a.id-b.id);
   const row=(j,over)=>({id:j.id,to:j.to,from:j.from!=null&&j.from!==over?j.from:null,title:j.title||null,ms:j.ms,...(j.end!=null?{end:j.end}:{doing:doingOf(by.get(j.to))})});
-  const shown=asked.slice(0,WORK.cards);
-  let room=WORK.rows[0];
+  const shown=all?asked:asked.slice(0,WORK.cards);
+  let room=all?Infinity:WORK.rows[0];
   const cards=shown.map(r=>{
     const under=atWork.filter(j=>j.root===r.id);
     const done=jobs.filter(j=>j.root===r.id&&j.end!=null&&j.id!==r.id).sort((a,b)=>b.end-a.end||b.id-a.id);
     const rows=under.slice(0,room);
-    const all=rows.concat(under.length>rows.length?[]:done.slice(0,room-rows.length));
+    const told=rows.concat(under.length>rows.length?[]:done.slice(0,Math.max(0,(all?WORK.rows[0]:room)-rows.length)));
     // Only one card has many.
-    if(all.length)room=WORK.rows[1];
-    return {id:r.id,to:r.to,title:r.title||null,ms:r.ms,state:r.state,done:r.done||0,sub:waitsFor(r,jobs,by,now),rows:all.map(j=>row(j,r.to)),more:under.length-rows.length};
+    if(told.length&&!all)room=WORK.rows[1];
+    return {id:r.id,to:r.to,title:r.title||null,ms:r.ms,state:r.state,done:r.done||0,sub:waitsFor(r,jobs,by,now),rows:told.map(j=>row(j,r.to)),more:under.length-rows.length};
   });
   const loose=atWork.filter(j=>!mine.has(j.root)),free=room;
   const other=loose.length?{rows:loose.slice(0,free).map(j=>row(j,null)),more:Math.max(0,loose.length-free)}:null;

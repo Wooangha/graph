@@ -380,14 +380,16 @@ const HOME_LINKS: &str = "<link rel=\"manifest\" href=\"/manifest.webmanifest\">
      <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n";
 
 /// The console's script, in the order it runs.
-const CONSOLE_SCRIPT: [&str; 11] = [
+const CONSOLE_SCRIPT: [&str; 13] = [
     include_str!("console/lib.js"),
     include_str!("console/work.js"),
+    include_str!("console/places.js"),
     include_str!("console/net.js"),
     include_str!("console/md.js"),
     include_str!("console/parts.js"),
     include_str!("console/lists.js"),
     include_str!("console/map.js"),
+    include_str!("console/flow.js"),
     include_str!("console/attach.js"),
     include_str!("console/chat.js"),
     include_str!("console/home.js"),

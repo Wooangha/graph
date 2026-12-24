@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import {Shop} from "../../../scripts/console-check/shop.mjs";
+import {SHAPES,nameIn,peopleOf} from "../../../scripts/console-check/shapes.mjs";
 
 const here=path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/,"$1"));
 const read=(n,port=false)=>fs.readFileSync(path.join(here,n),"utf8").replaceAll("__UNLIMITED__","4294967295").replaceAll("__BUILD__",port?"":"b1").replaceAll("__PHONE_PORT__",String(port));
@@ -18,7 +19,7 @@ const tests=[];
 const test=(name,run)=>tests.push([name,run]);
 
 const lib=vm.createContext({TextEncoder,Intl});
-vm.runInContext(read("lib.js")+read("work.js"),lib);
+vm.runInContext(read("lib.js")+read("work.js")+read("places.js"),lib);
 
 test("a screen's address leads back to it, and up",()=>{
   for(const [hash,want] of [
@@ -31,7 +32,8 @@ test("a screen's address leads back to it, and up",()=>{
     ["#/g/g1/q/x",{screen:"home",graph:"g1",agent:null}],
     ["#/g/g1/a/7?r=536",{screen:"chat",graph:"g1",agent:7,at:536}],
     ["#/g/g1/a/7?r=x",{screen:"chat",graph:"g1",agent:7}],
-    ["#/g/g1/r/536",{screen:"home",graph:"g1",agent:null}],
+    ["#/g/g1/r/536",{screen:"flow",graph:"g1",agent:null,flow:536}],
+    ["#/g/g1/r/x",{screen:"home",graph:"g1",agent:null}],
     ["#/g/a%2Fb/a/7",{screen:"chat",graph:"a/b",agent:7}],
     ["#/g/g1/a/x",{screen:"home",graph:"g1",agent:null}],
     ["#/g/%E0%A4%A",{screen:"graphs",graph:null,agent:null}],
@@ -1490,62 +1492,96 @@ function mapOf({agents,groups,edges},rev="r1"){
   return {rev,groups:groups.map(([id,name,members])=>({id,name,members})),edges,
     places:[...agents.filter(a=>a[4]==null).map(([id,,x,y])=>[id,x,y]),...groups.map(([id,,members])=>[id,...at(members)])]};
 }
-const loose=(places,edges=[])=>({rev:"r",groups:[],edges,places});
-// Whatever the graph, nothing sticks out or covers another, and it is the same every time.
-function laidOut(map,width,here){
-  const l=lib.mapLayout(map,width,here);
-  assert.equal(JSON.stringify(lib.mapLayout({...map,places:[...map.places].reverse(),edges:[...map.edges]},width,here)),JSON.stringify(l));
-  for(const b of l.boxes){
-    assert.ok(b.x>=16&&b.x+b.w<=width-16&&b.w>=138&&b.y+b.h<=l.height-16,`${b.id} at ${width}`);
-    assert.equal(b.w,l.boxes[0].w);
-    for(const o of l.boxes)if(o!==b)assert.ok(o.x>=b.x+b.w+12||b.x>=o.x+o.w+12||o.y>=b.y+b.h+28||b.y>=o.y+o.h+28,`${b.id} and ${o.id} at ${width}`);
-  }
-  return l;
+const turned=(list,k)=>list.map((x,i)=>[(i*7919+k*104729)%10007,x]).sort((a,b)=>a[0]-b[0]).map(x=>x[1]);
+// Whatever the graph: everybody is there once, nothing is over another or off the edge, a word of its
+// state fits under each, and it is the same however it is told.
+function laidOut(map,here,width,nameOf,why,height){
+  const names=(u,folded)=>lib.placeName(u,nameOf,folded),p=lib.mapPlaces(map,here,width,names,height);
+  const who=[...p.spots.flatMap(s=>[s.id,...s.folded]),...p.apart].flatMap(id=>p.units.get(id).members).sort((a,b)=>a-b);
+  same(who,[...here].sort((a,b)=>a-b),why+": everybody once");same([...who].filter(id=>!p.at.has(id)),[],why);
+  const boxes=p.spots.map(s=>{const f=s.mid?60:42,text=lib.nameWidth(names(p.units.get(s.id),s.folded.length)),w=Math.max(f,Math.min(text,s.room));return [s.x-w/2,s.y-f/2,s.x+w/2,s.y+f/2+22+(text>s.room?15:0)];});
+  boxes.forEach((x,i)=>{
+    assert.ok(x[0]>=0&&x[2]<=width&&x[1]>=0&&x[3]<=p.height,`${why}: ${p.spots[i].id} sticks out`);
+    boxes.forEach((y,j)=>assert.ok(j<=i||x[0]>=y[2]||y[0]>=x[2]||x[1]>=y[3]||y[1]>=x[3],`${why}: ${p.spots[i].id} and ${p.spots[j].id}`));
+  });
+  const seats=p=>[p.kind,p.height,p.spots.map(s=>[s.id,Math.round(s.x),Math.round(s.y),s.folded]).sort((a,b)=>a[0]-b[0]),p.apart,p.links];
+  for(let k=1;k<3;k++)same(seats(lib.mapPlaces({rev:map.rev,groups:turned(map.groups,k),edges:turned(map.edges,k),places:turned(map.places,k)},turned(here,k),width,names,height)),JSON.parse(JSON.stringify(seats(p))),why+": told in another order");
+  return p;
 }
-// The rows from top to bottom, each from left to right.
-const rowsOf=l=>[...new Set(l.boxes.map(b=>b.y))].sort((a,b)=>a-b).map(y=>l.boxes.filter(b=>b.y===y).sort((a,b)=>a.x-b.x).map(b=>b.id));
 
-test("a graph is laid out top to bottom for its width (criterion 1)",()=>{
-  const map=mapOf(TWENTY);
-  assert.equal(map.places.length,14);assert.equal(map.edges.length,18);
-  const rows=[[28],[1,29],[30,31],[32,33],[34],[2,12],[23,136],[6],[9]];
-  same(rowsOf(laidOut(map,390)),rows);same(rowsOf(laidOut(map,320)),rows);
-  same(rowsOf(laidOut(map,844)),[[28],[1,29,30,31],[32,33,34],[2,12,23,136],[6],[9]]);
-  const l=laidOut(map,390);
-  assert.equal(l.title,null);assert.equal(l.edges.length,18);
-  const of=id=>l.boxes.find(b=>b.id===id);
-  // A row that isn't full is in the middle; a group is as high as its head and members.
-  assert.ok(Math.abs(of(28).x*2+of(28).w-390)<=1);assert.equal(of(28).h,48);assert.equal(of(2).h,44+3*48);
-  same([of(2).members,of(2).leader,of(2).name],[[3,4,5],3,"dev"]);
+test("a graph of any shape has its places, as wide as the phone (10.6.1, 10.6.2)",()=>{
+  for(const [name,[shape,...want]] of Object.entries(SHAPES)){
+    const here=peopleOf(shape).map(n=>n.id);
+    [390,320].forEach((width,i)=>{const p=laidOut(shape.map,here,width,id=>nameIn(shape,id),name+" "+width);assert.equal(`${p.kind} ${p.height}`,want[i],name+" "+width);});
+    for(const width of [360,430,520])laidOut(shape.map,here,width,id=>nameIn(shape,id),name+" "+width);
+  }
+  const all=TWENTY.agents.map(a=>a[0]),names=new Map(TWENTY.agents.map(a=>[a[0],a[1]]));
+  for(const width of [320,390,520])laidOut(mapOf(TWENTY),all,width,id=>names.get(id),"twenty "+width);
+  // Any graph: 40 places and 200 lines, some to nowhere, to themselves, or twice, and a group of nobody.
+  let slowest=0;
+  for(let seed=1;seed<=60;seed++){
+    let x=seed*48271;const any=n=>(x=x*48271%2147483647)%n,n=seed===60?40:2+any(seed%2?14:39),count=seed===60?200:any(200);
+    const map={rev:"r",groups:[{id:99,name:"빈 곳",members:[]}],edges:Array.from({length:count},()=>[1+any(n+2),1+any(n+2)]),places:Array.from({length:n},(_,i)=>[i+1,any(1500),any(900)])};
+    const here=map.places.map(p=>p[0]);let best=Infinity;
+    for(let i=0;i<3;i++){const t=performance.now();lib.mapPlaces(map,here,390,u=>"담당 "+u.id);best=Math.min(best,performance.now()-t);}
+    slowest=Math.max(slowest,best);laidOut(map,here,390,id=>"담당 "+id,"any "+seed);
+  }
+  assert.ok(slowest<200,`${slowest} ms`);
 });
 
-test("boxes with no edge, turning edges, nine in a layer, nobody (criterion 1)",()=>{
-  // Two layers less than half a card apart are one; its order is the PC's from top to bottom.
-  same(rowsOf(laidOut(loose([[1,0,90],[2,115,10],[3,116,0],[4,40,40],[5,0,40]],[[1,3],[2,3],[4,3],[5,3]]),390)),[[2,4],[5,1],[3]]);
-  const apart=laidOut(loose([[1,0,0],[2,300,0],[3,10,5],[4,900,0],[5,0,90]],[[1,2]]),390);
-  same(rowsOf(apart),[[1],[2],[4,3],[5]]);
-  assert.ok(apart.title>=apart.boxes.find(b=>b.id===2).y+48&&apart.title+20<=apart.boxes.find(b=>b.id===4).y);
-  const none=laidOut(loose([[1,0,0],[2,300,0]]),390);
-  assert.equal(none.title,null);same(rowsOf(none),[[1,2]]);
-  // Both ways is one line with two heads; a ring goes back up.
-  const ring=laidOut(loose([[1,0,0],[2,300,0],[3,600,0]],[[1,2],[2,1],[2,3],[3,1]]),390);
-  same(ring.edges.map(e=>[e.from,e.to,e.two,(e.heads.match(/M/g)||[]).length]),[[1,2,true,2],[2,3,false,1],[3,1,false,1]]);
-  const at=id=>ring.boxes.find(b=>b.id===id),up=ring.edges[2];
-  assert.ok(up.line.startsWith(`M195.5 ${at(3).y}C`)&&up.heads.startsWith(`M195.5 ${at(1).y+48}L`),up.line+up.heads);
-  // Side by side: out of one's side into the other's.
-  const [a,b]=laidOut(loose([[1,0,0],[2,0,50]],[[2,1]]),390).boxes,side=lib.edgeLine(b,a,false);
-  assert.equal(side.line,`M${b.x} ${b.y+24}L${a.x+a.w+7} ${a.y+24}`);
-  const nine=[...Array(9)].map((_,i)=>[i+1,0,i*100]),fan=nine.slice(1).map(([id])=>[1,id]);
-  for(const [width,want] of [[320,2],[390,2],[844,4],[300,1],[2000,4]]){const l=laidOut(loose(nine,fan),width);same(rowsOf(l).map(r=>r.length),[...Array(Math.floor(9/want)).fill(want),...(9%want?[9%want]:[])]);}
-  same(lib.mapLayout(loose([]),390),{width:390,height:0,title:null,boxes:[],edges:[]});
-  // The archived are left out, and a group or an edge nobody is left at.
-  const map=mapOf(TWENTY),all=new Set(TWENTY.agents.map(a=>a[0]));
-  same(lib.mapLayout(map,390,new Set()).boxes,[]);
-  for(const id of [3,7,8,28])all.delete(id);
-  const some=laidOut(map,390,all);
-  assert.ok(!some.boxes.some(b=>b.id===6||b.id===28)&&some.edges.every(e=>e.from!==6&&e.to!==6&&e.from!==28));
-  same(some.boxes.find(b=>b.id===2).members,[4,5]);
-  assert.notEqual(some.title,null);
+test("the shop: its middle, who is folded, and one that is archived (10.1, 10.2)",()=>{
+  const shop=new Shop("base"),names=new Map(shop.people.map(n=>[n.id,n.name])),here=shop.people.map(n=>n.id),put=(ids,width=390,height)=>laidOut(shop.map,ids,width,id=>names.get(id),"shop",height);
+  const p=put(here);
+  same([p.kind,p.height,p.spots[0].id,p.spots[0].mid],["star",400,1,true]);
+  // From the top and round as the clock goes, after the middle.
+  same(p.spots.slice(1).map(s=>s.id),[2,6,40,28,12,20,9]);
+  same(p.spots.find(s=>s.id===28).folded,[29,30,31]);assert.equal(lib.placeName(p.units.get(28),id=>names.get(id),3),"researcher 4명");
+  same([p.at.get(30),p.at.get(5),p.at.get(12)],[28,2,12]);
+  // Two aren't folded, and lying on its side seven fit in what there is to see.
+  same(put(here.filter(id=>id!==31)).spots.find(s=>s.id===28).folded,[]);
+  assert.ok(put(here,414,286).height<=292);
+  // A group nobody is left in goes, and of one the rest stay.
+  const less=put(here.filter(id=>![7,8,3].includes(id)));
+  assert.ok(!less.spots.some(s=>s.id===6)&&less.links.every(l=>!l.includes(6)));same(less.units.get(2).members,[4,5]);
+  const none=lib.mapPlaces(shop.map,[],390,()=>"");same([none.kind,none.height,none.spots,none.apart,none.links],["none",0,[],[],[]]);
+});
+
+test("work lights a line, and somebody at it has something run along (4, 10.4)",()=>{
+  const shop=new Shop("busy"),names=new Map(shop.people.map(n=>[n.id,n.name])),p=lib.mapPlaces(shop.map,shop.people.map(n=>n.id),390,u=>u.name||names.get(u.id));
+  const lit=b=>lib.mapLinks(p,b).map(l=>`${l.a}>${l.b}${l.runs?" runs":""}`).sort();
+  const job=(id,from,to,state,x)=>({id,root:1,from,to,state,ms:1,...x});
+  // head → dev-lead → qa-lead: both lines, and it runs on the second.
+  same(lit({jobs:[job(1,undefined,1,"waiting"),job(2,1,3,"waiting"),job(3,3,10,"running")]}),["1>2","2>9 runs"]);
+  // Within a group, into what is folded, over, or where no line is: none.
+  same(lit({jobs:[job(2,3,4,"running"),job(3,28,30,"running"),job(4,1,7,"done",{end:2}),job(5,12,20,"running")]}),[]);
+  same(lit({jobs:[job(2,1,7,"queued"),job(3,1,8,"running"),job(4,7,1,"running")]}),["1>6 runs","6>1 runs"]);
+  // `live` only where not all of them came, and nothing runs on it.
+  same(lit({jobs:[],live:[[1,2]]}),[]);same(lit({jobs:[job(1,1,2,"running")],more_jobs:3,live:[[1,2],[1,6],[77,1]]}),["1>2","1>6"].map((x,i)=>i?x:x+" runs"));
+  // The ways bend over what is between, and the arrow is on them.
+  const three=SHAPES["03-세-명"][0],q=lib.mapPlaces(three.map,[1,2,3],390,()=>"이름");
+  same(lib.linkWay(q,2,3)[1],[195,-36]);same(lib.linkWay(q,1,2)[1],null);
+  same(lib.wayPoint([[0,0],null,[100,0]],.55),{x:55,y:0,turn:0});same(lib.wayPoint([[0,0],[50,100],[100,0]],.5),{x:50,y:50,turn:0});
+  assert.equal(lib.wayPath([[0,0.04],[1.26,2],[3,4]]),"M0 0Q1.3 2 3 4");
+});
+
+test("the course of an answer in time (11)",()=>{
+  const MIN=60000,job=(id,from,to,ms,end,state="done")=>({id,from,to,ms:ms*MIN,...(end==null?{}:{end:end*MIN}),state}),bar=(c,id)=>c.bars.find(b=>b.id===id);
+  const shop=new Shop("quiet"),jobs=shop.flows[536].jobs,c=lib.courseBars(jobs,shop.now,358);
+  same(c.agents,[1,7,8,3,4,5,41,43,10,11,20,12]);same([c.left,c.height,c.days,c.bars.length],[120,12*42+24,false,12]);
+  assert.equal(lib.courseWords(jobs[0],"head",c.agents.length-1),"head와 11명이 3시간 9분 동안 했어요");
+  assert.equal(lib.courseWords({ms:0},"dev-1",2),"dev-1과 2명이 하고 있어요");assert.equal(lib.courseWords({ms:0,end:MIN},"head",0),"head가 1분 동안 했어요");
+  same([bar(c,545).look,bar(c,546).look],["bad","done"]);
+  for(const width of [288,358,600]){const c=lib.courseBars(jobs,shop.now,width);assert.equal(c.left,width<300?104:120);for(const b of c.bars)assert.ok(b.x>=c.left&&b.x+b.w<=width-4+1e-6&&b.w>=7);}
+  // Begun together, over at once also at the very end, still going, stopped; from its own row there is no line.
+  const d=lib.courseBars([job(1,undefined,1,0,100),job(2,1,2,10,10),job(3,1,3,10,60),job(4,3,3,50,55,"stopped"),job(5,1,2,100,100),job(6,3,1,20,30)],200*MIN,304);
+  same([2,3,4,5,6].map(id=>{const b=bar(d,id);return [Math.round(b.x),Math.round(b.w),b.row,b.from,b.look];}),[[138,7,1,0,"done"],[138,90,2,0,"done"],[210,9,2,null,"off"],[293,7,1,0,"done"],[156,18,0,2,"done"]]);
+  const open=lib.courseBars([job(1,undefined,1,0,null,"waiting"),job(2,1,2,10,null,"running"),job(3,1,2,10,null,"queued")],100*MIN,304);
+  same([open.whole,bar(open,2).look,Math.round(bar(open,2).x+bar(open,2).w)],[[120,180],"live",300]);
+  // Longer than a day: the marks have their dates.
+  const long=lib.courseBars([job(1,undefined,1,0,3000),job(2,1,2,1,2)],0,358);same([long.days,long.height],[true,2*42+40]);same(long.marks.map(m=>m.ms/MIN),[0,1500,3000]);
+  assert.ok(lib.courseBars([job(1,undefined,1,5,5)],0,358).whole[1]>=7);
+  // A finger means the nearest one of its row.
+  same([[140,60],[200,60],[290,60],[140,100],[260,100],[270,100],[200,20],[130,300]].map(([x,y])=>lib.barAt(d,x,y)),[2,null,5,3,3,null,6,null]);
 });
 
 test("one line about an agent, and what was seen of it",()=>{
@@ -1577,82 +1613,122 @@ function twenty(){
   };
   return s;
 }
-const inMap=(p,name)=>p.get("mapBox").buttons().find(b=>(b.attrs["aria-label"]||"").startsWith(name+","));
-async function openMap(b){
-  const p=await openPage({hash:"#/g/g1/map",answer:b.answer});
-  p.get("mapBox").clientWidth=390;p.get("mapScroll").clientHeight=600;await p.look();return p;
-}
+const spotsOf=p=>everyOne(p.get("page")).filter(e=>e.attrs["data-at"]!=null);
+const inMap=(p,name)=>spotsOf(p).find(e=>e.attrs["aria-label"].startsWith(name+","));
+const press=async(p,e)=>{e.onclick({target:e,currentTarget:e});await p.settle();};
+const openMap=b=>openPage({hash:"#/g/g1/map",answer:b.answer});
+const waysOf=p=>everyOne(p.get("page")).filter(e=>/^p-ln/.test(e.className)).map(e=>e.className);
 
-test("the graph is asked for once, and a state moves nothing (criterion 5)",async()=>{
-  const b=twenty(),p=await openMap(b);
+test("the graph is asked for once, and a state moves nothing (10, 10.6.2)",async()=>{
+  const b=twenty(),p=await openMap(b);await p.look();
   assert.equal(b.asked,1);
-  same(p.get("mapBox").buttons().map(x=>x.attrs["aria-label"]).slice(0,3),["moderator, 대기","head, 대기","idea-claude, 대기"]);
-  const head=inMap(p,"head"),core=inMap(p,"dev-core"),places=()=>JSON.stringify(p.get("mapBox").childNodes.map(c=>({...c.style})));
-  const was=places();
-  b.nodes={1:{status:"running",does:"답 쓰는 중"},4:{status:"waiting",waiting_for_user:true,asks:"바꿀까요?"}};b.live=[[1,2]];
-  for(let i=0;i<5;i++)await p.look();
-  assert.equal(b.asked,1);assert.equal(places(),was);
-  assert.equal(inMap(p,"head"),head);assert.equal(head.textContent,"head실행 중답 쓰는 중");
-  assert.equal(core.attrs["aria-label"],"dev-core, 질문 대기, dev 그룹");
-  assert.equal(inMap(p,"dev-lead").childNodes[0].childNodes[0].textContent,"★ dev-lead");
-  const lines=()=>p.get("mapBox").childNodes[0].childNodes.map(g=>g.className);
-  assert.equal(lines().filter(c=>c==="edge live").length,1);
+  assert.equal(spotsOf(p)[0].attrs["aria-label"],"head, 쉬는 중");assert.ok(inMap(p,"dev 3명"));
+  const head=inMap(p,"head"),dev=inMap(p,"dev 3명"),places=()=>JSON.stringify(spotsOf(p).map(e=>({...e.style}))),was=places();
+  b.nodes={1:{status:"running",does:"답 쓰는 중"},4:{status:"waiting",waiting_for_user:true,asks:"바꿀까요?"},7:{status:"error"},12:{status:"waiting",limited:true},23:{status:"waiting",retry_at_ms:9e15}};
+  b.jobs=[{id:1,root:1,to:1,ms:1,state:"running",title:"첫 일"},{id:2,root:1,up:1,from:1,to:4,ms:2,state:"waiting"}];
+  for(let i=0;i<4;i++)await p.look();
+  assert.equal(b.asked,1);assert.equal(places(),was);assert.equal(inMap(p,"head"),head);assert.equal(inMap(p,"dev 3명"),dev);
+  // The name stays; who is shown and what is said follow.
+  same([head,dev,inMap(p,"design 2명"),inMap(p,"release"),inMap(p,"claude-2")].map(e=>[e.attrs["aria-label"],e.childNodes[1].textContent]),
+    [["head, 일하는 중","head"],["dev 3명, 질문이 있어요","dev 3명"],["design 2명, 오류","design 2명오류"],["release, 한도 대기","release한도"],["claude-2, 곧 다시 시도","claude-2재시도"]]);
+  assert.match(dev.textContent,/^DC질문/);
+  assert.equal(waysOf(p).filter(c=>c.includes("p-hot")).length,1);assert.equal(everyOne(p.get("page")).filter(e=>e.className==="p-bead").length,0,"nobody is at it");
+  b.jobs[1].state="running";await p.look();assert.ok(everyOne(p.get("page")).some(e=>e.className==="p-bead"));
   // Somebody archived goes, without another `map`; and another `rev` is asked for once.
-  b.archived=[29];await p.look();
-  assert.equal(inMap(p,"idea-claude"),undefined);assert.equal(b.asked,1);
-  b.map={...b.map,rev:"r2",edges:b.map.edges.slice(1)};await p.look();await p.look();
-  assert.equal(b.asked,2);assert.equal(lines().length,16);
+  b.archived=[12];await p.look();
+  assert.equal(inMap(p,"release"),undefined);assert.equal(b.asked,1);assert.match(p.get("page").textContent,/보관한 에이전트 1명/);
+  const lines=waysOf(p).length;b.map={...b.map,rev:"r2",edges:b.map.edges.filter(e=>e.join()!=="1,23")};await p.look();await p.look();
+  assert.equal(b.asked,2);assert.equal(waysOf(p).length,lines-1);
 });
 
-test("choosing in the graph, and going from one to the next",async()=>{
-  const b=twenty();b.nodes={1:{status:"running",now:"답을 쓰는 중"},3:{last:"다 했어요",line_ms:5}};
-  const p=await openMap(b),panel=p.get("mapPanel"),pressed=()=>p.get("mapBox").buttons().filter(x=>x.attrs["aria-pressed"]==="true").map(x=>x.attrs["aria-label"]);
-  assert.equal(panel.hidden,true);
-  inMap(p,"head").onclick();
-  assert.equal(panel.hidden,false);same(pressed(),["head, 실행 중"]);
-  assert.equal(panel.textContent,"head실행 중×Claude답을 쓰는 중보내는 곳designdevqareleasedev-bclaude-2받는 곳moderator채팅 열기");
-  // A group is led to by its head, and has its members where an agent has its chat.
-  panel.find("dev").onclick();
-  same(pressed(),["dev 그룹, 3명"]);
-  assert.equal(panel.textContent,"dev3명×그룹보내는 곳designqa받는 곳head멤버dev-leaddev-coredev-ui");
-  panel.find("dev-lead").onclick();
-  same(pressed(),["dev-lead, 대기, dev 그룹"]);
-  assert.equal(panel.textContent,"dev-lead대기×Claude · dev 그룹다 했어요보내는 곳designqa받는 곳head채팅 열기");
-  // What isn't joined to it is dimmed.
-  const dim=p.get("mapBox").childNodes.filter(c=>c.classList.contains("dim")).length;
-  assert.equal(dim,14-4);
-  await p.hear("keydown",{key:"Escape"});
-  assert.equal(panel.hidden,true);same(pressed(),[]);
-  // The chat, and back to the same.
-  inMap(p,"claude-2").onclick();panel.find("채팅 열기").onclick();await p.settle();
-  assert.equal(p.world.location.hash,"#/g/g1/a/23");
-  await goTo(p,"#/g/g1/map");
-  assert.equal(p.get("v-map").hidden,false);same(pressed(),["claude-2, 대기"]);
-  // The chat's own `⋯` says what runs it.
-  await goTo(p,"#/g/g1/a/23");vm.runInContext("openMore()",p.world);await p.settle();
-  assert.match(p.get("sheet").textContent,/claude-2.*그래프에서 보기실행 환경: Claude$/);
-  await goTo(p,"#/g/g1/map");
-  // It is gone: so is the panel.
-  b.archived=[23];await p.look();
-  assert.equal(panel.hidden,true);
-  // Nobody is joined to it.
-  b.map={...b.map,rev:"r3",edges:[]};await p.look();inMap(p,"head").onclick();
-  assert.match(panel.textContent,/연결된 곳이 없어요채팅 열기$/);
+test("choosing in the graph, and its cards (10.4)",async()=>{
+  const p=await openShop("busy","#/g/g1/map"),text=()=>p.page(),pressed=()=>spotsOf(p).filter(x=>x.attrs["aria-pressed"]==="true").map(x=>x.attrs["aria-label"]);
+  // Every row that is at work, as nothing leads further from here.
+  for(const who of ["design-lead","back-lead","dev-core","dev-ui","qa-test","release","back-review"])assert.match(text(),new RegExp(who+" · "));
+  assert.doesNotMatch(text(),/더 일해요/);assert.match(text(),/쉬는 에이전트 \d+명/);
+  await press(p,inMap(p,"qa 2명"));
+  same(pressed(),["qa 2명, 일하는 중"]);
+  assert.match(text(),/qa 2명QLqa-lead.*qa-test.*일을 받는 곳  head · dev · design · back$/);
+  const dim=spotsOf(p).filter(e=>/p-dim/.test(e.className)).map(e=>e.attrs["aria-label"].split(",")[0]);same(dim.sort(),["docs","release","researcher 4명"]);
+  assert.equal(everyOne(p.get("page")).filter(e=>/^p-bead/.test(e.className)).length,0);
+  // It stays while work comes and goes, and when the graph changed around it.
+  p.shop.rest();p.shop.tag++;await p.look();same(pressed(),["qa 2명, 쉬는 중"]);
+  p.shop.people.push({id:60,name:"새 사람",runtime_label:"Claude",status:"idle",archived:false,queued:2,turns:0});p.shop.map={...p.shop.map,rev:"m2",edges:[...p.shop.map.edges,[1,60]],places:[...p.shop.map.places,[60,0,0]]};p.shop.tag++;
+  await p.look();same(pressed(),["qa 2명, 쉬는 중"]);
+  await p.hear("keydown",{key:"Escape"});same(pressed(),[]);
+  // The folded are its rows, and not once more where its work goes.
+  await press(p,inMap(p,"researcher 4명"));assert.match(text(),/researcher 4명RSresearcher.*market.*reviews.*prices.*일을 맡기는 곳  head$/);
+  await press(p,inMap(p,"researcher 4명"));same(pressed(),[]);
+  await press(p,inMap(p,"새 사람"));assert.match(text(),/새 사람..?새 사람아직 한 일이 없어요대기열 2/);
+  // To the chat, and from it back to who it is of.
+  await p.push("아직 한 일이 없어요");assert.equal(p.hash(),"#/g/g1/a/60");
+  await goTo(p,"#/g/g1/a/30");vm.runInContext("openMore()",p.world);await p.settle();await p.push("그래프에서 보기","sheet");
+  assert.equal(p.hash(),"#/g/g1/map");same(pressed(),["researcher 4명, 쉬는 중"]);
+  // Whoever is gone is let go.
+  for(const n of p.shop.people)if([28,29,30,31].includes(n.id))n.archived=true;p.shop.tag++;await p.look();same(pressed(),[]);
+  await p.push("보관한 에이전트 4명");assert.match(text(),/보관한 에이전트 4명RSresearcher/);
 });
 
-test("the graph while it can't be had",async()=>{
-  const b=twenty();b.fail=()=>({status:500,body:{error:"x"}});
-  const p=await openMap(b),box=p.get("mapBox");
-  assert.equal(box.textContent,"그래프를 받지 못했어요다시 시도");
+test("those at rest keep the order they were unfolded in (10.4)",async()=>{
+  const p=await openShop("quiet","#/g/g1/map"),names=()=>everyOne(p.get("page")).filter(e=>/^p-pal/.test(e.className)).map(e=>e.childNodes[1].childNodes[0].textContent);
+  assert.match(p.page(),/배송 조회 화면을 가게에 올렸어요/);same(names(),[]);
+  await p.push("쉬는 에이전트 17명");
+  const was=names();same(was.slice(0,3),["head","release","qa-lead"]);assert.equal(was.length,17);
+  p.shop.set(31,{line_ms:p.shop.now});await p.look();same(names(),was);
+  p.shop.set(1,{status:"running"});await p.look();same(names(),was.slice(1));
+  await p.push("쉬는 에이전트 16명");await p.push("쉬는 에이전트 16명");assert.equal(names()[0],"prices");
+});
+
+test("the graph while it can't be had, and with nobody joined (10.4)",async()=>{
+  const b=twenty();b.fail=()=>({status:500,body:{error:"x"}});b.nodes={1:{status:"running"}};b.jobs=[{id:1,root:1,to:1,ms:1,state:"running",title:"첫 일"}];
+  const p=await openMap(b),text=()=>p.get("page").textContent;await p.look();
+  // What is being done is known all the same.
+  assert.match(text(),/^그래프그래프를 받지 못했어요다시 시도.*첫 일/);
   assert.equal(p.get("connBand").textContent,"","the backend answers");
-  b.fail=null;box.find("다시 시도").onclick();await p.settle();
+  b.fail=null;await press(p,everyOne(p.get("page")).find(e=>e.textContent==="다시 시도"&&e.onclick));await p.settle();
   assert.ok(inMap(p,"head"));
   // With a picture there, it stays.
   b.fail=()=>{throw new TypeError("network");};b.map={...b.map,rev:"r2"};await p.look();
   assert.ok(inMap(p,"head"));
   b.paused=true;await p.look();assert.match(p.get("mapBand").textContent,/그래프가 멈춰 있어요이어서 진행/);
+  b.fail=null;b.map={...b.map,rev:"r3",edges:[]};await p.look();await press(p,inMap(p,"head"));
+  assert.match(text(),/이어진 곳이 없어요$/);assert.doesNotMatch(text(),/따로 있는 에이전트/);
   b.archived=TWENTY.agents.map(a=>a[0]);await p.look();
-  assert.equal(box.textContent,"에이전트가 없어요");
+  assert.match(text(),/^에이전트가 없어요/);
+  await goTo(p,"#/g/g1");assert.equal(p.get("mapBand").textContent,"");
+});
+
+test("the course of an answer on its screen (11)",async()=>{
+  const p=await openShop("quiet","#/g/g1/r/536"),text=()=>p.page(),flows=()=>p.shop.log.filter(x=>/flow$/.test(x.url)).length,on=()=>everyOne(p.get("page")).filter(e=>e.attrs["aria-expanded"]==="true").map(e=>e.childNodes[1].childNodes[0].textContent);
+  assert.match(p.get("topbar").textContent,/“배송이 어디쯤인지 볼 수 있게 해 줘”.*에 부탁했어요/);
+  assert.match(text(),/^head와 11명이 3시간 9분 동안 했어요/);assert.match(text(),/맡긴 일 12개DS배송 조회 화면의 규칙 정하기head → design-lead/);
+  // The same count as the answer's own (`agents`).
+  assert.equal(new Set(p.shop.flows[536].jobs.map(j=>j.to)).size-1,11);
+  assert.match(text(),/시험 모두 돌리기qa-lead → qa-test · 오류로 끝남17분/);
+  const bars=()=>everyOne(p.get("page")).filter(e=>/^p-bar/.test(e.className)),off=()=>everyOne(p.get("page")).filter(e=>e.tag==="g"&&/p-off/.test(e.className)).length;
+  assert.equal(bars().length,12);assert.equal(off(),0);
+  await p.push("시험 모두 돌리기");same(on(),["시험 모두 돌리기"]);assert.equal(off(),11);
+  // Looked for again only when something changed, and what was chosen stays.
+  const n=flows();await p.look();assert.equal(flows(),n);p.shop.set(3,{last:"x"});await p.look();assert.equal(flows(),n+1);same(on(),["시험 모두 돌리기"]);
+  // A press in the picture means the bar next to it.
+  const svg=everyOne(p.get("page")).find(e=>e.tag==="svg"&&e.onclick),b=vm.runInContext("courseBars(course.data.jobs,pcNow(),358)",p.world).bars.find(b=>b.id===546);
+  svg.onclick({currentTarget:svg,clientX:b.x+b.w/2,clientY:b.row*42+20});await p.settle();same(on(),["시험 다시 돌리기"]);
+  await p.push("대화 보기");assert.equal(p.hash(),"#/g/g1/a/11");
+  // Still being done, by one who is gone, and stopped.
+  const now=p.shop.now;p.shop.flows[600]={id:600,jobs:[{id:600,root:600,to:1,ms:now-6e5,title:"다시 해 줘",state:"waiting"},{id:601,root:600,up:600,from:1,to:77,ms:now-5e5,end:now-4e5,state:"stopped"},{id:602,root:600,up:600,from:1,to:7,ms:now-3e5,title:"그리기",state:"running"}]};
+  await goTo(p,"#/g/g1/r/600");assert.match(text(),/^head와 2명이 하고 있어요/);assert.match(text(),/맡긴 일head → 지운 에이전트 · 중지됨1분/);
+  await p.push("지운 에이전트 · 중지됨");assert.doesNotMatch(text(),/대화 보기/);
+  // Nothing given to anybody, and tidied away.
+  p.shop.flows[610]={id:610,jobs:[{id:610,root:610,to:1,ms:now-6e5,end:now,title:"혼자",state:"done"}]};
+  await goTo(p,"#/g/g1/r/610");assert.equal(text(),"맡긴 일 없이 혼자 했어요");
+  await goTo(p,"#/g/g1/r/9");assert.equal(text(),"정리된 일이라 볼 수 없어요");
+});
+
+test("a very long course says what it leaves out (11)",async()=>{
+  const p=await openShop("long","#/g/g1/r/700");
+  assert.match(p.page(),/^head와 19명이 2일 동안 했어요/);assert.match(p.page(),/맡긴 일 211개/);assert.match(p.page(),/나머지 12개는 보이지 않아요$/);
+  // From an address of its own, up is the answer.
+  vm.runInContext("back()",p.world);await p.settle();assert.equal(p.hash(),"#/g/g1/a/1?r=700");
 });
 
 test("a new answer has its mark until its chat was seen (criterion 6)",async()=>{
@@ -1770,7 +1846,7 @@ test("what a request of the user's waits for (4)",()=>{
 });
 
 test("every picture that is asked for is there",()=>{
-  const names=["parts.js","home.js","chat.js","app.js","net.js","lists.js","attach.js"].flatMap(f=>[...read(f).matchAll(/\bicon\("(\w+)"/g)].map(m=>m[1]));
+  const names=["parts.js","map.js","flow.js","home.js","chat.js","app.js","net.js","lists.js","attach.js"].flatMap(f=>[...read(f).matchAll(/\bicon\("(\w+)"/g)].map(m=>m[1]));
   const have=new Set([...read("parts.js").split("const ICON={")[1].split("};")[0].matchAll(/(\w+):"M/g)].map(m=>m[1]));
   assert.ok(names.length>5);same(names.filter(n=>!have.has(n)),[]);
 });
