@@ -193,6 +193,12 @@ const parts={
   async there(fx){
     const p=await on(fx,"busy"),posts=()=>p.s.shop.posts.map(x=>x.path);
     await p.press("#moreGo");await p.press("#sheet button","주고받은 일 모두 보기");await reach(p,"#/g/g1/requests");await p.shows("#timeline","배송이 어디쯤인지");await p.press("#backGo");await reach(p,"#/g/g1");
+    // What `⋯` offers goes with what is so: nothing to stop any more, and then something again.
+    await p.press("#moreGo");await p.shows("#sheet","모두 중지");const were=p.s.shop.people.filter(n=>n.status==="running"||n.queued).map(n=>[n,n.status,n.queued]);
+    for(const [n] of were)Object.assign(n,{status:"idle",queued:0});p.s.shop.tag++;await p.js(()=>{kick();});await until("없어짐",()=>p.js(()=>!$("sheet").textContent.includes("모두 중지")));
+    for(const [n,status,queued] of were)Object.assign(n,{status,queued});p.s.shop.tag++;await p.js(()=>{kick();});await p.shows("#sheet","모두 중지");await p.type("\uE00C");await wait(250);
+    // Wider, and narrow again: nothing of the one stays in the other.
+    await p.size(1200,800);await until("넓은 화면",()=>p.js(()=>!["page","bottom","topbar"].some(id=>$(id).getClientRects().length)));await p.size(390,844);await home(p);
     await p.press("#page .p-kid","design-lead");await reach(p,"#/g/g1/a/7");await p.press("#stopGo");await p.shows("#sheet","design-lead의 일을 중지할까요?");await p.shows("#sheet","손님이 결제를 끝내기까지");await p.press("#sheet button","모두 보기");await p.shows("#sheet","배송 날짜는 고르지 않아도");
     await p.press("#sheet button","계속하기");await wait(300);same(posts(),[]);await p.press("#moreGo");await p.shows("#sheet","실행 환경: Claude");await p.press("#sheet button","하던 일 중지");await p.press("#sheet .p-big","중지");await until("중지",()=>posts().includes("node/7/stop"));await p.shows("#toast","중지했어요");
     await p.press("#moreGo");await p.press("#sheet button","그래프에서 보기");await reach(p,"#/g/g1/map");await p.shows("#mapPanel","design-lead");await p.press("#mapPanel button","채팅 열기");await reach(p,"#/g/g1/a/7");

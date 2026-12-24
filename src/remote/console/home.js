@@ -115,7 +115,7 @@ for(const kind of ["touchstart","touchend","touchcancel"])window.addEventListene
 let pageOf=null;
 function renderPhone(){
   $("topbar").hidden=!S.phone;
-  if(!S.phone){hideSheet();return;}
+  if(!S.phone){$("page").hidden=$("bottom").hidden=true;hideSheet();return;}
   facesOf(S.brief?S.brief.nodes:[],plan.map?plan.map.groups:[]);
   beads.room=8;
   const route=routeHash(S.route),held=finger.on&&pageOf===route;
@@ -394,9 +394,9 @@ function openWho(){
 }
 let version="";
 function openMore(){
-  const chat=S.route.screen==="chat",n=chat?agentShown():null,busy=S.brief&&S.brief.nodes.some(n=>n.status==="running"||n.queued);
+  const chat=S.route.screen==="chat",who=chat?agentShown():null;
   ping().then(j=>{version=`Wovi ${j.app_version}`;renderSheet();},()=>{});
-  openSheet(n?n.name:"더 보기",()=>[
+  openSheet(who?who.name:"더 보기",()=>{const n=who&&(nodeOf(who.id)||who),busy=S.brief&&S.brief.nodes.some(n=>n.status==="running"||n.queued);return [
     n&&h("div",{class:"p-line",key:"who"},faceOf(n.id,52),h("span",{class:"p-grow"},h("span",{class:"p-n2 p-one"},n.name),h("span",{class:"p-by",live:()=>stateLine(n,S.brief?S.brief.jobs:[],pcNow())}))),
     n&&sheetRow("map","그래프에서 보기",()=>{go({screen:"map",graph:S.route.graph,agent:null});plan.pick={box:unitOf(n.id,plan.map?plan.map.groups:[]),agent:n.id};render();}),
     S.brief&&!chat&&sheetRow("requests","주고받은 일 모두 보기",openRequests),
@@ -405,7 +405,7 @@ function openMore(){
     installer&&!chat&&sheetRow("install","홈 화면에 추가",()=>{const e=installer;installer=null;closeSheet();e.prompt();}),
     // Also while the PC can't be reached: then only this phone forgets.
     PHONE_PORT&&!chat&&sheetRow("leave","이 기기 연결 끊기",disconnect,{bad:true}),
-    n?h("p",{class:"p-by p-note",key:"runs"},`실행 환경: ${n.runtime_label}`):[h("p",{class:"p-by p-note",key:"note"},"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"),h("p",{class:"p-by p-note",key:"version"},version)]]);
+    n?h("p",{class:"p-by p-note",key:"runs"},`실행 환경: ${n.runtime_label}`):[h("p",{class:"p-by p-note",key:"note"},"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"),h("p",{class:"p-by p-note",key:"version"},version)]];});
 }
 // Asks with what was given to it, as it was written: its short name may say something else.
 async function stopAgent(n){
