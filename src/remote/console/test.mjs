@@ -1566,6 +1566,10 @@ test("work lights a line, and somebody at it has something run along (4, 10.4)",
   assert.equal(lib.wayPath([[0,0.04],[1.26,2],[3,4]]),"M0 0Q1.3 2 3 4");
 });
 
+test("with larger words a place still says how many it is (10.1)",()=>{
+  same([["researcher 4명",1],["researcher 4명",2],["dev 3명",1.3],["release",2],["긴 이름 여러 말 12명",2]].map(([n,l])=>lib.nameParts(n,l)),[null,["researcher","4명"],null,null,["긴 이름 여러 말","12명"]]);
+});
+
 test("the course of an answer in time (11)",()=>{
   const MIN=60000,job=(id,from,to,ms,end,state="done")=>({id,from,to,ms:ms*MIN,...(end==null?{}:{end:end*MIN}),state}),bar=(c,id)=>c.bars.find(b=>b.id===id);
   const shop=new Shop("quiet"),jobs=shop.flows[536].jobs,c=lib.courseBars(jobs,shop.now,358);
@@ -1579,6 +1583,9 @@ test("the course of an answer in time (11)",()=>{
   same([2,3,4,5,6].map(id=>{const b=bar(d,id);return [Math.round(b.x),Math.round(b.w),b.row,b.from,b.look];}),[[138,7,1,0,"done"],[138,90,2,0,"done"],[210,9,2,null,"off"],[293,7,1,0,"done"],[156,18,0,2,"done"]]);
   const open=lib.courseBars([job(1,undefined,1,0,null,"waiting"),job(2,1,2,10,null,"running"),job(3,1,2,10,null,"queued")],100*MIN,304);
   same([open.whole,bar(open,2).look,Math.round(bar(open,2).x+bar(open,2).w)],[[120,180],"live",300]);
+  same([bar(open,3).look,Math.round(bar(open,3).x+bar(open,3).w)],["idle",300]);
+  // The names have more room with larger words, up to 45 % of it.
+  same([[358,1.2],[358,2],[288,2]].map(([w,l])=>lib.courseBars(jobs,shop.now,w,l).left),[144,161,130]);
   // Longer than a day: the marks have their dates.
   const long=lib.courseBars([job(1,undefined,1,0,3000),job(2,1,2,1,2)],0,358);same([long.days,long.height],[true,2*42+40]);same(long.marks.map(m=>m.ms/MIN),[0,1500,3000]);
   assert.ok(lib.courseBars([job(1,undefined,1,5,5)],0,358).whole[1]>=7);
@@ -1719,6 +1726,8 @@ test("the course of an answer on its screen (11)",async()=>{
   // Still being done, by one who is gone, and stopped.
   const now=p.shop.now;p.shop.flows[600]={id:600,jobs:[{id:600,root:600,to:1,ms:now-6e5,title:"다시 해 줘",state:"waiting"},{id:601,root:600,up:600,from:1,to:77,ms:now-5e5,end:now-4e5,state:"stopped"},{id:602,root:600,up:600,from:1,to:7,ms:now-3e5,title:"그리기",state:"running"}]};
   await goTo(p,"#/g/g1/r/600");assert.match(text(),/^head와 2명이 하고 있어요/);assert.match(text(),/맡긴 일head → 지운 에이전트 · 중지됨1분/);
+  assert.match(text(),/그리기head → design-lead5분/);p.shop.flows[600].jobs.push({id:603,root:600,up:600,from:1,to:3,ms:now-2e5,title:"고치기",state:"waiting"},{id:604,root:600,up:600,from:1,to:10,ms:now-1e5,title:"보기",state:"queued"});p.shop.set(3,{last:"y"});await p.look();
+  assert.match(text(),/head → dev-lead · 기다리는 중3분/);assert.match(text(),/head → qa-lead · 시작 전/);
   await p.push("지운 에이전트 · 중지됨");assert.doesNotMatch(text(),/대화 보기/);
   // Nothing given to anybody, and tidied away.
   p.shop.flows[610]={id:610,jobs:[{id:610,root:610,to:1,ms:now-6e5,end:now,title:"혼자",state:"done"}]};
@@ -1729,6 +1738,9 @@ test("the course of an answer on its screen (11)",async()=>{
 test("a very long course says what it leaves out (11)",async()=>{
   const p=await openShop("long","#/g/g1/r/700");
   assert.match(p.page(),/^head와 19명이 2일 동안 했어요/);assert.match(p.page(),/맡긴 일 211개/);assert.match(p.page(),/나머지 12개는 보이지 않아요$/);
+  // So many lines would hide the bars: only that of the one chosen.
+  const drops=()=>everyOne(p.get("page")).filter(e=>/^p-drop/.test(e.className)).length;assert.equal(drops(),0);
+  vm.runInContext("pickStep(course.data.jobs.find(j=>j.from===1).id)",p.world);assert.equal(drops(),1);
   // From an address of its own, up is the answer.
   vm.runInContext("back()",p.world);await p.settle();assert.equal(p.hash(),"#/g/g1/a/1?r=700");
 });

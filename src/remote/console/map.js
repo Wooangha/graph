@@ -73,11 +73,12 @@ function urgency(n){return !n?4:n.waiting_for_user?0:{error:1,run:2,held:3}[face
 function placeButton(p,at){
   const ids=p.units.get(at.id).members.concat(at.folded),who=ids.reduce((a,b)=>urgency(nodeOf(b))<urgency(nodeOf(a))?b:a),n=nodeOf(who),how=urgency(n);
   const name=placeName(p.units.get(at.id),nameOf,at.folded.length),again=how===3&&!n.limited,word=how===1?"오류":again?"재시도":how===3?"한도":null,pick=plan.pick;
+  const parts=word||p.units.get(at.id).members.length+at.folded.length<2?null:nameParts(name,letterSize());
   const dim=pick!==null&&pick!==at.id&&!p.near.get(pick).has(at.id);
   return h("button",{class:"p-spot p-press"+(how<4||at.mid?"":" p-calm")+(dim?" p-dim":""),key:"at "+at.id,"data-at":at.id,"aria-pressed":String(pick===at.id),"aria-label":`${name}, ${again?"곧 다시 시도":PLACE_SAYS[how]}`,on:()=>pickPlace(at.id),
       ...(at.x==null?{}:{css:{left:px(at.x)+"px",top:px(at.y-(at.mid?MAP.mid:MAP.face)/2-8)+"px"}})},
     h("span",{class:"p-faces"+(ids.length>1?" p-pack":"")},face(who,at.mid?MAP.mid:MAP.face,{state:faceState(n),asks:how===0})),
-    h("span",{class:"p-name",css:at.room?{"max-width":at.room+"px"}:{}},h("span",{class:word?"p-one":"p-two",whole:name},()=>broken(name)),word&&h("b",{class:how===1?"p-bad":"p-warn"},word)));
+    h("span",{class:"p-name",css:at.room?{"max-width":at.room+"px"}:{}},parts?[h("span",{key:"name",class:"p-one"},parts[0]),h("span",{key:"many",class:"p-none"},parts[1])]:h("span",{class:word?"p-one":"p-two",whole:name},()=>broken(name)),word&&h("b",{class:how===1?"p-bad":"p-warn"},word)));
 }
 // A name may go on in the next line after what joins its parts, not only after a space.
 function broken(name){return name.match(/[^-_./]*[-_./]|[^-_./]+/g).flatMap((part,i)=>i?[el("wbr"),part]:[part]);}

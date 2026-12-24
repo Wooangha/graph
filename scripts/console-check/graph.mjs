@@ -115,13 +115,13 @@ const parts={
   },
   // 10.6.5 and 3.5
   async moves(fx){
-    const p=await on(fx,"busy"),shop=p.s.shop;let n=await beads(p);assert.ok(n>0&&n<=8,`${n}`);assert.ok(await turning(p)>4);
+    const p=await on(fx,"busy"),shop=p.s.shop,was=shop.people.map(x=>x.status);let n=await beads(p);assert.ok(n>0&&n<=8,`${n}`);assert.ok(await turning(p)>4);
     // Everybody at work for the middle: still no more.
     shop.jobs=shop.people.map((x,i)=>shop.job(800+i,553,553,x.id===1?null:1,x.id,"함께",3,"running"));for(const x of shop.people)x.status="running";shop.tag++;await p.look();n=await beads(p);assert.ok(n>4&&n<=8,`${n}`);
     await p.press(spot("dev 3명"));await wait(100);same(await p.js(()=>document.querySelectorAll(".p-map .p-bead").length),0);await p.press(spot("dev 3명"));
     // Given, and nobody at it: a lit line with its arrow and nothing running along.
     shop.busy();shop.jobs=shop.jobs.map(j=>({...j,state:"waiting"}));for(const x of shop.people)x.status="waiting";shop.tag++;await p.look();same([await beads(p),await turning(p)],[0,0]);assert.ok(await p.js(()=>document.querySelectorAll(".p-tip").length)>0);
-    shop.busy();shop.tag++;await p.look();n=await turning(p);assert.ok(n>4,`${n}`);
+    shop.busy();shop.people.forEach((x,i)=>{x.status=was[i];});shop.tag++;await p.look();n=await turning(p);assert.ok(n>4,`${n}`);
     await p.js(()=>{Object.defineProperty(document,"hidden",{value:true,configurable:true});document.dispatchEvent(new Event("visibilitychange"));});same([await turning(p),await beads(p)],[0,0],"안 보이는 페이지");
     await p.js(()=>{delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));});await until("다시 돔",async()=>await turning(p)>4);
     p.s.down=true;await p.js(()=>{kick();});await until("끊김",()=>p.js(()=>document.body.classList.contains("offline")));same([await turning(p),await beads(p)],[0,0],"끊긴 페이지");assert.ok(await p.js(()=>document.querySelectorAll(".p-spot").length)>7);await p.shot("390-지도-끊김");await p.end();
@@ -170,6 +170,10 @@ const parts={
       const q=await on(fx,"quiet","#/g/g1/r/536",{width,height});same(await looks(q),[]);await q.shot(`${width}-흐름`);
       if(width===390){await q.press(".p-step .p-item","시험 모두 돌리기");await q.shows(".p-step.p-on","대화 보기");await wait(300);await q.shot("390-흐름-고름");await q.press("#backGo");await until("답",async()=>await q.at()==="#/g/g1/a/1?r=536");}
       await q.end();
+      // How each piece ended or what it waits for is never cut, only the names. Those that nobody is at are paler.
+      const r=await on(fx,"busy","#/g/g1/r/553",{width,height});r.s.shop.jobs.push(r.s.shop.job(590,553,553,41,43,"고친 것 다시 검토",1,"queued"));r.s.shop.tag++;await r.look();await r.shows("#page","· 기다리는 중");await r.shows("#page","· 시작 전");same(await looks(r),[]);
+      same(await r.js(()=>[...document.querySelectorAll(".p-way")].filter(e=>{const w=e.getBoundingClientRect(),x=e.lastElementChild.getBoundingClientRect();return x.right>w.right+.5&&!e.lastElementChild.matches(".p-one");}).length),0);
+      same(await r.js(()=>["live","idle"].map(k=>getComputedStyle(document.querySelector(".p-bar.p-"+k)).fillOpacity)),["1","0.45"]);await r.shot(`${width}-흐름-하는-중`);await r.end();
     }
     return "200개와 20명이 320·390·844에서 넘치지 않음. 막대와 줄이 서로 밝히고, 다시 받아도 고른 것과 스크롤이 남음";
   },

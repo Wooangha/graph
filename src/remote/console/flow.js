@@ -42,9 +42,10 @@ function flowPage(){
 }
 // All of it is in the list, too.
 function coursePicture(c){
-  const pick=course.pick,mid=row=>row*COURSE.row+COURSE.row/2;
+  const pick=course.pick,many=c.bars.length>COURSE.many,mid=row=>row*COURSE.row+COURSE.row/2;
   const off=b=>pick!==null&&pick!==b.id?" p-off":"";
-  // Under all the bars: from whose work it came.
+  // Under all the bars: from whose work it came. Of so many that they would hide the bars, only that
+  // of the one chosen.
   const drop=b=>b.from!=null&&s("path",{key:"from "+b.id,class:"p-drop p-job1"+off(b),d:`M${px(b.x+2)} ${mid(b.from)}V${mid(b.row)}`});
   const bar=b=>{
     // Of a short one that failed the cross is as large as there is room for.
@@ -57,17 +58,17 @@ function coursePicture(c){
     const at={x:px(m.x),"text-anchor":m.at},[day,time]=momentWords(m.ms);
     return [c.days&&s("text",{key:"day"+i,...at,y:px(m.y-c.line)},day),s("text",{key:"time"+i,...at,y:px(m.y)},time)];
   };
-  return h("div",{class:"p-course1"+(c.bars.length>40?" p-many":""),key:"course","aria-hidden":"true",css:{height:c.height+"px"}},
+  return h("div",{class:"p-course1",key:"course","aria-hidden":"true",css:{height:c.height+"px"}},
     s("svg",{key:"bars",viewBox:`0 0 ${c.width} ${c.height}`,width:c.width,height:c.height,on:e=>{const at=e.currentTarget.getBoundingClientRect(),id=barAt(c,e.clientX-at.left,e.clientY-at.top);if(id!==null)pickStep(id,true);}},
       c.agents.map((id,i)=>s("path",{key:"row "+id,class:"p-row",d:`M${c.left} ${mid(i)}H${c.width}`})),
       s("rect",{key:"whole",class:"p-whole1",x:px(c.whole[0]),y:mid(0)-6,width:px(c.whole[1]),height:12,rx:6}),
-      c.bars.map(drop),c.bars.map(bar),c.marks.map(words)),
+      (many?c.bars.filter(b=>b.id===pick):c.bars).map(drop),c.bars.map(bar),c.marks.map(words)),
     h("div",{class:"p-names",key:"names",css:{width:c.left-4+"px"}},c.agents.map(id=>h("div",{key:id},faceOf(id,26,true),h("span",{class:"p-one"},nameOf(id))))));
 }
 // The day and the time of a moment, apart.
 function momentWords(ms){return [dayWords(ms),timeWords(ms,ms)];}
 function courseRow(j,days){
-  const on=course.pick===j.id,open=j.end==null,[day,time]=momentWords(j.ms),end={failed:h("span",{class:"p-bad"}," · 오류로 끝남"),stopped:h("span",null," · 중지됨")}[j.state];
+  const on=course.pick===j.id,open=j.end==null,[day,time]=momentWords(j.ms),end={failed:h("span",{class:"p-bad"}," · 오류로 끝남"),stopped:h("span",null," · 중지됨"),waiting:h("span",null," · 기다리는 중"),queued:h("span",null," · 시작 전")}[j.state];
   return h("div",{class:"p-step"+(on?" p-on":""),key:j.id,"data-step":j.id},
     h("button",{class:"p-item p-press","aria-expanded":String(on),on:()=>pickStep(j.id)},face(j.to,34,{state:open?faceState(nodeOf(j.to)):null}),
       h("span",{class:"p-grow"},h("span",{class:"p-what p-two"},j.title||"맡긴 일"),h("span",{class:"p-by p-way"},h("span",{class:"p-one"},`${nameOf(j.from)} → ${nameOf(j.to)}`),end)),

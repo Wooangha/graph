@@ -4,7 +4,7 @@
 // A backend, a store, a home folder and a Firefox profile of its own, all in
 // ~/.cache/wovi-mobile-test; the agents are `fakebin/claude`, so no account is used. Pictures go
 // to ~/.cache/wovi-mobile-shots. Without criteria all of them run, in about two minutes; parts can
-// run side by side.
+// run side by side: 4 and 11 in the same one, `4,11`.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {Backend,Proxy,Browser,TOKEN,until,wait} from "./world.mjs";
@@ -323,7 +323,7 @@ async 9(g){
 async 11(g){
   const p=await fx.page(390,844);await enter(p);
   const at=`#/g/${g.shop}`,{id}=await asks(g.shop,3);
-  const words=async where=>assert.doesNotMatch(await p.js(()=>[...document.querySelectorAll("button,select,input,textarea")].filter(e=>e.getClientRects().length).map(e=>e.innerText||e.placeholder||e.id).join("|")),/터미널|세션 초기화|보관(\||$)|복원|추가|버리기|로그 지우기|설정|설치|명령/,where);
+  const words=async where=>assert.doesNotMatch(await p.js(()=>[...document.querySelectorAll("button,select,input,textarea")].filter(e=>e.getClientRects().length).map(e=>e.innerText||e.placeholder||e.id).join("|")),/터미널|세션 초기화|보관(\||$)|복원|추가|버리기|로그 지우기|설정|설치|명령(?! 실행 중)/,where);
   for(const hash of [at,`${at}/q/${id}`,at+"/map",at+"/requests",at+"/a/2"]){await go(p,hash);await wait(400);await words(hash);}
   await sheet(p,"#moreGo","실행 환경");await words("채팅의 ⋯");await shut(p);await go(p,at);
   for(const [press,text] of [[".p-where","쉬는 그래프"],[".p-whom","다른 에이전트"],["#moreGo",/Wovi \d/]]){await sheet(p,press,text);await words(press);await shut(p);}

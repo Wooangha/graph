@@ -11,6 +11,12 @@ function placeName(unit,nameOf,folded=0){
   const n=unit.members.length+folded,name=unit.name===null?nameOf(unit.id):unit.name;
   return n>1?`${name} ${n}명`:name;
 }
+// The two parts of it, one under the other, where larger `letters` leave no room for both: how many
+// there are is what a name that is cut would lose. Else null.
+function nameParts(name,letters){
+  const many=letters>1.15&&letters*nameWidth(name)>MAP.label&&name.match(/^(.*) (\d+명)$/s);
+  return many?[many[1],many[2]]:null;
+}
 // A place is a group, or an agent in none; `here`: the numbers of the agents that aren't archived.
 // {units: Map(id → {id, name (of a group), members}), links: [[a, b]] with one for both ways, near:
 // Map(id → Set), into: those that are given work}.
@@ -154,19 +160,20 @@ function mapLinks(p,brief){
 }
 
 // ── the course of an answer (11) ──
-const COURSE={row:42,bar:18,least:7,near:40,day:864e5};
+const COURSE={row:42,bar:18,least:7,near:40,many:40,day:864e5};
 // Who had a part in it: the one asked, then the others as they were first given something.
 function courseAgents(jobs){return [...new Set(jobs.map(j=>j.to))];}
 // The picture in time. {left, width, height, agents, whole: [x, w], bars: [{id, row, x, w, from
 // (row), look}], marks: [{x, y, ms, at}], days: whether the times need their dates}. With large
-// `letters` there is room for the first and the last mark only, one under the other.
+// `letters` there is room for the first and the last mark only, one under the other, and the names
+// have more of it.
 function courseBars(jobs,now,width,letters=1){
-  const first=jobs[0],given=jobs.slice(1),agents=courseAgents(jobs),left=width<300?104:120,right=width-4;
+  const first=jobs[0],given=jobs.slice(1),agents=courseAgents(jobs),side=width<300?104:120,left=Math.round(Math.max(side,Math.min(side*letters,width*.45))),right=width-4;
   const begin=first.ms,end=Math.max(first.end??now,...given.map(j=>j.end??now),begin+1),x=ms=>left+(right-left)*Math.max(0,Math.min(1,(ms-begin)/(end-begin)));
   const span=(from,to,least)=>{const w=Math.max(least,x(to)-x(from));return [Math.min(x(from),right-w),w];};
   const bars=given.map(j=>{
     const [at,w]=span(j.ms,j.end??now,COURSE.least),row=agents.indexOf(j.to),from=agents.indexOf(j.from);
-    return {id:j.id,row,x:at,w,from:from<0||from===row?null:from,look:j.state==="failed"?"bad":j.state==="stopped"?"off":j.end==null?"live":"done"};
+    return {id:j.id,row,x:at,w,from:from<0||from===row?null:from,look:j.state==="failed"?"bad":j.state==="stopped"?"off":j.end!=null?"done":j.state==="running"?"live":"idle"};
   });
   const days=end-begin>=COURSE.day,high=16*letters*(days?2:1),large=letters>1.15;
   return {left,width,height:Math.ceil(agents.length*COURSE.row+8+high*(large?2:1)),agents,whole:span(begin,first.end??now,COURSE.least),bars,marks:(large?[0,1]:[0,.5,1]).map((k,i)=>({x:left+(right-left)*k,ms:begin+(end-begin)*k,at:["start","middle","end"][k*2],y:agents.length*COURSE.row+4+high*(large?i+1:1)})),days,line:16*letters};

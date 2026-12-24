@@ -65,7 +65,7 @@ export class Shop{
   crowd(){
     this.busy();this.unread=[536,31,530];const three=this.asks;this.many();
     for(const n of this.people)if([4,5,7,11,41].includes(n.id))n.name=("checkout-"+n.name+"-for-the-shop").slice(0,20);
-    for(const j of this.jobs)j.title=(j.title+" 그리고 배송 날짜와 쿠폰까지 한 번에 정리하기").slice(0,32);
+    for(const j of this.jobs)j.title=(j.title+" 그리고 배송 날짜와 쿠폰까지 한 번에 정리하기").slice(0,31)+"…";
     this.set(8,{status:"error",failure_kind:"other"});
     this.asks[0].ask.options[0].label="주문할 수 있게 하고 전화번호로 찾게 하기";void three;
   }
@@ -113,7 +113,7 @@ export class Shop{
     if(!this.open.has(graph))this.refuse(409,{error:"아직 열지 않은 그래프예요",code:"graph_closed"});
     if(rest==="map")return graph==="g1"?this.map:{rev:"m1",groups:[],edges:[],places:[[2,0,0]]};
     if(rest==="requests")return {requests:this.requests(graph),older:false};
-    const flow=/^request\/(\d+)\/flow$/.exec(rest);if(flow){if(!this.flows[flow[1]])this.refuse(404,{error:"없는 요청이에요",code:"not_found"});return this.flows[flow[1]];}
+    const flow=/^request\/(\d+)\/flow$/.exec(rest);if(flow){const id=Number(flow[1]),open=this.jobs.filter(j=>j.root===id);if(!this.flows[id]&&!open.length)this.refuse(404,{error:"없는 요청이에요",code:"not_found"});return this.flows[id]||{id,jobs:open};}
     const one=/^request\/(\d+)$/.exec(rest);if(one)return {id:+one[1],content:+one[1]===553?CART:TASK,title:"결제 화면을 두 단계로 다시 그리기"};
     const log=/^node\/(\d+)\/log$/.exec(rest);if(log)return {entries:this.lines(graph,+log[1]),next_seq:9,older:false,reset:false,dropped_entries:0,running_from:null};
     this.refuse(404,{error:"없어요"});
