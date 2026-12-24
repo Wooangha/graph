@@ -21,7 +21,6 @@ use crate::client::PHONE_TOO_OLD;
 use crate::phone::{CodeState, Link, NewCode, PhoneStatus, Unsaved};
 
 const WARNING: &str = "연결한 휴대폰은 에이전트를 통해 이 PC의 파일을 보고 명령을 실행할 수 있어요";
-const IS_PUBLIC: &str = "이 주소가 공개 인터넷에 열려 있어요. 안전을 위해 휴대폰 연결을 멈췄어요";
 const DOWNLOAD: &str = "https://tailscale.com/download";
 const MAX_DEVICES: usize = 10;
 /// How often the backend is asked while the card is on screen, and otherwise: then only for what
@@ -40,7 +39,7 @@ const HELP: &[(&str, &str)] = &[
     ("끊기로 되돌릴 수 없는 일", "끊기는 앞으로의 접속만 막아요. 그 휴대폰으로 이미 한 일은 되돌리지 않아요"),
     (
         "접속 토큰을 새로 만들기",
-        "백엔드를 종료하고, {저장소}/daemon-token 파일을 지운 뒤 Wovi를 다시 여세요. 다른 PC와 웹 콘솔은 새 토큰으로 다시 연결해야 해요",
+        "백엔드를 종료하고, {토큰} 파일을 지운 뒤 Wovi를 다시 여세요. 다른 PC와 웹 콘솔은 새 토큰으로 다시 연결해야 해요",
     ),
     (
         "백엔드가 꺼진 동안",
@@ -57,6 +56,8 @@ pub(super) enum Command {
     /// [다시 확인]: has Tailscale read first.
     Again,
     Enable(bool),
+    /// [다시 시도]: writes what couldn't be saved. Never turns anything on.
+    SaveAgain,
     NewCode,
     DropCode,
     Disconnect(String),
@@ -75,6 +76,15 @@ enum Item {
 
 fn text(s: impl Into<String>, color: u32) -> Item {
     Item::Text(s.into(), color)
+}
+
+/// What a stop is called: whether it is seen to be public now, or was and waits to be private.
+fn public_text(s: &PhoneStatus) -> &'static str {
+    if s.command.is_some() || s.look_command.is_some() {
+        "이 주소가 공개 인터넷에 열려 있어요. 안전을 위해 휴대폰 연결을 멈췄어요"
+    } else {
+        "이 주소가 공개 인터넷에 열린 것을 보고 휴대폰 연결을 멈췄어요"
+    }
 }
 
 /// The state of the way in (spec 6.2), without what is shown for the code and the devices.
@@ -106,9 +116,7 @@ fn way_items(s: &PhoneStatus, pairing: bool) -> Vec<Item> {
         Link::HttpsOff | Link::NoRoute => ("이 명령을 한 번 실행해 주세요", TEXT),
         Link::PortMoved => ("휴대폰 연결의 포트가 바뀌었어요. 명령을 다시 실행해 주세요", AMBER),
         Link::NoRoom => ("Tailscale의 443, 8443, 10443이 모두 쓰이고 있어요. 하나를 비워 주세요", TEXT),
-        Link::Public if s.command.is_some() || s.look_command.is_some() => (IS_PUBLIC, RED),
-        // Not seen to be public now: private once, or not read since.
-        Link::Public => ("이 주소가 공개 인터넷에 열린 것을 보고 휴대폰 연결을 멈췄어요", RED),
+        Link::Public => (public_text(s), RED),
         Link::Ready => ("준비됐어요", GREEN),
         Link::Unknown => ("Tailscale 상태를 읽지 못했어요", TEXT),
     };
@@ -182,8 +190,7 @@ fn trouble_items(s: &PhoneStatus) -> Vec<Item> {
     let mut items = Vec::new();
     if let Some(unsaved) = s.unsaved {
         items.push(text(unsaved_text(unsaved), RED));
-        // Whichever it was: turning it on or off to what it is writes the whole file again.
-        items.push(Item::Buttons(vec![("다시 시도", Command::Enable(s.enabled))]));
+        items.push(Item::Buttons(vec![("다시 시도", Command::SaveAgain)]));
     }
     if s.list_lost {
         items.push(text("연결한 기기 목록을 읽지 못했어요. 다시 연결해 주세요", AMBER));
@@ -207,7 +214,7 @@ fn news(old: Option<&PhoneStatus>, new: &PhoneStatus) -> Vec<ToastSpec> {
     let begins = |link| is(new, link) && old.is_none_or(|old| !is(old, link));
     let mut out = Vec::new();
     if begins(Link::Public) {
-        out.push(ToastSpec::new(Severity::Error, IS_PUBLIC).with_key("phone-public"));
+        out.push(ToastSpec::new(Severity::Error, public_text(new)).with_key("phone-public"));
     }
     if begins(Link::PortMoved) {
         let said = "휴대폰 연결의 포트가 바뀌었어요. 명령을 다시 실행해 주세요";
@@ -228,8 +235,6 @@ fn news(old: Option<&PhoneStatus>, new: &PhoneStatus) -> Vec<ToastSpec> {
 /// The code on the card.
 struct Pairing {
     new: NewCode,
-    /// How much had been sent when it came in: what answers that can be from before the code.
-    since: u64,
     ends: Instant,
     /// The dark modules of the QR code, as runs: the row, and from where to where.
     runs: Vec<(i32, i32, i32)>,
@@ -238,10 +243,10 @@ struct Pairing {
 }
 
 impl Pairing {
-    fn new(new: NewCode, since: u64) -> Option<Self> {
+    fn new(new: NewCode) -> Option<Self> {
         let qr = QrCode::encode_text(&new.url, QrCodeEcc::Low).ok()?;
         let ends = Instant::now() + Duration::from_millis(new.expires_in_ms);
-        Some(Self { since, ends, runs: dark_runs(&qr), modules: qr.size() + 2 * QR_EDGE, new })
+        Some(Self { ends, runs: dark_runs(&qr), modules: qr.size() + 2 * QR_EDGE, new })
     }
 
     fn left(&self) -> Duration {
@@ -285,10 +290,6 @@ pub(super) struct PhoneCard {
     urgent: Vec<Command>,
     /// The timer has asked and waits. Not told apart on the card.
     polling: bool,
-    /// Counts what was sent, and which of it the status is from: an earlier one that comes in later
-    /// is out of date.
-    sent: u64,
-    status_from: u64,
     asked_at: Option<Instant>,
     /// Why the last button didn't do it: stays until the next one.
     error: Option<String>,
@@ -310,15 +311,14 @@ pub(super) fn preview() -> Option<&'static str> {
 }
 
 impl PhoneCard {
-    /// Takes over the answer to the `sent`-th question. Returns what to tell the user.
-    fn answered(&mut self, new: PhoneStatus, sent: u64) -> Vec<ToastSpec> {
+    /// Takes over an answer, unless there is a newer one. Returns what to tell the user.
+    fn answered(&mut self, new: PhoneStatus) -> Vec<ToastSpec> {
         self.unread = None;
-        if sent < self.status_from {
+        if self.status.as_ref().is_some_and(|s| new.stamp.before(s.stamp)) {
             return Vec::new();
         }
-        self.status_from = sent;
         let news = news(self.status.as_ref(), &new);
-        if self.pairing.as_ref().is_some_and(|p| p.since < sent) || !new.enabled {
+        if self.pairing.as_ref().is_some_and(|p| p.new.stamp.before(new.stamp)) || !new.enabled {
             let connected = self
                 .status
                 .as_ref()
@@ -351,61 +351,64 @@ impl PhoneCard {
 
     /// Whether `command` is to be sent now. If not, it waits or is dropped.
     fn take(&mut self, command: &Command) -> bool {
-        if matches!(command, Command::DropCode | Command::Enable(false)) {
-            // Off the screen at once, whenever the backend gets to it.
-            self.pairing = None;
-            self.expired = false;
-        }
+        self.hide_code(command);
         if *command == Command::Poll {
             return !self.polling && self.running.is_none() && self.urgent.is_empty();
+        }
+        match command {
+            // Nothing pressed before may turn it on again, or make a code.
+            Command::Enable(false) => self.queue.clear(),
+            // Nor off again.
+            Command::Enable(true) => self.queue.retain(|c| *c != Command::Enable(false)),
+            _ => {}
         }
         if self.is_running(command) || self.queue.contains(command) {
             return false;
         }
-        if *command == Command::Enable(false) {
-            self.queue.clear();
-        }
-        // On and off reach the backend one after the other, or the first one could win.
-        let is_switch = |c: &Command| matches!(c, Command::Enable(_));
-        let switching = self.running.iter().chain(&self.urgent).any(is_switch);
-        let now = match command {
-            Command::Disconnect(_) => true,
-            Command::Enable(false) => !switching,
-            _ => self.running.is_none() && !switching,
-        };
+        let now = self.can_send(command);
         if !now && *command != Command::Again {
             self.queue.push_back(command.clone());
         }
         now
     }
 
+    /// Off the screen at once, whenever the backend gets to it.
+    fn hide_code(&mut self, command: &Command) {
+        if matches!(command, Command::DropCode | Command::Enable(false)) {
+            self.pairing = None;
+            self.expired = false;
+        }
+    }
+
+    /// Whether `command` needn't wait for what is under way.
+    fn can_send(&self, command: &Command) -> bool {
+        // On and off reach the backend one after the other, or the first one could win.
+        let is_switch = |c: &Command| matches!(c, Command::Enable(_));
+        let switching = self.running.iter().chain(&self.urgent).any(is_switch);
+        match command {
+            Command::Disconnect(_) => true,
+            Command::Enable(false) => !switching,
+            _ => self.running.is_none() && !switching,
+        }
+    }
+
     fn is_running(&self, command: &Command) -> bool {
         self.running.as_ref() == Some(command) || self.urgent.contains(command)
     }
 
-    /// Marks it as sent. Returns its number.
-    fn start(&mut self, command: &Command) -> u64 {
+    /// Marks it as sent.
+    fn start(&mut self, command: &Command) {
+        self.hide_code(command); // one that came in while this waited
         match command {
             Command::Poll => self.polling = true,
             Command::Disconnect(_) | Command::Enable(false) => self.urgent.push(command.clone()),
             _ => self.running = Some(command.clone()),
         }
-        if *command != Command::Poll {
-            self.error = None;
-        }
         self.asked_at = Some(Instant::now());
-        self.sent += 1;
-        self.sent
     }
 
-    /// Takes in what came back for the `sent`-th question. Returns what to tell the user, and what
-    /// to do next.
-    fn finish(
-        &mut self,
-        command: &Command,
-        sent: u64,
-        answer: anyhow::Result<Answer>,
-    ) -> (Vec<ToastSpec>, Option<Command>) {
+    /// Takes in what came back for `command`. Returns what to tell the user, and what to do next.
+    fn finish(&mut self, command: &Command, answer: anyhow::Result<Answer>) -> (Vec<ToastSpec>, Option<Command>) {
         match command {
             Command::Poll => self.polling = false,
             Command::Disconnect(_) | Command::Enable(false) => self.urgent.retain(|c| c != command),
@@ -415,7 +418,7 @@ impl PhoneCard {
         match answer {
             Ok(Answer::Status(status)) => {
                 let unsaved = status.unsaved.filter(|_| *command != Command::Poll);
-                news = self.answered(status, sent);
+                news = self.answered(status);
                 // [끊기] is on a toast too: then the card may not be there to say what became of it.
                 match unsaved {
                     Some(unsaved) if !self.shown => {
@@ -429,12 +432,18 @@ impl PhoneCard {
             }
             Ok(Answer::Code(new)) => {
                 self.expired = false;
-                // Turned off meanwhile, or not looked at any more: nobody is to use it.
-                let wanted = self.shown && self.status.as_ref().is_none_or(|s| s.enabled);
-                self.pairing = Pairing::new(new, self.sent).filter(|_| wanted);
+                // Turned off or used up meanwhile, or not looked at any more: it is not to be shown.
+                let gone = |s: &PhoneStatus| new.stamp.before(s.stamp) && !(s.enabled && s.code == CodeState::Waiting);
+                let wanted = self.shown
+                    && !self.urgent.contains(&Command::Enable(false))
+                    && !self.status.as_ref().is_some_and(gone);
+                self.pairing = Pairing::new(new).filter(|_| wanted);
                 if self.pairing.is_none() {
-                    self.error = wanted.then(|| "QR을 만들지 못했어요. 다시 시도해 주세요".into());
-                    self.queue.push_back(Command::DropCode);
+                    if wanted {
+                        self.error = Some("QR을 만들지 못했어요. 다시 시도해 주세요".into());
+                    }
+                    // Before a new one that may be waiting to be made.
+                    self.queue.push_front(Command::DropCode);
                 } else if let Some(status) = &mut self.status {
                     status.code = CodeState::Waiting;
                 }
@@ -455,26 +464,40 @@ impl PhoneCard {
                 }
                 // No code because it was turned off meanwhile is no news.
                 let off = *command == Command::NewCode && self.status.as_ref().is_some_and(|s| !s.enabled);
-                self.error = (!off).then(|| e.to_string());
+                if !off {
+                    self.error = Some(e.to_string());
+                }
             }
         }
-        (news, self.queue.pop_front())
+        // Only what can go: taken out and put back it would lose its place.
+        let next = if self.queue.front().is_some_and(|c| self.can_send(c)) { self.queue.pop_front() } else { None };
+        (news, next)
     }
 }
 
 impl GraphEditor {
+    /// A button was pressed.
     pub(super) fn phone_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.phone.error = None;
+        self.send_phone(command, cx);
+    }
+
+    fn send_phone(&mut self, command: Command, cx: &mut Context<Self>) {
         cx.notify();
         if command == Command::Install {
             return self.open_web_link(DOWNLOAD, true, cx);
         }
-        if !self.phone.take(&command) {
-            return;
+        if self.phone.take(&command) {
+            self.launch_phone(command, cx);
         }
+    }
+
+    /// `command` goes out now: it was just pressed, or it was its turn.
+    fn launch_phone(&mut self, command: Command, cx: &mut Context<Self>) {
         if let Some(state) = preview() {
             return self.pretend(state, command);
         }
-        let sent = self.phone.start(&command);
+        self.phone.start(&command);
         let (shown, backend) = (self.phone.shown, self.local_backend().clone());
         cx.spawn(async move |this, cx| {
             let asked = command.clone();
@@ -483,6 +506,7 @@ impl GraphEditor {
                     Command::Poll => backend.phone_status(shown, false).map(Answer::Status),
                     Command::Again | Command::Install => backend.phone_status(true, true).map(Answer::Status),
                     Command::Enable(on) => backend.phone_enable(on).map(Answer::Status),
+                    Command::SaveAgain => backend.phone_save_again().map(Answer::Status),
                     Command::NewCode => backend.phone_code().map(Answer::Code),
                     Command::DropCode => backend.phone_drop_code().map(Answer::Status),
                     Command::Disconnect(id) => backend.phone_disconnect(&id).map(Answer::Status),
@@ -490,12 +514,12 @@ impl GraphEditor {
             });
             let answer = answer.await;
             this.update(cx, |this, cx| {
-                let (news, next) = this.phone.finish(&command, sent, answer);
+                let (news, next) = this.phone.finish(&command, answer);
                 for toast in news {
                     this.notice_spec(toast);
                 }
                 if let Some(next) = next {
-                    this.phone_command(next, cx);
+                    this.launch_phone(next, cx);
                 }
                 cx.notify();
             })
@@ -530,11 +554,11 @@ impl GraphEditor {
             self.start_preview(state);
             cx.notify();
         } else if preview().is_none() && self.phone.poll_due(Instant::now()) {
-            self.phone_command(Command::Poll, cx);
+            self.send_phone(Command::Poll, cx);
         }
         let Some(left) = self.phone.pairing.as_ref().map(Pairing::left) else { return };
         if left.is_zero() {
-            self.phone_command(Command::DropCode, cx);
+            self.send_phone(Command::DropCode, cx);
             self.phone.expired = true;
         } else if self.phone.second != left.as_secs() {
             self.phone.second = left.as_secs();
@@ -716,7 +740,7 @@ impl GraphEditor {
             );
         body = body.child(div().flex().child(help));
         if phone.help {
-            let store = crate::store::Store::open_default().root().display().to_string();
+            let token = crate::store::Store::open_default().root().join("daemon-token").display().to_string();
             for (title, said) in HELP {
                 body = body.child(
                     div()
@@ -724,7 +748,7 @@ impl GraphEditor {
                         .text_xs()
                         .line_height(relative(1.5))
                         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(*title))
-                        .child(div().text_color(rgb(MUTED)).child(said.replace("{저장소}", &store))),
+                        .child(div().text_color(rgb(MUTED)).child(said.replace("{토큰}", &token))),
                 );
             }
         }
@@ -848,6 +872,7 @@ fn example(state: &str) -> PhoneStatus {
 
 fn example_code() -> NewCode {
     NewCode {
+        stamp: Default::default(),
         code: "K7QM-3XWD".into(),
         url: "https://wovi-preview.tail1234.ts.net/#pair=K7QM3XWD".into(),
         expires_in_ms: 272_000,
@@ -865,7 +890,7 @@ impl GraphEditor {
         self.phone.help = state == "help";
         self.phone.expired = state == "expired";
         if state == "code" {
-            self.phone.pairing = Pairing::new(example_code(), 0);
+            self.phone.pairing = Pairing::new(example_code());
         }
     }
 
@@ -879,10 +904,11 @@ impl GraphEditor {
                 s.link = if on { Link::Ready } else { Link::Checking };
             }
             Command::NewCode => {
-                self.phone.pairing = Pairing::new(example_code(), 0);
+                self.phone.pairing = Pairing::new(example_code());
                 self.phone.expired = false;
                 s.code = CodeState::Waiting;
             }
+            Command::SaveAgain => s.unsaved = None,
             Command::DropCode => s.code = CodeState::None,
             Command::Disconnect(id) => s.devices.retain(|d| d.id != id),
             Command::Poll | Command::Again | Command::Install => {}

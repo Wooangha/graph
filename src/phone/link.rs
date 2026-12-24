@@ -13,7 +13,7 @@ use super::public::{Seen, Stop};
 use super::store::{self, Device, Loaded, Saved};
 use super::tailscale::{self, Ours, Reading, Verdict, Way};
 use super::timing::{self, PortStep};
-use super::{Link, NewCode, PhoneDevice, PhoneStatus, Unsaved};
+use super::{Link, NewCode, PhoneDevice, PhoneStatus, Stamp, Unsaved};
 
 /// The time by two clocks: the wall clock for what is kept in the file, and one that is never set
 /// back for waiting.
@@ -151,6 +151,8 @@ pub struct PhoneLink {
 
 struct State {
     saved: Saved,
+    /// Of the last answer that says how things are.
+    stamp: Stamp,
     /// The file has something else than `saved`: the next reading tries again.
     dirty: bool,
     unsaved: Option<Unsaved>,
@@ -208,8 +210,10 @@ impl PhoneLink {
             }
         };
         let before = saved.clone();
-        saved.mend_clock((world.now)().wall_ms);
+        let now = (world.now)().wall_ms;
+        saved.mend_clock(now);
         let state = State {
+            stamp: Stamp { boot: now.unsigned_abs(), at: 0 },
             dirty: saved != before,
             saved,
             unsaved: None,
@@ -291,6 +295,13 @@ impl PhoneLink {
             return kept;
         }
         Ok(())
+    }
+
+    /// Writes what is there once more, if the last time failed. Never turns anything on or off, so it
+    /// can't undo what was pressed since.
+    pub fn save_again(&self) -> Result<(), NotSaved> {
+        let mut s = self.lock();
+        if s.dirty { self.keep(&mut s) } else { Ok(()) }
     }
 
     /// Which port to try to open now, `waited` after the first try. `failed`: the port of the last
@@ -464,6 +475,7 @@ impl PhoneLink {
         }
         let code = s.codes.make(random, now);
         Ok(NewCode {
+            stamp: s.next_stamp(),
             code: format!("{}-{}", &code[..4], &code[4..]),
             url: format!("{url}/#pair={code}"),
             expires_in_ms: code::LIFE.as_millis() as u64,
@@ -586,9 +598,11 @@ impl PhoneLink {
     /// Everything the app's card shows.
     pub fn status(&self) -> PhoneStatus {
         let now = self.now();
-        let s = self.lock();
+        let mut s = self.lock();
+        let stamp = s.next_stamp();
         let saved = &s.saved;
         let mut status = PhoneStatus {
+            stamp,
             enabled: saved.enabled,
             link: s.link(),
             devices: saved.devices.iter().rev().filter(|d| d.alive(now.wall_ms)).map(shown).collect(),
@@ -668,6 +682,11 @@ fn hmac_hex(key: &[u8], message: &[u8]) -> String {
 }
 
 impl State {
+    fn next_stamp(&mut self) -> Stamp {
+        self.stamp.at += 1;
+        self.stamp
+    }
+
     fn device(&self, id: &str, now_ms: i64) -> Option<&Device> {
         self.saved.devices.iter().find(|d| d.id == id && d.alive(now_ms))
     }

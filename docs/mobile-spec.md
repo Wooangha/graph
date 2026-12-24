@@ -344,8 +344,9 @@
 `GET /api/phone`(상태, 기기 목록, 주소), `PUT /api/phone { "enabled" }`, `POST /api/phone/code`, `DELETE /api/phone/code`, `DELETE /api/phone/device/{번호}`, `DELETE /api/phone/devices`(2b). 토큰 해시는 응답에 넣지 않는다. 옛 백엔드는 404이고 앱은 카드에 `백엔드를 업데이트하면 쓸 수 있어요`를 보인다.
 
 - 응답의 모양은 `src/phone.rs`의 `PhoneStatus`와 `NewCode`다. 바꾸는 요청도 `POST /api/phone/code`를 빼고 모두 `PhoneStatus`로 답한다.
-- 저장하지 못한 끄기와 끊기(4.6절)는 `PhoneStatus.unsaved`에 남는다. 카드의 `[다시 시도]`는 어느 쪽이든 `PUT /api/phone { "enabled": 지금 값 }`이고, 응답의 `unsaved`가 비면 된 것이다. `[켜기]`를 저장하지 못하면 켜지 않고 500이다.
+- 저장하지 못한 끄기와 끊기(4.6절)는 `PhoneStatus.unsaved`에 남는다. 카드의 `[다시 시도]`는 어느 쪽이든 `PUT /api/phone {}`다. 지금 상태를 그대로 다시 저장할 뿐 켜거나 끄지 않는다. 그 사이에 누른 `[끄기]`를 되돌리지 않기 위해서다. 응답의 `unsaved`가 비면 된 것이다. `[켜기]`를 저장하지 못하면 켜지 않고 500이다.
 - `GET /api/phone?card=1&again=0`: `card=1`은 카드가 보인다는 뜻이고, 백엔드는 그동안 5.2절처럼 자주 읽는다. `again=1`(`[다시 확인]`)은 Tailscale을 읽고 나서 답한다. 카드는 보이는 동안 3초마다, 보이지 않으면 60초마다 `card=0`으로 묻는다. 공개됨과 포트 어긋남을 카드 밖에서도 알리기 위해서다.
+- `PhoneStatus`와 `NewCode`에는 `stamp { boot, at }`가 있다. 백엔드가 상태를 읽을 때 같은 잠금 안에서 하나씩 올리는 번호다. 카드는 `boot`가 같고 `at`이 더 작은 응답을 버린다. 요청이 겹쳐 순서가 바뀌어도 끊은 기기가 다시 보이지 않는다.
 - `[끊기]`와 `[끄기]`는 느린 요청을 기다리지 않고 바로 보낸다. 카드가 보이지 않을 때(알림의 `[끊기]`) 실패하거나 저장하지 못하면 빨간 알림으로 알린다.
 - `POST /api/phone/code`는 Tailscale을 먼저 읽으므로 10초까지 걸릴 수 있다. 카드는 그동안 `만드는 중…`을 보인다. 409와 500의 글은 응답의 `error`를 그대로 보인다.
 

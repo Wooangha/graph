@@ -67,6 +67,11 @@ impl Backend {
         self.phone_call("PUT", "/api/phone", Some(&json!({ "enabled": on })))
     }
 
+    /// Has it write what it couldn't, without turning anything on or off.
+    pub fn phone_save_again(&self) -> Result<crate::phone::PhoneStatus> {
+        self.phone_call("PUT", "/api/phone", Some(&json!({})))
+    }
+
     /// A new code, in place of the one before. Can take ten seconds.
     pub fn phone_code(&self) -> Result<crate::phone::NewCode> {
         self.phone_call("POST", "/api/phone/code", None)
