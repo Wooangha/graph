@@ -320,6 +320,7 @@ fn a_card_has_names_as_in_the_state_and_its_texts_cut() {
         json!({
             "id": 1, "from_id": others[0], "from_name": "agent-0", "to": f.node, "to_name": "boss",
             "status": "Answered", "created_at": "12:00:00", "created_ms": 5, "finished_ms": 9,
+            "title": format!("{}…", "가".repeat(39)),
             "content": "가".repeat(600), "content_cut": true, "reply": "나".repeat(800), "reply_cut": true,
         })
     );
