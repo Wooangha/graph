@@ -840,6 +840,8 @@ test("attachments show by their names, wherever the text was cut",()=>{
   }
   same(lib.attachmentParts(all.slice(0,from+20)+"…",true).slice(-1),[{file:"첨부",image:false}]);
   same(lib.attachmentParts("목록\n[ ] 할 일",true),["목록\n[ ] 할 일"]);
+  // Without the empty line before them, as they are shown.
+  same(["글\n\n","글\n\n\n","\n\n","글\n","글",""].map(lib.oneBreak),["글\n","글\n","\n","글\n","글",""]);
   // Nothing in it takes long.
   const began=Date.now();
   for(const text of ["[".repeat(1e5),"\\".repeat(1e5),"[a](<".repeat(2e4),"![".repeat(5e4)])lib.attachmentParts(text,true);
@@ -856,7 +858,8 @@ test("what may be attached, and how a photo gets smaller",()=>{
   same([[4000,3000,MB],[2560,100,3*MB],[1000,5000,MB],[2000,1000,3*MB+1]].map(a=>lib.smallerSize(...a)),[{width:2560,height:1920},null,{width:512,height:2560},{width:2000,height:1000}]);
   same([0,1023,1024,640*1024,MB-1,MB,1.25*MB].map(lib.fileSize),["0 B","1023 B","1 KB","640 KB","1023 KB","1.0 MB","1.3 MB"]);
   const f=(state,offset,more)=>({state,offset,size:100,...more});
-  same([f("wait",0),f("up",42),f("done",100),f("failed",5,{file:{}}),f("failed",0)].map(x=>lib.fileState(x,true)),["기다리는 중","올리는 중 42%","100 B","올리지 못했어요","다시 붙여 주세요"]);
+  same([f("wait",0),f("up",42),f("done",100),f("failed",5,{file:{}}),f("failed",100,{file:{},gone:true}),f("failed",0,{gone:true})].map(x=>lib.fileState(x,true)),["기다리는 중","올리는 중 42%","100 B","올리지 못했어요","PC에 없어요","다시 붙여 주세요"]);
+  same(["보고서.pdf","a.tar.gz","표.xlsx","그림.jpeg","a.한글확장자","README",".env","a."].map(lib.fileKind),["PDF","GZ","XLSX","JPEG","한글확장","FILE","FILE","FILE"]);
   same([f("wait",0),f("up",42),f("done",100)].map(x=>lib.fileState(x,false)),["연결되면 이어서 올려요","연결되면 이어서 올려요","100 B"]);
   assert.equal(lib.uploadPercent([f("done",100),f("up",40)]),70);
   assert.equal(lib.uploadPercent([f("done",100),{state:"wait",offset:0,size:0}]),99);
@@ -869,6 +872,8 @@ test("the band of `지금 전하기` says when the words are read",()=>{
   assert.equal(lib.steerBand({...node,working_for:"head"},true,false).text,"head의 일을 하는 중이라 끝난 뒤에 읽어요");
   same(lib.steerBand({steer:"standin"},true,false),{text:"대신 실행 중이라 끝난 뒤에 읽어요"});
   for(const [n,any,asking] of [[node,false,false],[node,true,true],[{working_on:3},true,false],[null,true,false]])assert.equal(lib.steerBand(n,any,asking),null);
+  // While something goes, or waits for its files, there is no button.
+  same([{how:"steer",waits:true},{how:"steer",waits:false},{how:"message",waits:true}].map(g=>lib.steerBand(node,true,false,g)),[{text:"첨부가 다 올라가면 바로 전해요"},{text:"전하는 중이에요"},{text:"일하는 중이라 끝난 뒤에 읽어요"}]);
   let n=0;const id=()=>"id"+(++n),first=lib.sendPlan(null,{text:"a"},1000,7,id,"steer").tried;
   assert.equal(lib.sendPlan(first,{},2000,7,id,"steer").tried,first);
   same(lib.sendPlan(first,{},2000,7,id),{unsure:true});
@@ -915,7 +920,7 @@ test("a file goes up in pieces as soon as it is chosen, and its message by its n
   const b=uploading(),p=await openPhone(b,inChat);
   assert.equal(p.get("attach").hidden,false);
   await attach(p,file("보고서.pdf",600*1024),file("a.txt"));
-  same(chipsOf(p),["▤|보고서.pdf|×|600 KB","▤|a.txt|×|3 B"]);
+  same(chipsOf(p),["PDF|보고서.pdf|×|600 KB","TXT|a.txt|×|3 B"]);
   same(p.calls.filter(c=>c.method==="PUT").map(c=>[c.path,c.body.length]),[["/api/uploads/u1?at=0",262144],["/api/uploads/u1?at=262144",262144],["/api/uploads/u1?at=524288",90112],["/api/uploads/u2?at=0",3]]);
   // Without a word.
   assert.equal(p.get("send").disabled,false);
@@ -930,7 +935,7 @@ test("a file taken out goes from the PC, too, and makes another message",async()
   await p.write("글");await p.press("send");
   const first=b.sent[0];b.up.set("u2",{bytes:[1,2,3],size:3});b.after=null;
   await p.get("chips").childNodes[0].find("×").onclick();await p.settle();
-  same([chipsOf(p),p.calls.at(-1).method],[["▤|b.txt|×|3 B"],"DELETE"]);
+  same([chipsOf(p),p.calls.at(-1).method],[["TXT|b.txt|×|3 B"],"DELETE"]);
   await p.press("send");
   assert.notEqual(b.sent[1].client_id,first.client_id);
   same(b.sent[1].attachments,["u2"]);
@@ -947,7 +952,7 @@ test("pressed too early, it goes by itself when all is there, unless one looks a
   for(const away of ["stays","another screen","dark","pressed again"]){
     let go=null;const b=uploading({piece:async(m)=>{if(m==="PUT")await new Promise(r=>go=r);return null;}}),p=await openPhone(b,inChat);
     await p.write("봐 줘");await attach(p,file("a.txt",100));
-    same(chipsOf(p),["▤|a.txt|×|올리는 중 0%"]);
+    same(chipsOf(p),["TXT|a.txt|×|올리는 중 0%"]);
     await p.press("send");
     same([p.get("send").textContent,p.get("send").disabled,p.get("msg").readOnly,p.get("attach").disabled],["올리는 중 0%",false,true,true]);
     if(away==="another screen"){await goTo(p,"#/g/g1");await goTo(p,"#/g/g1/a/7");}
@@ -956,7 +961,7 @@ test("pressed too early, it goes by itself when all is there, unless one looks a
     if(away!=="stays")same([p.get("send").textContent,p.get("msg").readOnly,p.get("msg").value],["보내기",false,"봐 줘"],away);
     go();await p.settle();
     assert.equal(b.sent.length,away==="stays"?1:0,away);
-    if(away!=="stays"){same(chipsOf(p),["▤|a.txt|×|100 B"],away);await p.press("send");same(b.sent.map(m=>[m.content,m.attachments]),[["봐 줘",["u1"]]],away);}
+    if(away!=="stays"){same(chipsOf(p),["TXT|a.txt|×|100 B"],away);await p.press("send");same(b.sent.map(m=>[m.content,m.attachments]),[["봐 줘",["u1"]]],away);}
   }
 });
 
@@ -966,16 +971,16 @@ test("a piece that fails is tried again from where it was, in smaller ones (11.3
   for(let i=0;i<3;i++)await wait(p,1000);
   const sizes=p.calls.filter(c=>c.method==="PUT").map(c=>c.body.length/1024);
   same(sizes,[256,128,64,32,64,128,76]);
-  same(chipsOf(p),["▤|a.bin|×|300 KB"]);
+  same(chipsOf(p),["BIN|a.bin|×|300 KB"]);
   // Five in a row, while the PC does answer: it gives up, until it is told to go on.
   fails=99;await attach(p,file("b.bin"));
   for(let i=0;i<4;i++)await wait(p,1000);
-  same(chipsOf(p)[1],"▤|b.bin|×|올리지 못했어요|다시");
+  same(chipsOf(p)[1],"BIN|b.bin|×|올리지 못했어요|다시");
   await p.press("send");
   assert.equal(p.get("sendFail").textContent,"올리지 못한 첨부가 있어요. 다시 올리거나 빼 주세요");
   assert.equal(b.sent.length,0);
   fails=0;await p.get("chips").childNodes[1].find("다시").onclick();await p.settle();
-  same(chipsOf(p)[1],"▤|b.bin|×|3 B");
+  same(chipsOf(p)[1],"BIN|b.bin|×|3 B");
   assert.equal(b.up.size,2);
 });
 
@@ -984,24 +989,24 @@ test("while the PC can't be reached a file waits, and goes on after (나.9)",asy
   b.answer=async(...a)=>{if(gone)throw new Error("lost");return answer(...a);};
   const p=await openPhone(b,inChat);
   gone=true;await p.look();await attach(p,file("a.txt"));
-  same(chipsOf(p),["▤|a.txt|×|연결되면 이어서 올려요"]);
+  same(chipsOf(p),["TXT|a.txt|×|연결되면 이어서 올려요"]);
   gone=false;await p.look();
-  same(chipsOf(p),["▤|a.txt|×|3 B"]);
+  same(chipsOf(p),["TXT|a.txt|×|3 B"]);
   // The PC was started again: it knows the half of it no more.
   let pieces=0;b.piece=(m)=>{if(m==="PUT"&&++pieces===2)b.up.clear();return null;};
   await attach(p,file("b.bin",600*1024));
-  same(chipsOf(p)[1],"▤|b.bin|×|600 KB");
+  same(chipsOf(p)[1],"BIN|b.bin|×|600 KB");
   assert.equal([...b.up.values()].at(-1).bytes.length,600*1024);
   // And again: that is enough.
   b.piece=m=>{if(m==="PUT")b.up.clear();return null;};
   await attach(p,file("c.bin",100));
-  same(chipsOf(p)[2],"▤|c.bin|×|올리지 못했어요|다시");
+  same(chipsOf(p)[2],"BIN|c.bin|×|올리지 못했어요|다시");
 });
 
 test("why the PC won't have a file is said",async()=>{
   const b=uploading({piece:m=>m==="POST"?{status:409,body:{error:"보내지 않은 첨부가 많아요",code:"upload_full"}}:null}),p=await openPhone(b,inChat);
   await attach(p,file("a.txt"));
-  same([chipsOf(p),p.get("sendFail").textContent],[["▤|a.txt|×|올리지 못했어요|다시"],"보내지 않은 첨부가 많아요"]);
+  same([chipsOf(p),p.get("sendFail").textContent],[["TXT|a.txt|×|올리지 못했어요|다시"],"보내지 않은 첨부가 많아요"]);
   b.piece=null;p.world.picked=[{...file("b.txt"),slice:()=>({arrayBuffer:async()=>{throw new Error("gone");}})}];
   vm.runInContext("addFiles(draftKey(),draft,picked,false)",p.world);await p.settle();
   assert.equal(p.get("sendFail").textContent,"b.txt을(를) 읽지 못했어요");
@@ -1018,7 +1023,7 @@ test("only the answer was lost, or the message was: told apart after the text ch
     if(arrived){
       assert.equal(p.get("sendFail").textContent,"이미 갔을 수 있어요. 대화를 확인해 주세요");
       assert.equal(p.get("sendFail").find("그래도 보내기"),null);
-      same(chipsOf(p),["▤|a.txt|×|올리지 못했어요|다시"]);
+      same(chipsOf(p),["TXT|a.txt|×|PC에 없어요|다시"]);
       assert.equal(b.sent.length,1);
     }else same(b.sent.map(m=>[m.content,m.attachments]),[["고친 글",["u1"]]]);
   }
@@ -1028,19 +1033,23 @@ test("the text and what is all there come back with a new page (나.9)",async()=
   let stuck=false;const b=uploading({piece:async m=>{if(m==="PUT"&&stuck)await new Promise(()=>{});return null;}}),p=await openPhone(b,inChat);
   await p.write("쓰던 글");await attach(p,file("a.txt"));stuck=true;await attach(p,file("b.txt"));stuck=false;
   const clock={now:p.clock.now},again=await openPhone(b,{...inChat,local:p.local,clock});
-  same([again.get("msg").value,chipsOf(again),again.get("sendFail").textContent],["쓰던 글",["▤|a.txt|×|3 B"],"올리다 만 첨부 1개가 빠졌어요. 다시 붙여 주세요"]);
+  same([again.get("msg").value,chipsOf(again),again.get("sendFail").textContent],["쓰던 글",["TXT|a.txt|×|3 B"],"올리다 만 첨부 1개가 빠졌어요. 다시 붙여 주세요"]);
   // Said once.
   const third=await openPhone(b,{...inChat,local:p.local,clock});
   assert.equal(third.get("sendFail").textContent,"");
   // Gone on the PC since: without the file it can only be attached again.
   b.up.clear();await third.press("send");
-  same([chipsOf(third),third.get("sendFail").textContent],[["▤|a.txt|×|다시 붙여 주세요"],"첨부한 파일이 PC에 없어요. 다시 붙여 주세요"]);
+  same([chipsOf(third),third.get("sendFail").textContent],[["TXT|a.txt|×|다시 붙여 주세요"],"첨부한 파일이 PC에 없어요. 다시 붙여 주세요"]);
   await third.get("chips").childNodes[0].find("×").onclick();await third.press("send");
   same(b.sent.map(m=>[m.content,"attachments" in m]),[["쓰던 글",false]]);
   // Thrown away while the camera was open.
   await third.write("사진과 함께");vm.runInContext("openInput('fromCamera')",third.world);
   const back=await openPhone(b,{...inChat,local:p.local,clock});
   same([back.get("msg").value,back.get("sendFail").textContent],["사진과 함께","사진을 받지 못했어요. 다시 찍어 주세요"]);
+  // And with others on their way.
+  stuck=true;await attach(back,file("c.txt"));vm.runInContext("pick('fromCamera')",back.world);
+  const both=await openPhone(b,{...inChat,local:p.local,clock});stuck=false;
+  same([chipsOf(both),both.get("sendFail").textContent],[[],"사진을 받지 못했고, 올리다 만 첨부 1개도 빠졌어요. 다시 붙여 주세요"]);
   // A week later it is forgotten.
   clock.now+=7*864e5;const late=await openPhone(b,{...inChat,local:p.local,clock});
   same([late.get("msg").value,[...p.local.keys()].filter(k=>k.includes("draft"))],["",[]]);
@@ -1086,6 +1095,22 @@ test("`지금 전하기` goes into the request that was seen, once (11.4)",async
   same([p.get("steerBand").textContent,p.get("queue").childNodes[1].childNodes.length],["대신 실행 중이라 끝난 뒤에 읽어요",2]);
   node={steering:true,working_on:8};await p.look();
   assert.equal(p.get("steering").hidden,false);
+});
+
+test("while `지금 전하기` waits for a file, or goes, the band says so (11.4)",async()=>{
+  let up=null,sent=null;
+  const b=uploading({status:"running",piece:async(m,path)=>{if(m==="PUT")await new Promise(r=>up=r);else if(path.endsWith("/steer"))await new Promise(r=>sent=r);return null;}}),chat=b.answer;
+  b.answer=async(...a)=>{const r=await chat(...a);if(a[1].includes("/brief")&&r.body.node)Object.assign(r.body.node,{steer:"ready",working_on:3});return r;};
+  const p=await openPhone(b,inChat),band=()=>p.get("steerBand").textContent;
+  await p.write("표부터");await attach(p,file("a.txt"));
+  await p.press("send");assert.equal(band(),"일하는 중이라 끝난 뒤에 읽어요");
+  await p.press("send");assert.equal(band(),"일하는 중이라 끝난 뒤에 읽어요지금 전하기");
+  await p.get("steerBand").find("지금 전하기").onclick();await p.settle();
+  same([band(),p.get("send").textContent],["첨부가 다 올라가면 바로 전해요","올리는 중 0%"]);
+  up();await p.settle();await p.settle();
+  same([band(),p.get("send").textContent],["전하는 중이에요","보내는 중…"]);
+  sent();await p.settle();await p.settle();
+  same([band(),b.sent.map(m=>[m.working_on,m.attachments])],["",[[3,["u1"]]]]);
 });
 
 test("the console of the other port has no attachments, and keeps texts for the tab",async()=>{

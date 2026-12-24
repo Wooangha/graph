@@ -391,8 +391,18 @@ function uploadPercent(files){
   const all=files.reduce((sum,f)=>sum+f.size,0),there=files.reduce((sum,f)=>sum+(f.state==="done"?f.size:f.offset),0);
   return files.every(f=>f.state==="done")?100:Math.min(99,all?Math.floor(100*there/all):0);
 }
+// The letters of a chip without a picture, as the app's `chip_kind`.
+function fileKind(name){
+  const dot=name.lastIndexOf(".");
+  return dot>0&&[...name.slice(dot+1)].slice(0,4).join("").toUpperCase()||"FILE";
+}
+// What a page that was thrown away lost: the photo being taken, and `lost` files on their way.
+function lostWords(camera,lost){
+  if(camera)return lost?`사진을 받지 못했고, 올리다 만 첨부 ${lost}개도 빠졌어요. 다시 붙여 주세요`:"사진을 받지 못했어요. 다시 찍어 주세요";
+  return lost?`올리다 만 첨부 ${lost}개가 빠졌어요. 다시 붙여 주세요`:null;
+}
 function fileState(f,online){
-  if(f.state==="failed")return f.file?"올리지 못했어요":"다시 붙여 주세요";
+  if(f.state==="failed")return !f.file?"다시 붙여 주세요":f.gone?"PC에 없어요":"올리지 못했어요";
   if(f.state==="done")return fileSize(f.size);
   if(!online)return "연결되면 이어서 올려요";
   return f.state==="up"?`올리는 중 ${uploadPercent([f])}%`:"기다리는 중";
@@ -425,6 +435,11 @@ function attachmentParts(text,cut){
   say(rest);
   return parts;
 }
+// `text` before an attachment without the empty line `compose_message` puts there.
+function oneBreak(text){
+  let end=text.length;while(end>1&&text[end-1]==="\n"&&text[end-2]==="\n")end--;
+  return text.slice(0,end);
+}
 // `…-attachments/YYYY-MM/<file>` on some PC (attachments spec 5b).
 function isCopy(url){
   if(!/^file:\/\//i.test(url))return false;
@@ -436,10 +451,12 @@ function isCopy(url){
 // ── `지금 전하기` (mobile spec 11.4, steer spec 2·3) ──
 // The band over the composer while the agent works; `null`: none. `any`: there is something to
 // send. `asking`: the band of a question is there.
-function steerBand(node,any,asking){
+// `going`: {how, waits} while something goes, or waits for its files: then there is no button.
+function steerBand(node,any,asking,going){
+  if(going&&going.how==="steer")return {text:going.waits?"첨부가 다 올라가면 바로 전해요":"전하는 중이에요"};
   if(!node||!node.steer||!any||asking)return null;
   if(node.steer==="standin")return {text:"대신 실행 중이라 끝난 뒤에 읽어요"};
-  return {text:`${node.working_for?node.working_for+"의 일을 하는":"일하는"} 중이라 끝난 뒤에 읽어요`,button:"지금 전하기"};
+  return {text:`${node.working_for?node.working_for+"의 일을 하는":"일하는"} 중이라 끝난 뒤에 읽어요`,...(going?{}:{button:"지금 전하기"})};
 }
 // What a steer answered, for the user.
 function steered(j){return j.queued!=null?`작업이 막 끝나서 새 요청 #${j.queued}으로 보냈어요`:"하던 단계를 멈추고 전했어요";}

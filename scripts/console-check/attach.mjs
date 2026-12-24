@@ -111,7 +111,7 @@ async lost(){
     await p.tap("#send");await p.shows("#sendFail","보내지 못했어요");w.front.meddle=()=>null;
     await until("이어짐",async()=>await p.text("#connBand")===null,20000);
     await write2(p," 고침");await p.tap("#send");
-    if(arrived){await p.shows("#sendFail","이미 갔을 수 있어요. 대화를 확인해 주세요");assert.doesNotMatch(await p.text("#sendFail"),/그래도/);assert.match((await chips(p))[0],/올리지 못했어요/);assert.deepEqual(await looks(p),[]);await p.shot("390-이미-갔을-수-있음");}
+    if(arrived){await p.shows("#sendFail","이미 갔을 수 있어요. 대화를 확인해 주세요");assert.doesNotMatch(await p.text("#sendFail"),/그래도/);assert.match((await chips(p))[0],/PC에 없어요/);assert.deepEqual(await looks(p),[]);await p.shot("390-이미-갔을-수-있음");}
     else await until("보냄",async()=>await p.value("#msg")==="");
     assert.equal((await w.requests()).length,n+1);await p.close();
   }

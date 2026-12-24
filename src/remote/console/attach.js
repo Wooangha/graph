@@ -1,9 +1,10 @@
 // Attachments (mobile spec 4.8, 11.3), on the phones' port only: chosen, made smaller, sent up in
 // pieces, and shown as chips over the composer. Uploads go on while another screen is looked at.
 //
-// A file is {key, name, size, image, state, offset, id, file, thumb, why, maybe}. `state`:
+// A file is {key, name, size, image, state, offset, id, file, thumb, why, maybe, gone}. `state`:
 // `prepare` (being made smaller), `wait`, `up`, `done`, `failed`. `id`: its number on the PC.
 // `file`: gone once the page was opened anew. `maybe`: a message with it got no answer.
+// `gone`: it was all there, and the PC has it no more.
 const PHOTO=/^image\/(jpe?g|hei[cf])$/i,PHOTO_NAME=/\.(jpe?g|hei[cf])$/i;
 // What is written, by `draftKey`, as long as files that only this page has belong to it.
 const written=new Map();
@@ -33,8 +34,7 @@ function draftAt(key){
   const v=drafts.get(key)||{text:""};
   const d={text:String(v.text||""),asNew:v.asNew,closed:v.closed,tried:v.tried,files:[]};
   if(Array.isArray(v.files))d.files=v.files.map(f=>({key:"f"+(++fileCount),name:f.name,size:f.size,image:f.image,id:f.id,maybe:f.maybe,offset:f.size,state:"done"}));
-  if(v.camera)d.said="사진을 받지 못했어요. 다시 찍어 주세요";
-  else if(v.lost)d.said=`올리다 만 첨부 ${v.lost}개가 빠졌어요. 다시 붙여 주세요`;
+  d.said=lostWords(!!v.camera,v.lost);
   return d;
 }
 
@@ -128,7 +128,7 @@ function dropFile(key,mine,f){
 }
 function uploadAgain(key,mine,f){
   // Its number is no good any more if the PC said so.
-  Object.assign(f,{state:"wait",tries:0,why:null,restarted:false,maybe:false});
+  Object.assign(f,{state:"wait",tries:0,why:null,restarted:false,maybe:false,gone:false});
   if(!f.id){f.offset=0;f.made=newId();}
   fail(null);changed(key,mine);pump();
 }
@@ -212,7 +212,7 @@ function sendWaiting(){
 }
 document.addEventListener("visibilitychange",()=>{if(document.hidden)stopWaiting();else pickOver();});
 // While a message goes, or waits to, its files stay as they are.
-function fileLock(){return sending||!!waiting;}
+function fileLock(){return !!(sending||waiting);}
 
 // ── the chips ──
 const chips=new Map();
@@ -233,7 +233,7 @@ function renderChips(){
     const look=JSON.stringify([f.name,!!f.thumb,fileState(f,online()),lock]);
     if(c.look===look)continue;
     c.look=look;c.name.textContent=f.name;c.state.textContent=fileState(f,online());
-    if(f.thumb)c.icon.replaceChildren(f.thumb);else c.icon.textContent=f.image?"▣":"▤";
+    if(f.thumb)c.icon.replaceChildren(f.thumb);else c.icon.textContent=fileKind(f.name);
     c.drop.setAttribute("aria-label",`${f.name} 빼기`);c.again.setAttribute("aria-label",`${f.name} 다시 올리기`);
     c.box.classList.toggle("failed",f.state==="failed");
     c.again.hidden=!(f.state==="failed"&&f.file);c.drop.disabled=c.again.disabled=lock;

@@ -4,7 +4,8 @@ let log=emptyLog();
 // What is written for the agent shown, kept per agent (`drafts`): {text, asNew, closed, tried,
 // files}. `tried`: this went out and no answer came. `files`: see attach.js.
 let draft={text:"",files:[]};
-let sending=false,queueOpen=false;
+// `sending`: {how, key} of what is on its way: `send`'s `how`, and whose chat it is.
+let sending=null,queueOpen=false;
 // By graph and request: each graph counts its requests by itself.
 const canceled=new Set();
 function draftKey(){return `${S.route.graph}/${S.route.agent}`;}
@@ -120,7 +121,7 @@ function foldable(e,cls,text,lines){
 }
 // `text` into `box`, its attachments by their names only: the page can't open the PC's files.
 function withFiles(box,text,cut){
-  for(const p of attachmentParts(text,cut))box.append(typeof p==="string"?p:el("span","file",`${p.image?"▣":"▤"} ${p.file}`));
+  attachmentParts(text,cut).forEach((p,i,all)=>box.append(typeof p!=="string"?el("span","file",`${p.image?"▣":"▤"} ${p.file}`):all[i+1]?oneBreak(p):p));
   return box;
 }
 function fitFolds(root){
@@ -285,9 +286,9 @@ function renderComposer(){
     if(b.act==="send"){draft.closed=false;draft.asNew=true;draft.tried=null;send();return;}
     draft.asNew=b.act==="new";draft.tried=null;saveDraft();renderComposer();
   });
-  const steer=PHONE_PORT?steerBand(nodeShown(),hasWords(),!!b):null;
   // While it goes, or waits for its files, there is one thing to press: `보내기` says how far it is.
-  if(steer&&(waiting||sending))steer.button=null;
+  const going=waiting?{how:waiting.how}:sending&&(sending.key===draftKey()?sending:{});
+  const steer=PHONE_PORT?steerBand(nodeShown(),hasWords(),!!b,going&&{how:going.how,waits:!!waiting}):null;
   band($("steerBand"),steer,()=>send("steer"));
   renderChips();syncSend();
   if($("msg").offsetWidth!==msgWidth)growComposer();
@@ -296,7 +297,7 @@ function hasWords(){return !!$("msg").value.trim()||filesOf(draft).length>0;}
 function canSend(){return online()&&S.route.agent!==null&&S.brief!==null;}
 function syncSend(){
   const b=$("send");
-  b.disabled=!waiting&&(sending||!canSend()||!hasWords());
+  b.disabled=!waiting&&(!!sending||!canSend()||!hasWords());
   b.textContent=waiting?`올리는 중 ${uploadPercent(filesOf(draft))}%`:sending?"보내는 중…":"보내기";
   $("msg").readOnly=!!waiting;
   $("composer").hidden=S.route.agent===null;
@@ -329,10 +330,10 @@ async function send(how="message",anyway,onto){
   let started=S.startedMs;
   if(mine.tried){
     // It may have been started again since the last look: then it has forgotten the id.
-    sending=true;fail(null);renderComposer();
+    sending={how,key};fail(null);renderComposer();
     let error=null;
     try{started=(await api("GET","/api/ping")).started_ms;}catch(e){error=e;}
-    sending=false;renderComposer();
+    sending=null;renderComposer();
     if(draft!==mine||mine.text!==text||!mine.tried)return;
     if(error){if(error.kind!=="auth")fail({text:`보내지 못했어요. 다시 보내 주세요: ${error.message}`});kick();return;}
   }
@@ -342,11 +343,11 @@ async function send(how="message",anyway,onto){
   if(plan.unsure){fail({text:"이미 갔을 수 있어요. 대화를 확인해 주세요",button:"그래도 보내기"},()=>send(how,true));return;}
   const before=mine.tried;
   mine.tried=plan.tried;keepDraft(key,mine);
-  sending=true;fail(null);renderComposer();
+  sending={how,key};fail(null);renderComposer();
   let error=null,done=null;
   try{done=await api("POST",graphPath(graph,`node/${agent}/${how}`),{...mine.tried.body,client_id:mine.tried.client_id});}
   catch(e){error=e;}
-  sending=false;
+  sending=null;
   // Disconnected meanwhile, and everything erased: it stays so.
   if(was!==life){renderComposer();return;}
   // The chat may have been left, and come back to, meanwhile: what counts is what is written for
@@ -366,7 +367,7 @@ async function send(how="message",anyway,onto){
     const gone=filesOf(now).filter(f=>(error.uploads||[]).includes(f.id));
     // They went with the message whose answer was lost, or that is how it looks.
     why=gone.some(f=>f.maybe)?"이미 갔을 수 있어요. 대화를 확인해 주세요":error.message;
-    for(const f of gone)Object.assign(f,{state:"failed",id:null,maybe:false,why:null});
+    for(const f of gone)Object.assign(f,{state:"failed",gone:true,id:null,maybe:false,why:null});
   }else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요")){now.closed=true;now.tried=null;}
   else if(neverDone(error)){if(ours)now.tried=before;}
   else if(maybeDone(error)){for(const f of filesOf(now))if(went.has(f.id))f.maybe=true;}
