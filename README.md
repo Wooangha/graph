@@ -100,6 +100,7 @@ With the downloaded app, run the commands in its folder as `.\ai-graph.exe statu
 - **Request↔reply timeline:** open the **타임라인** tab in the side panel (or pick it from the toolbar's **⋯** menu) to inspect the parent→child request tree, live durations, statuses, late replies, the tokens and cost each request used (alone and including the requests it led to), and jump straight to any agent's log.
 - **Always-on backend:** agents run in a background process, so closing the window does not stop them. After a crash or reboot, unfinished work can be resumed (see below).
 - **Remote control (SSH):** reach another PC's backend through an SSH tunnel and use it in this window with the full UI, or in the web console.
+- **From your phone:** see your agents, write to them and answer their questions in the phone's browser, through your own Tailscale network. See [From your phone](#from-your-phone-tailscale).
 - **Canvas controls:** auto-layout arranges the DAG left-to-right; **화면 맞추기** (`Ctrl+0`) shows the whole graph. Zoom with a touchpad pinch, `Ctrl`+wheel or `Ctrl`+`=` / `-` (25–200 %); below 60 % cards show only the name and status.
 - **Safety:** each node has a turn cap and the whole graph has a total turn cap. An agent is stopped after a period with no output. The **■** button at the top right (it reads **● N 실행 중 | ■ 정지** while agents run) or Ctrl+. stops every agent. The graph-wide turn count shows up in the toolbar only once it reaches 80% of the cap.
 
@@ -255,6 +256,22 @@ Only the web console page takes `?token=`. Scripts that call `/api/*` must send 
 
 Installing the backend on a Linux or macOS machine uses the release of the same version as the app, and goes ahead only if the file matches the SHA-256 that GitHub lists for it. It is installed as `~/.ai-graph/bin/ai-graph`. A newer version already there is left alone (update the app instead); `ai-graph machine install --from <path-or-url>` installs what you give. If that machine has no internet, this PC downloads the file (kept in `remote-bins/<version>/` in the store folder) and sends it over SSH.
 
+### From your phone (Tailscale)
+
+The phone opens Wovi in its browser. Nothing of Wovi is put on the public internet: the way in is [Tailscale](https://tailscale.com), a private network between your own devices. **Wovi doesn't install Tailscale, log in or change its settings; you do that.** The card **휴대폰에서 보기** (overview → 설정) says what is missing at each step.
+
+1. Install Tailscale on this PC and log in. Install the Tailscale app on the phone and log in **with the same account**.
+2. On the card, press **켜기**. It shows one command, like `tailscale serve --bg --https=443 http://127.0.0.1:7879`. Copy it and run it once in a terminal. The first time, Tailscale may ask you to allow HTTPS; **this PC's name is then in a public certificate log**, so rename the PC in Tailscale first if the name tells too much.
+3. When the card says **준비됐어요**, press **휴대폰 연결** and point the phone's camera at the QR code. On the phone, press **연결하기**. The code works once, for five minutes. You can also open the address on the phone and type the eight letters.
+
+**A connected phone can run commands on this PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
+
+- **Disconnecting:** **끊기** next to the phone on the card works at once. On the phone it is **⋯ → 이 기기 연결 끊기**. What the phone already did stays done, and messages it left waiting still run. A phone that isn't used for 30 days is disconnected.
+- **Lost phone:** the card's **도움말** has the steps.
+- **Turning it off:** **끄기** closes the port. Run the command that the card then shows, too: otherwise the way stays open in your Tailscale network for whatever program uses that port next.
+- **How it is kept apart:** phones get a port of their own (`127.0.0.1:7879`), which is open only while this is on. It takes the tokens of connected phones, never the access token of this PC, and answers only what the phone's screens need. If Tailscale opens that address to the internet (Funnel), Wovi refuses every request and says so on the card.
+- The PC must be awake, and Tailscale on at both ends.
+
 ### Build from source
 
 You need a recent stable Rust (1.95 or later; `rustup update stable`). On Windows both toolchains work: GNU (set up in `.cargo/config.toml`, linking with rustup's bundled lld) and MSVC. On macOS you also need Apple's command line tools (`xcode-select --install`). At run time, `claude`, `codex` and/or `agy` must be installed and logged in; `agy` is found on PATH or in `%LOCALAPPDATA%\agy\bin`.
@@ -312,6 +329,8 @@ cargo run -- --filetest C:\temp\ws-test
 | 되돌리기 | Undo |
 | 백엔드 · 백엔드 종료 | Backend · stop the backend |
 | SSH 머신 추가 · 이 PC에 원격 접속 · 원격 백엔드 종료 | Add an SSH machine · remote access to this PC · stop the remote backend |
+| 휴대폰에서 보기 · 휴대폰 연결 · 끊기 | See it on your phone (the card) · connect a phone · disconnect it |
+| 연결하기 · 이 기기 연결 끊기 | On the phone: connect · disconnect this device |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 | 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |
 
