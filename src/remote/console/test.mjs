@@ -203,8 +203,9 @@ test("any text is read in time that goes with its length",()=>{
   texts.push(Array.from({length:100},(_,i)=>">".repeat(i+1)+" 글").join("\n"),Array.from({length:100},(_,i)=>"  ".repeat(i)+"- 글").join("\n"),"|".repeat(400)+"\n"+"-|".repeat(400)+"\n"+"|\n".repeat(90000),Array.from({length:440},(_,i)=>"`".repeat(440-i)).join(" "));
   for(const text of texts){
     // Again when it took long: a busy computer is slow once, a slow text every time.
+    // Its own time, not that of others who are given the processor.
     let blocks,ms=Infinity;
-    for(let i=0;i<3&&ms>=500;i++){const from=performance.now();blocks=md.mdBlocks(text);ms=Math.min(ms,performance.now()-from);}
+    for(let i=0;i<5&&ms>=500;i++){const from=process.cpuUsage();blocks=md.mdBlocks(text);const {user,system}=process.cpuUsage(from);ms=Math.min(ms,(user+system)/1000);}
     assert.ok(ms<500,`${ms} ms: ${text.slice(0,20)}`);
     assert.ok(blocks.length<=2000&&blocks.reduce((n,b)=>n+(b.type==="table"?(b.rows.length+1)*b.head.length:1),0)<=20000,text.slice(0,20));
   }
@@ -1877,6 +1878,49 @@ test("words for a question that was closed meanwhile go to the chat (8.6)",async
   assert.match(p.get("bottom").textContent,/질문이 이미 닫혔어요대화로 보내기/);assert.equal(text().value,"전화로도 받아요");
   await p.push("대화로 보내기","bottom");same([p.hash(),p.get("msg").value],["#/g/g1/a/1","전화로도 받아요"]);
   same(p.shop.posts.filter(x=>!/answer$/.test(x.path)),[]);
+});
+
+test("a graph that is gone is left at once, and not gone back to (review 580)",async()=>{
+  for(const [phone,local] of [[false,[]],[true,[]],[false,[["wovi.last",'{"graph":"g1","agent":7}']]]]){
+    // No more than some answers: a page that goes round and round would never be done.
+    let left=200;
+    const answer=(method,path)=>{
+      if(left--<=0)return new Promise(()=>{});
+      if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g2",name:"g2"}],active_graph:"g2"},status:{g2:{}},started_ms:5,inbox_rev:1}};
+      if(path.startsWith("/api/g/g1/"))return {status:404,body:{error:"없는 그래프예요"}};
+      if(path.includes("/brief"))return {body:{open:true,tag:"t",build:"b1",started_ms:5,name:"g2",paused:false,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,nodes:[],jobs:[]}};
+      return {body:{questions:[],replies:[],groups:[],edges:[],places:[],rev:"m"}};
+    };
+    const p=await openPage({hash:local.length?"#/":"#/g/g1/a/7",answer,phone,local:new Map(local)});
+    for(let i=0;i<4;i++)await p.look();
+    assert.ok(p.calls.length<40,`${p.calls.length}`);assert.match(p.world.location.hash,/^#\/g\/g2/);
+  }
+});
+
+test("an answer of an agent that is no more is no news, and who has a queue is told (review 580)",async()=>{
+  const p=await openShop("fresh","#/g/g1",new Map([["wovi.read",JSON.stringify({g1:{since:0,ids:[530,521]},g2:{since:0,ids:[31]},g3:{since:0,ids:[12]}})]]));
+  assert.match(p.page(),/다 됐어요/);
+  p.shop.people=p.shop.people.filter(n=>n.id!==1);p.shop.talk=20;p.shop.replies.find(r=>r.id===536).name="#1";p.shop.tag++;p.shop.rev++;await p.look();
+  assert.doesNotMatch(p.page(),/다 됐어요|새 답/);assert.match(p.page(),/지운 에이전트/);
+  await goTo(p,"#/g/g2");assert.equal(everyOne(p.get("topbar")).some(e=>/p-count/.test(e.className)),false);
+  const q=await openShop("busy");q.shop.set(20,{queued:2});await q.look();vm.runInContext("openWho()",q.world);
+  assert.match(q.get("sheet").textContent,/docs[^A-Z]*대기열 2/);
+});
+
+test("an answer that may have arrived isn't sent again as words (review 580)",async()=>{
+  const p=await openShop("base","#/g/g1/q/554"),call=p.shop.call.bind(p.shop),text=()=>everyOne(p.get("page")).find(e=>e.tag==="textarea");
+  text().value="전화로도 받아요";text().oninput({target:text()});
+  p.shop.call=async(m,u,b)=>{const a=await call(m,u,b);if(m==="POST")throw new TypeError("network");return a;};
+  await p.push("보내기","bottom");p.shop.call=call;await p.look();
+  assert.match(p.get("bottom").textContent,/답이 이미 전해졌을 수 있어요대화 보기/);
+  await p.push("대화 보기","bottom");same([p.hash(),p.get("msg").value],["#/g/g1/a/1",""]);
+});
+
+test("a finger that lets go of what was taken off the page is off (review 580)",async()=>{
+  const p=await openShop("busy","#/g/g1/a/7"),line=p.world.document.createElement("div"),told={};
+  line.addEventListener=(kind,f)=>{told[kind]=f;};
+  await p.hear("touchstart",{type:"touchstart",target:line,touches:[1]});assert.equal(vm.runInContext("finger.on",p.world),true);
+  told.touchend({type:"touchend",target:line,touches:[]});assert.equal(vm.runInContext("finger.on",p.world),false);
 });
 
 test("what stops something asks first, in a sheet (8.8)",async()=>{
