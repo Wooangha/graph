@@ -315,9 +315,9 @@ async 9(g){
   // Whom one spoke to last is at the top when it is opened again.
   const last=was.at(-1),ids=(await b.call("GET",`/api/g/${g.shop}/brief`)).nodes;await say(g.shop,ids.find(n=>n.name===last).id,"해 주세요");
   await until("새 상대",async()=>(await p.text("#talkGo")).includes(last),20000);await who();assert.equal((await order())[0],last);
-  // The archived ones are folded, and can still be read.
-  assert.ok(!(await p.text("#sheet")).includes("옛 담당"));assert.equal(await p.js(()=>document.querySelector("#sheet .p-rest").getAttribute("aria-expanded")),"false");
-  await p.tap("#sheet .p-rest","보관한 에이전트 1명");await p.tap("#sheet .p-pal","옛 담당");await p.shows(HEAD,"옛 담당");await reach(p,`#/g/${g.shop}/a/6`);await p.close();
+  // The archived ones are at the end of the graph, folded, and can still be read.
+  assert.ok(!(await p.text("#sheet")).includes("옛 담당"));await p.type("\uE00C");await p.tap("[data-to=map]");await p.shows("#page .p-spot","head");assert.ok(!(await p.text("#page")).includes("옛 담당"));
+  await p.tap("#page .p-rest","보관한 에이전트 1명");await p.tap("#page .p-pal","옛 담당");await p.shows(HEAD,"옛 담당");await reach(p,`#/g/${g.shop}/a/6`);await p.close();
   ok(9,"말할 상대 창에서 상태가 바뀌어도 줄 순서가 그대로, 다시 열면 요즘 말한 이가 위, 보관은 접힘");
 },
 async 11(g){

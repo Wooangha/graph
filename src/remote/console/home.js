@@ -393,15 +393,13 @@ function openGraphs(){
     return sheetRow("g "+g.id,g.name,()=>go({screen:"home",graph:g.id,agent:null}),{sub:graphLine(S.graphs.status[g.id]),side:news>0&&g.id!==S.route.graph&&h("span",{class:"p-by p-new p-none p-num"},`새 답 ${news}개`),current:g.id===S.route.graph});
   }):h("p",{key:"wait"},"받는 중…")]);
 }
-let keptOpen=false;
+// The archived ones are at the end of the graph (8.8).
 function openWho(){
-  keptOpen=false;
   openSheet("누구에게 말할까요?",()=>{
-    const all=S.brief?S.brief.nodes:[],here=all.filter(n=>!n.archived),kept=all.filter(n=>n.archived),talk=S.brief?talkTo(S.brief,plan.map):null;
+    const all=S.brief?S.brief.nodes:[],here=all.filter(n=>!n.archived),talk=S.brief?talkTo(S.brief,plan.map):null;
     const recent=[...new Set([talk,...repliesHere().map(r=>r.node)])].filter(id=>here.some(n=>n.id===id)).slice(0,3),rest=here.filter(n=>!recent.includes(n.id));
     const row=n=>personRow(n,()=>speakTo(n.id),{line:stateLine(n,S.brief.jobs,pcNow()),side:[n.queued>0&&h("span",{class:"p-by p-none p-num"},`대기열 ${n.queued}`),n.id===talk&&icon("check",20,2.4)]});
-    return [sheetTitle("누구에게 말할까요?"),recent.map(id=>row(nodeOf(id))),rest.length>0&&[h("p",{class:"p-sec",key:"others"},"다른 에이전트"),rest.map(row)],
-      kept.length>0&&[h("button",{class:"p-rest p-press",key:"kept","aria-expanded":String(keptOpen),on:()=>{keptOpen=!keptOpen;renderSheet();}},h("span",{class:"p-grow"},`보관한 에이전트 ${kept.length}명`),icon(keptOpen?"less":"down",16,2.2)),keptOpen&&kept.map(row)]];
+    return [sheetTitle("누구에게 말할까요?"),recent.map(id=>row(nodeOf(id))),rest.length>0&&[h("p",{class:"p-sec",key:"others"},"다른 에이전트"),rest.map(row)]];
   });
 }
 let version="";

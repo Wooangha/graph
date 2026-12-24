@@ -208,7 +208,8 @@ const parts={
     await go(p,"#/g/g1/a/41");await p.press("#msg");await p.type("이것도 봐 주세요");await p.press("#steerBand button","지금 전하기");await until("전함",()=>posts().includes("node/41/steer"));
     await p.js(()=>document.activeElement.blur());same(await p.js(()=>!$("attach").hidden),true);await go(p,"#/g/g1");
     await p.press("#moreGo");await p.press("#sheet button","모두 중지");await p.shows("#sheet","이 그래프의 에이전트를 모두 중지할까요?");await p.press("#sheet .p-big","모두 중지");await until("모두",()=>posts().includes("stop_all"));
-    p.s.shop.set(31,{archived:true});await p.js(()=>{kick();});await wait(250);await p.press(".p-whom");await p.press("#sheet button","보관한 에이전트 1명");await p.shows("#sheet","prices");await p.type("\uE00C");await wait(250);
+    p.s.shop.set(31,{archived:true});await p.js(()=>{kick();});await wait(250);await p.press(".p-whom");await p.shows("#sheet","누구에게 말할까요?");assert.ok(!(await p.text("#sheet")).includes("prices"));await p.type("\uE00C");await wait(250);
+    await p.press("[data-to=map]");await p.press('.p-picked [aria-label="닫기"]');await p.press("#page .p-rest","보관한 에이전트 1명");await p.shows("#page","prices");await go(p,"#/g/g1");
     await p.press("#moreGo");await p.press("#sheet button","이 기기 연결 끊기");await p.shows("#sheet","이 기기의 연결을 끊을까요?");await p.press("#sheet .p-big","연결 끊기");await p.shows("#connect","연결 코드");await p.end();
     return "주고받은 일, 중지(맡긴 글), 그래프에서 보기, 취소, 지금 전하기, 모두 중지, 보관, 연결 끊기";
   },
