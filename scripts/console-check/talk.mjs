@@ -184,6 +184,7 @@ const parts={
     let n=0;const ways=Object.values(shut);
     for(const name of ["flow","more","flow","photo","flow","flow","more","photo","photo","flow"]){
       await open[name]();await until(says[name],async()=>await shown()===says[name]);same(await full(),{flow:["flow-big","p-full"],more:[],photo:["p-full"]}[name],name);
+      if(name==="flow")same(await p.js(()=>{const r=document.querySelector(".flow-room"),q=r.getBoundingClientRect();return [Math.round(q.bottom)===innerHeight,r.clientWidth===innerWidth,document.querySelector(".flow-bar").getBoundingClientRect().top,$("sheet").scrollHeight===innerHeight,getComputedStyle($("sheet")).backgroundColor];}),[true,true,0,true,"rgb(38, 37, 34)"]);
       if(!n&&name==="flow")await wait(400),await p.shot("390-순서도-크게-보기");
       await ways[n++%3]();await until("닫힘",async()=>await shown()===null);await wait(150);same(await at(p),was,`${n}번째 ${name}`);same(await full(),[]);
     }

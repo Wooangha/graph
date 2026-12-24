@@ -278,8 +278,7 @@ button.copy{flex:none;border:0;background:none;color:var(--muted);font-size:12px
 .flow .code{border-width:1px 0 0;border-radius:0;margin:0 -12px;background:none}
 .md .flow-slot .card .unit:empty::before{content:"\a0"}
 .md .flow-again{margin:0 6px 6px}
-.flow-big{width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:var(--card);outline:0}
-.flow-big[open]{display:flex;flex-direction:column}
+.flow-view{display:flex;flex-direction:column;height:100%}
 .flow-bar{flex:none;display:flex;align-items:center;gap:4px;padding:calc(6px + env(safe-area-inset-top)) max(6px,env(safe-area-inset-right)) 6px max(16px,env(safe-area-inset-left));border-bottom:1px solid var(--line)}
 .flow-bar b{flex:1;font-weight:650}
 .flow-bar button{width:44px;height:44px;padding:0;border:0;border-radius:14px;background:none;color:var(--soft);font-size:20px}

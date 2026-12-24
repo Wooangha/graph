@@ -41,7 +41,7 @@ async function phone(width,height){
   const before=pairing;let done;pairing=new Promise(r=>done=r);await before;
   try{const {code}=await b.call("POST","/api/phone/code",{});await p.open(`${front.url}#pair=${code}`);await p.tap("#pairGo");await until("연결됨",()=>p.js(()=>!!localStorage.getItem("wovi.device")&&online()&&S.graphs!==null));}finally{done();}
   p.front=front;p.asked=since=>front.log.slice(since||0).filter(e=>e.path===PATH);
-  p.to=async id=>{await p.js(h=>{location.hash=h;},`#/g/${graph}/a/${id}`);await p.shows("#title",`agent-${id}`);await p.shows("#log",/./);};
+  p.to=async id=>{await p.js(h=>{location.hash=h;},`#/g/${graph}/a/${id}`);await p.shows("#topbar",`agent-${id}`);await p.shows("#log",/./);};
   p.drawn=()=>until("그림",()=>p.js(()=>!!document.querySelector("#log .flow svg")));
   const close=p.close.bind(p);p.close=async()=>{violations.push(...await p.js(()=>window.broken));await close();};
   return p;
@@ -101,7 +101,7 @@ async sizes(){
     await p.to(5);await p.drawn();
     const said=await p.js(()=>[...document.querySelectorAll("#log .flow text")].map(t=>t.textContent).join(" "));
     for(const word of ["<b>굵게</b>","<img src=x","onerror=alert(1)>","javascript:alert(1)","한글","</text><script>alert(2)</script>"])assert.ok(said.replace(/ /g,"").includes(word.replace(/ /g,"")),`${word} / ${said}`);
-    assert.equal(await p.js(()=>document.querySelectorAll("#log img,#log script,#log a,#log b").length),0);
+    assert.equal(await p.js(()=>document.querySelectorAll("#log .md img,#log .md script,#log .md a,#log .md b").length),0);
     // The source, as it was written.
     await p.tap("#log .flow .more","원문 보기");await p.shows("#log .flow pre","javascript:alert(1)");await p.js(()=>{document.querySelector("#log .flow pre").scrollIntoView({block:"center"});});await settle(p);assert.deepEqual(await wrong(p),[]);await p.shot(`순서도-${w}-원문`);
     await p.close();
@@ -145,7 +145,7 @@ async late(){
     assert.equal(await p.js(()=>!!document.querySelector("#log .flow svg")),false);
     await p.drawn();await settle(p);const now=await top();assert.ok(Math.abs(now-was)<=1,`${w}: ${was} → ${now}`);
     // Back later it is there at once, in the same place.
-    const at=await p.js(()=>document.querySelector("#log").scrollTop),n=p.front.log.length;await p.js(()=>goToPeer(1));await p.shows("#title","agent-1");await p.drawn();await p.history(-1);await p.shows("#title",`agent-${LATE}`);await settle(p);
+    const at=await p.js(()=>document.querySelector("#log").scrollTop),n=p.front.log.length;await p.js(()=>goToPeer(1));await p.shows("#topbar","agent-1");await p.drawn();await p.history(-1);await p.shows("#topbar",`agent-${LATE}`);await settle(p);
     assert.equal(p.asked(n).length,0,"아는 그림은 다시 부르지 않음");const again=await p.js(()=>document.querySelector("#log").scrollTop);assert.ok(Math.abs(again-at)<=2,`${w}: ${at} → ${again}`);assert.ok(await p.js(()=>!!document.querySelector("#log .flow svg")));
     // Turned: asked for anew.
     hold=null;await p.js(()=>{document.querySelector("#log .flow").scrollIntoView({block:"center"});});await settle(p);const t=p.front.log.length;
@@ -156,7 +156,7 @@ async late(){
 },
 async without(){
   const p=await phone(390,844);let how=null;p.front.meddle=q=>q.url===PATH?how:null;
-  const source=async()=>{assert.equal(await p.js(()=>!!document.querySelector("#log svg")),false);await p.tap("#log .flow-slot .more","원문 보기");await p.shows("#log .flow-slot pre","flowchart ");};
+  const source=async()=>{assert.equal(await p.js(()=>!!document.querySelector("#log .flow svg")),false);await p.tap("#log .flow-slot .more","원문 보기");await p.shows("#log .flow-slot pre","flowchart ");};
   const again=()=>p.js(()=>[...document.querySelectorAll("#log .flow-slot button")].some(b=>b.textContent==="다시 시도"));
   let id=1;
   for(const [what,answer] of [["404",[404,{error:"찾을 수 없어요",code:"missing"}]],["403",[403,{error:"휴대폰에서는 할 수 없어요",code:"not_allowed"}]]]){
