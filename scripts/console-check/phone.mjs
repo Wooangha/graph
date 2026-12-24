@@ -54,7 +54,7 @@ const looks=(p,phone=true)=>p.js(phone=>{
 
 const parts={
 async 7(){
-  const f=await front(),pages=[["휴대폰 포트",f.url]];if(!real)pages.push(["앱의 포트",`http://127.0.0.1:${b.port}/`]);
+  const f=await front(),pages=[["휴대폰 포트",f.url],["앱의 포트",real?new URL("/",arg.app).href:`http://127.0.0.1:${b.port}/`]];
   for(const [name,url] of pages){
     const r=await fetch(url),policy=r.headers.get("content-security-policy"),html=await r.text();
     const scripts=policy.split(";").map(x=>x.trim()).find(x=>x.startsWith("script-src")),body=html.split("<script>")[1].split("</script>")[0];
@@ -88,7 +88,7 @@ async 8(){
   // By hand: a code that is none, a wrong one, the right one.
   const q=await page(f,390,844);await q.open(f.url);await q.shows("#connect","연결 코드");assert.deepEqual(await looks(q),[]);await q.shot("390-연결-코드-칸");
   await q.tap("#pairCode");await q.type("0000");await q.tap("#pairGo");await q.shows("#pairFail","여덟 글자");
-  await q.tap("#pairCode");await q.type("0000");await q.tap("#pairGo");await q.shows("#pairFail","코드가 맞지 않거나 시간이 지났어요");assert.deepEqual(await looks(q),[]);
+  await q.tap("#pairCode");await q.type("0000");await q.tap("#pairGo");await q.shows("#pairFail","코드가 맞지 않거나 시간이 지났어요");assert.deepEqual(await looks(q),[]);await q.shot("390-코드-틀림");
   await withCode(async code=>{const typed=code.toLowerCase().replace("-","");await q.js(()=>{document.querySelector("#pairCode").value="";});await q.tap("#pairCode");await q.type(typed.slice(0,4)+" - "+typed.slice(4)+"\uE007");await q.shows("#v-graphs",NAME);});await q.close();
   // A question of a graph that isn't open.
   if(!real){
