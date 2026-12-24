@@ -222,6 +222,26 @@ fn phone_a_press_is_never_lost_and_disconnecting_never_waits() {
     assert!(card.queue == [Command::Enable(false)]);
 }
 
+/// The code ran out while something slow was under way: the card says so also after the backend
+/// is told, and until another press.
+#[test]
+fn phone_a_code_that_ran_out_stays_said_whatever_was_under_way() {
+    let mut card = with_code();
+    assert!(sent(&mut card, Command::Again));
+    // As `poll_phone` does it.
+    assert!(!sent(&mut card, Command::DropCode));
+    card.expired = true;
+    let status = |n| PhoneStatus { stamp: at(n), ..example("ready") };
+    let (_, next) = card.finish(&Command::Again, Ok(Answer::Status(status(6))));
+    assert!(next == Some(Command::DropCode));
+    card.start(&Command::DropCode);
+    assert!(card.expired);
+    card.finish(&Command::DropCode, Ok(Answer::Status(status(7))));
+    assert!(card.expired && card.pairing.is_none());
+    assert!(sent(&mut card, Command::Enable(false)));
+    assert!(!card.expired);
+}
+
 /// A code that comes when it is turned off, used up or not looked at is never shown.
 #[test]
 fn phone_a_code_that_comes_too_late_is_dropped() {

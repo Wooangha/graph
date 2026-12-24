@@ -389,8 +389,8 @@ mod unix {
         assert_gone(&cli);
     }
 
-    /// docs/mobile-spec.md 5.4: whoever finds daemon.json gone finds the phones' port free too.
-    /// A phone that is connected doesn't hold the stop up.
+    /// docs/mobile-spec.md 5.4: when daemon.json goes, the phones are cut off already. Nobody
+    /// waits for the port to be free: a moment longer it may take a connection, and answer nothing.
     #[test]
     fn a_signal_closes_the_phones_port_before_daemon_json_goes() {
         let place = Place::new("phones");
@@ -404,12 +404,15 @@ mod unix {
         let mut backend = place.start();
         let node = backend.add_agent();
         let connect = || std::net::TcpStream::connect(("127.0.0.1", port)).ok();
-        let _phone = until("the phones' port", connect);
+        let mut phone = until("the phones' port", connect);
+        phone.set_nonblocking(true).unwrap();
         backend.say(node, "remember this");
         signal(&backend, libc::SIGTERM);
         let file = place.at("store").join("daemon.json");
         until("daemon.json to go", || (!file.exists()).then_some(()));
-        assert!(connect().is_none(), "the phones' port is still open");
+        let read = phone.read(&mut [0]);
+        assert!(!matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "a phone is still connected");
+        until("the phones' port to close", || connect().is_none().then_some(()));
         assert!(backend.wait().success());
         assert!(place.start().state().to_string().contains("remember this"));
     }

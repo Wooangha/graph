@@ -122,9 +122,9 @@ impl Wire {
 }
 
 /// The status of a GET on a connection of its own. The client sees a connection end a little before
-/// its slot is free, so one that is turned away tries again.
+/// its slot is free, so one that is turned away tries again. Not until a limit would free it anyway.
 fn once_there_is_room(server: &Harness, path: &str) -> u16 {
-    let deadline = Instant::now() + LONG;
+    let deadline = Instant::now() + SOON;
     loop {
         let mut wire = server.wire();
         let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

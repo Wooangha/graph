@@ -33,6 +33,9 @@ pub struct PhonePort {
     port: Mutex<Port>,
     changed: Condvar,
     running: Arc<AtomicUsize>,
+    /// Shorter ones, so that a test needn't wait a minute.
+    #[cfg(test)]
+    limits: std::sync::OnceLock<tiny_http::Limits>,
 }
 
 #[derive(Default)]
@@ -48,7 +51,28 @@ struct Port {
 
 impl PhonePort {
     pub fn new(link: PhoneLink) -> Arc<Self> {
-        Arc::new(Self { link, port: Mutex::default(), changed: Condvar::new(), running: Arc::default() })
+        Arc::new(Self {
+            link,
+            port: Mutex::default(),
+            changed: Condvar::new(),
+            running: Arc::default(),
+            #[cfg(test)]
+            limits: Default::default(),
+        })
+    }
+
+    fn limits(&self) -> tiny_http::Limits {
+        #[cfg(test)]
+        if let Some(limits) = self.limits.get() {
+            return limits.clone();
+        }
+        crate::phone::limits()
+    }
+
+    /// Before the port is opened.
+    #[cfg(test)]
+    pub fn set_limits(&self, limits: tiny_http::Limits) {
+        assert!(self.limits.set(limits).is_ok());
     }
 
     fn port(&self) -> MutexGuard<'_, Port> {
@@ -88,7 +112,7 @@ impl PhonePort {
                     PortStep::Try(port) => port,
                     PortStep::Free => 0,
                 };
-                match tiny_http::Server::http_with_limits(("127.0.0.1", port), crate::phone::limits()) {
+                match tiny_http::Server::http_with_limits(("127.0.0.1", port), self.limits()) {
                     Ok(server) => {
                         self.opened(server, hub);
                         tries = None;

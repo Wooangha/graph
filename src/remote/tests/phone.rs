@@ -384,6 +384,51 @@ fn a_request_is_refused_before_its_body_is_looked_at() {
     assert_eq!(p.requests(), 0);
 }
 
+/// Funnel, stopped, getting ready, the name, the token, the list, and only then the kind of body:
+/// each refusal comes before the next one, whatever else is wrong too.
+#[test]
+fn a_request_with_everything_wrong_hears_the_first_reason() {
+    let p = off_phones();
+    let slow = p.tailscale.slow.lock().unwrap();
+    p.turn(true);
+    wait_until("the port", || p.f.hub.phone.number().is_some());
+    // Nothing right: another host, no token, a path that isn't on the list, a form.
+    let heads = |host: &str, token: &str| {
+        let token = if token.is_empty() { String::new() } else { format!("Authorization: Bearer {token}\r\n") };
+        format!("Host: {host}\r\n{token}Content-Type: text/plain\r\n")
+    };
+    let ask = |path: &str, heads: &str| p.raw("POST", path, heads, "x").no();
+    assert_eq!(ask("/api/state", &heads("evil", "")), (503, "preparing".into()));
+    drop(slow);
+    p.ready();
+    let (_, token) = p.connect("x");
+    assert_eq!(ask("/api/state", &heads("evil", "")), (421, "host".into()));
+    assert_eq!(ask("/api/state", &heads("evil", &token)), (421, "host".into()));
+    assert_eq!(ask("/api/state", &heads(HOST, "")), (401, "disconnected".into()));
+    assert_eq!(ask("/api/state", &heads(HOST, &token)), (403, "not_allowed".into()));
+    assert_eq!(ask(&p.message(), &heads(HOST, "")), (401, "disconnected".into()));
+    assert_eq!(ask(&p.message(), &heads(HOST, &token)), (415, "not_json".into()));
+    // `authorize` alone would still know the phone: that all is stopped is asked before it.
+    p.tailscale.public.store(true, Ordering::Relaxed);
+    let outside = format!("{}Tailscale-Funnel-Request: ?1\r\n", heads("evil", ""));
+    assert_eq!(ask("/api/state", &outside), (403, "stopped".into()));
+    assert_eq!(ask("/api/state", &heads("evil", "")), (403, "stopped".into()));
+    assert_eq!(ask(&p.message(), &heads(HOST, &token)), (403, "stopped".into()));
+    assert!(p.f.hub.phone.link().authorize(&token).is_some());
+}
+
+/// From the internet while nothing is known yet: that says enough, and it isn't "getting ready".
+#[test]
+fn a_request_from_the_internet_isnt_told_to_wait() {
+    let p = off_phones();
+    let slow = p.tailscale.slow.lock().unwrap();
+    p.turn(true);
+    wait_until("the port", || p.f.hub.phone.number().is_some());
+    let outside = p.raw("GET", "/", "Host: evil\r\nTailscale-Funnel-Request: ?1\r\n", "");
+    assert_eq!(outside.status, 403);
+    drop(slow);
+}
+
 #[test]
 fn the_server_check_tells_a_bad_question_from_an_unknown_phone() {
     let p = phones();
@@ -638,6 +683,69 @@ fn sixteen_requests_at_once_and_the_other_port_answers_all_the_while() {
     assert!(began.elapsed() < MOMENT);
     drop(many);
     wait_until("free again", || p.ask("GET", "/api/ping", Value::Null).status == 200);
+}
+
+/// 2a.11 over the whole port, with shorter limits: connections that drip hold all the room, and then
+/// sixteen answers that nobody reads all the places. Both end by themselves, and the other port
+/// answers all the while.
+#[test]
+fn who_drips_or_never_reads_holds_the_port_up_for_a_while_only() {
+    let p = off_phones();
+    let short = Duration::from_secs(2);
+    p.f.hub.phone.set_limits(tiny_http::Limits { head: short, write: short, ..crate::phone::limits() });
+    p.turn(true);
+    p.ready();
+    let (_, token) = p.connect("x");
+    // One that finds no room is only closed.
+    let status = || {
+        let mut wire = TcpStream::connect(("127.0.0.1", p.port())).ok()?;
+        wire.set_read_timeout(Some(TEST_TIMEOUT)).ok()?;
+        write!(wire, "GET /api/ping HTTP/1.1\r\n{}Connection: close\r\n\r\n", heads(&token)).ok()?;
+        let mut answer = String::new();
+        wire.read_to_string(&mut answer).ok();
+        answer.split(' ').nth(1)?.parse::<u16>().ok()
+    };
+    let other_port = || {
+        let began = Instant::now();
+        assert_eq!(p.app("GET", "/api/ping", None)["ok"], true);
+        assert!(began.elapsed() < MOMENT);
+    };
+
+    let mut dripping: Vec<TcpStream> = (0..64).map(|_| p.wire()).collect();
+    for wire in &mut dripping {
+        wire.write_all(b"G").ok();
+    }
+    wait_until("no room", || status().is_none());
+    let since = Instant::now();
+    while status() != Some(200) {
+        other_port();
+        for wire in &mut dripping {
+            wire.write_all(b"E").ok();
+        }
+        assert!(since.elapsed() < TEST_TIMEOUT, "they still hold the room");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(dripping);
+
+    // More than the computer keeps on the way.
+    let text = "x".repeat(8 << 20);
+    let line = crate::runtime::LogEntry { seq: 1, text, ..Default::default() };
+    p.f.rt.lock().nodes.get_mut(&p.f.node).unwrap().log.push(line);
+    let path = p.graph(&format!("node/{}/log", p.f.node));
+    let mut unread = Vec::new();
+    let began = Instant::now();
+    while status() != Some(503) {
+        assert!(began.elapsed() < TEST_TIMEOUT, "the places are never taken");
+        for _ in 0..16 {
+            let mut wire = p.wire();
+            write!(wire, "GET {path} HTTP/1.1\r\n{}\r\n", heads(&token)).ok();
+            unread.push(wire);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    other_port();
+    wait_until("free again", || status() == Some(200));
+    drop(unread);
 }
 
 /// Without a token nobody can take the sixteen places: not with a body that doesn't come, whether

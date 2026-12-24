@@ -274,6 +274,10 @@ fn dark_runs(qr: &QrCode) -> Vec<(i32, i32, i32)> {
     runs
 }
 
+fn hides_code(command: &Command) -> bool {
+    matches!(command, Command::DropCode | Command::Enable(false))
+}
+
 #[derive(Default)]
 pub(super) struct PhoneCard {
     /// The last answer. `None`: none yet.
@@ -374,7 +378,7 @@ impl PhoneCard {
 
     /// Off the screen at once, whenever the backend gets to it.
     fn hide_code(&mut self, command: &Command) {
-        if matches!(command, Command::DropCode | Command::Enable(false)) {
+        if hides_code(command) {
             self.pairing = None;
             self.expired = false;
         }
@@ -398,7 +402,10 @@ impl PhoneCard {
 
     /// Marks it as sent.
     fn start(&mut self, command: &Command) {
-        self.hide_code(command); // one that came in while this waited
+        // One that came in while this waited. That the code ran out stays said.
+        if hides_code(command) {
+            self.pairing = None;
+        }
         match command {
             Command::Poll => self.polling = true,
             Command::Disconnect(_) | Command::Enable(false) => self.urgent.push(command.clone()),
