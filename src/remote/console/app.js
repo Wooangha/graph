@@ -326,7 +326,7 @@ if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);
 (function start(){
   S.phone=PHONE.matches;drafts.tidy();
   // What an earlier connection left in this tab isn't for the next one.
-  if(PHONE_PORT&&!device)forget(null);
+  if(PHONE_PORT&&!device)forget(null);else tidyPhotos();
   if(openedWith)showConnect({code:openedWith.code});
   // The page was closed with a sheet over it: that is one step too many.
   if(history.state&&history.state.sheet){sheet.stepping=true;history.back();}

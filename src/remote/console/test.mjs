@@ -1,6 +1,7 @@
 // The console's script under `node`: `cargo test console_script_tests` runs it where there is
-// one. `node test.mjs` runs it by hand. The page itself is looked at with a browser
-// (docs/mobile-spec.md 8); here a page of plain objects stands in for it.
+// one. `node test.mjs` runs it by hand, `node test.mjs photo` only what has "photo" in its name.
+// The page itself is looked at with a browser (docs/mobile-spec.md 8); here a page of plain
+// objects stands in for it.
 import assert from "node:assert/strict";
 import {createHash,createHmac,webcrypto} from "node:crypto";
 import fs from "node:fs";
@@ -493,8 +494,9 @@ class FakeElement{
 // What a backend says that has nothing more to say.
 const PLAIN={graphs:{index:{graphs:[{id:"g1",name:"그래프"},{id:"g2",name:"또 하나"}]},status:{g1:{},g2:{}},started_ms:5,inbox_rev:1},inbox:{questions:[],replies:[]},map:{rev:"m",groups:[],edges:[],places:[]}};
 // A page at `hash` whose backend is `answer(method, path, body)`: {status, body} or a throw.
-// `port`: the page of the phones' port; `local`: its `localStorage`, shared by a browser's tabs.
-async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(),clock={now:1e12},port=false}){
+// `port`: the page of the phones' port; `local`: its `localStorage`, shared by a browser's tabs;
+// `more`: what else its world has.
+async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(),clock={now:1e12},port=false,more={}}){
   const ids=new Map(),calls=[],timers=[],went=[],heard={};
   const listen=(what,f)=>{(heard[what]=heard[what]||[]).push(f);};
   const get=id=>{if(!ids.has(id))ids.set(id,new FakeElement("div"));return ids.get(id);};
@@ -518,7 +520,7 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
     addEventListener:listen,
     fetch:async(url,o)=>{const body=typeof o.body==="string"?JSON.parse(o.body):o.body;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});let a;try{a=await answer(o.method,url,body,o.headers.Authorization);}catch(e){if(!/^unexpected/.test(e.message)||!PLAIN[url.replace(/^.*\//,"")])throw e;a={body:PLAIN[url.replace(/^.*\//,"")]};}return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
   };
-  world.window=world;
+  Object.assign(world,more);world.window=world;
   vm.createContext(world);
   vm.runInContext(FILES.map(n=>read(n,port)).join(""),world);
   // `subtle` answers from another thread.
@@ -1895,6 +1897,98 @@ test("an answer read is no news, also for a page opened later (8.3)",async()=>{
   local.set("wovi.read",JSON.stringify({...read,g1:{since:0,ids:[...old,536]}}));await p.look();assert.match(p.page(),/^지금은 모두 쉬고 있어요/,"read in another tab");
 });
 
+// A browser's `IndexedDB`, as much of it as the photos use: `kept` is its one store, by key.
+// `kept.stuck`: a promise that whatever is asked of it waits for.
+function photoStore(kept=new Map()){
+  const later=f=>{Promise.resolve(kept.stuck).then(f);},key=k=>JSON.stringify([...k]);
+  return {kept,open(){
+    const ask={result:{createObjectStore(){},close(){},transaction(){
+      const t={open:0};
+      const doing=f=>{const q={};t.open++;later(()=>{q.result=f();if(q.onsuccess)q.onsuccess();if(!--t.open)t.oncomplete();});return q;};
+      t.objectStore=()=>({getAll:()=>doing(()=>[...kept.values()]),put:p=>doing(()=>{kept.set(key(["device","graph","agent","request","at"].map(k=>p[k])),{...p});}),delete:k=>doing(()=>{kept.delete(key(k));}),clear:()=>doing(()=>{kept.clear();})});
+      return t;
+    }}};
+    later(()=>ask.onsuccess());return ask;
+  }};
+}
+const JPEG="data:image/jpeg;base64,/9j/AAAA";
+// A phone that can make small pictures, with a store of its own. `drawn`: what went over the canvas.
+async function photoPhone(b,store=photoStore(),more={}){
+  const drawn=[],p=await openPhone(b,{...inChat,...more,more:{...(store?{indexedDB:store}:{}),createImageBitmap:async f=>{if(f.name.includes("broken"))throw new Error("broken");return {width:960,height:640,close(){}};}}});
+  const make=p.world.document.createElement;
+  p.world.document.createElement=t=>{const e=make(t);if(t==="canvas")Object.assign(e,{getContext:()=>({fillRect(...a){drawn.push([this.fillStyle,...a]);},drawImage(_,...a){drawn.push(a);}}),toDataURL:()=>p.made||JPEG,toBlob:f=>f(null)});return e;};
+  return Object.assign(p,{drawn,kept:()=>[...store.kept.values()].map(x=>[x.request,x.at,x.name])});
+}
+const sentLine=(req_id,names,more={})=>({seq:3,kind:"UserIn",req_id,text:"보세요\n\n"+names.map((n,i)=>`${/\.(jpg|png)$/.test(n)?"!":""}[1766600000000-${i}-${n}](<file:///home/me/.ai-graph-attachments/2025-12/1766600000000-${i}-${encodeURIComponent(n)}>)`).join("\n"),...more});
+const photosIn=(p,line,agent=7)=>{p.world.asked=line;const box=vm.runInContext(`photosOf("g1",${agent},asked)`,p.world);return box&&{names:[...box.names],count:box.childNodes.length};};
+
+test("a photo sent is kept for the request it became, and for no other (9.5)",async()=>{
+  const b=uploading({status:"running",node:{steer:"ready",working_on:3}}),chat=b.answer;
+  b.answer=async(...a)=>{const r=await chat(...a);if(r.body&&r.body.node)Object.assign(r.body.node,{steer:"ready",working_on:3});return r;};
+  const p=await photoPhone(b),send=async(name,after,how)=>{b.after=after;await attach(p,file(name,3,"image/jpeg"));await p.write("보세요");if(how)await vm.runInContext(`send("${how}")`,p.world);else await p.press("send");await still(p);};
+  await send("a.jpg",()=>({body:{ok:true,request_id:40,queued:false,answered:[]}}));same(p.kept(),[[40,0,"a.jpg"]]);
+  // Into the request that is being worked on: that one's number is not of this message.
+  await send("b.jpg",()=>({body:{joined:3}}),"steer");same(p.kept(),[[40,0,"a.jpg"]]);
+  // The answer of a question has the question's number.
+  await send("c.jpg",()=>({body:{ok:true,request_id:31,queued:false,answered:[31]}}));same(p.kept(),[[40,0,"a.jpg"]]);
+  // Too late for the work, so it became a request.
+  await send("d.jpg",()=>({body:{queued:41}}),"steer");same(p.kept(),[[40,0,"a.jpg"],[41,0,"d.jpg"]]);
+  assert.equal(b.sent.length,4);
+  // White, and then the photo, no longer than 480.
+  same(p.drawn.slice(-2),[["#fff",0,0,480,320],[0,0,480,320]]);
+});
+
+test("photos stand over their own message only, and only if all of it agrees (9.5)",async()=>{
+  const b=uploading(),p=await photoPhone(b);
+  b.after=()=>({body:{ok:true,request_id:40,answered:[]}});
+  // The PC writes the pictures first; one that this browser can't draw stays a name.
+  await attach(p,file("표.csv"),file("a.jpg"),file("broken.png"),file("b:1.jpg"));await p.press("send");await still(p);
+  same(p.kept(),[[40,0,"a.jpg"],[40,2,"b_1.jpg"]]);
+  const names=["a.jpg","broken.png","b_1.jpg","표.csv"];
+  same(photosIn(p,sentLine(40,names)),{names:["a.jpg","b_1.jpg"],count:2});
+  for(const [why,line,agent] of [["another order",sentLine(40,["b_1.jpg","broken.png","a.jpg","표.csv"])],["another name",sentLine(40,["a.jpg","broken.png","c.jpg","표.csv"])],["words added to it",sentLine(40,names,{joined:true})],["another request",sentLine(41,names)],["another agent",sentLine(40,names),8],["no attachment",sentLine(40,[])],["not said by the user",{...sentLine(40,names),kind:"PeerOut"}]])assert.equal(photosIn(p,line,agent),null,why);
+  // Two of one name, and only one is seen: the other has to be told.
+  b.after=()=>({body:{ok:true,request_id:42,answered:[]}});
+  const real=p.world.createImageBitmap;let n=0;await attach(p,file("image.jpg"),file("image.jpg"));p.world.createImageBitmap=async f=>{if(n++)throw new Error("broken");return real(f);};
+  await p.press("send");await still(p);same(photosIn(p,sentLine(42,["image.jpg","image.jpg"])),{names:[],count:1});
+  // Another page reads them, a moment later. What isn't what this page makes is no picture.
+  const store=photoStore(new Map(p.world.indexedDB.kept)),q=await photoPhone(b,store,{local:p.local});
+  for(const [k,x] of store.kept)if(x.request===42)store.kept.set(k,{...x,data:"data:image/svg+xml;base64,AAAA"});
+  assert.equal(photosIn(q,sentLine(40,names)),null);await q.settle();same(photosIn(q,sentLine(40,names)),{names:["a.jpg","b_1.jpg"],count:2});
+  assert.equal(photosIn(q,sentLine(42,["image.jpg","image.jpg"])),null);
+  const box=vm.runInContext("photosOf('g1',7,asked)",Object.assign(q.world,{asked:sentLine(40,names)}));same([box.childNodes[0].childNodes[0].attrs.src,box===vm.runInContext("photosOf('g1',7,asked)",q.world)],[JPEG,true]);
+});
+
+test("which photos have to go: 200, 10 MB, 30 days, another device's (9.5)",async()=>{
+  const {world}=await openPhone(phonePort()),DAY=864e5,now=1e12,all=(n,more={})=>Array.from({length:n},(_,i)=>({device:"d",request:i,at:0,ms:now-i,data:JPEG,...more})),gone=some=>vm.runInContext("staleThumbs",world)(some,"d",now).map(p=>p.request);
+  same([gone(all(200)),gone(all(201)),gone(all(203).reverse())],[[],[200],[200,201,202]]);
+  const mb=JPEG.slice(0,23)+"A".repeat(1024*1024-23);
+  same([gone(all(10,{data:mb})),gone(all(12,{data:mb}))],[[],[10,11]]);
+  same(gone([{ms:now-30*DAY+1},{ms:now-30*DAY},{ms:now,device:"e"},{ms:now,data:"data:image/png;base64,AAAA"},{}].map((x,i)=>({device:"d",request:i,at:0,ms:now,data:JPEG,...x}))).sort(),[1,2,3]);
+});
+
+test("photos are gone with the device they were sent from, and are never in the way (9.5)",async()=>{
+  const send=async(p,b,id)=>{b.after=()=>({body:{ok:true,request_id:id,answered:[]}});await attach(p,file("a.jpg",3,"image/jpeg"));await p.press("send");await still(p);};
+  const b=uploading(),store=photoStore(),p=await photoPhone(b,store);
+  await send(p,b,40);assert.equal(store.kept.size,1);
+  // The same phone, opened again; 30 days later; and as another device.
+  await photoPhone(b,store,{local:p.local});assert.equal(store.kept.size,1);
+  const copy=photoStore(new Map(store.kept));await photoPhone(b,copy,{local:p.local,clock:{now:1e12+30*864e5}});assert.equal(copy.kept.size,0);
+  const other=photoStore(new Map(store.kept));await photoPhone(b,other,{local:new Map([["wovi.device",JSON.stringify({id:"fedcba9876543210",token:"cd".repeat(32)})]])});assert.equal(other.kept.size,0);
+  const none=photoStore(new Map(store.kept));await photoPhone(b,none,{local:new Map()});assert.equal(none.kept.size,0);
+  // Refused by the PC.
+  assert.ok(photosIn(p,sentLine(40,["a.jpg"])));delete b.devices[DEVICE.id];await p.look();await still(p);
+  same([store.kept.size,photosIn(p,sentLine(40,["a.jpg"]))],[0,null]);
+  // Disconnected in another tab, while the photo was being put away: it is taken back.
+  const c=uploading(),slow=photoStore(),q=await photoPhone(c,slow);let go;slow.kept.stuck=new Promise(r=>{go=r;});
+  await send(q,c,40);q.local.clear();delete slow.kept.stuck;const put=slow.kept.set;let puts=0;slow.kept.set=function(...a){puts++;return put.apply(this,a);};go();await still(q);same([puts,slow.kept.size],[1,0]);
+  // No store, one that throws, and one that refuses: sent all the same, and nothing said.
+  for(const bad of [null,{open(){throw new Error("no");}},{open(){const ask={};Promise.resolve().then(()=>ask.onerror());return ask;}}]){
+    const d=uploading(),r=await photoPhone(d,bad);await send(r,d,40);
+    same([d.sent.length,chipsOf(r),r.get("sendFail").textContent,r.get("toast").textContent,photosIn(r,sentLine(40,["a.jpg"]))],[1,[],"","",null]);
+  }
+});
+
 test("the phone's style is for the phone's sizes only, and no two files name the same (3.7.5)",()=>{
   const css=read("phone.css").replace(/\/\*[^]*?\*\//g,"").trim(),query="@media (max-width:760px),(max-height:500px){";
   assert.ok(css.startsWith(query));
@@ -1906,6 +2000,7 @@ test("the phone's style is for the phone's sizes only, and no two files name the
 
 let failed=0;
 for(const [name,run] of tests){
+  if(process.argv[2]&&!name.includes(process.argv[2]))continue;
   try{await run();console.log("ok   "+name);}
   catch(e){failed++;console.log("FAIL "+name+"\n"+(e.stack||e));}
 }

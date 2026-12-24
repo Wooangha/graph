@@ -420,6 +420,7 @@ async function send(how="message",anyway,onto){
     if(now.text===text){now.text="";if(here)$("msg").value="";}
     now.files=filesOf(now).filter(f=>!went.has(f.id));
     now.asNew=false;now.closed=false;if(ours)now.tried=null;
+    keepPhotos(graph,agent,requestMade(how,done),files);
     if(how==="steer")toast(steered(done),3000);
   }else if(error.code==="upload_gone"){
     if(ours)now.tried=null;

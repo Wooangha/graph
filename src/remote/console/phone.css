@@ -183,4 +183,14 @@
 .phone #bottom{padding-top:4px;padding-bottom:calc(4px + env(safe-area-inset-bottom))}.phone #bottom .p-tab2{width:auto;min-height:44px;padding:0 12px;flex-direction:row;gap:6px}.phone #bottom .p-talk,.phone #bottom .p-whom,.phone #bottom .p-say{height:44px;line-height:44px}
 .phone .p-foot{display:flex;gap:8px;max-width:616px;margin:0 auto}.phone .p-foot .p-big{flex:1;min-height:44px}.phone .p-foot .p-plain{width:auto;margin:0;padding:0 14px}}
 @media (prefers-reduced-motion:reduce){.p-bead{display:none}.p-ring .p-rail{opacity:1!important}.p-ring.p-run .p-arc{stroke-dasharray:none!important}*,*::before,*::after,::backdrop{animation:none!important;transition:none!important}}
+/* sent photos */
+.phone .p-photos{display:grid;grid-template-columns:minmax(0,168px);justify-content:end;gap:6px;margin:0 0 6px}
+.phone .p-photos.p-many{grid-template-columns:repeat(2,minmax(0,168px))}
+.phone .p-photo{display:block;aspect-ratio:var(--shape,1);min-height:64px;max-height:240px;width:100%;border-radius:18px;overflow:hidden;background:var(--up);box-shadow:0 0 0 1px var(--line)}
+.phone .p-many .p-photo{aspect-ratio:1}
+.phone .p-photo img{display:block;width:100%;height:100%;object-fit:cover}
+.phone #sheet.p-full{inset:0;width:100%;height:100%;max-width:none;max-height:none;border-radius:0;background:#000;overflow:hidden;animation-name:fade}
+.phone #sheet.p-full .p-grab{display:none}.phone #sheet.p-full .p-in{height:100%;padding:0}
+.phone #sheet .p-view{display:block;width:100%;height:100%;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);border:0;border-radius:0;background:none}
+.phone #sheet .p-view img{display:block;width:100%;height:100%;object-fit:contain}
 }
