@@ -1,15 +1,20 @@
 //! What a phone's screen and the web console ask for every few seconds (docs/mobile-spec.md 3):
 //! `GET /api/g/{graph}/brief`, one short answer about a graph and its agents, and
-//! `GET /api/g/{graph}/requests`, the timeline a page at a time.
+//! `GET /api/g/{graph}/requests`, the timeline a page at a time. And how the graph is laid out,
+//! `GET /api/g/{graph}/map`, asked for only when `brief` says it changed (11.2).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
-use crate::inbox::{plain_text, shorten};
+use crate::drawing::{fence, figure};
+use crate::inbox::{plain_text, shorten, view::line_glance};
+use crate::model::Graph;
 use crate::runtime::{JoinedMessages, LogKind, NodeState, Request, State};
 
 /// The running turn's last line, in characters.
 const NOW_CHARS: usize = 80;
+/// The first line of an agent's question or last answer.
+const LINE_CHARS: usize = 60;
 /// The end of the text being written that the open chat gets.
 const DRAFT_CHARS: usize = 2000;
 /// How much of a waiting message and of a question the open chat gets.
@@ -48,7 +53,12 @@ pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResu
             "questions": questions,
             "inbox_rev": inbox_rev,
             "nodes": brief_nodes(&s),
+            "map": rev(&map_parts(&s.graph)),
         });
+        let live = live_edges(&s);
+        if !live.is_empty() {
+            out["live"] = json!(live);
+        }
         if let Some(id) = asked {
             out["node"] = brief_chat(&s, id);
         }
@@ -65,16 +75,13 @@ pub(super) fn brief(hub: &Hub, gid: &str, query: &[(String, String)]) -> ApiResu
 
 /// The agents as a list shows them.
 fn brief_nodes(s: &State) -> Vec<Value> {
-    // Once for all of them, not once for each.
-    let asking: HashSet<u64> = s
-        .requests
-        .values()
-        .filter(|r| r.open && r.is_user_question() && r.is_blocking_question())
-        .filter_map(|r| match r.from {
-            Party::Node(id) => Some(id),
-            Party::User => None,
-        })
-        .collect();
+    // Once for all of them, not once for each. An agent's oldest question that holds it up.
+    let mut asking: HashMap<u64, &Request> = HashMap::new();
+    for r in s.requests.values().filter(|r| r.open && r.is_user_question() && r.is_blocking_question()) {
+        if let Party::Node(id) = r.from {
+            asking.entry(id).and_modify(|q| *q = if r.id < q.id { r } else { *q }).or_insert(r);
+        }
+    }
     let row = |n: &crate::model::AgentNode| {
         let st = s.nodes.get(&n.id);
         // Whatever its length; `/api/graphs` counts only the long ones.
@@ -86,13 +93,28 @@ fn brief_nodes(s: &State) -> Vec<Value> {
             "status": st.map_or(if n.archived { "archived" } else { "idle" }, |st| st.status.label()),
         });
         // What isn't so is left out: 20 agents' names and doings fill the answer already.
-        for (key, is) in [("waiting_for_user", asking.contains(&n.id)), ("archived", n.archived), ("limited", limited)]
+        for (key, is) in
+            [("waiting_for_user", asking.contains_key(&n.id)), ("archived", n.archived), ("limited", limited)]
         {
             if is {
                 v[key] = true.into();
             }
         }
         let Some(st) = st else { return v };
+        // One line about it, the first of these there is.
+        let line = if let Some(q) = asking.get(&n.id) {
+            q.ask.as_ref().and_then(|ask| first_line(&ask.question)).map(|text| ("asks", text, q.created_ms))
+        } else if let Some(now) = doing(st) {
+            Some(("now", now, 0))
+        } else {
+            last_answer(st).map(|(text, ms)| ("last", text, ms))
+        };
+        if let Some((key, text, ms)) = line {
+            v[key] = text.into();
+            if ms > 0 {
+                v["line_ms"] = ms.into();
+            }
+        }
         for (key, count) in [("queued", st.queued() as u64), ("turns", st.turns as u64)] {
             if count > 0 {
                 v[key] = count.into();
@@ -105,9 +127,6 @@ fn brief_nodes(s: &State) -> Vec<Value> {
         // A limit whose reset nobody knows says so.
         if limited || retry_at_ms.is_some() {
             v["retry_at_ms"] = json!(retry_at_ms);
-        }
-        if let Some(now) = doing(st) {
-            v["now"] = now.into();
         }
         v
     };
@@ -141,6 +160,77 @@ fn doing(st: &NodeState) -> Option<String> {
     })?;
     let line = plain_text(last).split_whitespace().collect::<Vec<_>>().join(" ");
     Some(shorten(&line, NOW_CHARS))
+}
+
+/// The first line of what the agent said last, to whom it answers or in its chat, and when (0: an
+/// old line that doesn't tell). A line that folds into another isn't one of its own. An error's
+/// words are never here: they can name folders (spec 4.4).
+fn last_answer(st: &NodeState) -> Option<(String, i64)> {
+    let mut folded: Option<HashSet<u64>> = None;
+    st.log.iter().rev().filter(|e| matches!(e.kind, LogKind::ReplyOut | LogKind::Assistant)).find_map(|e| {
+        let folded = folded.get_or_insert_with(|| {
+            crate::runtime::fold_marks(&st.log, st.running_turn()).iter().map(|mark| mark.seq).collect()
+        });
+        if folded.contains(&e.seq) {
+            return None;
+        }
+        let body = if e.kind == LogKind::ReplyOut { crate::runtime::reply_body(e) } else { &e.text };
+        Some((first_line(body)?, i64::try_from(e.ms).unwrap_or_default()))
+    })
+}
+
+/// The first line of `text` that has something on it, without the marks of its markdown.
+fn first_line(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    (0..lines.len()).find_map(|at| {
+        if let Some(code) = fence::block(&lines, at, false) {
+            let drawing = figure::Lang::of(code.lang, code.item.is_some()).is_some();
+            return Some(if drawing { "그림" } else { "코드" }.to_string());
+        }
+        line_glance(lines[at]).map(|line| shorten(&line, LINE_CHARS))
+    })
+}
+
+/// The edges with a request that is open, as pairs of what they connect: the app draws the same
+/// ones lit (`active_edges`). Requests between members of one group have no edge, nor have
+/// questions to the user.
+fn live_edges(s: &State) -> BTreeSet<(u64, u64)> {
+    let open = s.requests.values().filter(|r| r.open && !r.is_user_question());
+    let ends = open.filter_map(|r| match r.from {
+        Party::Node(from) => Some((s.graph.endpoint_of(from), s.graph.endpoint_of(r.to))),
+        Party::User => None,
+    });
+    ends.filter(|(from, to)| from != to).collect()
+}
+
+/// `GET /api/g/{graph}/map` (spec 11.2): what a phone lays the graph out by.
+pub(super) fn map(s: &State) -> Value {
+    let mut map = map_parts(&s.graph);
+    map["rev"] = rev(&map).into();
+    map
+}
+
+/// Groups, edges and places. Names, states and who is archived are in `brief`; an agent's role and
+/// a group's settings are nowhere.
+fn map_parts(graph: &Graph) -> Value {
+    let groups: Vec<Value> =
+        graph.groups.iter().map(|g| json!({ "id": g.id, "name": g.name, "members": g.members })).collect();
+    let edges: BTreeSet<(u64, u64)> = graph.edges.iter().map(|e| (e.from, e.to)).collect();
+    let place = |id: u64, x: f32, y: f32| json!([id, x.round() as i64, y.round() as i64]);
+    let loose = graph.nodes.iter().filter(|n| n.group.is_none()).map(|n| place(n.id, n.x, n.y));
+    // Where the app puts a group's frame while it hides the archived (`member_origin`). One with
+    // nobody left has no place, and isn't shown.
+    let framed = graph.groups.iter().filter_map(|g| {
+        let members = g.members.iter().filter_map(|id| graph.node(*id)).filter(|n| !n.archived);
+        let (x, y) = members.map(|n| (n.x, n.y)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))?;
+        Some(place(g.id, x, y))
+    });
+    json!({ "groups": groups, "edges": edges, "places": loose.chain(framed).collect::<Vec<_>>() })
+}
+
+/// What `brief` and the map itself are compared by.
+fn rev(parts: &Value) -> String {
+    format!("{:016x}", crate::daemon::hash(parts.to_string().as_bytes()))[..8].to_string()
 }
 
 /// What the open chat needs besides; `null` for an agent that isn't there.

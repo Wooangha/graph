@@ -40,6 +40,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     (r#"Get ["api", "inbox"]"#, &["GET inbox"]),
     (r#"Get ["api", "g", gid, "request", id]"#, &["GET request/900"]),
     (r#"Get ["api", "g", gid, "brief"]"#, &["GET brief?node={node}"]),
+    (r#"Get ["api", "g", gid, "map"]"#, &["GET map"]),
     (r#"Post ["api", "g", gid, "open"]"#, &["POST open"]),
     (r#"Post ["api", "blocks", runtime, scope, "wait"]"#, &["POST blocks/claude/account/wait"]),
     (r#"Post ["api", "blocks", runtime, scope, "standin"]"#, &["POST blocks/claude/account/standin"]),
@@ -123,6 +124,7 @@ const ALLOWED: &[&str] = &[
     "GET /api/inbox",
     "POST /api/g/{g}/open",
     "GET /api/g/{g}/brief",
+    "GET /api/g/{g}/map",
     "GET /api/g/{g}/requests",
     "GET /api/g/{g}/request/900",
     "GET /api/g/{g}/node/{node}/log",
@@ -233,6 +235,18 @@ fn mark(p: &Phones) {
         st.log.push(edit(11, "edited an agent"));
         st.log.push(LogEntry { kind: LogKind::ToolResult, ..edit(12, "edited another") });
     }
+    // A group of one, with settings of its own, and an edge to it.
+    let group = crate::model::Group {
+        id: 77,
+        name: "team".into(),
+        description: format!("{SECRET} what the group is for"),
+        members: vec![p.others[0]],
+        max_members: 4321,
+        ..Default::default()
+    };
+    s.graph.groups.push(group);
+    s.graph.node_mut(p.others[0]).unwrap().group = Some(77);
+    s.graph.edges.push(crate::model::Edge { from: f.node, to: 77 });
     // The app's list of graphs has the error's text, for its notice.
     let st = s.nodes.get_mut(&p.others[0]).unwrap();
     st.status = Status::Error;
@@ -388,6 +402,17 @@ fn what_a_phone_gets_has_nothing_private_in_it() {
     );
     assert_eq!(keys(&graphs["status"]), [g.as_str()]);
     assert_eq!(keys(&graphs["status"][&g]), ["errors", "limited", "paused", "questions", "retrying", "running"]);
+    // The map by the spec's own words (11.2): what it has besides a number is a group's name.
+    let map = of("GET /api/g/{g}/map");
+    assert_eq!(keys(&map), ["edges", "groups", "places", "rev"]);
+    assert_eq!(map["groups"], json!([{ "id": 77, "name": "team", "members": [p.others[0]] }]));
+    assert_eq!(map["edges"], json!([[p.f.node, 77]]));
+    assert!(map["places"].as_array().unwrap().iter().flat_map(|p| p.as_array().unwrap()).all(Value::is_i64));
+    assert_eq!(map["rev"], of("GET /api/g/{g}/brief?node={node}")["map"]);
+    // An error is told by its state, never in its words.
+    let brief = of("GET /api/g/{g}/brief?node={node}");
+    assert_eq!(brief["nodes"][1]["status"], "error");
+    assert!(["asks", "now", "last"].iter().all(|line| brief["nodes"][1].get(line).is_none()), "{brief}");
     let inbox = of("GET /api/inbox");
     assert_eq!(keys(&inbox), ["questions"]);
     assert_eq!(
@@ -420,8 +445,25 @@ fn a_phone_reads_the_same_brief_requests_and_questions_as_the_console() {
         let st = s.nodes.get_mut(&p.f.node).unwrap();
         st.turns = 3;
         st.failure_kind = Some(crate::runtime::health::FailureKind::Network);
+        // One with a last answer, and a request that is open between two.
+        let other = p.others[0];
+        let answer = LogEntry { ms: 5, kind: LogKind::Assistant, text: "done".into(), ..Default::default() };
+        s.nodes.get_mut(&other).unwrap().log.push(answer);
+        s.requests.insert(
+            950,
+            crate::runtime::Request {
+                id: 950,
+                from: Party::Node(other),
+                to: p.f.node,
+                open: true,
+                content: "x".into(),
+                ..Default::default()
+            },
+        );
     }
-    for path in ["brief", &format!("brief?node={}", p.f.node), "requests", "request/900"] {
+    let b = p.app("GET", &p.graph("brief"), None);
+    assert!(b["nodes"][0]["asks"].is_string() && b["nodes"][1]["last"] == "done" && b["live"].is_array(), "{b}");
+    for path in ["brief", "map", &format!("brief?node={}", p.f.node), "requests", "request/900"] {
         let (mine, phone) = (p.app("GET", &p.graph(path), None), p.ask("GET", &p.graph(path), Value::Null).json());
         let (mut mine, mut phone) = (mine, phone);
         // The questions in full have more in the app: which question it is asked to, and how it ended.
@@ -480,6 +522,7 @@ fn a_closed_graph_is_opened_by_its_button_only() {
     let brief = p.ask("GET", &g("brief"), Value::Null).json();
     assert_eq!(brief, json!({ "open": false, "name": "closed one", "auto_resume": brief["auto_resume"] }));
     for (method, path) in [
+        ("GET", "map"),
         ("GET", "requests"),
         ("GET", "request/1"),
         ("GET", "node/1/log"),

@@ -374,10 +374,11 @@ impl Page {
 }
 
 /// The console's script, in the order it runs.
-const CONSOLE_SCRIPT: [&str; 5] = [
+const CONSOLE_SCRIPT: [&str; 6] = [
     include_str!("console/lib.js"),
     include_str!("console/net.js"),
     include_str!("console/lists.js"),
+    include_str!("console/map.js"),
     include_str!("console/chat.js"),
     include_str!("console/app.js"),
 ];
@@ -463,13 +464,16 @@ mod tests {
         // Text goes in through `el` (textContent) or as text nodes only.
         let el = script().split_once("function el(").unwrap().1.split_once('\n').unwrap().0;
         assert!(el.contains("e.textContent=text"));
-        // `localStorage` gets the last place, and what `POST /api/pair` gave: a device's own token.
+        // `localStorage` gets the last place, the tab chosen, when each agent's last seen answer was
+        // made, and what `POST /api/pair` gave: a device's own token.
         for line in script().lines().filter(|l| l.contains("localStorage") && l.contains("setItem")) {
             let place = line.contains(r#"localStorage.setItem("wovi.last",JSON.stringify(v))"#);
             let device = line.contains(r#"localStorage.setItem("wovi.device",JSON.stringify(d))"#);
-            assert!(place || device, "{line}");
+            let tab = line.contains(r#"localStorage.setItem("wovi.sub",sub)"#);
+            let seen = line.contains(r#"localStorage.setItem("wovi.seen",JSON.stringify(seen))"#);
+            assert!(place || device || tab || seen, "{line}");
         }
-        assert_eq!(script().matches("localStorage.setItem").count(), 2);
+        assert_eq!(script().matches("localStorage.setItem").count(), 4);
         assert_eq!(script().matches("keepDevice(").count(), 2, "its definition and `pair`");
         assert!(script().contains("keepDevice({id:j.device,token:j.token})"));
         // No other way in: `localStorage.x=…`, or under another name.

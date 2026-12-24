@@ -25,7 +25,8 @@
 <div class="band" id="newBand" role="status"></div>
 <div class="band conn" id="connBand" role="status"></div>
 <div id="subTabs" hidden>
-  <button type="button" data-sub="agents">에이전트</button>
+  <button type="button" data-sub="agents">목록</button>
+  <button type="button" data-sub="map">그래프</button>
   <button type="button" data-sub="timeline">타임라인</button>
 </div>
 <div class="scroll" id="connect" hidden><div class="box">
@@ -43,6 +44,11 @@
 </div></div>
 <main>
   <div class="scroll" id="v-graphs" hidden></div>
+  <section id="v-map" hidden>
+    <div class="band" id="mapBand"></div>
+    <div id="mapScroll"><div id="mapBox"></div></div>
+    <div id="mapPanel" role="region" hidden></div>
+  </section>
   <aside id="side">
     <h2 class="wide-only">그래프</h2>
     <select class="wide-only" id="graphPick" aria-label="그래프"></select>
@@ -96,7 +102,7 @@
   </section>
 </main>
 <nav id="bottom" hidden>
-  <button type="button" data-to="graphs">그래프</button>
+  <button type="button" data-to="graphs">홈</button>
   <button type="button" data-to="questions">질문<span class="n" id="askCountPhone"></span></button>
 </nav>
 </div>

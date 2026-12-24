@@ -159,6 +159,11 @@ fn a_brief_shows_nothing_private() {
     running(&f, vec![line(LogKind::UserIn, "SECRET request"), tool, result, line(LogKind::System, "SECRET")]);
     let b = brief(&f, &format!("node={}", f.node));
     assert!(!b.to_string().contains("SECRET"), "{b}");
+    // The question's first line is there for the list, and nothing else of it.
+    assert_eq!(b["nodes"][0]["asks"], "질문 901?");
+    f.rt.lock().requests.get_mut(&901).unwrap().open = false;
+    let b = brief(&f, &format!("node={}", f.node));
+    assert!(!b.to_string().contains("SECRET"), "{b}");
     assert_eq!(b["nodes"][0]["now"], "Bash");
     // Only the chat that is open has the user's own words that wait there.
     let b = brief(&f, &format!("node={}", others[0]));
@@ -171,6 +176,7 @@ fn the_graph_and_each_agent_are_there_in_short() {
     let (f, others) = fixture_with_nodes(1);
     f.rt.set_archived(others[0], true);
     boss_asks(&f, 900, 901, &[]);
+    f.rt.lock().requests.get_mut(&901).unwrap().created_ms = 12;
     f.rt.lock().total_turns = 7;
     let b = brief(&f, "");
     let limit = f.rt.lock().max_total_turns;
@@ -183,11 +189,14 @@ fn the_graph_and_each_agent_are_there_in_short() {
     assert!(b["tag"].is_string() && b.get("node").is_none());
     let boss = json!({
         "id": f.node, "name": "boss", "runtime_label": "Claude", "status": "waiting", "waiting_for_user": true,
+        "asks": "질문 901?", "line_ms": 12,
     });
     assert_eq!(b["nodes"][0], boss);
     // What it shares with `/api/state` says the same there.
     for (short, whole) in b["nodes"].as_array().unwrap().iter().zip(state["nodes"].as_array().unwrap()) {
-        for (key, value) in short.as_object().unwrap() {
+        for (key, value) in
+            short.as_object().unwrap().iter().filter(|(key, _)| !["asks", "line_ms"].contains(&key.as_str()))
+        {
             assert_eq!(*value, whole[key], "{key}");
         }
     }
@@ -374,23 +383,215 @@ fn retry_request_is_the_one_the_app_offers() {
     assert!(again["request_id"].as_u64().unwrap() > third);
 }
 
-/// Criterion 1: 20 agents in 8 KB, all at work, with long names and doings.
+/// 2nd round, 가.3: a question, else what it does, else what it said last; never two of them.
+#[test]
+fn an_agent_has_one_line_the_first_there_is() {
+    let f = fixture();
+    let which = || {
+        let boss = boss(&f);
+        let lines = ["asks", "now", "last"].into_iter().filter(|key| boss.get(key).is_some()).collect::<Vec<_>>();
+        assert!(lines.len() <= 1, "{boss}");
+        let line = lines.first().map(|key| (*key, boss[*key].as_str().unwrap().to_string()));
+        (line, boss.get("line_ms").and_then(Value::as_i64))
+    };
+    assert_eq!(which(), (None, None));
+    let answer = |ms: u64, text: &str| LogEntry { ms, turn_id: Some(9), ..line(LogKind::Assistant, text) };
+    set(&f, |st| st.log.push(answer(70, "다 했어요")));
+    assert_eq!(which(), (Some(("last", "다 했어요".into())), Some(70)));
+    // A turn that did nothing yet has nothing newer to tell.
+    set(&f, |st| st.status = Status::Running);
+    assert_eq!(which().0.unwrap().0, "last");
+    running(&f, vec![line(LogKind::Thinking, "x")]);
+    assert_eq!(which(), (Some(("now", "생각 중".into())), None));
+    boss_asks(&f, 900, 905, &[]);
+    boss_asks(&f, 900, 902, &[]);
+    boss_asks(&f, 900, 901, &[]);
+    {
+        let mut s = f.rt.lock();
+        for (id, question, default) in
+            [(905, "나중 질문", None), (902, "\n  **먼저** 물은 것\n둘째 줄", None), (901, "안 막는 질문", Some("a"))]
+        {
+            let q = s.requests.get_mut(&id).unwrap();
+            q.created_ms = id as i64;
+            let ask = q.ask.as_mut().unwrap();
+            (ask.question, ask.default) = (question.into(), default.map(String::from));
+        }
+    }
+    assert_eq!(which(), (Some(("asks", "먼저 물은 것".into())), Some(902)));
+}
+
+/// 2nd round, 가.3: the newest answer's first line, without the head of a sent one.
+#[test]
+fn last_is_the_first_line_of_the_newest_answer() {
+    let f = fixture();
+    let said = |lines: Vec<LogEntry>| {
+        set(&f, |st| {
+            st.status = Status::Idle;
+            st.log = (10..).zip(lines).map(|(seq, e)| LogEntry { seq, ..e }).collect();
+        });
+        let boss = boss(&f);
+        boss.get("last").map(|last| (last.as_str().unwrap().to_string(), boss.get("line_ms").cloned()))
+    };
+    let text = |s: &str| said(vec![line(LogKind::Assistant, s)]).map(|(last, _)| last);
+    let long = "가".repeat(70);
+    let cut = format!("{}…", "가".repeat(59));
+    for (written, last) in [
+        ("  \n\n끝났어요\n둘째 줄", Some("끝났어요")),
+        ("## 결론: **통과**\n까닭", Some("결론: 통과")),
+        ("---\n- `a.rs`를 고쳤어요", Some("a.rs를 고쳤어요")),
+        ("숨은\u{202e} 글자\u{200b}", Some("숨은 글자")),
+        (&long, Some(cut.as_str())),
+        ("```rust\nfn main() {}\n```\n설명", Some("코드")),
+        ("~~~\nx", Some("코드")),
+        ("```chart\n{}\n```", Some("그림")),
+        ("```mermaid\nflowchart TD\n```", Some("그림")),
+        (" \n", None),
+    ] {
+        assert_eq!(text(written).as_deref(), last, "{written:?}");
+    }
+    let sent = |body: &str, ms: u64| LogEntry {
+        ms,
+        req_id: Some(5),
+        turn_req: Some(5),
+        peer: Some("a: b".into()),
+        ..line(LogKind::ReplyOut, &format!("→ a: b (req 5): {body}"))
+    };
+    let at = |last: &str, ms: u64| Some((last.to_string(), (ms > 0).then(|| json!(ms))));
+    assert_eq!(said(vec![sent("보냈어요\n더", 7)]), at("보냈어요", 7));
+    assert_eq!(said(vec![sent("옛날 줄", 0)]), at("옛날 줄", 0), "when isn't known");
+    // What it wrote after it answered folds under that answer.
+    let after = LogEntry { ms: 9, ..line(LogKind::Assistant, "head에게 답했어요") };
+    assert_eq!(said(vec![sent("보냈어요", 7), after.clone()]), at("보냈어요", 7));
+    // One that has nothing on it, and what is no answer, are passed over.
+    let error = LogEntry { ms: 9, ..line(LogKind::Error, "no folder /home/me") };
+    let blank = LogEntry { ms: 9, turn_id: Some(8), ..line(LogKind::Assistant, "\n") };
+    let asked = LogEntry { ms: 9, ..line(LogKind::SendOut, "→ qa (req 6): 봐 주세요") };
+    assert_eq!(said(vec![line(LogKind::Assistant, "앞의 답"), error, blank, asked]), at("앞의 답", 0));
+}
+
+/// 2nd round, 가.3: the edges the app draws lit (`canvas_live`): of open requests between agents.
+#[test]
+fn live_has_the_edges_of_open_requests() {
+    let (f, others) = fixture_with_nodes(4);
+    assert!(brief(&f, "").get("live").is_none(), "left out when there is none");
+    let (a, b, c, d) = (others[0], others[1], others[2], others[3]);
+    {
+        let mut s = f.rt.lock();
+        group(&mut s.graph, 50, &[a, b]);
+        let mut open = |id: u64, from: Party, to: u64, open: bool| {
+            s.requests.insert(id, Request { id, from, to, open, content: "x".into(), ..Default::default() });
+        };
+        open(1, Party::User, c, true);
+        open(2, Party::Node(f.node), a, true);
+        open(3, Party::Node(f.node), b, true);
+        open(4, Party::Node(a), b, true);
+        open(5, Party::Node(c), d, false);
+        open(6, Party::Node(b), f.node, true);
+    }
+    boss_asks(&f, 900, 901, &[]);
+    assert_eq!(brief(&f, "")["live"], json!([[f.node, 50], [50, f.node]]));
+}
+
+/// Makes the agents one group.
+fn group(g: &mut Graph, id: u64, members: &[u64]) {
+    g.groups.push(crate::model::Group { id, name: "dev".into(), members: members.into(), ..Default::default() });
+    for member in members {
+        g.node_mut(*member).unwrap().group = Some(id);
+    }
+}
+
+/// 2nd round, 가.2.
+#[test]
+fn a_map_has_the_places_the_app_draws_and_a_new_rev_when_they_change() {
+    let (f, others) = fixture_with_nodes(3);
+    let map = || call(&f, "GET", &format!("/api/g/{}/map", gid(&f))).unwrap();
+    let (a, b, c) = (others[0], others[1], others[2]);
+    let change = |change: &dyn Fn(&mut Graph)| change(&mut f.rt.lock().graph);
+    change(&|g| {
+        group(g, 50, &[b, a]);
+        for (id, x, y) in [(f.node, 392.4, 40.6), (a, 10., 500.), (b, 30.5, -7.), (c, 0., 0.)] {
+            let n = g.node_mut(id).unwrap();
+            (n.x, n.y) = (x, y);
+        }
+        for (from, to) in [(50, c), (f.node, 50)] {
+            g.edges.push(crate::model::Edge { from, to });
+        }
+    });
+    let first = map();
+    let rev = first["rev"].as_str().unwrap().to_string();
+    assert_eq!(rev.len(), 8);
+    let expected = json!({
+        "rev": rev,
+        "groups": [{ "id": 50, "name": "dev", "members": [b, a] }],
+        "edges": [[f.node, 50], [50, c]],
+        "places": [[f.node, 392, 41], [c, 0, 0], [50, 10, -7]],
+    });
+    assert_eq!(first, expected);
+    // What an agent does, its name and its role are no part of it.
+    set(&f, |st| st.status = Status::Running);
+    change(&|g| {
+        let n = g.node_mut(c).unwrap();
+        (n.name, n.description) = ("other".into(), "role".into());
+    });
+    assert_eq!(map(), first);
+    let mut last = rev;
+    let steps: [(&str, &dyn Fn(&mut Graph)); 5] = [
+        ("an edge", &|g| g.edges.truncate(1)),
+        ("a place", &|g| g.node_mut(c).unwrap().x = 5.),
+        ("an archived member's place", &|g| g.node_mut(a).unwrap().archived = true),
+        ("a group's members", &|g| g.groups[0].members.reverse()),
+        ("a group's name", &|g| g.groups[0].name = "qa".into()),
+    ];
+    for (what, step) in steps {
+        change(step);
+        let now = map()["rev"].as_str().unwrap().to_string();
+        assert_ne!(now, last, "{what}");
+        assert_eq!(brief(&f, "")["map"], now.as_str(), "{what}");
+        last = now;
+    }
+    assert_eq!(map()["places"][2], json!([50, 31, -7]), "of those that show");
+    change(&|g| g.node_mut(b).unwrap().archived = true);
+    assert_eq!(map()["places"].as_array().unwrap().len(), 2, "nobody left in the group");
+
+    let (f, later) = with_an_unopened_graph();
+    assert_eq!(call(&f, "GET", &format!("/api/g/{later}/map")).unwrap_err().0, 409);
+    assert_eq!(call(&f, "GET", "/api/g/nope/map").unwrap_err().0, 404);
+    assert!(f.hub.loaded(&later).is_none(), "looking doesn't open it");
+}
+
+/// Criterion 1, and 가.3 of the 2nd round: 20 agents in 8 KB, all at work or all done, with long
+/// names, doings and answers, and every edge lit.
 #[test]
 fn twenty_agents_fit_in_eight_kilobytes() {
     let (f, others) = fixture_with_nodes(19);
+    let ids: Vec<u64> = others.into_iter().chain([f.node]).collect();
     {
         let mut s = f.rt.lock();
-        for (i, id) in others.into_iter().chain([f.node]).enumerate() {
+        for (i, id) in ids.iter().enumerate() {
             // As long as names and doings get: 20 characters, 80 of Korean.
-            s.graph.node_mut(id).unwrap().name = format!("웹 화면과 서버를 함께 보는 담당 {i:02}");
-            let st = s.nodes.get_mut(&id).unwrap();
+            s.graph.node_mut(*id).unwrap().name = format!("웹 화면과 서버를 함께 보는 담당 {i:02}");
+            let st = s.nodes.get_mut(id).unwrap();
             (st.status, st.turns) = (Status::Running, 120);
             let note = Some("바뀐 모듈의 시험을 다시 돌려요 ".repeat(8));
             st.log.push(LogEntry { note, ..line(LogKind::Tool, "$ cargo test") });
         }
+        for (i, pair) in ids.windows(2).enumerate() {
+            let (from, to, id) = (Party::Node(pair[0]), pair[1], 1000 + i as u64);
+            s.requests.insert(id, Request { id, from, to, open: true, ..Default::default() });
+        }
     }
-    let size = brief(&f, "").to_string().len();
-    let chat = brief(&f, &format!("node={}", f.node)).to_string().len();
-    eprintln!("brief of 20 running agents: {size} bytes, with a chat {chat}");
-    assert!(chat <= 8 * 1024, "{size} {chat}");
+    let sizes = || (brief(&f, "").to_string().len(), brief(&f, &format!("node={}", f.node)).to_string().len());
+    let working = sizes();
+    for id in ids {
+        let text = "바뀐모듈의시험을다시돌려요".repeat(8);
+        let ms = now_ms() as u64;
+        let mut s = f.rt.lock();
+        let st = s.nodes.get_mut(&id).unwrap();
+        st.status = Status::Idle;
+        st.log.push(LogEntry { ms, seq: 9, ..line(LogKind::Assistant, &text) });
+    }
+    assert_eq!(boss(&f)["last"].as_str().unwrap().chars().count(), 60);
+    let done = sizes();
+    eprintln!("brief of 20 agents, without and with a chat: at work {working:?}, done {done:?}");
+    assert!([working.0, working.1, done.0, done.1].iter().all(|size| *size <= 8 * 1024), "{working:?} {done:?}");
 }

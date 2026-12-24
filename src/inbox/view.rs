@@ -324,6 +324,13 @@ pub fn reply_glance(preview: &str, truncated: bool) -> String {
     out
 }
 
+/// One line of an agent's words in a list, without the marks of its markdown; `None` when nothing
+/// is left of it. Not for a line that opens a code block.
+pub fn line_glance(line: &str) -> Option<String> {
+    let text = line_piece(&plain_text(line), false)?.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
 /// How far from the end a truncated glance looks for the space before its cut word (spec 4.5,
 /// [추정]): a longer word stays whole.
 const GLANCE_WORD: usize = 20;

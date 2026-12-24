@@ -9,7 +9,8 @@ export const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const here=import.meta.dirname;
 // Not in the temp folder: that is memory on some machines.
 const root=path.join(os.homedir(),".cache/wovi-mobile-test");
-const shots=path.join(os.homedir(),".cache/wovi-mobile-shots");
+// `SHOTS`: another folder in ~/.cache for the pictures.
+const shots=path.join(os.homedir(),".cache",process.env.SHOTS||"wovi-mobile-shots");
 for(const d of [root,shots])fs.mkdirSync(d,{recursive:true});
 export const TOKEN="mobile-test-token";
 export async function until(what,f,ms=15000){const end=Date.now()+ms;let last;while(Date.now()<end){try{last=await f();if(last)return last;}catch(e){last=e;}await wait(60);}throw new Error(`기다렸지만 안 됐어요: ${what} (${last instanceof Error?last.message:JSON.stringify(last)})`);}

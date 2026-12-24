@@ -56,7 +56,9 @@ function renderAgents(){
   if(S.phone)S.order=keepOrder(S.order||agentOrder(b.nodes),b.nodes);
   const by=new Map(b.nodes.map(n=>[n.id,n]));
   const all=(S.phone?S.order:b.nodes.map(n=>n.id)).map(id=>by.get(id));
-  const key=JSON.stringify([S.phone,S.route.agent,archivedOpen,all]);
+  const news=S.phone?all.filter(hasNews).map(n=>n.id):[],now=Date.now();
+  const when=n=>S.phone&&n.line_ms&&n.status!=="running"?agoShort(n.line_ms,now):"";
+  const key=JSON.stringify([S.phone,S.route.agent,archivedOpen,all,news,all.map(when)]);
   if(box.dataset.key===key)return;
   box.dataset.key=key;
   const focused=box.contains(document.activeElement)?document.activeElement.dataset.id:null;
@@ -64,9 +66,19 @@ function renderAgents(){
   const row=n=>{
     const a=button("rowbtn agent"+(n.id===S.route.agent?" sel":"")+(n.archived?" archived":""),null,()=>openAgent(S.route.graph,n.id));
     a.dataset.id=n.id;
-    const t=el("div","nm");t.append(el("div","name",n.name));
-    t.append(el("div","rt",[n.runtime_label,n.now,n.queued?`대기열 ${n.queued}`:null,!S.phone&&n.turns?`${n.turns}턴`:null].filter(Boolean).join(" · ")));
-    a.append(t,badge(n));return a;
+    const t=el("div","nm"),waits=n.queued?`대기열 ${n.queued}`:null;
+    if(!S.phone){
+      t.append(el("div","name",n.name),el("div","rt",[n.runtime_label,n.last!=null?null:agentLine(n),waits,n.turns?`${n.turns}턴`:null].filter(Boolean).join(" · ")));
+      a.append(t,badge(n));return a;
+    }
+    const top=el("div","l1"),low=el("div","l2");
+    if(news.includes(n.id)){const dot=el("span","new");dot.setAttribute("role","img");dot.setAttribute("aria-label","새 답");top.append(dot);}
+    top.append(el("span","name",n.name));
+    if(waits)top.append(el("span","rt",waits));
+    top.append(el("span","spacer"),badge(n));
+    low.append(el("span","rt line",agentLine(n)||n.runtime_label));
+    if(when(n))low.append(el("span","rt",when(n)));
+    t.append(top,low);a.append(t);return a;
   };
   const live=all.filter(n=>!n.archived),kept=all.filter(n=>n.archived);
   if(!all.length)box.append(el("div","empty","에이전트가 없어요"));
@@ -82,6 +94,33 @@ function renderAgents(){
 function openAgent(graph,agent){
   if(!S.phone)S.tab="log";
   go({screen:"chat",graph,agent});
+}
+
+// ── new answers (mobile spec 11.5) ──
+// `latest`: when each agent of this graph last answered, as far as `brief` told; an agent at work
+// or asking something keeps what it had. `seen`: what is kept on this phone, or what would be if it
+// could.
+let latest=new Map(),seen=null;
+function seenHere(){
+  let kept=null;try{kept=readSeen(localStorage.getItem("wovi.seen"));}catch(e){}
+  if(kept)seen=kept;
+  else if(!seen){seen={since:Date.now(),graphs:{}};keepSeen();}
+  return seen;
+}
+function keepSeen(){try{localStorage.setItem("wovi.seen",JSON.stringify(seen));}catch(e){}}
+function noteAnswers(){
+  seenHere();
+  const was=latest;latest=new Map();
+  for(const n of S.brief.nodes){const ms=n.last!=null?n.line_ms:n.now!=null||n.asks!=null?was.get(n.id):0;if(ms)latest.set(n.id,ms);}
+}
+function hasNews(n){const ms=latest.get(n.id);return !!ms&&isNewAnswer(seenHere(),S.route.graph,n.id,ms);}
+// The chat of `n` shows all it said. Agents that are gone are forgotten with it.
+function sawAnswers(n){
+  const graph=S.route.graph,ms=latest.get(n.id);
+  if(!ms||!isNewAnswer(seenHere(),graph,n.id,ms))return;
+  const of=seen.graphs[graph]||{},now={};
+  for(const {id} of S.brief.nodes)if(of[id])now[id]=of[id];
+  now[n.id]=ms;seen.graphs[graph]=now;keepSeen();
 }
 
 // ── timeline ──

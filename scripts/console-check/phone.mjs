@@ -65,7 +65,10 @@ async 7(){
   await p.js(()=>{const s=document.createElement("script");s.textContent="window.slipped=1";document.body.append(s);});
   assert.equal(await p.js(()=>window.slipped===undefined),true);
   await p.tap("#v-graphs button",NAME);await p.shows("#agents","dev");await p.tap("#more");await p.shows("#sheet",/Wovi \d/);
-  await p.shot("390-휴대폰-더-보기");assert.deepEqual(await looks(p),[]);await p.close();
+  await p.shot("390-휴대폰-더-보기");assert.deepEqual(await looks(p),[]);
+  // The graph comes through this port too, and is drawn under the policy.
+  await p.tap("#sheet button","닫기");await p.tap("#subTabs button","그래프");await p.shows("#mapBox","dev");
+  assert.ok(await p.js(()=>document.querySelector(".mbox").getBoundingClientRect().width>100));assert.deepEqual(await looks(p),[]);await p.close();
   ok(7,"정책이 스크립트의 해시만 허락하고(두 포트), 페이지가 돌고, 끼워 넣은 스크립트는 돌지 않음");
 },
 async 8(){

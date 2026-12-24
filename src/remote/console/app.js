@@ -1,6 +1,6 @@
 // The screens: which one shows, on a phone and on a wide page, and what each looks at.
 // `route` is the graph and the agent looked at, and on a phone the screen. `tab` is the wide
-// page's, `sub` the phone's `에이전트 · 타임라인`. `order`: the agents as the phone lists them.
+// page's, `sub` the phone's `목록 · 그래프 · 타임라인`, the same for every graph. `order`: the agents as the phone lists them.
 const S={route:{screen:"graphs",graph:null,agent:null},phone:false,tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0};
 const PHONE=matchMedia("(max-width:760px),(max-height:500px)");
 function agentShown(){return S.brief&&S.brief.nodes.find(n=>n.id===S.route.agent)||null;}
@@ -37,7 +37,7 @@ function enter(r){
   if(was.screen==="questions"&&r.screen!=="questions")dropDoneCards();
   if(!S.phone&&r.screen==="questions"){S.tab="ask";r=lastRoute()||{screen:"graphs",graph:null,agent:null};}
   S.route=r;
-  if(r.graph!==was.graph){S.brief=null;S.tag="";S.closed=null;S.order=null;S.sub="agents";timeline=emptyTimeline();archivedOpen=false;}
+  if(r.graph!==was.graph){S.brief=null;S.tag="";S.closed=null;S.order=null;timeline=emptyTimeline();plan=emptyPlan();latest=new Map();tops.clear();archivedOpen=false;}
   if(r.screen==="agents"&&was.screen!=="agents")S.order=null;
   if(r.graph!==was.graph||r.agent!==was.agent)openChat();
   if(r.screen==="graphs")remember(null);
@@ -52,6 +52,11 @@ function lastRoute(){
   if(!v||typeof v.graph!=="string")return null;
   return {screen:Number.isInteger(v.agent)?"chat":"agents",graph:v.graph,agent:Number.isInteger(v.agent)?v.agent:null};
 }
+
+// Which of a graph's tabs was chosen last (mobile spec 11.1).
+const SUBS=["agents","map","timeline"];
+function chooseSub(sub){S.sub=sub;try{localStorage.setItem("wovi.sub",sub);}catch(e){}}
+function lastSub(){try{return SUBS.find(sub=>localStorage.getItem("wovi.sub")===sub)||"agents";}catch(e){return "agents";}}
 
 // ── looking ──
 async function lookAtGraphs(){
@@ -82,7 +87,7 @@ async function lookAtBrief(){
   if(S.closed){S.brief=null;S.tag="";return true;}
   // The backend was started again: its log is read from the start.
   if(S.startedMs!==null&&j.started_ms!==S.startedMs){log.loaded=false;log.entries=[];timeline.loaded=false;}
-  S.brief=j;S.tag=j.tag;S.startedMs=j.started_ms;S.asks=j.questions;checkBuild(j.build);
+  S.brief=j;S.tag=j.tag;noteAnswers();S.startedMs=j.started_ms;S.asks=j.questions;checkBuild(j.build);
   if(agent!==null&&!j.node){toast("없어진 에이전트예요");go({screen:"agents",graph,agent:null},true);return false;}
   return true;
 }
@@ -103,7 +108,8 @@ async function lookAtScreen(){
   if(due&&S.route.graph!==null&&!(S.phone&&lists)&&await lookAtBrief()&&S.brief){
     S.briefAt=Date.now();
     if(timelineShown())await lookAtTimeline();
-    if(chatShown()&&nodeShown())await lookAtLog(nodeShown());
+    if(mapShown())await lookAtMap();
+    if(chatShown()&&nodeShown()){const graph=S.route.graph,n=agentShown();await lookAtLog(nodeShown());if(S.route.graph===graph&&agentShown()===n&&chatShown())sawAnswers(n);}
   }
   if(term)await pollTerm();
   render();
@@ -117,10 +123,10 @@ function clearScreen(){
   closeDialogs();
   S.route={screen:"graphs",graph:null,agent:null};history.replaceState(null,"","#/");
   Object.assign(S,{tab:"log",sub:"agents",graphs:null,graphsAt:0,brief:null,tag:"",closed:null,order:null,startedMs:null,briefAt:0,asks:0});
-  timeline=emptyTimeline();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();
+  timeline=emptyTimeline();plan=emptyPlan();latest=new Map();seen=null;tops.clear();archivedOpen=false;inboxKey=null;cards.clear();canceled.clear();retryIds.clear();
   openChat();
-  for(const id of ["askBand","chatBand"])band($(id),null);
-  for(const id of ["questions","v-graphs","graphPick","v-closed","agents","timeline","nodeBar","queue","sheet","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
+  for(const id of ["askBand","chatBand","mapBand"])band($(id),null);
+  for(const id of ["questions","v-graphs","graphPick","v-closed","agents","timeline","mapBox","mapPanel","nodeBar","queue","sheet","confirmText","toast"]){$(id).replaceChildren();delete $(id).dataset.key;}
   render();
 }
 
@@ -133,7 +139,7 @@ function setHead(){
   if(title.dataset.key!==key){title.dataset.key=key;if(text===null)title.replaceChildren("Wovi ",el("span",null,S.phone?"":"원격"));else title.replaceChildren(text);}
   $("titleBadge").replaceChildren(...(S.phone&&r.screen==="chat"&&n?[badge(n)]:[]));
   $("back").hidden=!S.phone||r.screen==="graphs"||r.screen==="questions";
-  $("more").hidden=S.phone?r.screen==="chat"||r.screen==="questions":!limited();
+  $("more").hidden=S.phone?r.screen==="questions":!limited();
   $("stopOne").hidden=!(S.phone&&r.screen==="chat"&&n&&n.status==="running");
   $("stopAll").hidden=S.phone;
   $("stats").textContent=S.phone||!S.brief?"":`에이전트 ${S.brief.nodes.length} · 실행 중 ${S.brief.nodes.filter(x=>x.status==="running").length} · 턴 ${S.brief.max_total_turns===__UNLIMITED__?S.brief.total_turns:`${S.brief.total_turns}/${S.brief.max_total_turns}`}`;
@@ -146,7 +152,8 @@ function showViews(){
   $("v-graphs").hidden=!(p&&r.screen==="graphs");
   $("subTabs").hidden=!(p&&r.screen==="agents"&&!closed);
   $("side").hidden=p&&!(r.screen==="agents"&&S.sub==="agents"&&!closed);
-  $("work").hidden=p&&!showClosed&&(r.screen==="graphs"||r.screen==="agents"&&S.sub==="agents");
+  $("v-map").hidden=!mapShown();
+  $("work").hidden=p&&!showClosed&&(r.screen==="graphs"||r.screen==="agents"&&S.sub!=="timeline");
   $("v-closed").hidden=!showClosed;
   for(const v of ["log","timeline","term","ask"])$("v-"+v).hidden=showClosed||v!==view;
   $("bottom").hidden=!p||r.screen==="chat";
@@ -164,8 +171,19 @@ function render(){
   renderClosed();renderAgents();
   band($("pausedBand"),S.phone&&S.brief&&S.brief.paused?{text:"그래프가 멈춰 있어요",button:"이어서 진행"}:null,goOn);
   if(timelineShown())renderTimeline();
+  renderMap();backToPlace();
   if(!S.phone)renderNodeBar();
   if(!$("v-log").hidden){renderChatBand();renderQueue();renderComposer();renderLog();keepEnd();}
+}
+// Where each of a graph's tabs was scrolled to: one that isn't shown loses that.
+const tops=new Map(),shownTabs=new Set();
+for(const id of ["agents","timeline","mapScroll"])$(id).addEventListener("scroll",()=>{if(shownTabs.has(id)&&$(id).clientHeight)tops.set(id,$(id).scrollTop);});
+function backToPlace(){
+  const shows={agents:!$("side").hidden,timeline:timelineShown(),mapScroll:mapShown()};
+  for(const id in shows){
+    if(!shows[id])shownTabs.delete(id);
+    else if(!shownTabs.has(id)){shownTabs.add(id);$(id).scrollTop=tops.get(id)||0;}
+  }
 }
 function renderNodeBar(){
   const bar=$("nodeBar"),n=agentShown(),node=nodeShown();
@@ -204,7 +222,9 @@ $("stopOne").onclick=async()=>{
   if(await confirmBox("지금 턴과 대기 중인 요청, 하위 에이전트가 모두 멈춰요. 중지할까요?","중지"))act("POST",graphPath(graph,`node/${agent}/stop`),{},"중지했어요");
 };
 $("more").onclick=()=>{
-  const d=$("sheet");d.replaceChildren();
+  const d=$("sheet"),n=agentShown();d.replaceChildren();
+  // What the list has no room for (mobile spec 11.5).
+  if(S.phone&&S.route.screen==="chat"&&n)d.append(el("b",null,n.name),el("p",null,`실행 환경: ${n.runtime_label}`));
   if(S.phone&&S.route.screen==="agents"&&!S.closed)d.append(needs(button("danger","■ 모두 중지",()=>{d.close();stopAll();})));
   d.append(el("p",null,"터미널, 세션 초기화, 에이전트 추가는 PC에서 할 수 있어요"));
   // Also while the PC can't be reached: then only this phone forgets.
@@ -224,7 +244,7 @@ async function disconnect(){
 for(const id of ["stopAll","stopOne","addAgent"])needs($(id));
 $("back").onclick=back;
 for(const b of document.querySelectorAll("#bottom button"))b.onclick=()=>go({screen:b.dataset.to,graph:null,agent:null});
-for(const b of document.querySelectorAll("#subTabs button"))b.onclick=()=>{S.sub=b.dataset.sub;render();kick();};
+for(const b of document.querySelectorAll("#subTabs button"))b.onclick=()=>{chooseSub(b.dataset.sub);render();kick();};
 for(const b of document.querySelectorAll(".tab"))b.onclick=()=>{
   // Leaving the questions: what was answered or closed here has been seen.
   if(S.tab==="ask"&&b.dataset.tab!=="ask")dropDoneCards();
@@ -278,7 +298,7 @@ function setLayout(){
   if(timelineToo){S.sub="timeline";render();}
   return true;
 }
-function refit(){noteScroll();growComposer();}
+function refit(){noteScroll();growComposer();renderMap();}
 PHONE.addEventListener("change",setLayout);
 window.addEventListener("resize",refit);
 // iOS has no `interactive-widget`: the keyboard covers the page, and only `visualViewport` says
@@ -293,7 +313,7 @@ function fitKeyboard(){
 if(window.visualViewport){visualViewport.addEventListener("resize",fitKeyboard);visualViewport.addEventListener("scroll",fitKeyboard);fitKeyboard();}
 
 (function start(){
-  S.phone=PHONE.matches;
+  S.phone=PHONE.matches;S.sub=lastSub();
   // What an earlier connection left in this tab isn't for the next one.
   if(PHONE_PORT&&!device)forget(null);
   if(openedWith)showConnect({code:openedWith.code});

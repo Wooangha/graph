@@ -95,7 +95,7 @@ async 4(g){
     assert.deepEqual(await looks(p),[],`펼친 단계 ${w}×${h}`);if(w===390)await p.shot("390-채팅-펼친-단계");
     await go(p,`#/g/${g.shop}`);await p.shows("#agents","head");await p.tap("#subTabs button","타임라인");await p.shows("#timeline","응답함");
     assert.deepEqual(await looks(p),[],`타임라인 ${w}×${h}`);if(w<=390)await p.shot(`${w}-타임라인`);
-    await p.tap("#subTabs button","에이전트");await p.tap("#more");await p.shows("#sheet",/Wovi \d/);
+    await p.tap("#subTabs button","목록");await p.tap("#more");await p.shows("#sheet",/Wovi \d/);
     assert.deepEqual(await looks(p),[],`더 보기 ${w}×${h}`);if(w===390)await p.shot("390-더-보기");
     await p.tap("#sheet button","닫기");
   }
@@ -120,6 +120,7 @@ async 5(g){
   await p.shows("#v-graphs","실행 중 1",9000);assert.equal(taps,0);
   await tap("#v-graphs button","웹 상점");await p.shows("#agents","번째 파일을 살펴봐요",9000);assert.equal(taps,1);
   await tap("#agents button","dev");await p.shows("#log",/작업 \d+단계/);assert.equal(taps,2);
+  await p.size(320,640);assert.deepEqual(await looks(p),[]);await p.shot("320-실행-중-채팅");await p.size(390,844);
   // Talk: graph, agent, the box, send.
   await go(p,"#/");await p.shows("#v-graphs","웹 상점");taps=0;
   await tap("#v-graphs button","웹 상점");await tap("#agents button","design");await tap("#msg");await p.type("네 번에 말 걸기");await tap("#send");assert.equal(taps,4);

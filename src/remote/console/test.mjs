@@ -247,7 +247,9 @@ class FakeElement{
   contains(){return false;}
   querySelector(){return null;}
   querySelectorAll(){return [];}
-  setAttribute(){} removeAttribute(){} addEventListener(){} focus(){} blur(){}
+  setAttribute(k,v){if(k==="class")this.className=v;else this.attrs={...this.attrs,[k]:v};} removeAttribute(){} addEventListener(){} focus(){} blur(){}
+  // Every button in it, in the order Tab goes.
+  buttons(){return this.childNodes.flatMap(c=>c.tag==="button"?[c]:c.buttons());}
   showModal(){this.open=true;}
   close(v){this.open=false;this.returnValue=v;if(this.onclose)this.onclose();}
   find(text){return this.childNodes.map(c=>c.tag==="button"&&c.textContent===text?c:c.find(text)).find(Boolean)||null;}
@@ -268,13 +270,13 @@ async function openPage({hash,answer,phone=true,session=new Map(),local=new Map(
     sessionStorage:storage(session),localStorage:storage(local),navigator:{onLine:true,userAgent:"Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0",maxTouchPoints:0},innerWidth:390,
     setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length;},clearTimeout:t=>{if(timers[t-1])timers[t-1][0]=null;},
     matchMedia:q=>({matches:q.includes("max-width")?phone:false,addEventListener(){}}),
-    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),querySelectorAll:()=>[],addEventListener:listen},
+    document:{hidden:false,activeElement:null,body:get("body"),documentElement:new FakeElement("html"),getElementById:get,createElement:t=>new FakeElement(t),createElementNS:(_,t)=>new FakeElement(t),querySelectorAll:()=>[],addEventListener:listen},
     addEventListener:listen,
     fetch:async(url,o)=>{const body=o.body?JSON.parse(o.body):undefined;calls.push({method:o.method,path:url,body,auth:o.headers.Authorization||null});const a=await answer(o.method,url,body,o.headers.Authorization);return {status:a.status||200,ok:(a.status||200)<300,text:async()=>typeof a.body==="string"?a.body:JSON.stringify(a.body)};},
   };
   world.window=world;
   vm.createContext(world);
-  vm.runInContext(["lib.js","net.js","lists.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
+  vm.runInContext(["lib.js","net.js","lists.js","map.js","chat.js","app.js"].map(n=>read(n,port)).join(""),world);
   // `subtle` answers from another thread.
   const settle=async()=>{for(let k=0;k<(port?12:1);k++){for(let i=0;i<60;i++)await null;await new Promise(r=>port?setTimeout(r,1):setImmediate(r));}};
   await settle();
@@ -826,6 +828,214 @@ test("the master token is never kept for longer than the tab, nor read on the ph
   assert.ok([...w.local.values()].every(v=>!v.includes("mmm")));
   const p=await openPhone(phonePort(),{local:new Map(),session:new Map([["wovi.token",'"master"']]),hash:"?token=master"});
   same(p.calls,[]);assert.equal(p.get("tokModal").classList.contains("on"),false);assert.equal(covered(p),true);
+});
+
+// ── the graph and the list (mobile spec 11.2, 11.5; criteria of 11.9 가) ──
+// The shape of a graph of 20 agents that is in use: `[id, name, x, y, group]`.
+const TWENTY=JSON.parse(read("twenty.json"));
+// What the backend makes of it (`map_parts`).
+function mapOf({agents,groups,edges},rev="r1"){
+  const at=ids=>["2","3"].map(k=>Math.min(...agents.filter(a=>ids.includes(a[0])).map(a=>a[k])));
+  return {rev,groups:groups.map(([id,name,members])=>({id,name,members})),edges,
+    places:[...agents.filter(a=>a[4]==null).map(([id,,x,y])=>[id,x,y]),...groups.map(([id,,members])=>[id,...at(members)])]};
+}
+const loose=(places,edges=[])=>({rev:"r",groups:[],edges,places});
+// Whatever the graph, nothing sticks out or covers another, and it is the same every time.
+function laidOut(map,width,here){
+  const l=lib.mapLayout(map,width,here);
+  assert.equal(JSON.stringify(lib.mapLayout({...map,places:[...map.places].reverse(),edges:[...map.edges]},width,here)),JSON.stringify(l));
+  for(const b of l.boxes){
+    assert.ok(b.x>=16&&b.x+b.w<=width-16&&b.w>=138&&b.y+b.h<=l.height-16,`${b.id} at ${width}`);
+    assert.equal(b.w,l.boxes[0].w);
+    for(const o of l.boxes)if(o!==b)assert.ok(o.x>=b.x+b.w+12||b.x>=o.x+o.w+12||o.y>=b.y+b.h+28||b.y>=o.y+o.h+28,`${b.id} and ${o.id} at ${width}`);
+  }
+  return l;
+}
+// The rows from top to bottom, each from left to right.
+const rowsOf=l=>[...new Set(l.boxes.map(b=>b.y))].sort((a,b)=>a-b).map(y=>l.boxes.filter(b=>b.y===y).sort((a,b)=>a.x-b.x).map(b=>b.id));
+
+test("a graph is laid out top to bottom for its width (criterion 1)",()=>{
+  const map=mapOf(TWENTY);
+  assert.equal(map.places.length,14);assert.equal(map.edges.length,18);
+  const rows=[[28],[1,29],[30,31],[32,33],[34],[2,12],[23,136],[6],[9]];
+  same(rowsOf(laidOut(map,390)),rows);same(rowsOf(laidOut(map,320)),rows);
+  same(rowsOf(laidOut(map,844)),[[28],[1,29,30,31],[32,33,34],[2,12,23,136],[6],[9]]);
+  const l=laidOut(map,390);
+  assert.equal(l.title,null);assert.equal(l.edges.length,18);
+  const of=id=>l.boxes.find(b=>b.id===id);
+  // A row that isn't full is in the middle; a group is as high as its head and members.
+  assert.ok(Math.abs(of(28).x*2+of(28).w-390)<=1);assert.equal(of(28).h,48);assert.equal(of(2).h,44+3*48);
+  same([of(2).members,of(2).leader,of(2).name],[[3,4,5],3,"dev"]);
+});
+
+test("boxes with no edge, turning edges, nine in a layer, nobody (criterion 1)",()=>{
+  // Two layers less than half a card apart are one; its order is the PC's from top to bottom.
+  same(rowsOf(laidOut(loose([[1,0,90],[2,115,10],[3,116,0],[4,40,40],[5,0,40]],[[1,3],[2,3],[4,3],[5,3]]),390)),[[2,4],[5,1],[3]]);
+  const apart=laidOut(loose([[1,0,0],[2,300,0],[3,10,5],[4,900,0],[5,0,90]],[[1,2]]),390);
+  same(rowsOf(apart),[[1],[2],[4,3],[5]]);
+  assert.ok(apart.title>=apart.boxes.find(b=>b.id===2).y+48&&apart.title+20<=apart.boxes.find(b=>b.id===4).y);
+  const none=laidOut(loose([[1,0,0],[2,300,0]]),390);
+  assert.equal(none.title,null);same(rowsOf(none),[[1,2]]);
+  // Both ways is one line with two heads; a ring goes back up.
+  const ring=laidOut(loose([[1,0,0],[2,300,0],[3,600,0]],[[1,2],[2,1],[2,3],[3,1]]),390);
+  same(ring.edges.map(e=>[e.from,e.to,e.two,(e.heads.match(/M/g)||[]).length]),[[1,2,true,2],[2,3,false,1],[3,1,false,1]]);
+  const at=id=>ring.boxes.find(b=>b.id===id),up=ring.edges[2];
+  assert.ok(up.line.startsWith(`M195.5 ${at(3).y}C`)&&up.heads.startsWith(`M195.5 ${at(1).y+48}L`),up.line+up.heads);
+  // Side by side: out of one's side into the other's.
+  const [a,b]=laidOut(loose([[1,0,0],[2,0,50]],[[2,1]]),390).boxes,side=lib.edgeLine(b,a,false);
+  assert.equal(side.line,`M${b.x} ${b.y+24}L${a.x+a.w+7} ${a.y+24}`);
+  const nine=[...Array(9)].map((_,i)=>[i+1,0,i*100]),fan=nine.slice(1).map(([id])=>[1,id]);
+  for(const [width,want] of [[320,2],[390,2],[844,4],[300,1],[2000,4]]){const l=laidOut(loose(nine,fan),width);same(rowsOf(l).map(r=>r.length),[...Array(Math.floor(9/want)).fill(want),...(9%want?[9%want]:[])]);}
+  same(lib.mapLayout(loose([]),390),{width:390,height:0,title:null,boxes:[],edges:[]});
+  // The archived are left out, and a group or an edge nobody is left at.
+  const map=mapOf(TWENTY),all=new Set(TWENTY.agents.map(a=>a[0]));
+  same(lib.mapLayout(map,390,new Set()).boxes,[]);
+  for(const id of [3,7,8,28])all.delete(id);
+  const some=laidOut(map,390,all);
+  assert.ok(!some.boxes.some(b=>b.id===6||b.id===28)&&some.edges.every(e=>e.from!==6&&e.to!==6&&e.from!==28));
+  same(some.boxes.find(b=>b.id===2).members,[4,5]);
+  assert.notEqual(some.title,null);
+});
+
+test("one line about an agent, and how long ago",()=>{
+  for(const [n,line] of [[{asks:"바꿀까요?"},"질문: 바꿀까요?"],[{now:"시험을 돌려요"},"시험을 돌려요"],[{last:"통과"},"통과"],[{},null]])assert.equal(lib.agentLine(n),line);
+  const now=1e12,min=60000;
+  same([0,59e3,-5000,14*min,59*min,60*min,47*60*min/2,48*60*min].map(ms=>lib.agoShort(now-ms,now)),["방금","방금","방금","14분","59분","1시간","23시간","2일"]);
+  for(const bad of [null,"","x","1","{}",'{"since":"x","graphs":{}}','{"since":1}'])assert.equal(lib.readSeen(bad),null,bad);
+  const seen=lib.readSeen('{"since":100,"graphs":{"g1":{"7":200}}}');
+  same([["g1",7,200],["g1",7,201],["g1",8,100],["g1",8,101],["g2",7,150]].map(a=>lib.isNewAnswer(seen,...a)),[false,true,false,true,true]);
+});
+
+// The graph of 20 in `brief` and `map`; `nodes`: what is so of some agent now.
+function twenty(){
+  const s={map:mapOf(TWENTY),nodes:{},live:undefined,paused:false,fail:null,asked:0,archived:[]};
+  s.answer=async(method,path)=>{
+    if(path==="/api/graphs")return {body:{index:{graphs:[{id:"g1",name:"g1"},{id:"g2",name:"g2"}],active_graph:"g1"},status:{g1:{},g2:{}},started_ms:5,inbox_rev:1}};
+    const id=Number((path.match(/node=(\d+)/)||[])[1]);
+    if(path.includes("/brief"))return {body:{open:true,tag:"t"+Math.random(),build:"b1",started_ms:5,name:"그래프",paused:s.paused,total_turns:1,max_total_turns:9,questions:0,inbox_rev:1,map:s.map.rev,live:s.live,
+      nodes:TWENTY.agents.map(([id,name])=>({id,name,runtime_label:"Claude",status:"idle",...(s.archived.includes(id)?{archived:true}:{}),...s.nodes[id]})),
+      ...(id?{node:{id,log_next_seq:0,running_from:null,usage:{},draft:null,waiting:[],questions:[],retry_request:null}}:{})}};
+    if(path.endsWith("/map")){s.asked++;if(s.fail)return s.fail();return {body:s.map};}
+    if(path.includes("/log?"))return {body:{entries:[],next_seq:0,older:false,reset:false,dropped_entries:0}};
+    if(path.includes("/requests?"))return {body:{requests:[],older:false}};
+    return {body:{ok:true}};
+  };
+  return s;
+}
+const inMap=(p,name)=>p.get("mapBox").buttons().find(b=>(b.attrs["aria-label"]||"").startsWith(name+","));
+async function openMap(b,local=new Map([["wovi.sub","map"]])){
+  const p=await openPage({hash:"#/g/g1",answer:b.answer,local});
+  p.get("mapBox").clientWidth=390;p.get("mapScroll").clientHeight=600;await p.look();return p;
+}
+
+test("the graph is asked for once, and a state moves nothing (criterion 5)",async()=>{
+  const b=twenty(),p=await openMap(b);
+  assert.equal(b.asked,1);
+  same(p.get("mapBox").buttons().map(x=>x.attrs["aria-label"]).slice(0,3),["moderator, 대기","head, 대기","idea-claude, 대기"]);
+  const head=inMap(p,"head"),core=inMap(p,"dev-core"),places=()=>JSON.stringify(p.get("mapBox").childNodes.map(c=>({...c.style})));
+  const was=places();
+  b.nodes={1:{status:"running",now:"답을 쓰는 중"},4:{status:"waiting",waiting_for_user:true,asks:"바꿀까요?"}};b.live=[[1,2]];
+  for(let i=0;i<5;i++)await p.look();
+  assert.equal(b.asked,1);assert.equal(places(),was);
+  assert.equal(inMap(p,"head"),head);assert.equal(head.textContent,"head실행 중답을 쓰는 중");
+  assert.equal(core.attrs["aria-label"],"dev-core, 질문 대기, dev 그룹");
+  assert.equal(inMap(p,"dev-lead").childNodes[0].childNodes[0].textContent,"★ dev-lead");
+  const lines=()=>p.get("mapBox").childNodes[0].childNodes.map(g=>g.className);
+  assert.equal(lines().filter(c=>c==="edge live").length,1);
+  // Somebody archived goes, without another `map`; and another `rev` is asked for once.
+  b.archived=[29];await p.look();
+  assert.equal(inMap(p,"idea-claude"),undefined);assert.equal(b.asked,1);
+  b.map={...b.map,rev:"r2",edges:b.map.edges.slice(1)};await p.look();await p.look();
+  assert.equal(b.asked,2);assert.equal(lines().length,16);
+});
+
+test("choosing in the graph, and going from one to the next",async()=>{
+  const b=twenty();b.nodes={1:{status:"running",now:"답을 쓰는 중"},3:{last:"다 했어요",line_ms:5}};
+  const p=await openMap(b),panel=p.get("mapPanel"),pressed=()=>p.get("mapBox").buttons().filter(x=>x.attrs["aria-pressed"]==="true").map(x=>x.attrs["aria-label"]);
+  assert.equal(panel.hidden,true);
+  inMap(p,"head").onclick();
+  assert.equal(panel.hidden,false);same(pressed(),["head, 실행 중"]);
+  assert.equal(panel.textContent,"head실행 중×Claude답을 쓰는 중보내는 곳designdevqareleasedev-bclaude-2받는 곳moderator채팅 열기");
+  // A group is led to by its head, and has its members where an agent has its chat.
+  panel.find("dev").onclick();
+  same(pressed(),["dev 그룹, 3명"]);
+  assert.equal(panel.textContent,"dev3명×그룹보내는 곳designqa받는 곳head멤버dev-leaddev-coredev-ui");
+  panel.find("dev-lead").onclick();
+  same(pressed(),["dev-lead, 대기, dev 그룹"]);
+  assert.equal(panel.textContent,"dev-lead대기×Claude · dev 그룹다 했어요보내는 곳designqa받는 곳head채팅 열기");
+  // What isn't joined to it is dimmed.
+  const dim=p.get("mapBox").childNodes.filter(c=>c.classList.contains("dim")).length;
+  assert.equal(dim,14-4);
+  await p.hear("keydown",{key:"Escape"});
+  assert.equal(panel.hidden,true);same(pressed(),[]);
+  // The chat, and back to the same.
+  inMap(p,"claude-2").onclick();panel.find("채팅 열기").onclick();await p.settle();
+  assert.equal(p.world.location.hash,"#/g/g1/a/23");
+  await goTo(p,"#/g/g1");
+  assert.equal(p.get("v-map").hidden,false);same(pressed(),["claude-2, 대기"]);
+  // The chat's own `⋯` says what runs it.
+  await goTo(p,"#/g/g1/a/23");await p.press("more");
+  assert.equal(p.get("more").hidden,false);assert.match(p.get("sheet").textContent,/^claude-2실행 환경: Claude터미널/);
+  await goTo(p,"#/g/g1");
+  // It is gone: so is the panel.
+  b.archived=[23];await p.look();
+  assert.equal(panel.hidden,true);
+  // Nobody is joined to it.
+  b.map={...b.map,rev:"r3",edges:[]};await p.look();inMap(p,"head").onclick();
+  assert.match(panel.textContent,/연결된 곳이 없어요채팅 열기$/);
+});
+
+test("the graph while it can't be had",async()=>{
+  const b=twenty();b.fail=()=>({status:500,body:{error:"x"}});
+  const p=await openMap(b),box=p.get("mapBox");
+  assert.equal(box.textContent,"그래프를 받지 못했어요다시 시도");
+  assert.equal(p.get("connBand").textContent,"","the backend answers");
+  b.fail=null;box.find("다시 시도").onclick();await p.settle();
+  assert.ok(inMap(p,"head"));
+  // With a picture there, it stays.
+  b.fail=()=>{throw new TypeError("network");};b.map={...b.map,rev:"r2"};await p.look();
+  assert.ok(inMap(p,"head"));
+  b.paused=true;await p.look();assert.match(p.get("mapBand").textContent,/그래프가 멈춰 있어요이어서 진행/);
+  b.archived=TWENTY.agents.map(a=>a[0]);await p.look();
+  assert.equal(box.textContent,"에이전트가 없어요");
+});
+
+test("the tab chosen last is the one every graph opens with",async()=>{
+  const b=twenty(),local=new Map(),p=await openPage({hash:"#/g/g1",answer:b.answer,local});
+  assert.equal(p.get("side").hidden,false);assert.equal(p.get("v-map").hidden,true);
+  assert.equal(b.asked,0,"only for who looks at it");
+  vm.runInContext('chooseSub("timeline")',p.world);
+  await goTo(p,"#/");await goTo(p,"#/g/g2");
+  assert.equal(p.get("side").hidden,true);assert.equal(p.get("v-timeline").hidden,false);
+  const again=await openPage({hash:"#/g/g1",answer:b.answer,local});
+  assert.equal(again.get("v-timeline").hidden,false);
+  local.set("wovi.sub","none");
+  assert.equal((await openPage({hash:"#/g/g1",answer:b.answer,local})).get("side").hidden,false);
+  assert.equal((await openPage({hash:"#/g/g1",answer:b.answer,local:new Map([["wovi.sub","map"]]),phone:false})).get("v-map").hidden,true,"not on a wide page");
+});
+
+test("a new answer has its mark until its chat was seen (criterion 6)",async()=>{
+  const b=twenty(),local=new Map(),clock={now:1e12};
+  const marks=p=>p.get("agents").buttons().filter(r=>r.childNodes[0].childNodes[0].childNodes[0].className==="new").map(r=>r.dataset.id);
+  b.nodes={1:{last:"옛 답",line_ms:1e12-5},3:{last:"때를 모르는 답"}};
+  const p=await openPage({hash:"#/g/g1",answer:b.answer,local,clock});
+  same(marks(p),[]);
+  clock.now+=60000;b.nodes={1:{last:"새 답",line_ms:1e12+30000},3:{last:"때를 모르는 답"},4:{last:"다른 답",line_ms:1e12+40000}};await p.look();
+  same(marks(p),[1,4]);
+  const row=p.get("agents").buttons().find(r=>r.dataset.id===1);
+  assert.equal(row.childNodes[0].childNodes[0].childNodes[0].attrs["aria-label"],"새 답");
+  assert.equal(row.textContent,"head대기새 답방금");
+  // At work again: what it said before is still not seen.
+  b.nodes[1]={status:"running",now:"시험을 돌려요",queued:2};await p.look();
+  same(marks(p),[1,4]);
+  assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===1).textContent,"head대기열 2실행 중시험을 돌려요");
+  await goTo(p,"#/g/g1/a/1");await goTo(p,"#/g/g1");
+  same(marks(p),[4]);
+  // Another page of this phone knows it too; one that is new here starts anew.
+  b.nodes[1]={last:"새 답",line_ms:1e12+30000};
+  same(marks(await openPage({hash:"#/g/g1",answer:b.answer,local,clock})),[4]);
+  same(marks(await openPage({hash:"#/g/g1",answer:b.answer,clock})),[]);
+  assert.equal(p.get("agents").buttons().find(r=>r.dataset.id===5).textContent,"dev-ui대기Claude");
 });
 
 let failed=0;

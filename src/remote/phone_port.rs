@@ -419,6 +419,7 @@ impl PhonePort {
                 Ok(json!({ "ok": true }))
             }
             Asked::Brief(graph) => Ok(brief_of(&brief(hub, graph, query)?)),
+            Asked::Map(graph) => Ok(map_of(&map(&loaded(hub, graph)?.rt.lock()))),
             Asked::Requests(graph) => {
                 let page = requests_page(&loaded(hub, graph)?.rt, query)?;
                 Ok(json!({ "requests": each(&page["requests"], card), "older": page["older"] }))
@@ -524,6 +525,7 @@ enum Asked<'a> {
     Me,
     Open(&'a str),
     Brief(&'a str),
+    Map(&'a str),
     Requests(&'a str),
     Request(&'a str, &'a str),
     Log(&'a str, &'a str),
@@ -553,6 +555,7 @@ impl<'a> Asked<'a> {
             (Delete, ["api", "phone", "me"]) => Self::Me,
             (Post, ["api", "g", graph, "open"]) => Self::Open(graph),
             (Get, ["api", "g", graph, "brief"]) => Self::Brief(graph),
+            (Get, ["api", "g", graph, "map"]) => Self::Map(graph),
             (Get, ["api", "g", graph, "requests"]) => Self::Requests(graph),
             (Get, ["api", "g", graph, "request", id]) => Self::Request(graph, id),
             (Get, ["api", "g", graph, "node", id, "log"]) => Self::Log(graph, id),
@@ -774,6 +777,8 @@ fn brief_of(v: &Value) -> Value {
             "max_total_turns",
             "questions",
             "inbox_rev",
+            "map",
+            "live",
         ],
     );
     let row = [
@@ -789,6 +794,9 @@ fn brief_of(v: &Value) -> Value {
         "retry_at_ms",
         "turns",
         "now",
+        "asks",
+        "last",
+        "line_ms",
     ];
     within(&mut out, v, "nodes", |nodes| each(nodes, |n| pick(n, &row)));
     within(&mut out, v, "node", |n| {
@@ -800,6 +808,14 @@ fn brief_of(v: &Value) -> Value {
         }
         chat
     });
+    out
+}
+
+/// How the graph is laid out: nothing of an agent but its number, and of a group its name and
+/// members (spec 11.2).
+fn map_of(v: &Value) -> Value {
+    let mut out = pick(v, &["rev", "edges", "places"]);
+    within(&mut out, v, "groups", |groups| each(groups, |g| pick(g, &["id", "name", "members"])));
     out
 }
 

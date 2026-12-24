@@ -120,6 +120,14 @@ pub(super) fn route<'a>(
         }
         // What the console asks for every few seconds. Here too: it must not load the graph.
         (Get, ["api", "g", gid, "brief"]) => return brief(hub, gid, query),
+        // How the graph is laid out, when `brief` says that changed. It must not load the graph either.
+        (Get, ["api", "g", gid, "map"]) => {
+            let loaded = hub.loaded(gid).ok_or_else(|| match hub.index().graph(gid) {
+                Some(_) => api_err(409, "the graph isn't open"),
+                None => api_err(404, format!("unknown graph {gid:?}")),
+            })?;
+            return Ok(map(&loaded.rt.lock()));
+        }
         // The only way for a screen to open a graph: that may start its agents (mobile spec 3.1).
         (Post, ["api", "g", gid, "open"]) => {
             if hub.index().graph(gid).is_none() {

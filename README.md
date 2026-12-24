@@ -266,6 +266,12 @@ The phone opens Wovi in its browser. Nothing of Wovi is put on the public intern
 2. On the card, press **켜기**. It shows one command, like `tailscale serve --bg --https=443 http://127.0.0.1:7879`, with `sudo` in front on Linux, where Tailscale lets only root change this. Copy it and run it once in a terminal **on the PC**: **터미널 열기** opens one there, also over SSH. The first time, Tailscale may ask you to allow HTTPS; **the PC's name is then in a public certificate log**, so rename it in Tailscale first if the name tells too much.
 3. When the card says **준비됐어요**, press **휴대폰 연결** and point the phone's camera at the QR code. On the phone, press **연결하기**. The code works once, for five minutes. You can also open the address on the phone and type the eight letters.
 
+**On the phone:** **홈** lists the graphs and **질문** what waits for your answer. A graph has three tabs, and opens with the one you used last:
+
+- **목록**: the agents, those that wait for you on top. Each has one line: its question, what it does now, or the first line of its last answer and how long ago that was. A blue dot marks an answer you haven't seen on this phone.
+- **그래프**: who is connected to whom, laid out again to fit the phone: left to right on the PC is top to bottom here. Lines with work going on are orange. Tap an agent or a group for what it sends to and gets from, and **채팅 열기**. Editing the graph stays on the PC.
+- **타임라인**: the requests, newest first.
+
 **A connected phone can run commands on the PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
 
 - **Disconnecting:** **끊기** next to the phone on the card works at once. On the phone it is **⋯ → 이 기기 연결 끊기**. What the phone already did stays done, and messages it left waiting still run. A phone that isn't used for 30 days is disconnected.
@@ -333,6 +339,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 백엔드 · 백엔드 종료 | Backend · stop the backend |
 | SSH 머신 추가 · 이 PC에 원격 접속 · 원격 백엔드 종료 | Add an SSH machine · remote access to this PC · stop the remote backend |
 | 휴대폰에서 보기 · 휴대폰 연결 · 끊기 | See it on your phone (the card) · connect a phone · disconnect it |
+| 홈 · 목록 · 그래프 (phone) | The list of graphs · a graph's agents as a list · the same as boxes and lines |
 | 연결하기 · 이 기기 연결 끊기 | On the phone: connect · disconnect this device |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 | 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |

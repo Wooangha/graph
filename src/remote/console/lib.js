@@ -292,3 +292,75 @@ function requestsToRead(cards){
   const open=cards.findLastIndex(r=>r.status==="Open");
   return open<30?30:Math.min(open+6,200);
 }
+
+// ── the graph and the list (mobile spec 11.2, 11.5) ──
+// `14분`: how long ago, for the end of a line.
+function agoShort(ms,now){const said=agoMin(ms,now);return said===null?"방금":said.replace(" 전","");}
+// What a phone's list says about an agent: its question, else what it does, else what it said last.
+function agentLine(n){return n.asks!=null?`질문: ${n.asks}`:n.now!=null?n.now:n.last!=null?n.last:null;}
+// Which answers this phone has seen (`wovi.seen`): for each agent when the last one was made that
+// its chat showed. `since`: when this was first opened here; nothing from before it is new.
+function readSeen(text){
+  let v=null;try{v=JSON.parse(text);}catch(e){}
+  return v&&Number.isFinite(v.since)&&v.graphs&&typeof v.graphs==="object"?{since:v.since,graphs:v.graphs}:null;
+}
+function isNewAnswer(seen,graph,agent,ms){
+  const of=seen.graphs[graph]||{};
+  return ms>(Number.isFinite(of[agent])?of[agent]:seen.since);
+}
+// Where everything of the graph goes on a screen this wide. A box is a group, or an agent in none;
+// `here` has the agents that aren't archived. The PC's left to right is top to bottom here: boxes
+// whose places there are less than half a card apart make a layer, and a layer has as many rows as
+// it needs. Nothing about an agent's state is known here, so no change of it moves a box.
+const MAP={side:16,gap:12,rowGap:28,slot:150,most:4,near:116,head:44,agent:48,title:36,arrow:7};
+function mapLayout(map,width,here){
+  const groups=new Map(map.groups.map(g=>[g.id,g])),boxes=[];
+  for(const [id,x,y] of map.places){
+    const g=groups.get(id),members=(g?g.members:[id]).filter(m=>!here||here.has(m));
+    if(members.length)boxes.push({id,members,name:g?g.name:null,leader:g?g.members[0]:null,pc:{x,y}});
+  }
+  const by=new Map(boxes.map(b=>[b.id,b])),edges=new Map();
+  for(const [from,to] of map.edges){
+    if(from===to||!by.has(from)||!by.has(to))continue;
+    const back=edges.get(`${to} ${from}`);
+    if(back)back.two=true;else edges.set(`${from} ${to}`,{from,to,two:false});
+  }
+  const joined=new Set([...edges.values()].flatMap(e=>[e.from,e.to]));
+  const across=(a,b)=>a.pc.x-b.pc.x||a.pc.y-b.pc.y||a.id-b.id,down=(a,b)=>a.pc.y-b.pc.y||a.id-b.id;
+  const layers=[];
+  for(const b of boxes.filter(b=>joined.has(b.id)).sort(across)){
+    const last=layers[layers.length-1];
+    if(last&&b.pc.x-last[0].pc.x<MAP.near)last.push(b);else layers.push([b]);
+  }
+  const inRow=Math.min(Math.max(Math.floor((width-2*MAP.side+MAP.gap)/MAP.slot),1),MAP.most);
+  const w=Math.floor((width-2*MAP.side-MAP.gap*(inRow-1))/inRow);
+  const placed=[];let y=MAP.side;
+  const put=layer=>{
+    layer.sort(down);
+    for(let i=0;i<layer.length;i+=inRow){
+      const row=layer.slice(i,i+inRow),wide=row.length*w+(row.length-1)*MAP.gap;
+      row.forEach((b,k)=>{
+        Object.assign(b,{x:Math.round((width-wide)/2)+k*(w+MAP.gap),y,w,h:(b.name===null?0:MAP.head)+b.members.length*MAP.agent});
+        placed.push(b);
+      });
+      y+=Math.max(...row.map(b=>b.h))+MAP.rowGap;
+    }
+  };
+  layers.forEach(put);
+  const alone=boxes.filter(b=>!joined.has(b.id));let title=null;
+  if(alone.length){if(layers.length){title=y;y+=MAP.title;}put(alone);}
+  return {width,height:placed.length?y-MAP.rowGap+MAP.side:0,title,boxes:placed,edges:[...edges.values()].map(e=>({...e,...edgeLine(by.get(e.from),by.get(e.to),e.two)}))};
+}
+// An edge's line and arrow heads, as SVG paths: out of the bottom into the top of a box below, out
+// of the top into the bottom of one above, and sideways in a row.
+function edgeLine(a,b,two){
+  const n=MAP.arrow,mid=o=>o.x+o.w/2;
+  const head=(x,y,dx,dy)=>`M${x} ${y}L${x-dx*n-dy*n/1.6} ${y-dy*n-dx*n/1.6}L${x-dx*n+dy*n/1.6} ${y-dy*n+dx*n/1.6}Z`;
+  if(a.y===b.y){
+    const d=b.x>a.x?1:-1,y=a.y+Math.min(a.h,b.h)/2,from=d>0?a.x+a.w:a.x,to=d>0?b.x:b.x+b.w;
+    return {line:`M${from+(two?d*n:0)} ${y}L${to-d*n} ${y}`,heads:head(to,y,d,0)+(two?head(from,y,-d,0):"")};
+  }
+  const d=b.y>a.y?1:-1,from=d>0?a.y+a.h:a.y,to=d>0?b.y:b.y+b.h,bend=d*Math.min(60,Math.abs(to-from)/2);
+  const start=from+(two?d*n:0),end=to-d*n;
+  return {line:`M${mid(a)} ${start}C${mid(a)} ${start+bend} ${mid(b)} ${end-bend} ${mid(b)} ${end}`,heads:head(mid(b),to,0,d)+(two?head(mid(a),from,0,-d):"")};
+}
