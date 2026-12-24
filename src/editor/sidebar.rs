@@ -8,6 +8,7 @@ use gpui::{
 use crate::model::{GroupKind, LimitKind, Runtime};
 use std::rc::Rc;
 
+use crate::codex_limits::{self, LimitResets};
 use crate::quota::{self, QuotaInfo};
 use crate::quota_ahead;
 use crate::runtime::{JoinedMessages, Status, Usage};
@@ -1392,6 +1393,7 @@ impl GraphEditor {
                             text
                         })
                     });
+                    let used_up = codex_limits::used_up(&q.windows);
                     let counts: Vec<_> = q.counts.into_iter().map(count_tile).collect();
                     let age = q.observed_at.map(|at| format!("{} 기준", quota::age_text(at, now)));
                     let tiles: Vec<_> = q
@@ -1423,7 +1425,7 @@ impl GraphEditor {
                         )
                         .child(div().flex().flex_col().children(tiles).children(counts))
                         .children(warnings)
-                        .when_some(q.note, |d, n| d.child(div().text_xs().text_color(rgb(AMBER)).child(n)))
+                        .children(account_lines(q.note, q.resets, used_up, now))
                 }
                 QuotaInfo::Missing(why) => div()
                     .flex()
@@ -1479,7 +1481,7 @@ impl GraphEditor {
                         div()
                             .text_xs()
                             .text_color(rgb(FAINT))
-                            .child("CLI의 로컬 기록만 읽어요 · 모델 호출이나 한도 소모 없음"),
+                            .child("CLI가 알려 준 값이에요 · 모델 호출이나 한도 소모 없음"),
                     ),
             )
     }
@@ -3346,6 +3348,164 @@ impl GraphEditor {
         let e =
             self.dropdown(format!("{key}-effort"), effort_opts, effort, set_effort, effort_tip, disabled_reason, cx);
         (m, e)
+    }
+}
+
+/// Below an account's bars and their warnings: its state, its saved limit resets and, while a
+/// window is used up, how to use one (`docs/quota-routing-spec.md` 2.6).
+fn account_lines(note: Option<String>, resets: Option<LimitResets>, used_up: bool, now: i64) -> Vec<AnyElement> {
+    let line = |color: u32, text: String| div().text_xs().text_color(rgb(color)).child(text);
+    let resets = resets.and_then(|r| codex_limits::resets_text(&r, now));
+    let how = (used_up && resets.is_some()).then(|| line(FAINT, codex_limits::HOW_TO_RESET.into()));
+    let resets = resets.map(|text| line(FAINT, text).id("codex-resets").tooltip(tip(codex_limits::RESETS_TIP)));
+    let note = note.map(|text| line(AMBER, text).into_any_element());
+    note.into_iter()
+        .chain(resets.map(IntoElement::into_any_element))
+        .chain(how.map(IntoElement::into_any_element))
+        .collect()
+}
+
+#[cfg(test)]
+mod account_line_tests {
+    use super::*;
+
+    /// 2.6 in a real gpui layout (the headless platform, as the model list's test), at the narrowest
+    /// and the usual sidebar: the longest lines are whole, one under the other, and an account with
+    /// nothing to say takes no room.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_longest_account_lines_fit_and_none_leave_no_gap() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        use gpui::{Bounds, Pixels, Render, WindowBounds, WindowOptions, size};
+
+        use crate::editor::theme::{SIDEBAR_MIN_W, UI_FONT};
+
+        type Seen = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
+        /// Records the bounds of the element it is put in (absolute, so it takes no room).
+        fn probe(seen: &Seen, key: String) -> impl IntoElement {
+            let seen = seen.clone();
+            gpui::canvas(
+                move |b, _, _| {
+                    seen.borrow_mut().insert(key, b);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        }
+        struct Page(Box<dyn Fn() -> AnyElement>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.0)()
+            }
+        }
+
+        let now = 1_797_000_000;
+        let resets = |left, first_expires_at| Some(LimitResets { left, first_expires_at });
+        let long = "다 쓴 것으로 나오지만 지금 쓸 수 있어요 · 크레딧 잔액 1234567.89";
+        // (name, status, resets, used up, lines).
+        let accounts = [
+            ("full", Some(long), resets(12, Some(now + 86_400)), true, 3),
+            ("calm", None, resets(1, None), false, 1),
+            ("note", Some(long), None, true, 1),
+            ("none", None, None, true, 0),
+            ("zero", None, resets(0, None), true, 0),
+        ];
+        // The last is narrower than any sidebar: there the lines have to wrap.
+        let widths = [SIDEBAR_MIN_W, SIDEBAR_DEFAULT_W, 220.];
+        let seen: Seen = Rc::default();
+        let build = {
+            let (seen, accounts) = (seen.clone(), accounts.clone());
+            move || {
+                let cards = widths.iter().flat_map(|&w| {
+                    let seen = &seen;
+                    accounts.iter().map(move |(name, note, resets, used_up, _)| {
+                        let key = |part: &str| format!("{w}/{name}/{part}");
+                        let lines = account_lines(note.map(String::from), resets.clone(), *used_up, now);
+                        let lines = lines
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, line)| div().relative().child(line).child(probe(seen, key(&format!("line{i}")))));
+                        // As the card's section: the bars, then the lines.
+                        let section = div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().h(px(40.)).relative().child(probe(seen, key("bars"))))
+                            .children(lines)
+                            .child(probe(seen, key("section")));
+                        div().w(px(w)).flex_none().px_4().child(card().gap_3().child(section))
+                    })
+                });
+                // The width of a text on one line, to know which of them had to wrap.
+                let one_line = div().flex().child(
+                    div().relative().text_xs().whitespace_nowrap().child(long).child(probe(&seen, "one line".into())),
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .font_family(UI_FONT)
+                    .child(one_line)
+                    .children(cards)
+                    .into_any_element()
+            }
+        };
+
+        let opened: Rc<RefCell<Option<String>>> = Rc::default();
+        let app = gpui::Application::with_platform(gpui_platform::current_platform(true));
+        let result = opened.clone();
+        app.run(move |cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(4000.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            // Opening draws the window once: the probes have their bounds by then.
+            let task = cx.open_window(options, move |_, cx| cx.new(|_| Page(Box::new(build))));
+            cx.spawn(async move |cx| {
+                *result.borrow_mut() = Some(match task.await {
+                    Ok(_) => "opened".into(),
+                    Err(e) => format!("{e:#}"),
+                });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(opened.borrow().as_deref(), Some("opened"));
+
+        let seen = seen.borrow();
+        let at = |key: &str| *seen.get(key).unwrap_or_else(|| panic!("{key} was not laid out"));
+        let (slack, one_line) = (px(0.5), at("one line").size);
+        for w in widths {
+            for (name, _, _, _, count) in &accounts {
+                let part = |p: &str| at(&format!("{w}/{name}/{p}"));
+                let section = part("section");
+                let mut above = part("bars");
+                for i in 0..*count {
+                    let line = part(&format!("line{i}"));
+                    assert_eq!(line.top(), above.bottom() + px(8.), "{w} {name} {i}: one under the other");
+                    assert!(line.left() >= section.left(), "{w} {name} {i}: {line:?} {section:?}");
+                    assert!(line.right() <= section.right() + slack, "{w} {name} {i}: {line:?} {section:?}");
+                    assert!(line.size.height >= one_line.height - slack, "{w} {name} {i}: {line:?}");
+                    above = line;
+                }
+                assert!(!seen.contains_key(&format!("{w}/{name}/line{count}")), "{w} {name}: no empty line");
+                assert!((section.bottom() - above.bottom()).abs() <= slack, "{w} {name}: no gap under them");
+            }
+            // A text too wide for the card takes more lines instead of being cut.
+            let (line, room) = (at(&format!("{w}/full/line0")), at(&format!("{w}/full/section")).size.width);
+            let wraps = one_line.width > room;
+            assert_eq!(line.size.height > one_line.height * 1.5, wraps, "{w}: {line:?} {one_line:?} {room:?}");
+            assert!(wraps || w > 220., "the narrow one wraps");
+        }
     }
 }
 

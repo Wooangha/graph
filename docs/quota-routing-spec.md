@@ -654,7 +654,7 @@ You are dev-core. Your usual runtime (Codex) hit its weekly limit until Dec 20 0
 
 ## 13. 확인 기록
 
-- head 요청 614(2026-12-25, main 6d5d8c1): 2.6절과 11장의 "사이드바의 Codex 값"을 더했다. 구현 전이다.
+- head 요청 614(2026-12-25, main 6d5d8c1): 2.6절과 11장의 "사이드바의 Codex 값"을 더했다. head 요청 615에서 구현했다(`src/codex_limits.rs`, `src/editor/sidebar.rs`의 `account_lines`).
   - 확인한 것: codex-cli 0.179.0의 `codex app-server generate-json-schema`(모델을 부르지 않음)에서 두 값의 모양과 설명, `account/rateLimitResetCredit/consume`과 `excludeResetCreditDetails`를 읽었다. 그 CLI의 실행 파일에 `/usage`에서 한도 초기화를 쓴다는 안내 글이 있다. OpenAI 도움말 [How resets work in Codex](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)에서 한 번 쓰는 것, 요금제마다 다른 창, 끝나는 때, 쓰는 자리를 읽었다.
   - 확인하지 못한 것: 계정에 물어보지 않아서 실제 답에 두 값이 어떻게 오는지, 비율과 허락이 어긋나는 일이 실제로 있는지는 모른다. 공식 앱 서버 문서에서는 `ordinaryUsageAllowed`의 설명을 찾지 못해 스키마의 설명만 근거다. 두 값이 몇 버전의 CLI부터 있는지, `workspace_owner_*`와 `workspace_member_*`가 어떻게 다른지도 모른다(그래서 글이 같다).
 

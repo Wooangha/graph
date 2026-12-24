@@ -339,6 +339,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 이어서 진행 · 버리기 | Continue · discard (work paused by a restart) |
 | 한도와 예산 · 예산 늘리기 · 사용량 초기화 | Limits and budget · raise the budget · reset usage |
 | 계정 한도 | Account limits of the CLIs |
+| 한도 초기화 | Codex usage-limit resets saved to the account |
 | 수신함 | Inbox: questions, limits, errors and replies waiting for you |
 | 프리셋 · 템플릿 | Preset (a saved agent) · template (a starter graph) |
 | 자동 정렬 · 화면 맞추기 | Auto layout · fit to view |

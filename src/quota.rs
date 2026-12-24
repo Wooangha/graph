@@ -14,6 +14,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::codex_limits;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LimitWindow {
     pub label: String,
@@ -42,8 +44,11 @@ pub struct AccountQuota {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counts: Vec<LimitCount>,
     pub plan: Option<String>,
-    /// Extra state worth showing (e.g. "한도 도달").
+    /// Extra state worth showing (e.g. "크레딧 잔액 12").
     pub note: Option<String>,
+    /// Codex's saved limit resets, when an asked one has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<codex_limits::LimitResets>,
     /// When the CLI reported these numbers (unix seconds).
     pub observed_at: Option<i64>,
 }
@@ -771,10 +776,11 @@ pub fn parse_codex_rate_limits(rl: &Value) -> Option<AccountQuota> {
     if windows.is_empty() {
         return None;
     }
-    let note = rl["rate_limit_reached_type"].as_str().map(|t| format!("한도 도달 ({t})")).or_else(|| {
-        (rl["credits"]["has_credits"] == true)
-            .then(|| format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?")))
-    });
+    let credits = &rl["credits"];
+    let balance = (credits["has_credits"] == true).then(|| credits["balance"].as_str().unwrap_or("?"));
+    let used_up = codex_limits::used_up(&windows);
+    // A session file doesn't say whether the account can be used.
+    let note = codex_limits::status_note(None, used_up, &rl["rate_limit_reached_type"], balance);
     Some(AccountQuota { windows, plan: rl["plan_type"].as_str().map(String::from), note, ..Default::default() })
 }
 
@@ -798,15 +804,17 @@ pub fn parse_codex_live_rate_limits(result: &Value) -> Option<AccountQuota> {
     if windows.is_empty() {
         return None;
     }
-    let note = rl["rateLimitReachedType"].as_str().map(|t| format!("한도 도달 ({t})")).or_else(|| {
-        (rl["credits"]["hasCredits"] == true)
-            .then(|| format!("크레딧 잔액 {}", rl["credits"]["balance"].as_str().unwrap_or("?")))
-    });
+    let credits = &rl["credits"];
+    let balance = (credits["hasCredits"] == true).then(|| credits["balance"].as_str().unwrap_or("?"));
+    let used_up = codex_limits::used_up(&windows);
+    let allowed = result["ordinaryUsageAllowed"].as_bool();
+    let now = now_secs();
     Some(AccountQuota {
         windows,
         plan: rl["planType"].as_str().map(String::from),
-        note,
-        observed_at: Some(now_secs()),
+        note: codex_limits::status_note(allowed, used_up, &rl["rateLimitReachedType"], balance),
+        resets: codex_limits::read_resets(&result["rateLimitResetCredits"], now),
+        observed_at: Some(now),
         ..Default::default()
     })
 }
@@ -1241,10 +1249,7 @@ mod tests {
         assert!(q.observed_at.is_some());
         let reached = json!({"rateLimits": {"primary": {"usedPercent": 100, "windowDurationMins": 300},
             "rateLimitReachedType": "rate_limit_reached"}});
-        assert_eq!(
-            parse_codex_live_rate_limits(&reached).unwrap().note.as_deref(),
-            Some("한도 도달 (rate_limit_reached)")
-        );
+        assert_eq!(parse_codex_live_rate_limits(&reached).unwrap().note, None, "the bar at 0% says it");
         assert!(parse_codex_live_rate_limits(&json!({"rateLimits": null})).is_none());
     }
 

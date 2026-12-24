@@ -6,6 +6,7 @@ mod backoff;
 mod capabilities;
 mod claude_usage;
 mod client;
+mod codex_limits;
 mod daemon;
 mod daemon_log;
 mod drawing;
