@@ -195,7 +195,7 @@ impl GraphEditor {
     }
 }
 
-fn mono_box(text: impl Into<SharedString>) -> impl IntoElement {
+pub(super) fn mono_box(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .w_full()
         .min_w_0()

@@ -95,6 +95,59 @@ impl Connection {
         }
     }
 
+    /// Shuts the socket down and wakes the threads that are blocked in a read or write of it, also
+    /// through another handle.
+    pub(crate) fn abort(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+        #[cfg(windows)]
+        self.cancel_blocked();
+    }
+
+    /// `shutdown` alone does that on Unix. On Windows it only ends the calls made after it, and one
+    /// already blocked waits for its timeout.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn cancel_blocked(&self) {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CancelIoEx(
+                file: *mut std::ffi::c_void,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let Self::Tcp(socket) = self;
+        // SAFETY: the handle is open for as long as `socket` is borrowed, and a null `overlapped`
+        // means everything this process has pending on it. The call only marks that as cancelled:
+        // whoever started it still sees it end, with an error. With nothing pending it fails, which
+        // is just as well.
+        unsafe {
+            CancelIoEx(socket.as_raw_socket() as *mut _, std::ptr::null_mut());
+        }
+    }
+
+    pub(crate) fn set_read_timeout(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    pub(crate) fn set_write_timeout(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(timeout),
+        }
+    }
+
     pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::Tcp(s) => s.try_clone().map(Self::from),

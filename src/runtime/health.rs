@@ -301,7 +301,8 @@ pub fn program(runtime: Runtime) -> &'static str {
     }
 }
 
-fn find_in(name: &str, paths: impl Iterator<Item = PathBuf>, extensions: &[String]) -> Option<PathBuf> {
+/// The first of `paths` with `name`, its extensions tried in order.
+pub(crate) fn find_in(name: &str, paths: impl Iterator<Item = PathBuf>, extensions: &[String]) -> Option<PathBuf> {
     for dir in paths {
         for ext in extensions {
             let path = dir.join(format!("{name}{ext}"));

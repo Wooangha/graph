@@ -186,7 +186,7 @@ fn ends_in_consonant(word: &str) -> bool {
 }
 
 /// 을 after a final consonant, 를 otherwise.
-fn object_particle(word: &str) -> &'static str {
+pub(crate) fn object_particle(word: &str) -> &'static str {
     if ends_in_consonant(word) { "을" } else { "를" }
 }
 

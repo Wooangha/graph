@@ -39,6 +39,7 @@ pub struct ClientConnection {
     // true if the connection goes through SSL
     secure: bool,
     closed: Arc<AtomicBool>,
+    socket: Option<Arc<crate::limits::SocketGuard>>,
 }
 
 // Check before the buffered reader too: buffered body bytes must never become headers.
@@ -59,7 +60,7 @@ impl Read for ConnectionReader {
 
 /// Error that can happen when reading a request.
 #[derive(Debug)]
-enum ReadError {
+pub(crate) enum ReadError {
     WrongRequestLine,
     WrongHeader(HTTPVersion),
     /// the client sent an unrecognized `Expect` header
@@ -73,6 +74,7 @@ impl ClientConnection {
         write_socket: RefinedTcpStream,
         mut read_socket: RefinedTcpStream,
     ) -> ClientConnection {
+        let socket = read_socket.guard();
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
 
@@ -91,6 +93,7 @@ impl ClientConnection {
             no_more_requests: false,
             secure,
             closed,
+            socket,
         }
     }
 
@@ -192,7 +195,7 @@ impl ClientConnection {
         })?;
 
         // return the request
-        Ok(request)
+        Ok(request.with_socket(self.socket.clone()))
     }
 }
 
@@ -308,7 +311,7 @@ fn parse_http_version(version: &str) -> Result<HTTPVersion, ReadError> {
 
 /// Parses the request line of the request.
 /// eg. GET / HTTP/1.1
-fn parse_request_line(line: &str) -> Result<(Method, String, HTTPVersion), ReadError> {
+pub(crate) fn parse_request_line(line: &str) -> Result<(Method, String, HTTPVersion), ReadError> {
     let mut parts = line.split(' ');
 
     let method = parts.next().and_then(|w| w.parse().ok());

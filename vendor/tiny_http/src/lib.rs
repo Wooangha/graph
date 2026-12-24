@@ -87,7 +87,9 @@
 //! # let response = tiny_http::Response::from_file(File::open(&Path::new("image.png")).unwrap());
 //! let _ = request.respond(response);
 //! ```
-#![forbid(unsafe_code)]
+// Windows has no safe way to wake a thread blocked in a socket call: see `Connection::abort`.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 #![deny(rust_2018_idioms)]
 #![allow(clippy::match_like_matches_macro)]
 
@@ -117,6 +119,8 @@ pub use response::{Response, ResponseBox};
 pub use test::TestRequest;
 
 mod client;
+mod limits;
+pub use limits::Limits;
 mod common;
 mod connection;
 mod request;
@@ -134,6 +138,8 @@ pub struct Server {
     // should be false as long as the server exists
     // when set to true, all the subtasks will close within a few hundreds ms
     close: Arc<AtomicBool>,
+    connections: Arc<limits::Connections>,
+    limited: bool,
 
     // queue for messages received by child threads
     messages: Arc<MessagesQueue<Message>>,
@@ -202,6 +208,18 @@ impl Server {
         })
     }
 
+    /// An HTTP server with per-connection deadlines and admission limits.
+    pub fn http_with_limits<A: ToSocketAddrs>(
+        addr: A,
+        limits: Limits,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        Self::from_listener_with_limits(
+            ConfigListenAddr::from_socket_addrs(addr)?.bind()?,
+            None,
+            limits,
+        )
+    }
+
     /// Shortcut for an HTTPS server on a specific address.
     #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
     #[inline]
@@ -244,7 +262,29 @@ impl Server {
         listener: L,
         ssl_config: Option<SslConfig>,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
-        let listener = listener.into();
+        Self::from_listener_inner(listener.into(), ssl_config, None)
+    }
+
+    /// Builds a server with limits using an existing listener.
+    pub fn from_listener_with_limits<L: Into<Listener>>(
+        listener: L,
+        ssl_config: Option<SslConfig>,
+        limits: Limits,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        if ssl_config.is_some() {
+            return Err("limited servers require a plain HTTP listener".into());
+        }
+        Self::from_listener_inner(listener.into(), ssl_config, Some(limits))
+    }
+
+    fn from_listener_inner(
+        listener: Listener,
+        ssl_config: Option<SslConfig>,
+        limits: Option<Limits>,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        let connections = Arc::new(limits::Connections::default());
+        let inside_connections = connections.clone();
+        let limited = limits.is_some();
         // building the "close" variable
         let close_trigger = Arc::new(AtomicBool::new(false));
 
@@ -288,14 +328,36 @@ impl Server {
         let inside_messages = messages.clone();
         thread::spawn(move || {
             // a tasks pool is used to dispatch the connections into threads
-            let tasks_pool = util::TaskPool::new();
+            let tasks_pool = if limited {
+                None
+            } else {
+                Some(util::TaskPool::new())
+            };
 
             log::debug!("Running accept thread");
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
                     Ok((sock, _)) => {
+                        let cap = limits
+                            .as_ref()
+                            .map_or(usize::MAX, |limits| limits.max_connections);
+                        let guard = match inside_connections.register(&sock, cap) {
+                            Ok(Some(guard)) => guard,
+                            _ => continue,
+                        };
+                        if let Some(limits) = &limits {
+                            let limits = limits.clone();
+                            let registry = inside_connections.clone();
+                            let messages = inside_messages.clone();
+                            let _ = thread::Builder::new()
+                                .name("tiny-http-limited".into())
+                                .spawn(move || {
+                                    limits::serve(sock, guard, registry, limits, messages)
+                                });
+                            continue;
+                        }
                         use util::RefinedTcpStream;
-                        let (read_closable, write_closable) = match ssl {
+                        let (mut read_closable, mut write_closable) = match ssl {
                             None => RefinedTcpStream::new(sock),
                             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
                             Some(ref ssl) => {
@@ -312,6 +374,8 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
+                        read_closable.set_guard(guard.clone());
+                        write_closable.set_guard(guard);
                         Ok(ClientConnection::new(write_closable, read_closable))
                     }
                     Err(e) => Err(e),
@@ -321,7 +385,7 @@ impl Server {
                     Ok(client) => {
                         let messages = inside_messages.clone();
                         let mut client = Some(client);
-                        tasks_pool.spawn(Box::new(move || {
+                        tasks_pool.as_ref().unwrap().spawn(Box::new(move || {
                             if let Some(client) = client.take() {
                                 // Synchronization is needed for HTTPS requests to avoid a deadlock
                                 if client.secure() {
@@ -341,6 +405,10 @@ impl Server {
 
                     Err(e) => {
                         log::error!("Error accepting new client: {}", e);
+                        if limited {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
                         inside_messages.push(e.into());
                         break;
                     }
@@ -352,9 +420,41 @@ impl Server {
         // result
         Ok(Server {
             messages,
+            connections,
+            limited,
             close: close_trigger,
             listening_addr: local_addr,
         })
+    }
+
+    /// Stops accepting and shuts down every connected socket. Does not wait for the port.
+    pub fn close(&self) {
+        self.connections.close();
+        if self.close.swap(true, Relaxed) {
+            return;
+        }
+        self.messages.unblock();
+        let stream = match &self.listening_addr {
+            ListenAddr::IP(addr) => {
+                let mut addr = *addr;
+                if addr.ip().is_unspecified() {
+                    addr.set_ip(if addr.is_ipv4() {
+                        std::net::Ipv4Addr::LOCALHOST.into()
+                    } else {
+                        std::net::Ipv6Addr::LOCALHOST.into()
+                    });
+                }
+                TcpStream::connect_timeout(&addr, Duration::from_millis(50)).map(Connection::from)
+            }
+            #[cfg(unix)]
+            ListenAddr::Unix(addr) => {
+                std::os::unix::net::UnixStream::connect(addr.as_pathname().unwrap())
+                    .map(Connection::from)
+            }
+        };
+        if let Ok(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Returns an iterator for all the incoming requests.
@@ -421,6 +521,10 @@ impl Iterator for IncomingRequests<'_> {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if self.limited {
+            self.close();
+            return;
+        }
         self.close.store(true, Relaxed);
         // Connect briefly to ourselves to unblock the accept thread
         let maybe_stream = match &self.listening_addr {

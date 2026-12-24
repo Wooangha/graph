@@ -29,6 +29,7 @@ mod model_lists_ui;
 mod nav;
 mod palette;
 mod perf;
+mod phone_card;
 mod picker_cards;
 mod pinch;
 mod remote_backend_card;
@@ -263,6 +264,7 @@ pub struct GraphEditor {
     askpass_dialog: Option<askpass_ui::AskpassDialog>,
     /// The remote backend card's daemon log.
     remote_log: Option<remote_backend_card::RemoteLogView>,
+    phone: phone_card::PhoneCard,
     /// A remote machine whose daemon update waits for a second click (agents are running).
     pub(super) confirm_remote_update: Option<MachineId>,
     /// Wall clock at the last tick: a big jump means the PC slept.
@@ -629,6 +631,7 @@ impl GraphEditor {
             askpass_next: None,
             askpass_dialog: None,
             remote_log: None,
+            phone: phone_card::PhoneCard::default(),
             confirm_remote_update: None,
             last_wall: std::time::SystemTime::now(),
             last_mono: std::time::Instant::now(),
@@ -759,10 +762,17 @@ impl GraphEditor {
         if save_machines {
             editor.save_machine_cfgs();
         }
+        // A preview: the card as it is in a narrow side panel.
+        if phone_card::phone_card_there() {
+            editor.overview_tab = OverviewTab::Settings;
+            editor.sidebar_width = 380.;
+            editor.nav_open = false;
+        }
         editor
     }
 
     fn poll_runtimes(&mut self, ticks: u32, cx: &mut Context<Self>) {
+        self.poll_phone(cx);
         // A graph shown for the first time is fitted once the canvas has been laid out.
         if self.fit_pending && ticks > 2 {
             self.fit_pending = false;
@@ -1414,6 +1424,9 @@ impl GraphEditor {
     pub(super) fn run_toast_action(&mut self, id: u64, action: &toast::ToastAction, cx: &mut Context<Self>) {
         self.toasts.dismiss(id);
         match action {
+            toast::ToastAction::DisconnectPhone(id) => {
+                self.phone_command(phone_card::Command::Disconnect(id.clone()), cx)
+            }
             toast::ToastAction::Undo(entry) => self.undo_entry(*entry, cx),
             toast::ToastAction::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));

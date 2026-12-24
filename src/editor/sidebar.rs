@@ -832,6 +832,7 @@ impl GraphEditor {
                     .child(self.render_backend_card(cx))
                     .children(self.render_confirm(Confirm::ShutdownBackend, cx))
                     .children(self.render_remote_backend_card(cx))
+                    .children(self.render_phone_card(cx))
                     .child(self.render_local_remote_access_card(cx))
                     .child(health_card)
                     .child(templates_card)

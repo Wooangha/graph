@@ -136,16 +136,44 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `bytes` to `path` atomically: a sibling temp file, flushed, then renamed over the target.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_through_temp(path, bytes, false)
+}
+
+/// [`write_atomic`] for a file only this user may read (Unix: 0600). The temp file is made that
+/// way: changing it afterwards would leave a moment for others to open it.
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_through_temp(path, bytes, true)
+}
+
+/// Opens the next temp file of `name`. A private one is always new: never what a crashed process
+/// left there with its own permissions, nor a link to somewhere else.
+fn open_temp(dir: &Path, name: &str, private: bool) -> (PathBuf, std::io::Result<std::fs::File>) {
+    loop {
+        let tmp = dir.join(format!("{name}.{}-{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        if !private {
+            let file = std::fs::File::create(&tmp);
+            return (tmp, file);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            file => return (tmp, file),
+        }
+    }
+}
+
+fn write_through_temp(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().context("target has no parent folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let name = path.file_name().context("target has no file name")?.to_string_lossy();
-    let tmp = dir.join(format!("{name}.{}-{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    })();
+    let (tmp, file) = open_temp(dir, &name, private);
+    let mut file = file.with_context(|| format!("writing {}", tmp.display()))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("writing {}", tmp.display()));
@@ -1171,6 +1199,37 @@ mod tests {
         assert_eq!(idx.graphs[0].workspace, normalize_workspace("/b"));
         assert_eq!(idx.active_graph.as_deref(), Some("g1"));
         assert!(s.load_graph("../evil").is_err());
+    }
+
+    /// The mobile spec's 2a.4: private from the first moment, and never through something already there.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_private_while_it_is_a_temp_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = TempStore::new("private");
+        let dir = t.store.root();
+        std::fs::create_dir_all(dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let (tmp, file) = open_temp(dir, "p.json", true);
+        file.unwrap();
+        assert_eq!(mode(&tmp), 0o600, "before a byte is written");
+
+        // Links where the next temp files go, to a file that isn't ours to write.
+        let other = dir.join("other");
+        std::fs::write(&other, b"keep").unwrap();
+        let next = TMP_SEQ.load(Ordering::Relaxed);
+        for seq in next..next + 200 {
+            let link = dir.join(format!("p.json.{}-{seq}.tmp", std::process::id()));
+            std::os::unix::fs::symlink(&other, link).unwrap();
+        }
+        let path = dir.join("p.json");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!path.is_symlink());
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
     }
 
     #[test]

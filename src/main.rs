@@ -16,6 +16,9 @@ mod inbox;
 mod machines;
 mod mcp;
 mod model;
+// Until `remote` and the daemon call it (docs/mobile-spec.md 2a, the HTTP side).
+#[cfg_attr(not(test), allow(dead_code))]
+mod phone;
 #[cfg(feature = "gui")]
 mod pty;
 mod quota;
