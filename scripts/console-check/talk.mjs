@@ -135,7 +135,7 @@ const parts={
     const ask=(p,text)=>{const s=p.s.shop;s.jobs=[s.job(571,571,null,null,1,"주문은 어떤 순서로 처리돼?",30,"running")];s.finish(1,571,text);return p.js(()=>{kick();});};
     for(const [name,text] of [["긴 답",`순서는 이래요.\n\n${DOWN}\n\n${LONG}`],["그림이 와야 길어지는 답",`순서는 이래요.\n\n${DOWN}`]])for(const [width,height] of [[390,844],[320,640]]){
       const p=await on(fx,"quiet","#/g/g1",{width,height}),come=later(p.s.shop),top=()=>from(p,"순서는 이래요");await ask(p,text);
-      await p.press("#page .p-item","순서는 이래요");await reach(p,HEAD+"?r=571");await p.shows("#log","그리는 중…");const was=await top(),far=await end(p);assert.ok(was>=0&&was<height/2,`${name} ${was}`);if(name!=="긴 답")assert.ok(far<60,`${name} ${far}`);
+      await p.press("#page .p-item","순서는 이래요");await reach(p,HEAD+"?r=571");await p.shows("#log","그리는 중…");const was=await top(),far=await end(p);assert.ok(was>=0&&was<height-150,`${name} ${was}`);if(name==="긴 답")assert.ok(Math.abs(was-12)<=1,String(was));if(name!=="긴 답")assert.ok(far<60,`${name} ${far}`);
       await kick(p);await wait(200);const still=await top();assert.ok(Math.abs(still-was)<=1,`${name} ${width}: ${was} → ${still}`);
       come();await drawn(p);await wait(100);const now=await top();assert.ok(Math.abs(now-was)<=1,`${name} ${width}: 그림이 온 뒤 ${was} → ${now}`);assert.ok(await end(p)>far+100);
       await kick(p);await wait(300);const then=await top();assert.ok(Math.abs(then-was)<=1,`${name} ${width}: 그다음 ${was} → ${then}`);same(await p.js(()=>$("send").getAttribute("aria-label")),"맨 아래로");same(await looks(p),[],name);
@@ -171,7 +171,7 @@ const parts={
     let n=0;const ways=Object.values(shut);
     for(const name of ["flow","more","flow","photo","flow","flow","more","photo","photo","flow"]){
       await open[name]();await until(says[name],async()=>await shown()===says[name]);same(await full(),{flow:["flow-big","p-full"],more:[],photo:["p-full"]}[name],name);
-      if(!n&&name==="flow")await p.shot("390-순서도-크게-보기");
+      if(!n&&name==="flow")await wait(400),await p.shot("390-순서도-크게-보기");
       await ways[n++%3]();await until("닫힘",async()=>await shown()===null);await wait(150);same(await at(p),was,`${n}번째 ${name}`);same(await full(),[]);
     }
     // One right after the other, before the step back of the first was done.

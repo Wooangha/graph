@@ -175,7 +175,7 @@ async big(){
   const show=async()=>{await p.tap("#log .flow .more","크게 보기");await until("크게",open);};
   // The phone's own back, `×` and Esc, each back to where one was, and none of them twice.
   const shut={"뒤로":()=>p.history(-1),"×":()=>p.tap(".flow-bar button","×"),"Esc":()=>p.b.send("input.performActions",{context:p.context,actions:[{type:"key",id:"k",actions:[{type:"keyDown",value:"\uE00C"},{type:"keyUp",value:"\uE00C"}]}]})};
-  for(const [name,close] of Object.entries(shut)){await show();const n=await p.js(()=>history.length);await close();await until(name,async()=>!await open());await wait(200);assert.deepEqual(await at(),was,name);assert.equal(await p.js(()=>!!(history.state&&history.state.flow)),false,name);assert.equal(await p.js(()=>history.length),n);}
+  for(const [name,close] of Object.entries(shut)){await show();const n=await p.js(()=>history.length);await close();await until(name,async()=>!await open());await wait(200);assert.deepEqual(await at(),was,name);assert.equal(await p.js(()=>!!(history.state&&history.state.sheet)),false,name);assert.equal(await p.js(()=>history.length),n);}
   // The address of a code, typed in while it is open, is heard all the same.
   const other=await phone(320,640);await other.to(1);await other.drawn();await other.tap("#log .flow .more","크게 보기");await other.shows(".flow-big","100%");
   await other.js(()=>{location.hash="#pair=K7QM3XWD";});await until("연결 화면",()=>other.js(()=>connect.on&&!!connect.code&&!location.hash.includes("pair")&&!document.querySelector(".flow-big[open]")));await other.close();
