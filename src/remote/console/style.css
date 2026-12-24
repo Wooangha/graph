@@ -15,7 +15,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 #app{display:flex;flex-direction:column;height:100%}
 #screen{display:contents}
 header{display:flex;align-items:center;gap:12px;flex:none;min-height:52px;padding:0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
-header h1{font-size:15px;margin:0;font-weight:600}
+header h1{font-size:15px;margin:0 12px 0 0;font-weight:600}
 header h1 span{color:var(--accent)}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
 .dot.on{background:var(--ok)}.dot.off{background:var(--err)}

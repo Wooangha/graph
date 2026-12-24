@@ -152,8 +152,6 @@ function clearScreen(){
 const STEERING="덧붙인 말로 바꾸는 중…";
 function setHead(){
   if(S.phone)return;
-  const title=$("title"),text=connect.on?null:S.brief?S.brief.name:S.closed?S.closed.name:"",key=JSON.stringify(text);
-  if(title.dataset.key!==key){title.dataset.key=key;if(text===null)title.replaceChildren("Wovi ",el("span",null,"원격"));else title.replaceChildren(text);}
   $("more").hidden=!limited();
   $("stats").textContent=!S.brief?"":`에이전트 ${S.brief.nodes.length} · 실행 중 ${S.brief.nodes.filter(x=>x.status==="running").length} · 턴 ${S.brief.max_total_turns===__UNLIMITED__?S.brief.total_turns:`${S.brief.total_turns}/${S.brief.max_total_turns}`}`;
 }
