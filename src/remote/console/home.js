@@ -67,7 +67,9 @@ function meetGraphs(ids){
   for(const id of met)by[id]={since,ids:[]};
   keepMarks();
 }
-function isNews(r){return isUnread(marksHere(),r);}
+// An agent that is no more has no chat to read its answer in.
+function isGone(r){return /^#\d+$/.test(r.name)||!!S.brief&&r.graph===S.route.graph&&!nodeOf(r.node);}
+function isNews(r){return !isGone(r)&&isUnread(marksHere(),r);}
 function wasRead(r){
   const of=marksHere()[r.graph],there=new Set(S.inbox.replies.filter(x=>x.graph===r.graph).map(x=>x.id));
   if(!of||of.ids.includes(r.id))return;
@@ -97,10 +99,13 @@ $("log").addEventListener("scroll",watchAnswers,{passive:true});
 // ── the screen ──
 // While a finger is on the page it stays as it is.
 let finger={on:false,due:false};
-for(const kind of ["touchstart","touchend","touchcancel"])window.addEventListener(kind,e=>{
+function touched(e){
   finger.on=e.touches.length>0;
   if(!finger.on&&finger.due)setTimeout(()=>{if(finger.due&&!finger.on)renderPhone();},60);
-},{capture:true,passive:true});
+  // What is pressed may be taken off the page meanwhile: then only it is told of the end.
+  if(e.type==="touchstart"&&e.target&&e.target!==window)for(const kind of ["touchend","touchcancel"])e.target.addEventListener(kind,touched,{once:true,passive:true});
+}
+for(const kind of ["touchstart","touchend","touchcancel"])window.addEventListener(kind,touched,{capture:true,passive:true});
 let pageOf=null;
 function renderPhone(){
   $("topbar").hidden=!S.phone;
@@ -245,7 +250,7 @@ function workCard(c){
     c.more>0&&restRow("more",`${c.more}명이 더 일해요`,()=>c.id==null?openFloor("map"):openAgent(graph,c.to)));
 }
 function replyRow(r){
-  const told=r.kind==="default",gone=/^#\d+$/.test(r.name),known=S.brief&&nodeOf(r.node);
+  const told=r.kind==="default",gone=isGone(r),known=S.brief&&nodeOf(r.node);
   return answerRow({key:"r"+r.id,who:r.node,face:known||S.brief&&gone?null:strangeFace(r.name,38),name:gone?"지운 에이전트":r.name,
     text:told?`답이 없어서 “${r.first||""}”로 했어요`:r.first||"답했어요",ask:r.title,when:()=>answeredWords(r.finished_ms,pcNow()),fresh:isNews(r),on:known?()=>openAgent(r.graph,r.node,told?null:r.id):null});
 }
@@ -319,8 +324,8 @@ function askFloor(){
   const q=askShown();
   if(!q||!askOpen()){
     if(!S.inbox)return null;
-    const words=q&&answerOf(q).text.trim();
-    return h("div",{class:"p-foot",key:"gone"},q&&h("p",{class:"p-by p-fail",key:"fail",role:"status"},"질문이 이미 닫혔어요"),words?bigButton("대화로 보내기",()=>{answers.delete(qKey(q));openAgent(q.graph,q.node);writeIn(words);$("msg").focus();}):bigButton("홈으로",()=>go({screen:"home",graph:S.base??S.route.graph,agent:null},true)));
+    const words=q&&answerOf(q).text.trim(),lost=q&&answerOf(q).lost;
+    return h("div",{class:"p-foot",key:"gone"},q&&h("p",{class:"p-by p-fail",key:"fail",role:"status"},lost?"답이 이미 전해졌을 수 있어요":"질문이 이미 닫혔어요"),lost?bigButton("대화 보기",()=>openAgent(q.graph,q.node)):words?bigButton("대화로 보내기",()=>{answers.delete(qKey(q));openAgent(q.graph,q.node);writeIn(words);$("msg").focus();}):bigButton("홈으로",()=>go({screen:"home",graph:S.base??S.route.graph,agent:null},true)));
   }
   if(askShut(q))return h("div",{class:"p-foot",key:"shut"},openFirst(q));
   const a=answerOf(q),any=a.pick!==null||!!a.text.trim();
@@ -339,6 +344,8 @@ async function answerQuestion(q,free){
   try{done=await api("POST",graphPath(q.graph,`question/${q.id}/answer`),{...body,client_id:a.tried.id});}catch(e){error=e;}
   a.busy=false;
   if(was!==life)return;
+  // Nobody said whether it arrived.
+  if(error&&!error.unsent&&(!error.status||error.status>=500))a.lost=true;
   if(error){
     if(error.code==="graph_closed"){delete S.graphs.status[q.graph];S.graphsDue=true;}
     else if(error.status===409&&error.message.startsWith("질문이 이미 닫혔어요"))a.closed=true;
@@ -376,7 +383,7 @@ function openWho(){
   openSheet("누구에게 말할까요?",()=>{
     const all=S.brief?S.brief.nodes:[],here=all.filter(n=>!n.archived),kept=all.filter(n=>n.archived),talk=S.brief?talkTo(S.brief,plan.map):null;
     const recent=[...new Set([talk,...repliesHere().map(r=>r.node)])].filter(id=>here.some(n=>n.id===id)).slice(0,3),rest=here.filter(n=>!recent.includes(n.id));
-    const row=n=>personRow(n,()=>speakTo(n.id),{line:stateLine(n,S.brief.jobs,pcNow()),side:n.id===talk&&icon("check",20,2.4)});
+    const row=n=>personRow(n,()=>speakTo(n.id),{line:stateLine(n,S.brief.jobs,pcNow()),side:[n.queued>0&&h("span",{class:"p-by p-none p-num"},`대기열 ${n.queued}`),n.id===talk&&icon("check",20,2.4)]});
     return [sheetTitle("누구에게 말할까요?"),recent.map(id=>row(nodeOf(id))),rest.length>0&&[h("p",{class:"p-sec",key:"others"},"다른 에이전트"),rest.map(row)],
       kept.length>0&&[h("button",{class:"p-rest p-press",key:"kept","aria-expanded":String(keptOpen),on:()=>{keptOpen=!keptOpen;renderSheet();}},h("span",{class:"p-grow"},`보관한 에이전트 ${kept.length}명`),icon(keptOpen?"less":"down",16,2.2)),keptOpen&&kept.map(row)]];
   });

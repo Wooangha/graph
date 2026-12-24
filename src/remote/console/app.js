@@ -96,12 +96,13 @@ async function lookAtBrief(){
   try{j=await api("GET",graphPath(graph,`brief?tag=${encodeURIComponent(S.tag)}${agent!==null?`&node=${agent}`:""}`));}
   catch(e){
     if(e.status!==404||S.route!==r)throw e;
-    toast("없어진 그래프예요");S.graphs=null;go({screen:"graphs",graph:null,agent:null},true);return false;
+    // Else a wide page would go back to the graph looked at last: this one.
+    toast("없어진 그래프예요");S.graphs=null;remember(null);go({screen:"graphs",graph:null,agent:null},true);return false;
   }
   if(S.route!==r)return false;
   if(j.same)return true;
   S.closed=j.open===false?{name:j.name,auto_resume:!!j.auto_resume}:null;
-  if(S.closed){S.brief=null;S.tag="";return true;}
+  if(S.closed){S.brief=null;S.tag="";leftGraphs.delete(graph);return true;}
   // The backend was started again: its log is read from the start.
   if(S.startedMs!==null&&j.started_ms!==S.startedMs){log.loaded=false;log.entries=[];leftChats.clear();timeline.loaded=false;}
   S.brief=j;S.tag=j.tag;S.startedMs=j.started_ms;S.asks=j.questions;checkBuild(j.build);
@@ -295,6 +296,8 @@ $("setupWs").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)$("setupOk").click
 function setLayout(){
   const phone=PHONE.matches;
   if(phone===S.phone)return false;
+  // The step of an open sheet goes first, or the way back would have one too many.
+  if(sheet.render!==null&&history.state&&history.state.sheet){const over=sheet.over;sheet.over=()=>{if(over)over();setLayout();};closeSheet();return false;}
   closeDialogs();
   let r=S.route;
   if(phone)r=S.tab==="log"?r:homeOf(r.graph===null?null:r);
