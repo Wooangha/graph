@@ -52,6 +52,9 @@ Phone-server limits (opt-in; the existing HTTP server remains unlimited):
   1 MiB, and only then closes. Closing over unread input resets the connection,
   and on Windows the client then loses an answer it hasn't read yet (seen in CI
   as a 431 cut off after its status line). `Server::close` doesn't wait for it.
+  A client still sending more than that can lose the answer to a reset. The phone
+  port doesn't use `upgrade`; before a limited server does, make `NotifyOnDrop`
+  drop its stream before it notifies, or that drop can wait for this second.
 - `Request::reject` flushes its response before bounded body cleanup and always
   closes. Limited ordinary unread fixed/chunked bodies use the same discard
   budget and body deadline, including chunk framing bytes. Upgrade headers do

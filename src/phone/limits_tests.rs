@@ -231,7 +231,7 @@ fn a_client_that_stays_after_the_last_answer_loses_its_slot() {
         assert_eq!(wire.response().0, 400);
         let start = Instant::now();
         wire.closed();
-        assert!(start.elapsed() < SOON, "the client hears of the end at once");
+        assert!(start.elapsed() < SOON, "the client hears of the end");
         assert_eq!(once_there_is_room(&server, "/"), 200);
         if let Some(sender) = sender {
             sender.join().unwrap();
