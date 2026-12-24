@@ -30,7 +30,7 @@ function bigProject(ws){
   for(let i=0;log.length<1990;i++){const s=log.length;
     log.push(logLine(s,"UserIn","할 일 "+i,{req_id:i+1}));
     for(let k=0;k<6;k++)log.push(logLine(s+1+2*k,"Tool","$ cargo test "+k,{call_id:`c${i}_${k}`,tool_name:"Bash",note:"시험을 돌려요"}),logLine(s+2+2*k,"ToolResult",long(34),{call_id:`c${i}_${k}`}));
-    log.push(logLine(s+13,"Thinking",long(12)),logLine(s+14,"Assistant","정리한 답이에요. "+long(10)),logLine(s+15,"SendOut",`→ agent-2 (req ${i}): ${long(30)}`,{peer:"agent-2"}));
+    log.push(logLine(s+13,"Thinking",long(12)),logLine(s+14,"SendOut",`→ agent-2 (req ${i}): ${long(30)}`,{peer:"agent-2"}),logLine(s+15,"Assistant","정리한 답이에요. "+long(10)));
   }
   const requests=Array.from({length:500},(_,i)=>({id:i+1,from:"User",to:1+i%20,content:long(16),parent:null,pending:0,open:false,status:"Answered",reply:long(36),created_at:"10:00:00",created_ms:now-1e7+i*1000,finished_ms:now-1e7+i*1000+500,late_replies:0,waited_ms:0,usage:{}}));
   return {graph:{nodes,workspace:ws},logs:{1:log},next_seq:{1:log.length},requests,next_req:500};
@@ -333,7 +333,7 @@ async 11(g){
   await sheet(p,"#moreGo","실행 환경");await words("채팅의 ⋯");await shut(p);await go(p,at);
   for(const [press,text] of [[".p-where","쉬는 그래프"],[".p-whom","다른 에이전트"],["#moreGo",/Wovi \d/]]){await sheet(p,press,text);await words(press);await shut(p);}
   // Stop, with its question: no and yes.
-  await go(p,at+"/a/2");await say(g.shop,2,"천천히 40 해 주세요");await stop(p);await p.shows("#sheet","dev의 일을 중지할까요?");await p.shows("#sheet .p-given","천천히 40 해 주세요");await p.shows("#sheet","기다리던 메시지도 사라져요. 지금까지 한 것은 남아요.");assert.deepEqual(await looks(p),[]);await p.shot("390-중지-확인");
+  await go(p,at+"/a/2");await say(g.shop,2,"천천히 40 해 주세요");await p.shows("#log .p-alone","",20000);await stop(p);await p.shows("#sheet","dev의 일을 중지할까요?");await p.shows("#sheet .p-given","천천히 40 해 주세요");await p.shows("#sheet","기다리던 메시지도 사라져요. 지금까지 한 것은 남아요.");assert.deepEqual(await looks(p),[]);await p.shot("390-중지-확인");
   let n=proxy.log.length;await p.type("\uE00C");await until("닫힘",async()=>await p.text("#sheet")===null);await stop(p);await p.tap("#sheet button","계속하기");await until("닫힘",async()=>await p.text("#sheet")===null);await wait(200);await reach(p,at+"/a/2");assert.equal(proxy.api(n).filter(e=>e.method==="POST").length,0);
   // A message that waits, and its cancel.
   await p.tap("#msg");await p.type("기다리는 내 말");await p.tap("#send");await p.shows("#queue","내 메시지 1개가 기다려요 ▸",20000);await p.tap("#queue button.group");await p.shows("#queue","기다리는 내 말");assert.deepEqual(await looks(p),[]);await p.shot("390-기다리는-메시지");

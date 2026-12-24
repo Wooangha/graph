@@ -271,7 +271,8 @@ The phone opens Wovi in its browser. Nothing of Wovi is put on the public intern
 - **At the bottom:** **홈**, a box to speak to the agent you spoke to last (the small face in it picks another), and **그래프**.
 - **그래프**: who is connected to whom, laid out again to fit the phone: left to right on the PC is top to bottom here. Tap an agent or a group for what it sends to and gets from, and **채팅 열기**. Editing the graph stays on the PC.
 - **Another graph:** tap the name at the top. The number beside it counts new answers in the others. A graph that isn't open is only shown until you press **열기**.
-- **⋯** has **주고받은 일 모두 보기** (every request, newest first) and **모두 중지**. In a chat, **■** stops that agent. It first shows what it was asked to do.
+- **⋯** has **주고받은 일 모두 보기** (every request, newest first) and **모두 중지**. In a chat it has **하던 일 중지**, which stops that agent; it first shows what it was asked to do.
+- **In a chat** an answer opens at its first line. What was done before it is one line that you can open, and while others work for the agent a card shows who does what: tap one to go to its chat. **맨 아래로** (the round button while the box is empty) leads to the end. Photos you sent from this phone show as small pictures; the pictures stay on this phone only, for 30 days.
 
 Answers show headings, lists, tables and code as in the app. **복사** next to an answer copies all of it, and the one on a code block only the code. Charts show as a table, and flowcharts as their source text; the drawings are on the PC. Tap the time of an answer for the model and the cost. Only links to web pages open; pictures from the web are links too, so that nothing is loaded from other servers until you tap. In Chrome on Android, **⋯ → 홈 화면에 추가** puts Wovi on the home screen.
 

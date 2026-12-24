@@ -50,13 +50,13 @@ flowchart TD
 끝이에요. ${"아주긴한낱말".repeat(20)} ${"a".repeat(120)}`;
 const now=Date.now();let seq=0;
 const line=(kind,text,turn,more)=>({time:"14:20:31",ms:now-60000,kind,text,seq:seq++,turn_id:turn,...more});
-const tale=Array.from({length:12},(_,i)=>[line("UserIn",`${i+1}번째 부탁이에요`,i+1,{req_id:i+1}),line("Tool","$ ls",i+1,{note:"파일을 살펴봤어요",call_id:"c"+i}),line("Assistant",`${i+1}번째 답이에요. **다 했어요**`,i+1),line("System",`턴 종료 · Opus 5.6 · 비용 $0.0${10+i}`,i+1)]).flat();
+const tale=Array.from({length:12},(_,i)=>[line("UserIn",`${i+1}번째 부탁이에요`,i+1,{req_id:i+101}),line("Tool","$ ls",i+1,{note:"파일을 살펴봤어요",call_id:"c"+i}),line("Assistant",`${i+1}번째 답이에요. **다 했어요**`,i+1),line("System",`턴 종료 · Opus 5.6 · 비용 $0.0${10+i}`,i+1)]).flat();
 const LINES=[...tale,
-  line("UserIn","qa에게 물어봐 줘",13,{req_id:39}),
+  line("UserIn","qa에게 물어봐 줘",13,{req_id:139}),
   line("SendOut","→ qa (req 40): ## 봐 주세요\n**기준 3**을 `read.mjs`로 봐 주세요\n- 320\n- 390\n- 844",13,{peer:"qa",req_id:40}),
   line("ReplyIn","← qa (req 40): 통과예요. `턴 종료` 줄이 보이지 않아요",13,{peer:"qa",req_id:40}),
   line("System","■ 중지됨",13),
-  line("UserIn","**이대로** 보여요 https://example.com/mine",14,{req_id:41}),
+  line("UserIn","**이대로** 보여요 https://example.com/mine",14,{req_id:141}),
   line("Assistant",ANSWER,14),line("System","턴 종료 · Opus 5.6 · 비용 $0.0123",14)];
 const agent=(id,name,x)=>({id,name,x,y:0,group:null,runtime:"ClaudeCli",description:"",system_prompt:""});
 const project={graph:{workspace:b.dir+"/work",nodes:[agent(1,"dev-lead",0),agent(2,"qa",400)],groups:[],edges:[{from:1,to:2}]},

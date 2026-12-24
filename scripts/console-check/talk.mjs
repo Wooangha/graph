@@ -58,6 +58,9 @@ const parts={
     const p=await on(fx,"distant","#/g/g1/a/1?r=300"),pages=()=>p.s.shop.log.filter(x=>/node\/1\/log\?.*before=/.test(x.url)).length;
     await p.shows("#log","지금 대화 보기");await p.shows("#log","환불은 사흘 안에");await p.shows("#log","환불은 며칠");same([pages(),p.s.shop.log.filter(x=>x.url.endsWith("/request/300")).length],[5,1]);same(await looks(p),[]);
     same(await p.js(()=>document.querySelectorAll("#log .p-answer").length),1);await p.press("#log button","지금 대화 보기");await p.shows("#log","배송이 어디쯤인지");await until("맨 아래",async()=>await end(p)<3);
+    // Older lines join what is folded at the top: what is read stays.
+    await scroll(p,0);const at=await from(p,"네, 한 상품에"),old=pages();assert.notEqual(at,null);
+    await p.press("#log .older");await until("앞의 줄",()=>pages()>old);await wait(300);await near(()=>from(p,"네, 한 상품에"),at);
     await go(p,"#/g/g1/a/1?r=299");await p.shows("#log","정리된 답이라 볼 수 없어요");await p.press("#log button","지금 대화 보기");await p.shows("#log","배송이 어디쯤인지");await p.end();
     return "600줄 앞의 답은 다섯 번 뒤에 요청 하나로, 정리된 요청이면 까닭을 말함";
   },

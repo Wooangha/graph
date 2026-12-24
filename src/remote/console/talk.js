@@ -226,8 +226,8 @@ function renderTalk(){
   else if(follow&&arrived.length)goToGroup(arrived[arrived.length-1]);
   else if(follow)settle();
   else if(held){
-    const now=shown.get(held.key)||held.key==="written"&&arrived.length&&shown.get("e"+arrived[arrived.length-1].answer.seq);
-    if(now){const by=now.e.getBoundingClientRect().top-box.getBoundingClientRect().top-held.top;if(Math.abs(by)>=1)box.scrollTop+=by;}
+    const now=key=>shown.get(key)||key==="written"&&arrived.length&&shown.get("e"+arrived[arrived.length-1].answer.seq),was=held.find(p=>now(p.key));
+    if(was){const by=now(was.key).e.getBoundingClientRect().top-box.getBoundingClientRect().top-was.top;if(Math.abs(by)>=1)box.scrollTop+=by;}
     log.top=box.scrollTop;
   }
   if(!log.follow)noteReading();
@@ -239,16 +239,17 @@ function wholeDraft(text){
   if(text&&was&&!text.startsWith(was.slice(0,200))){const at=was.indexOf(text.slice(0,200));if(at>0)text=was.slice(0,at)+text;}
   return log.written=text||null;
 }
-// The first thing in sight that stays when older lines come: {key, top}.
+// What is in sight and below, from the top: [{key, top}]. More than one, as older lines may join the
+// first and make another of it.
 function heldPlace(box){
   if(!box.offsetWidth)return null;
-  const edge=box.getBoundingClientRect().top;
+  const edge=box.getBoundingClientRect().top,held=[];
   for(const [key,{e}] of log.shown){
     if(/^(older|lost|day)/.test(key))continue;
     const r=e.getBoundingClientRect();
-    if(r.bottom>edge+1)return {key,top:r.top-edge};
+    if(r.bottom>edge+1)held.push({key,top:r.top-edge});
   }
-  return null;
+  return held;
 }
 // The end; of an answer that is being written its beginning, until somebody scrolls on.
 function settle(){
