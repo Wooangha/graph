@@ -266,15 +266,16 @@ The phone opens Wovi in its browser. Nothing of Wovi is put on the public intern
 2. On the card, press **켜기**. It shows one command, like `tailscale serve --bg --https=443 http://127.0.0.1:7879`, with `sudo` in front on Linux, where Tailscale lets only root change this. Copy it and run it once in a terminal **on the PC**: **터미널 열기** opens one there, also over SSH. The first time, Tailscale may ask you to allow HTTPS; **the PC's name is then in a public certificate log**, so rename it in Tailscale first if the name tells too much.
 3. When the card says **준비됐어요**, press **휴대폰 연결** and point the phone's camera at the QR code. On the phone, press **연결하기**. The code works once, for five minutes. You can also open the address on the phone and type the eight letters.
 
-**On the phone:** the first screen is about what you asked for, not a list of agents. Above is one sentence on how things are. Under it are the questions that wait for you (pick an answer, then **보내기**), answers you haven't opened on this phone (**새 답**), what is being worked on and by whom (**지금 하는 일**), and earlier answers. An orange line and ring mean that an agent is at work right now.
+**On the phone:** the first screen is about what you asked for, not a list of agents. Above is one sentence on how things are. Under it are agents that stopped with an error, the questions that wait for you (pick an answer, then **보내기**; **자세히** shows all of it), answers you haven't opened on this phone (**새 답**), what is being worked on and by whom (**지금 하는 일**), and earlier answers. An orange line and ring mean that an agent is at work right now.
 
 - **At the bottom:** **홈**, a box to speak to the agent you spoke to last (the small face in it picks another), and **그래프**.
-- **그래프**: who is connected to whom, laid out again to fit the phone: left to right on the PC is top to bottom here. Tap an agent or a group for what it sends to and gets from, and **채팅 열기**. Editing the graph stays on the PC.
+- **그래프**: who is connected to whom, laid out again to fit the phone: one in the middle and the others around it, or in rows when they don't fit. A group is one place. Tap a face for whom it gets work from and gives work to, then its name to open the chat. Below are the work going on, the agents at rest and the archived ones. Editing the graph stays on the PC.
 - **Another graph:** tap the name at the top. The number beside it counts new answers in the others. A graph that isn't open is only shown until you press **열기**.
-- **⋯** has **주고받은 일 모두 보기** (every request, newest first) and **모두 중지**. In a chat it has **하던 일 중지**, which stops that agent; it first shows what it was asked to do.
+- **⋯** has **주고받은 일 모두 보기** (every request, newest first) and **모두 중지**. In a chat it has **그래프에서 보기** and **하던 일 중지**, which stops that agent; it first shows what it was asked to do.
 - **In a chat** an answer opens at its first line. What was done before it is one line that you can open, and while others work for the agent a card shows who does what: tap one to go to its chat. **맨 아래로** (the round button while the box is empty) leads to the end. Photos you sent from this phone show as small pictures; the pictures stay on this phone only, for 30 days.
+- **How an answer came about:** when others worked on it, the line above it says so (like **head와 7명이 12분 동안 했어요**). Tap it, or **끝난 일 N개** while the work goes on, to see who worked when, and every piece of work with who gave it to whom and how long it took. Tap one, then **대화 보기**, for that agent's chat.
 
-Answers show headings, lists, tables and code as in the app. **복사** next to an answer copies all of it, and the one on a code block only the code. Charts show as a table, and flowcharts as their source text; the drawings are on the PC. Tap the time of an answer for the model and the cost. Only links to web pages open; pictures from the web are links too, so that nothing is loaded from other servers until you tap. In Chrome on Android, **⋯ → 홈 화면에 추가** puts Wovi on the home screen.
+Answers show headings, lists, tables and code as in the app. **답 복사** under an answer copies all of it, and **복사** on a code block only the code. **실행 정보** shows the model and the cost. Flowcharts are drawn, and **크게 보기** opens one on the whole screen; charts show as a table. **원문 보기** shows the source text of both. Only links to web pages open; pictures from the web are links too, so that nothing is loaded from other servers until you tap. In Chrome on Android, **⋯ → 홈 화면에 추가** puts Wovi on the home screen.
 
 **A connected phone can run commands on the PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
 
@@ -349,9 +350,11 @@ cargo run -- --filetest C:\temp\ws-test
 | 휴대폰에서 보기 · 휴대폰 연결 · 끊기 | See it on your phone (the card) · connect a phone · disconnect it |
 | 홈 · 그래프 · 주고받은 일 (phone) | What you asked for and how it goes · who is connected to whom · every request |
 | 새 답 · 지금 하는 일 · 지난 답 (phone) | Answers not opened on this phone · what is being worked on · earlier answers |
+| 끝난 일 · 맡긴 일 · 대화 보기 (phone) | Work that others finished for an answer · work given to others · open that agent's chat |
 | 연결하기 · 이 기기 연결 끊기 | On the phone: connect · disconnect this device |
 | 사진 찍기 · 사진 고르기 · 파일 고르기 | On the phone (＋): take a photo · choose photos · choose files |
-| 복사 · 원문 보기 · 홈 화면에 추가 | On the phone: copy an answer or its code · show the source text · add Wovi to the home screen |
+| 답 복사 · 복사 · 실행 정보 | On the phone: copy an answer · copy its code · show its model and cost |
+| 크게 보기 · 원문 보기 · 홈 화면에 추가 | On the phone: a flowchart on the whole screen · show the source text · add Wovi to the home screen |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 | 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |
 
