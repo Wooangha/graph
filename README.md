@@ -269,20 +269,20 @@ The phone opens Wovi in its browser. Nothing of Wovi is put on the public intern
 **On the phone:** the first screen is about what you asked for, not a list of agents. Above is one sentence on how things are. Under it are agents that stopped with an error, the questions that wait for you (pick an answer, then **보내기**; **자세히** shows all of it), answers you haven't opened on this phone (**새 답**), what is being worked on and by whom (**지금 하는 일**), and earlier answers. An orange line and ring mean that an agent is at work right now.
 
 - **At the bottom:** **홈**, a box to speak to the agent you spoke to last (the small face in it picks another), and **그래프**.
-- **그래프**: who is connected to whom, laid out again to fit the phone: one in the middle and the others around it, or in rows when they don't fit. A group is one place. Tap a face for whom it gets work from and gives work to, then its name to open the chat. Below are the work going on, the agents at rest and the archived ones. Editing the graph stays on the PC.
+- **그래프**: who is connected to whom, laid out again to fit the phone: mostly one in the middle and the others around it, else in a ring or in rows. A group is one place. Tap a face to see who gives it work and whom it gives work to, then an agent's row below to open its chat. Below are the work going on, the agents at rest and the archived ones. Editing the graph stays on the PC.
 - **Another graph:** tap the name at the top. The number beside it counts new answers in the others. A graph that isn't open is only shown until you press **열기**.
 - **⋯** has **주고받은 일 모두 보기** (every request, newest first) and **모두 중지**. In a chat it has **그래프에서 보기** and **하던 일 중지**, which stops that agent; it first shows what it was asked to do.
 - **In a chat** an answer opens at its first line. What was done before it is one line that you can open, and while others work for the agent a card shows who does what: tap one to go to its chat. **맨 아래로** (the round button while the box is empty) leads to the end. Photos you sent from this phone show as small pictures; the pictures stay on this phone only, for 30 days.
 - **How an answer came about:** when others worked on it, the line above it says so (like **head와 7명이 12분 동안 했어요**). Tap it, or **끝난 일 N개** while the work goes on, to see who worked when, and every piece of work with who gave it to whom and how long it took. Tap one, then **대화 보기**, for that agent's chat.
 
-Answers show headings, lists, tables and code as in the app. **답 복사** under an answer copies all of it, and **복사** on a code block only the code. **실행 정보** shows the model and the cost. Flowcharts are drawn, and **크게 보기** opens one on the whole screen; charts show as a table. **원문 보기** shows the source text of both. Only links to web pages open; pictures from the web are links too, so that nothing is loaded from other servers until you tap. In Chrome on Android, **⋯ → 홈 화면에 추가** puts Wovi on the home screen.
+Answers show headings, lists, tables and code as in the app. **답 복사** under an answer copies all of it, and **복사** on a code block only the code. **실행 정보** shows the model and the cost (for Codex and Antigravity, the tokens used). Flowcharts are drawn, and **크게 보기** opens one on the whole screen; charts show as a table. **원문 보기** shows the source text of both. Only links to web pages open; pictures from the web are links too, so that nothing is loaded from other servers until you tap. In Chrome on Android, **⋯ → 홈 화면에 추가** puts Wovi on the home screen.
 
 **A connected phone can run commands on the PC.** It has no terminal and can't change settings, but it can tell an agent what to do, and an agent with **명령 실행** runs commands and reads files as you. Connect only your own phone, and keep it locked.
 
 - **Sending files:** **＋** next to the message box takes a photo, or attaches photos and files: up to 10 in a message, 20 MB each and 50 MB together. Large photos are made smaller first; **파일 고르기** sends them as they are. They go to the PC in small pieces while you write, and go on after the connection was lost. The phone can't open files of the PC: attachments show by name only.
 - **Passing words on now:** while the agent works, **지금 전하기** above the message box adds what you wrote to the running work, as in the app. **보내기** makes it wait until the work is done.
 - **What you were writing** stays on the phone for a week, also when you close the page. Disconnecting deletes it.
-- **Disconnecting:** **끊기** next to the phone on the card works at once. On the phone it is **⋯ → 이 기기 연결 끊기**. What the phone already did stays done, and messages it left waiting still run. A phone that isn't used for 30 days is disconnected.
+- **Disconnecting:** **끊기** next to the phone on the card works at once. On the phone it is **⋯ → 이 기기 연결 끊기** on the first screen. What the phone already did stays done, and messages it left waiting still run. A phone that isn't used for 30 days is disconnected.
 - **Lost phone:** the card's **도움말** has the steps.
 - **Turning it off:** **끄기** closes the port. Run the command that the card then shows, too: otherwise the way stays open in your Tailscale network for whatever program uses that port next.
 - **How it is kept apart:** phones get a port of their own (`127.0.0.1:7879`), which is open only while this is on. It takes the tokens of connected phones, never the access token of the PC, and answers only what the phone's screens need. If Tailscale opens that address to the internet (Funnel), Wovi refuses every request and says so on the card.
@@ -353,7 +353,7 @@ cargo run -- --filetest C:\temp\ws-test
 | 끝난 일 · 맡긴 일 · 대화 보기 (phone) | Work that others finished for an answer · work given to others · open that agent's chat |
 | 연결하기 · 이 기기 연결 끊기 | On the phone: connect · disconnect this device |
 | 사진 찍기 · 사진 고르기 · 파일 고르기 | On the phone (＋): take a photo · choose photos · choose files |
-| 답 복사 · 복사 · 실행 정보 | On the phone: copy an answer · copy its code · show its model and cost |
+| 답 복사 · 복사 · 실행 정보 | On the phone: copy an answer · copy its code · show its model and cost, or tokens |
 | 크게 보기 · 원문 보기 · 홈 화면에 추가 | On the phone: a flowchart on the whole screen · show the source text · add Wovi to the home screen |
 | 실행 환경 점검 · 다시 점검 · 진단 복사 | Environment check · check again · copy diagnostics |
 | 설치 · 업데이트 · 로그인 (필요) | Install · update · log in (needed) |
